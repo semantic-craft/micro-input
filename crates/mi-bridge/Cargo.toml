@@ -11,6 +11,7 @@ qa-runner = []
 
 [dependencies]
 libc = "0.2"
+mi-ipc = { path = "../mi-ipc" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

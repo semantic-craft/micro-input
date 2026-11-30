@@ -154,6 +154,9 @@ impl DocumentStore {
                     crate::ResolvedLocale::En => format!("Command · {working_directory}"),
                 },
                 Some(OpenUrl{..}) => crate::i18n::tr("打开网址", locale).into(),
+                Some(AgentCommand{adapter, ..}) if adapter == "herdr" => bound_action
+                    .map(|a| crate::i18n::localize_action(a, locale).name)
+                    .unwrap_or_else(|| crate::i18n::tr("Agent 动作", locale).into()),
                 Some(AgentCommand{adapter, command}) => {
                     let zh = match command.as_str() {
                         "focus-input" => "聚焦输入框", "search" => "搜索会话", "new-chat" => "新建会话",
@@ -242,7 +245,7 @@ impl DocumentStore {
                 None => crate::i18n::tr("不可用 / 未配置", locale).into(),
             };
             let spec = crate::host_router::verified_physical_mapping_for_layout(binding, layout).unwrap();
-            json!({"binding_id":binding,"control":spec.physical_control,"label":label,"available":action.is_some()})
+            json!({"binding_id":binding,"control":spec.physical_control,"label":label,"available":action.is_some() && !bound_action.is_some_and(|action| crate::host_router::is_reserved_herdr_action(&action.payload))})
         }).collect();
         let encoder_hold_label = crate::host_router::resolve_encoder_hold_action(
             &self.draft.document,
@@ -467,23 +470,16 @@ mod tests {
                 continue;
             }
 
-            if profile_name == "Grok Bot" {
-                for slot in [0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 13, 14] {
-                    let binding = format!("AG{slot:02}");
-                    assert_eq!(by_id(&binding)["available"], false);
-                    assert_eq!(by_id(&binding)["label"], "不可用 / 未配置");
+            if profile_name == "Herdr" {
+                for binding in [
+                    "AG00", "AG01", "AG06", "AG09", "AG12", "AG13", "AG14", "ENC_CLK",
+                ] {
+                    assert_eq!(by_id(binding)["available"], true, "{binding}");
                 }
-                assert_eq!(by_id("AG06")["available"], true);
-                assert_eq!(by_id("AG06")["label"], "语音聊天");
-                assert_eq!(by_id("AG11")["available"], true);
-                assert_eq!(by_id("AG11")["label"], "点击听写");
-                assert_eq!(by_id("AG12")["available"], true);
-                assert_eq!(by_id("AG12")["label"], "停止听写并提交");
-                assert_eq!(by_id("ENC_CLK")["available"], false);
-                assert_eq!(by_id("AG15")["label"], "不可用 / 未配置");
-                assert_eq!(by_id("AG16")["label"], "不可用 / 未配置");
-                assert_eq!(by_id("AG17")["label"], "不可用 / 未配置");
-                assert_eq!(by_id("AG18")["label"], "不可用 / 未配置");
+                for binding in ["AG07", "AG08", "AG11"] {
+                    assert_eq!(by_id(binding)["available"], false, "{binding}");
+                }
+                assert_eq!(by_id("AG06")["label"], "下一条待处理");
                 continue;
             }
 
@@ -770,9 +766,9 @@ mod tests {
             .find(|id| store.draft.document.editable.graph.profiles[*id].name == "Antigravity")
             .unwrap()
             .clone();
-        let grokbot_id = ids
+        let herdr_id = ids
             .iter()
-            .find(|id| store.draft.document.editable.graph.profiles[*id].name == "Grok Bot")
+            .find(|id| store.draft.document.editable.graph.profiles[*id].name == "Herdr")
             .unwrap()
             .clone();
 
@@ -796,11 +792,11 @@ mod tests {
         store
             .update_routing(request(
                 &store,
-                json!({"kind":"select","profile_id":grokbot_id}),
+                json!({"kind":"select","profile_id":herdr_id}),
             ))
             .unwrap();
-        assert_eq!(store.locked_profile_id(), Some(grokbot_id.clone()));
-        assert_eq!(store.host_active_profile_id(), Some(grokbot_id.clone()));
+        assert_eq!(store.locked_profile_id(), Some(herdr_id.clone()));
+        assert_eq!(store.host_active_profile_id(), Some(herdr_id.clone()));
 
         store
             .update_routing(request(
@@ -809,17 +805,17 @@ mod tests {
             ))
             .unwrap();
         assert_eq!(store.locked_profile_id(), None);
-        assert_eq!(store.host_active_profile_id(), Some(grokbot_id.clone()));
+        assert_eq!(store.host_active_profile_id(), Some(herdr_id.clone()));
 
         store
             .update_routing(request(
                 &store,
-                json!({"kind":"lock_profile","profile_id":grokbot_id}),
+                json!({"kind":"lock_profile","profile_id":herdr_id}),
             ))
             .unwrap();
-        assert_eq!(store.locked_profile_id(), Some(grokbot_id.clone()));
+        assert_eq!(store.locked_profile_id(), Some(herdr_id.clone()));
         store
-            .update(|draft| draft.delete_profile(&grokbot_id))
+            .update(|draft| draft.delete_profile(&herdr_id))
             .unwrap();
         assert_eq!(store.locked_profile_id(), None);
         assert_eq!(store.routing_state()["locked_profile_id"], Value::Null);

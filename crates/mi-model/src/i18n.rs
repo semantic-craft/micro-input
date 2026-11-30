@@ -462,6 +462,47 @@ const QUADRANT_OVERRIDES: &[(&str, &str)] = &[
 ];
 
 const ACTION_NAME_EN_TABLE: &[(&str, &str, &str, &str)] = &[
+    ("发送", "Send", "Send", "Send"),
+    ("会话后退", "Session history back", "Back", "Back"),
+    ("会话前进", "Session history forward", "Forward", "Forward"),
+    ("上一个 Space", "Previous Space", "Prev Space", "Prev Space"),
+    ("下一个 Space", "Next Space", "Next Space", "Next Space"),
+    ("上一个 Tab", "Previous Tab", "Prev Tab", "Prev Tab"),
+    ("下一个 Tab", "Next Tab", "Next Tab", "Next Tab"),
+    (
+        "下一条待处理",
+        "Next Agent that needs attention",
+        "Next pending",
+        "Next pending",
+    ),
+    ("批准（预留）", "Approve (reserved)", "Approve", "Approve"),
+    ("拒绝（预留）", "Deny (reserved)", "Deny", "Deny"),
+    (
+        "按住听写（预留）",
+        "Hold to dictate (reserved)",
+        "Dictation",
+        "Dictation",
+    ),
+    ("新建 Agent", "New Agent", "New Agent", "New Agent"),
+    (
+        "向上滚动终端",
+        "Scroll terminal up",
+        "Scroll up",
+        "Scroll up",
+    ),
+    (
+        "向下滚动终端",
+        "Scroll terminal down",
+        "Scroll down",
+        "Scroll down",
+    ),
+    (
+        "跳到终端底部",
+        "Jump to terminal bottom",
+        "Bottom",
+        "Bottom",
+    ),
+    ("继续（草稿）", "Continue (draft)", "Continue", "Continue"),
     ("未绑定", "Unbound", "Unbound", "Unbound"),
     ("未分配", "Unassigned", "Unassigned", "Empty"),
     ("新建宏", "New Macro", "New Macro", "New Macro"),

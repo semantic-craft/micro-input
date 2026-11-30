@@ -7,7 +7,7 @@ pub enum CanonicalAgent {
     Antigravity = 0,
     Codex = 1,
     DeepseekHarness = 2,
-    GrokBot = 3,
+    Herdr = 3,
     Cursor = 4,
     OtherApps = 5,
 }
@@ -17,7 +17,7 @@ impl CanonicalAgent {
         Self::Antigravity,
         Self::Codex,
         Self::DeepseekHarness,
-        Self::GrokBot,
+        Self::Herdr,
         Self::Cursor,
         Self::OtherApps,
     ];
@@ -31,7 +31,7 @@ impl CanonicalAgent {
             Self::Antigravity => "Antigravity",
             Self::Codex => "Codex",
             Self::DeepseekHarness => "DeepSeek Coder (DSH)",
-            Self::GrokBot => "Grok Bot",
+            Self::Herdr => "Herdr",
             Self::Cursor => "Cursor",
             Self::OtherApps => "其他软件",
         }
@@ -42,7 +42,7 @@ impl CanonicalAgent {
             Self::Antigravity => "Antigravity",
             Self::Codex => "Codex",
             Self::DeepseekHarness => "Deepseek Harness",
-            Self::GrokBot => "Grok Bot",
+            Self::Herdr => "Herdr",
             Self::Cursor => "Cursor",
             Self::OtherApps => "其他软件",
         }
@@ -60,7 +60,7 @@ impl CanonicalAgent {
             Self::Antigravity => "com.google.antigravity",
             Self::Codex => "com.openai.codex",
             Self::DeepseekHarness => "com.deepseek.dsh",
-            Self::GrokBot => "com.anysphere.sand",
+            Self::Herdr => mi_model::host_router::HERDR_BUNDLE_ID,
             Self::Cursor => mi_model::host_router::CURSOR_BUNDLE_ID,
             Self::OtherApps => "*",
         }
@@ -71,7 +71,7 @@ impl CanonicalAgent {
             Self::Antigravity => "AG",
             Self::Codex => "CX",
             Self::DeepseekHarness => "DS",
-            Self::GrokBot => "GB",
+            Self::Herdr => "HD",
             Self::Cursor => "CU",
             Self::OtherApps => "通用",
         }

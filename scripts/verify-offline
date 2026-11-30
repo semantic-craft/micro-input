@@ -24,13 +24,17 @@ def verify_evidence(run, scenario, started, process_alive):
               "physical_key": "NOT_RUN", "lighting_visual": "NOT_RUN"}
     if scenario == "host-execution":
         rows = [json.loads(line) for line in (evidence / "audit.jsonl").read_text().splitlines()]
-        if len(rows) != 33 or any(r["outcome"] != "simulated" for r in rows):
+        if len(rows) != 35 or any(r["outcome"] != "simulated" for r in rows):
             raise ValueError("host simulation receipts incomplete")
         details = {r.get("detail") for r in rows}
         for required_detail in (
             "antigravity/model-picker-prev",
             "antigravity/model-picker-next",
             "antigravity/search",
+            "herdr/history-back",
+            "herdr/next-attention",
+            "herdr/new-agent",
+            "herdr/scroll-to-bottom",
             "cursor/sidebar-slot:0",
             "cursor/push-to-talk",
             "cursor/submit",
@@ -44,7 +48,7 @@ def verify_evidence(run, scenario, started, process_alive):
             (d or "").endswith("/submit") for d in details
         ):
             raise ValueError("missing back/forward navigation or submit simulation receipt")
-        if len({r["profile_id"] for r in rows}) != 5 or sum(r["binding_id"] in ("AG10", "AG11") for r in rows) != 2:
+        if len({r["profile_id"] for r in rows}) != 5 or sum(r["binding_id"] in ("AG10", "AG11") for r in rows) != 1:
             raise ValueError("profile/wide-key regression")
         if rows[-1]["action_type"] != "macro_sequence" or rows[-1]["detail"] != "steps=2 keys=2 delays=0":
             raise ValueError("local macro simulation receipt missing")

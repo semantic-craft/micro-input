@@ -1267,6 +1267,10 @@ impl WorkbenchStore {
                         return false;
                     }
 
+                    if *canonical_name == "Herdr" {
+                        return mi_model::preset::herdr_starter_profile_id(doc) == Some(pid)
+                            && !mi_model::preset::herdr_starter_needs_joystick_migration(doc, pid);
+                    }
                     if *canonical_name == "Codex" {
                         return p
                             .layer_order

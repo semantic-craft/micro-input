@@ -428,7 +428,7 @@ fn test_four_synthetic_scenarios_match_verify_offline_contracts() {
         .lines()
         .map(|l| serde_json::from_str(l).expect("parse audit row"))
         .collect();
-    assert_eq!(rows.len(), 33);
+    assert_eq!(rows.len(), 35);
     assert!(rows.iter().all(|r| r["outcome"] == "simulated"));
     let details: BTreeSet<String> = rows
         .iter()
@@ -438,6 +438,10 @@ fn test_four_synthetic_scenarios_match_verify_offline_contracts() {
         "antigravity/model-picker-prev",
         "antigravity/model-picker-next",
         "antigravity/search",
+        "herdr/history-back",
+        "herdr/next-attention",
+        "herdr/new-agent",
+        "herdr/scroll-to-bottom",
         "cursor/sidebar-slot:0",
         "cursor/push-to-talk",
         "cursor/submit",
@@ -462,7 +466,7 @@ fn test_four_synthetic_scenarios_match_verify_offline_contracts() {
         .iter()
         .filter(|r| matches!(r["binding_id"].as_str(), Some("AG10" | "AG11")))
         .count();
-    assert_eq!(wide_count, 2);
+    assert_eq!(wide_count, 1);
     let last_row = rows.last().expect("last row");
     assert_eq!(last_row["action_type"], "macro_sequence");
     assert_eq!(last_row["detail"], "steps=2 keys=2 delays=0");

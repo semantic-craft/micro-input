@@ -1,6 +1,5 @@
-use std::ffi::CString;
 use std::io::{Read, Write};
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -28,6 +27,11 @@ impl Drop for PathLockGuard {
         *busy = false;
         self.slot.1.notify_one();
     }
+}
+
+enum SocketPolicy {
+    Private,
+    OwnerWritable,
 }
 
 #[derive(Debug, Clone)]
@@ -66,25 +70,52 @@ impl UnixJsonTransport {
     }
 
     pub fn exchange_blocking(&self, request_bytes: &[u8]) -> Result<Vec<u8>, UnixTransportError> {
-        let _guard = self.lock_path();
-        self.exchange_blocking_locked(request_bytes)
+        self.exchange(request_bytes, SocketPolicy::Private)
     }
 
-    fn exchange_blocking_locked(
+    pub fn exchange_owner_writable_socket(
         &self,
         request_bytes: &[u8],
     ) -> Result<Vec<u8>, UnixTransportError> {
-        let c_path = CString::new(self.path.as_os_str().as_bytes())
-            .map_err(|_| UnixTransportError::InvalidPeer)?;
-        let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        let rc = unsafe { libc::lstat(c_path.as_ptr(), &mut st) };
+        self.exchange(request_bytes, SocketPolicy::OwnerWritable)
+    }
+
+    fn exchange(
+        &self,
+        request_bytes: &[u8],
+        policy: SocketPolicy,
+    ) -> Result<Vec<u8>, UnixTransportError> {
+        let _guard = self.lock_path();
         let uid = unsafe { libc::getuid() };
-        if rc != 0
-            || st.st_uid != uid
-            || (st.st_mode & libc::S_IFMT) != libc::S_IFSOCK
-            || (st.st_mode & 0o077) != 0
-        {
+        let metadata = std::fs::symlink_metadata(&self.path).map_err(|error| {
+            if matches!(policy, SocketPolicy::OwnerWritable)
+                && error.kind() == std::io::ErrorKind::NotFound
+            {
+                UnixTransportError::Unavailable
+            } else {
+                UnixTransportError::InvalidPeer
+            }
+        })?;
+        if metadata.uid() != uid || !metadata.file_type().is_socket() {
             return Err(UnixTransportError::InvalidPeer);
+        }
+        match policy {
+            SocketPolicy::Private if metadata.mode() & 0o077 != 0 => {
+                return Err(UnixTransportError::InvalidPeer);
+            }
+            SocketPolicy::OwnerWritable => {
+                let parent = self.path.parent().ok_or(UnixTransportError::InvalidPeer)?;
+                let parent = std::fs::symlink_metadata(parent)
+                    .map_err(|_| UnixTransportError::InvalidPeer)?;
+                if metadata.mode() & 0o022 != 0
+                    || !parent.is_dir()
+                    || parent.uid() != uid
+                    || parent.mode() & 0o022 != 0
+                {
+                    return Err(UnixTransportError::InvalidPeer);
+                }
+            }
+            SocketPolicy::Private => {}
         }
         if request_bytes.len() > self.request_limit || request_bytes.contains(&b'\n') {
             return Err(UnixTransportError::InvalidReply);
@@ -118,14 +149,15 @@ impl UnixJsonTransport {
             if n == 0 {
                 return Err(UnixTransportError::Unavailable);
             }
-            response.extend_from_slice(&buf[..n]);
-            if let Some(nl) = response.iter().position(|&b| b == b'\n') {
-                if nl > self.response_limit || response.len() != nl + 1 {
+            let chunk = &buf[..n];
+            if let Some(newline) = chunk.iter().position(|&byte| byte == b'\n') {
+                if response.len() + newline > self.response_limit || newline + 1 != n {
                     return Err(UnixTransportError::InvalidReply);
                 }
-                response.truncate(nl);
+                response.extend_from_slice(&chunk[..newline]);
                 return Ok(response);
             }
+            response.extend_from_slice(chunk);
         }
         Err(UnixTransportError::InvalidReply)
     }
@@ -175,6 +207,51 @@ mod tests {
             listener.accept().unwrap_err().kind(),
             std::io::ErrorKind::WouldBlock
         );
+    }
+
+    #[test]
+    fn owner_writable_socket_requires_an_owner_writable_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("app");
+        std::fs::create_dir(&parent).unwrap();
+        let path = parent.join("rpc.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let transport = transport(path.clone());
+        let set_mode = |path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        for (parent_mode, socket_mode) in [(0o775, 0o755), (0o755, 0o775)] {
+            set_mode(&parent, parent_mode);
+            set_mode(&path, socket_mode);
+            assert_eq!(
+                transport.exchange_owner_writable_socket(b"{}"),
+                Err(UnixTransportError::InvalidPeer)
+            );
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        }
+        set_mode(&path, 0o755);
+        assert_eq!(
+            transport.exchange_blocking(b"{}"),
+            Err(UnixTransportError::InvalidPeer)
+        );
+        listener.set_nonblocking(false).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = [0; 3];
+                stream.read_exact(&mut request).unwrap();
+                assert_eq!(&request, b"{}\n");
+                stream.write_all(b"{}\n").unwrap();
+            });
+            assert_eq!(
+                transport.exchange_owner_writable_socket(b"{}"),
+                Ok(b"{}".to_vec())
+            );
+        });
     }
 
     #[test]

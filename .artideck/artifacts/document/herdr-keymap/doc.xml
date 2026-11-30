@@ -1,0 +1,208 @@
+<doc>
+  <h1 id="ZNECJf9K">Herdr · Creator Micro 2 键位方案</h1>
+  <p id="0Gkle--A">用 Herdr 替换内置 Grok Bot 方案。借用 Paseo Micro 的物理分区：顶部六键负责来回切换，中间四键处理 Agent，底部宽键负责说话，右下角单独发送。Herdr 的 Space 对应 Paseo 的项目，Tab 对应日常工作区切换，Agent 用来找正在等你的人机交互。</p>
+  <p id="mCwaLPNJ">本机已安装并核对 Herdr 桌面版 <b>0.1.18</b>、Herdr Core <b>0.1.22</b>，桌面包签名验证通过。设计以安装版实际列出的命令为准。<a href="https://releases.herdr.dev/app/latest.json">桌面发布清单</a> · <a href="https://releases.herdr.dev/core/latest.json">Core 发布清单</a> · <a href="https://github.com/mattt/paseo-creator-micro/blob/ab89ebe641043ba3dd1df4b1dbfb88452c0e9246/README.md#keys-and-default-bindings">Paseo Micro 原始键位图</a></p>
+  <h2 id="HNSnS2yO">13 个开关，从上到下</h2>
+  <table id="EJTH44Hb">
+    <tr>
+      <th>
+        <p>物理行</p>
+      </th>
+      <th>
+        <p>左一</p>
+      </th>
+      <th>
+        <p>左二</p>
+      </th>
+      <th>
+        <p>右二</p>
+      </th>
+      <th>
+        <p>右一</p>
+      </th>
+    </tr>
+    <tr>
+      <td>
+        <p>顶行 · 2 键</p>
+      </td>
+      <td />
+      <td>
+        <p><b>1</b> 会话后退</p>
+      </td>
+      <td>
+        <p><b>2</b> 会话前进</p>
+      </td>
+      <td />
+    </tr>
+    <tr>
+      <td>
+        <p>第二行 · 4 键</p>
+      </td>
+      <td>
+        <p><b>3</b> 上一个 Space</p>
+      </td>
+      <td>
+        <p><b>4</b> 上一个 Tab</p>
+      </td>
+      <td>
+        <p><b>5</b> 下一个 Tab</p>
+      </td>
+      <td>
+        <p><b>6</b> 下一个 Space</p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p>第三行 · 4 键</p>
+      </td>
+      <td>
+        <p><b>7</b> 下一条待处理</p>
+      </td>
+      <td>
+        <p><b>8</b> 批准（预留）</p>
+      </td>
+      <td>
+        <p><b>9</b> 拒绝（预留）</p>
+      </td>
+      <td>
+        <p><b>10</b> 新建 Agent</p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p>底行 · 3 开关</p>
+      </td>
+      <td>
+        <p><b>11</b> 按住听写（宽键）</p>
+      </td>
+      <td>
+        <p><b>12</b> 同一宽键</p>
+      </td>
+      <td />
+      <td>
+        <p><b>13</b> 发送</p>
+      </td>
+    </tr>
+  </table>
+  <p id="jHt_yaOb"><b>1–6</b> 对应 <code>AG00–AG05</code>。1、2 走键盘打开过的会话历史，双向跳过失效目标。3、6 用 <code>space.prev/next</code>，4、5 用 <code>tab.prev/next</code>。Space 和 Tab 的切换由 Herdr 处理。</p>
+  <p id="-CrUA6dQ"><b>7</b>（<code>AG06</code>）按最久等待优先轮转，同一轮只访问每条待处理一次。首版只收当前本机 Core 上明确处于 <code>blocked</code> 或 <code>error</code> 的主 Agent，以及 Micro Input 已识别的未查看完成。读 Core 的状态和时间戳，按明确的终端 ID 调 <code>agent.focus</code>，成功后才记入历史。队列为空时在速查提示。灯光在具备已验证状态灯通路的层上才启用，等输入用琥珀色，出错用红色，未看完成用绿色，队列空熄灯。</p>
+  <p id="313pfxQD"><b>8、9</b>（<code>AG07–AG08</code>）首版预留，并显示不可用。已安装版本会报告 Agent 在等待，有时还能标为 <code>permission</code>，但命令表里没有带目标和请求身份的批准／拒绝接口。用户可以按 7 跳到提示，直接在 Herdr 里处理。</p>
+  <p id="KLAlqrSS"><b>10</b>（<code>AG09</code>）从当前 Space 新开 Tab，用已选的 Agent 模板启动，按一次只建一个会话，初次使用需要选模板，不预填首条任务。<a href="https://github.com/herdrdev/herdr-app/blob/f1669660ad4449dd26d99846a347b5d03b118abd/docs/commands.md">Herdr 桌面命令</a> · <a href="https://herdr.dev/core/">Herdr Core</a></p>
+  <p id="AAzyINCN"><b>11、12</b>（<code>AG10/AG11</code>）预留给系统或现有听写器。按下时固定焦点终端，两个开关从首个按下到最后一个松开只算一次，松手后把确认完成的转写留在原输入区。接入前先验证可确认开始、停止和转写落点，未通过时宽键显示不可用。</p>
+  <p id="-TDyFmZz"><b>13</b>（<code>AG12</code>）仅把现有草稿发给已识别且可接收输入的当前 Agent，使用该 Agent 已验证的提交键。听写或转写尚未完成时提示等候，用户完成检查后再按 13。切换焦点、进入审批提示或当前目标不明确时，发送键显示不可用。</p>
+  <h2 id="_xyS3ROw">旋钮和摇杆</h2>
+  <p id="yWITnYyY">旋钮逆时针向历史滚，顺时针向最新输出滚，每格三行。普通按下跳到当前终端底部。按住旋转每格十五行作为后续优化，前提是验证按住旋转和单击能可靠区分。滚动使用 <code>terminal.scroll</code>。</p>
+  <p id="dZoxAKRw">摇杆优先沿用 Paseo 的八个方向，顺时针排列如下。</p>
+  <table id="x3bXUvFG">
+    <tr>
+      <th>
+        <p>方向</p>
+      </th>
+      <th>
+        <p>动作</p>
+      </th>
+      <th>
+        <p>操作结果</p>
+      </th>
+    </tr>
+    <tr>
+      <td>
+        <p>↑</p>
+      </td>
+      <td>
+        <p>后退</p>
+      </td>
+      <td>
+        <p>同 1</p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p>↗</p>
+      </td>
+      <td>
+        <p>测试</p>
+      </td>
+      <td>
+        <p>把测试提示词填入当前 Agent 的草稿</p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p>→</p>
+      </td>
+      <td>
+        <p>继续</p>
+      </td>
+      <td>
+        <p>把继续提示词填入草稿</p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p>↘</p>
+      </td>
+      <td>
+        <p>提交改动</p>
+      </td>
+      <td>
+        <p>把请 Agent 提交改动的提示词填入草稿</p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p>↓</p>
+      </td>
+      <td>
+        <p>前进</p>
+      </td>
+      <td>
+        <p>同 2</p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p>↙</p>
+      </td>
+      <td>
+        <p>审查</p>
+      </td>
+      <td>
+        <p>把审查提示词填入草稿</p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p>←</p>
+      </td>
+      <td>
+        <p>停止</p>
+      </td>
+      <td>
+        <p>旋钮确认后，向明确正在工作的终端请求中断</p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p>↖</p>
+      </td>
+      <td>
+        <p>总结</p>
+      </td>
+      <td>
+        <p>把总结提示词填入草稿</p>
+      </td>
+    </tr>
+  </table>
+  <p id="ysKe_jVM">建议沿用 Micro Input 默认的旋钮按下确认。松手回中、Escape 或普通键取消本次选择，确认期间旋钮按下只负责确认。提示词路径经两个目标验证后再开放，提交始终用 13。当前路线只收到四向扇区事件时，保留 ↑ 后退、→ 继续、↓ 前进。← 停止只在能够独立确认的摇杆通路上启用。<a href="https://github.com/mattt/paseo-creator-micro/blob/ab89ebe641043ba3dd1df4b1dbfb88452c0e9246/README.md#keys-and-default-bindings">Paseo Micro 摇杆与旋钮行为</a></p>
+  <h2 id="KAoojUWN">接入与验收</h2>
+  <ul id="aaLcMnKa">
+    <li>先以菜单栏选择、锁定 Herdr 承接原 Grok Bot 的内置位置。板载第 4 层已有 Cursor 的路由，Herdr 首版走手动或锁定方式。迁移只替换能匹配旧默认指纹的内置方案，保留用户自定义的 Grok Bot 和历史 Herdr 方案，迁移指向旧内置方案的选中、锁定和置顶引用。</li>
+    <li>在 Rust 宿主适配器里使用 Herdr 的本机窗口命令和 Core 元数据。操作用 Core 身份、窗口与终端 ID 关联，处理目标消失、焦点变化和诊断回执。多目标模糊时显示原因。使用现有 Micro Input 的设备输入、宽键合并、轮盘确认和速查投影。</li>
+    <li>以两个合成终端验证枚举、跳转、滚动和定向填草稿。安装版 <code>terminal.paste</code> 依赖当前焦点，<code>hc send</code> 会把文本立即提交。实现需证明草稿写到指定输入区，并且另一个终端及两个终端的提交状态均未变化。13 只发送一次经验证的定向提交键。若定向填草稿暂未通过，首版交付已验证的导航、待处理、新建和滚动，提示词扇区暂不可用，#31 继续开放。<a href="https://github.com/semantic-craft/micro-input/issues/31">Micro Input #31</a> · <a href="https://github.com/herdrdev/herdr-core/blob/master/docs/commands.md">Core 命令参考</a></li>
+    <li>批准后进入实现。用 <code>scripts/verify-offline</code> 验证旧预设迁移、2U 双开关交错、动作隔离和目标失效。若部署 Micro Input，还需核对本机活动配置与 USB/BLE 状态，并按既有授权流程验证实际键位和摇杆死区读回。当前证据覆盖发布版本、安装包签名、CLI 命令清单和 Core 启动，窗口交互、听写和实体键盘属于后续验收。<a href="https://github.com/semantic-craft/micro-input/issues/44">Micro Input #44</a></li>
+  </ul>
+  <h2 id="el_cgGZL">实施时确认的行为</h2>
+  <p id="9d5zoCXI">第 10 键每次打开 Herdr 原生的新建菜单，由你在当前 Space 选择 Agent。第 13 键只提交 Micro Input 在同一终端里确认填入的草稿。轮盘停止在打开时记住正在工作的终端，旋钮确认时核对原终端和状态。</p>
+  <p id="b--NBxwZ">可在聊天里直接告诉我想调整的键。<ask id="approve"><option value="approve">按此方案继续</option><option value="revise">先调整键位</option></ask></p>
+</doc>

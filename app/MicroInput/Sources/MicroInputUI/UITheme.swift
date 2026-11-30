@@ -846,7 +846,7 @@ public struct DesktopAgent: Identifiable, Sendable {
         .init(name: "Codex", bundleID: "com.openai.codex", symbol: "terminal"),
         .init(name: "Antigravity", bundleID: "com.google.antigravity", symbol: "sparkles"),
         .init(name: "DeepSeek Coder (DSH)", bundleID: "com.deepseek.dsh", symbol: "terminal"),
-        .init(name: "Grok Bot", bundleID: "com.anysphere.sand", symbol: "waveform"),
+        .init(name: "Herdr", bundleID: "dev.herdr.app", symbol: "terminal"),
         .init(name: "Cursor", bundleID: "com.todesktop.230313mzl4w4u92", symbol: "cursorarrow"),
         .init(name: "其他软件", bundleID: otherAppsWildcardBundleID, symbol: "keyboard"),
     ]
@@ -917,6 +917,7 @@ public enum AgentProfileKind: String, Sendable {
     case antigravity = "Antigravity"
     case dsh = "DeepSeek Coder (DSH)"
     case grokBot = "Grok Bot"
+    case herdr = "Herdr"
     case cursor = "Cursor"
     case custom = "Custom"
 
@@ -931,7 +932,7 @@ public enum AgentProfileKind: String, Sendable {
     public var supportsLiveSessionSlots: Bool {
         switch self {
         case .codex, .antigravity, .dsh: return true
-        case .grokBot, .cursor, .custom: return false
+        case .grokBot, .herdr, .cursor, .custom: return false
         }
     }
 
@@ -943,6 +944,8 @@ public enum AgentProfileKind: String, Sendable {
         case (.antigravity, .en): return "Supports cross-workspace sessions, approvals, and live voice"
         case (.dsh, .zhHans): return "支持实时插话、停止生成与语音回复"
         case (.dsh, .en): return "Supports live steering, stop generation, and voice replies"
+        case (.herdr, .zhHans): return "支持 Herdr 会话导航、待处理队列与终端滚动"
+        case (.herdr, .en): return "Supports Herdr navigation, attention queue, and terminal scrolling"
         case (.grokBot, .zhHans): return "支持语音聊天、点击听写与听写后直接发送"
         case (.grokBot, .en): return "Supports voice chat, toggle dictation, and send during dictation"
         case (.cursor, .zhHans): return "支持 Agents Window 会话切换、模型选择与按住听写"

@@ -28,5 +28,8 @@ serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, optional = true }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+mi-ipc = { path = "../mi-ipc" }
+
 [dev-dependencies]
 tempfile = "3"

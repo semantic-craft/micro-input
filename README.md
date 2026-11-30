@@ -1,6 +1,6 @@
 # Micro Input
 
-[简体中文](#简体中文) · [English](#english) · [最新发行版 v0.12.5](docs/releases/v0.12.5.md) · [24 秒演示短片](https://github.com/semantic-craft/micro-input/releases/download/v0.12.0/micro-input-landing-zh.mp4) · [开发状态与历史验收日志](docs/status.md)
+[简体中文](#简体中文) · [English](#english) · [最新发行版 v0.12.6](docs/releases/v0.12.6.md) · [24 秒演示短片](https://github.com/semantic-craft/micro-input/releases/download/v0.12.0/micro-input-landing-zh.mp4) · [开发状态与历史验收日志](docs/status.md)
 
 [![Micro Input v0.12.0 演示短片](https://github.com/semantic-craft/micro-input/releases/download/v0.12.0/micro-input-readme-preview.webp)](https://github.com/semantic-craft/micro-input/releases/download/v0.12.0/micro-input-landing-zh.mp4)
 
@@ -33,7 +33,7 @@ Micro Input 一方面在 macOS 上完整接管日常配置、通用快捷键映�
 
 - **接管日常按键配置与最新固件更新，不必再依赖 Electron 版官方软件。** 支持 281 项设备硬件键码、系统快捷键与苹果专属 `Fn` 语音键录制、本地宏、文本指令安全粘贴、桌面鼠标控制及直连键盘原生 `lights.preview` 的两区实时灯效预览，并可直接下载、校验并安全刷入含 `0.7.0-rc.16` 在内的官方最新固件，解锁板载硬件鼠标与无写 Flash 切层。
 - **从盲按快捷键变成只报待办、不造噪音的余光收件箱。** 顶部机械键按「运行静默、待办亮灯」原则指示后台会话，进行中的推理默认保持熄灯零干扰，已完成未读仅点亮对应单键常亮海洋蓝，仅当主会话或子代理卡在待审批输入或出现未读报错时才呼吸琥珀金或珊瑚红并联动底部氛围光（`sa: true`），单键直达或前台检视即刻核销熄灯。
-- **突破原生插件限制，按个人习惯重塑 Codex 与多 Agent 手感。** 针对 **Antigravity** 打磨全套物理键位与零弹窗直达链路，同时接管并扩展固定死的官方 **Codex** 插件，允许自由重绑所有 20 个控制位，并与 **Deepseek Harness**、**Grok Bot** 及「其他软件」共用同一套稳健路由。
+- **突破原生插件限制，按个人习惯重塑 Codex 与多 Agent 手感。** 针对 **Antigravity** 打磨全套物理键位与零弹窗直达链路，同时接管并扩展固定死的官方 **Codex** 插件，允许自由重绑所有 20 个控制位，并与 **Deepseek Harness**、**Herdr** 及「其他软件」共用同一套稳健路由。
 
 #### 专为 Antigravity 优化的物理工作流
 
@@ -57,7 +57,7 @@ Micro Input 一方面在 macOS 上完整接管日常配置、通用快捷键映�
 
 除了补足通用键位工具在多 Agent 场景上的短板，项目从一开始确立了三条工程边界。
 
-- **原生链路与最小接口。** 协议分帧、配置模型、本地文档、设备会话与 macOS 宿主执行全部收拢在 7 个核心 Rust crate 中，分别为 `mi-proto`、`mi-transport`、`mi-model`、`mi-session`、`mi-bridge`、`mi-macos` 和 `mi-core`。`crates/mi-ffi` 通过 9 个 `extern "C"` 导出函数驱动由 13 个 Swift 源文件构成的原生长驻界面。
+- **原生链路与最小接口。** 协议分帧、配置模型、本地文档、设备会话与 macOS 宿主执行全部收拢在 Rust 内核。本地 Unix socket 连接统一由 `mi-ipc` 管理。`crates/mi-ffi` 通过 9 个 `extern "C"` 导出函数驱动由 13 个 Swift 源文件构成的原生长驻界面。
 - **把未知和边界写到台面上。** 未穷尽的固件行为和待实机验证项全部登记在 [UNKNOWNS](docs/spec/UNKNOWNS.md)。`scripts/check-boundaries.py` 在每次检查时强制核验 `R-C01` 至 `R-C16` 静态门禁与公证路径卫生检查，确保生产只读退出路径、安全文件权限与防误触约束不被绕过，合成测试通过绝不冒充实体按键通过。
 - **宁可拒绝写入，绝不静默毁坏配置。** 设备读取、本地草稿、基线快照与真实写入严格分离。本地私有配置与恢复备份经 `private_fs` 以 `O_NOFOLLOW` 文件描述符核验属主与 `0700`/`0600` 权限，配置应用和固件刷写前必须保存完整原字节备份与 `fsync` 操作记录，写入后逐字节读回核对一致才标记完成。
 
@@ -88,7 +88,7 @@ Micro Input 针对每个关键子系统吸收了同类开源项目的成熟结�
 
 ### 面向每日编码的实用细节
 
-- **开箱即用的 5+1 应用预设。** 以 Antigravity 为主要工作台预设，同时提供可自由定制的 **Codex**、**Deepseek Harness**、**Grok Bot**（三键语音聊天、点击听写与听写后发送）与 **Cursor Agents Window**（会话导航、按住听写与发送）四套 Agent 方案，外加通配任意应用的「其他软件」方案，默认将底部中键映射为 macOS 原生 `Fn` 听写键，支持在工作台内联录制快捷键。外部应用全部基于原生辅助功能或公开接口适配，零第三方 `.patch` 补丁。
+- **开箱即用的 5+1 应用预设。** 以 Antigravity 为主要工作台预设，同时提供可自由定制的 **Codex**、**Deepseek Harness**、**Herdr**（会话导航、待处理 Agent 与终端滚动）与 **Cursor Agents Window**（会话导航、按住听写与发送）四套 Agent 方案，外加通配任意应用的「其他软件」方案，默认将底部中键映射为 macOS 原生 `Fn` 听写键，支持在工作台内联录制快捷键。外部应用全部基于原生辅助功能或公开接口适配，零第三方 `.patch` 补丁。
 - **不打断肌肉记忆的路由规则。** 项目依据 `R-C11` 退役了容易误触发的「跟随前台应用自动切方案」，改由六层板载路由、菜单栏手动选择和「锁定当前方案」决定当前生效目标，浏览和编辑本地草稿都不会更改运行中的键位归属。
 - **状态可核验且防漂移锁死的语音听写。** 区分「按住说话，松开停止」与 Codex「点击听写」两种手势。`DictationLeaseRegistry` 按窗口容器身份（`bundle_id + pid + window_id + scope_id`）追踪听写租约，在 Antigravity 切换对话导致窗口标题变化后，若只读核验已回落 `Idle` 即零按压自动核销，且旋钮选模型、内置浏览器、侧栏与 Subagent 选择等非听写控件完全与听写护栏解耦。按住模式具备 120 秒安全上限与原目标锁，点击听写等待转写完成后提交；若宿主清理无法确认，菜单栏常驻图标与弹层立即展示本地化警示卡并提供一键「重试清理」。
 - **多窗口焦点隔离与 50 步往返导航。** 在 Antigravity 零弹窗跳转之外，Codex 等多窗口桌面应用也会锁定当前焦点窗口执行命令，防止误发给背景项目；工作台同时维护最多 50 条跨 Agent 打开历史栈，可用导航前进与后退动作快速回到上一个处理中的窗口或会话。
@@ -139,7 +139,7 @@ scripts/run             # 启动当前 checkout 构建的 target/MicroInput.app�
 
 A standalone macOS AI coding workbench and native **Work Louder Creator Micro 2** configurator. Even without owning a Creator Micro 2 keypad, the local **Antigravity** session parser and low-latency macOS Accessibility control chain in this repository stay completely decoupled from hardware HID code, so you can reuse them to build Antigravity integrations for the QMK or VIA keyboard, Stream Deck, Loupedeck, multi-button mouse, voice foot pedal, or DIY controller already on your desk, or run the app offline to inspect and jump directly to active coding sessions. With a Creator Micro 2 connected, Micro Input replaces Electron-based `Input.app` workflows and fixed vendor plugins for daily key remapping, safe official firmware upgrades, Antigravity ergonomics, and customizable Codex controls.
 
-Micro Input uses a pure Rust core, a minimal C-ABI static boundary, and a native SwiftUI and AppKit shell weighing 18 MB in its Apple-notarized installed app bundle (8.5 MB zipped release archive) under the [MIT License](LICENSE). Latest release: [v0.12.5](docs/releases/v0.12.5.md) ([24s Demo Video](https://github.com/semantic-craft/micro-input/releases/download/v0.12.0/micro-input-landing-en.mp4)). It drops Electron, refuses silent Flash writes on unverified hardware states, and tracks unverified firmware behaviors openly in repository documentation.
+Micro Input uses a pure Rust core, a minimal C-ABI static boundary, and a native SwiftUI and AppKit shell weighing 18 MB in its Apple-notarized installed app bundle (8.5 MB zipped release archive) under the [MIT License](LICENSE). Latest release: [v0.12.6](docs/releases/v0.12.6.md) ([24s Demo Video](https://github.com/semantic-craft/micro-input/releases/download/v0.12.0/micro-input-landing-en.mp4)). It drops Electron, refuses silent Flash writes on unverified hardware states, and tracks unverified firmware behaviors openly in repository documentation.
 
 [![Micro Input v0.12.0 Demo Video](https://github.com/semantic-craft/micro-input/releases/download/v0.12.0/micro-input-readme-preview-en.webp)](https://github.com/semantic-craft/micro-input/releases/download/v0.12.0/micro-input-landing-en.mp4)
 
@@ -166,7 +166,7 @@ Micro Input handles daily macOS key configuration and official firmware updates 
 
 - **Replaces daily macOS `Input.app` setup and handles official firmware upgrades.** Supports 281 onboard `DEVICE_KEY_TOKENS`, inline shortcut recording with Apple `Fn` voice triggers, local macros, clipboard-safe prompt snippets, CoreGraphics pointer control, live two-zone native `lights.preview` editing on connected hardware, and downloading, verifying, and flashing official `0.7.0-rc.16` firmware with pre-write Flash backups.
 - **Turns top mechanical switches into response-driven status monitors.** Top switches keep running tasks dark by default, hold steady ocean-blue (`solid`) on unread completed sessions, and pulse amber or coral-red with synchronized underglow when an agent or subagent needs approval, input, or attention.
-- **Removes fixed plugin limits across Antigravity and Codex.** Combines a dedicated Antigravity physical layout with an editable `Codex · Micro Input` profile across all 20 controls alongside **Deepseek Harness**, **Grok Bot**, and **Other Apps**.
+- **Removes fixed plugin limits across Antigravity and Codex.** Combines a dedicated Antigravity physical layout with an editable `Codex · Micro Input` profile across all 20 controls alongside **Deepseek Harness**, **Herdr**, and **Other Apps**.
 
 #### Dedicated Physical Workflows for Antigravity
 
@@ -190,7 +190,7 @@ Micro Input handles daily macOS key configuration and official firmware updates 
 
 Micro Input enforces three engineering boundaries from the ground up.
 
-- **Pure Rust core behind a thin C-ABI shell.** Framing, document models, local drafts, device sessions, agent bridges, and macOS execution live in 7 Rust crates named `mi-proto`, `mi-transport`, `mi-model`, `mi-session`, `mi-bridge`, `mi-macos`, and `mi-core`, driving 13 SwiftUI and AppKit files via 9 `extern "C"` functions in `crates/mi-ffi`.
+- **Pure Rust core behind a thin C-ABI shell.** Framing, document models, local drafts, device sessions, agent bridges, and macOS execution live in the Rust core. The `mi-ipc` crate manages local Unix socket connections. Nine `extern "C"` functions in `crates/mi-ffi` drive the SwiftUI and AppKit shell.
 - **Explicit unknowns and static gates.** Unverified firmware edges stay logged in [UNKNOWNS](docs/spec/UNKNOWNS.md). `scripts/check-boundaries.py` enforces static rules `R-C01` through `R-C16` and notarization path hygiene on every run so read-only safety checks, private file permissions, and UI focus guards stay intact and synthetic runs never impersonate physical hardware sign-off.
 - **Refuse writes before risking device state.** Device snapshots, local drafts, and baselines remain strictly isolated. Private local files and recovery backups are verified via `private_fs` `O_NOFOLLOW` descriptor ownership and `0700`/`0600` checks, with full pre-write backups, `fsync` operation logs, and byte-for-byte readback checks required before marking any apply or Flash operation complete.
 
@@ -221,7 +221,7 @@ Micro Input opens an exclusive macOS Vendor HID link to `303A:8298` over 267-byt
 
 ### Daily Coding Details
 
-- **5+1 ready-to-use profiles.** Ships tailored profiles for **Antigravity**, customizable **Codex**, **Deepseek Harness**, **Grok Bot** (voice chat, toggle dictation, and send during dictation), and **Cursor Agents Window** (session navigation, push-to-talk dictation, and send), plus an **Other Apps** profile pre-mapped with Apple `Fn` dictation and inline shortcut recording using zero external `.patch` files.
+- **5+1 ready-to-use profiles.** Ships tailored profiles for **Antigravity**, customizable **Codex**, **Deepseek Harness**, **Herdr** (session navigation, agent attention, and terminal scrolling), and **Cursor Agents Window** (session navigation, push-to-talk dictation, and send), plus an **Other Apps** profile pre-mapped with Apple `Fn` dictation and inline shortcut recording using zero external `.patch` files.
 - **Muscle-memory-safe routing.** Gate `R-C11` retired error-prone foreground-app auto-switching in favor of six-layer onboard routing, manual menu-bar selection, and a hard profile lock toggle.
 - **Verified, title-drift-resilient dictation state machine.** Separates hold-to-talk with a 120-second limit and original target lock from Codex click-to-dictate with automatic wait-for-transcription submission. `DictationLeaseRegistry` tracks leases by window container identity (`bundle_id + pid + window_id + scope_id`), reconciles `Idle` containers with zero presses when Antigravity conversation switches mutate `AXTitle`, decouples non-dictation controls (knobs, model picker, browser, side panel, subagent picker) from dictation cleanup fences, and surfaces localized menu-bar caution cards with one-click cleanup retry whenever cleanup cannot be confirmed.
 - **Multi-window focus locking and 50-step navigation stack.** Pins Codex actions to the currently focused window across multiple open projects and maintains a 50-entry cross-agent back and forward navigation stack.
