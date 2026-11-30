@@ -37,25 +37,25 @@ struct CursorComposer {
 }
 
 impl CursorComposer {
-    fn capture(current: &CursorWindow, input: &Owned) -> Self {
-        let selected = current.selected_tab();
-        Self {
+    fn capture(current: &CursorWindow, input: &Owned) -> Result<Self, String> {
+        let selected = current.selected_tab()?;
+        Ok(Self {
             window: current.window.clone(),
             input: input.clone(),
             session_tab: selected.map(|tab| tab.element.clone()),
             session_title: selected.map(|tab| tab.data.label.clone()),
-        }
+        })
     }
 
     fn matches(&self, current: &CursorWindow, input: &Owned) -> bool {
         same(&self.window.element, &current.window.element)
             && same(&self.input, input)
             && match (&self.session_tab, current.selected_tab()) {
-                (Some(prior), Some(tab)) => {
+                (Some(prior), Ok(Some(tab))) => {
                     same(prior, &tab.element)
                         && self.session_title.as_deref() == Some(tab.data.label.as_str())
                 }
-                (None, None) => true,
+                (None, Ok(None)) => true,
                 _ => false,
             }
     }
@@ -69,6 +69,7 @@ struct CursorDictation {
 struct CursorWindow {
     window: CapturedWindow,
     tree: WindowObservation,
+    selected_tab: Result<Option<usize>, String>,
 }
 
 impl CursorWindow {
@@ -101,7 +102,16 @@ impl CursorWindow {
                 )
             },
         )?;
-        Ok(Self { window, tree })
+        let selected_tab = selected_chat_tab(
+            &tree.nodes,
+            |element| element.string_attr("AXDescription"),
+            |element| element.bool_attr("AXValue"),
+        );
+        Ok(Self {
+            window,
+            tree,
+            selected_tab,
+        })
     }
 
     fn button(&self, labels: &[&str]) -> Result<&ObservedNode, String> {
@@ -349,31 +359,20 @@ impl CursorWindow {
             .collect()
     }
 
-    fn selected_tab(&self) -> Option<&ObservedNode> {
-        let mut selected = self.tree.nodes.iter().filter(|node| {
-            node.data.role == "AXRadioButton"
-                && node.parent.is_some_and(|parent| {
-                    self.tree.nodes[parent].data.role == "AXTabGroup"
-                        && self.tree.nodes[parent]
-                            .element
-                            .string_attr("AXDescription")
-                            .ok()
-                            .flatten()
-                            .is_some_and(|label| matches!(label.as_str(), "Chats" | "聊天"))
-                })
-                && node.element.bool_attr("AXValue").ok().flatten() == Some(true)
-        });
-        let first = selected.next()?;
-        selected.next().is_none().then_some(first)
+    fn selected_tab(&self) -> Result<Option<&ObservedNode>, String> {
+        Ok(self
+            .selected_tab
+            .clone()?
+            .map(|index| &self.tree.nodes[index]))
     }
 
-    fn selected_title(&self) -> Option<&str> {
-        self.selected_tab().map(|tab| tab.data.label.as_str())
+    fn selected_title(&self) -> Result<Option<&str>, String> {
+        Ok(self.selected_tab()?.map(|tab| tab.data.label.as_str()))
     }
 
     fn selected_row(&self, rows: &[(usize, &ObservedNode)]) -> Result<usize, String> {
         let title = self
-            .selected_title()
+            .selected_title()?
             .ok_or_else(|| blocked("cursor_active_session_unavailable"))?;
         let mut matches = rows
             .iter()
@@ -406,13 +405,13 @@ impl CursorWindow {
                 same(&row.element, &candidate.element) && candidate.data.label == label
             })
             .ok_or_else(|| blocked("cursor_session_changed"))?;
-        if fresh.selected_title() == Some(label) {
+        if fresh.selected_title()? == Some(label) {
             return Ok(());
         }
         let _ = target.element.action("AXScrollToVisible");
         fresh.press(target, admitted)?;
         fresh.wait_for("cursor_session_readback", |snapshot| {
-            snapshot.selected_title() == Some(label)
+            snapshot.selected_title() == Ok(Some(label))
         })?;
         Ok(())
     }
@@ -588,6 +587,42 @@ fn agents_web_area(window: &Owned) -> Result<Option<Owned>, String> {
     Ok(root)
 }
 
+fn selected_chat_tab(
+    nodes: &[ObservedNode],
+    description: impl Fn(&Owned) -> Result<Option<String>, String>,
+    selected: impl Fn(&Owned) -> Result<Option<bool>, String>,
+) -> Result<Option<usize>, String> {
+    let mut chat_group = None;
+    for (index, node) in nodes.iter().enumerate() {
+        if node.data.role == "AXTabGroup"
+            && matches!(
+                description(&node.element)?.as_deref(),
+                Some("Chats" | "聊天")
+            )
+            && chat_group.replace(index).is_some()
+        {
+            return Err(blocked("cursor_session_ambiguous"));
+        }
+    }
+    let Some(chat_group) = chat_group else {
+        return Ok(None);
+    };
+    let mut active = None;
+    for (index, node) in nodes.iter().enumerate() {
+        if node.parent != Some(chat_group) || node.data.role != "AXRadioButton" {
+            continue;
+        }
+        let is_selected =
+            selected(&node.element)?.ok_or_else(|| blocked("cursor_active_session_unavailable"))?;
+        if is_selected && active.replace(index).is_some() {
+            return Err(blocked("cursor_session_ambiguous"));
+        }
+    }
+    active
+        .map(Some)
+        .ok_or_else(|| blocked("cursor_active_session_unavailable"))
+}
+
 fn adjacent_after_archive<T>(rows: &[T], selected: usize) -> Option<&T> {
     rows.get(selected + 1)
         .or_else(|| selected.checked_sub(1).and_then(|index| rows.get(index)))
@@ -672,6 +707,7 @@ impl CursorControls {
         let target = CursorWindow::capture()?;
         let composer = target.composer()?.element.clone();
         target.composer_button(&composer, is_start_voice)?;
+        let expected = CursorComposer::capture(&target, &composer)?;
         target.focused_key_target()?;
         composer.set("AXFocused", unsafe { kCFBooleanTrue })?;
         if composer.bool_attr("AXFocused")? != Some(true) {
@@ -682,7 +718,7 @@ impl CursorControls {
         post_key(target.window.pid, &down);
         self.pending_submission = None;
         self.dictation = Some(CursorDictation {
-            composer: CursorComposer::capture(&target, &composer),
+            composer: expected,
             key_down: true,
         });
         target.wait_for("cursor_recording_readback", |snapshot| {
@@ -751,7 +787,7 @@ impl CursorControls {
     fn submit(&mut self, admitted: &dyn Fn() -> bool) -> Result<(), String> {
         let target = CursorWindow::capture()?;
         let composer = target.composer()?;
-        let expected = CursorComposer::capture(&target, &composer.element);
+        let expected = CursorComposer::capture(&target, &composer.element)?;
         let lease = self
             .dictation
             .as_ref()
@@ -947,6 +983,7 @@ mod tests {
         let snapshot = |nodes| CursorWindow {
             window: window.clone(),
             tree: WindowObservation { nodes },
+            selected_tab: Ok(None),
         };
         let composer = CursorComposer {
             window: window.clone(),
@@ -989,6 +1026,47 @@ mod tests {
             observed("other-send", "AXButton", "Queue message", Some(0)),
         ])
         .submit_observed(&previous, &composer));
+    }
+
+    #[test]
+    fn an_unreadable_chat_selection_never_matches_a_composer_without_tabs() {
+        let group = observed("chats", "AXTabGroup", "", None);
+        let tab_a = observed("tab-a", "AXRadioButton", "First", Some(0));
+        let tab_b = observed("tab-b", "AXRadioButton", "Second", Some(0));
+        let input = observed("input", "AXTextArea", "", None);
+        let nodes = vec![group, tab_a, tab_b, input.clone()];
+        let description = |_: &Owned| Ok(Some("Chats".into()));
+        assert_eq!(
+            selected_chat_tab(&nodes, description, |id| {
+                Ok(Some(same(id, &nodes[1].element)))
+            }),
+            Ok(Some(1))
+        );
+        assert!(selected_chat_tab(&nodes, description, |_| Ok(Some(true))).is_err());
+        assert!(selected_chat_tab(&nodes, description, |_| Ok(Some(false))).is_err());
+        let window = CapturedWindow {
+            bundle_id: CURSOR_BUNDLE_ID.into(),
+            pid: 1,
+            application: Owned::text("application").unwrap(),
+            element: Owned::text("window").unwrap(),
+            title: String::new(),
+        };
+        let selected_tab = selected_chat_tab(&nodes, description, |_| Ok(None));
+        let unreadable = CursorWindow {
+            window: window.clone(),
+            tree: WindowObservation { nodes },
+            selected_tab,
+        };
+        let without_tabs = CursorWindow {
+            window,
+            tree: WindowObservation {
+                nodes: vec![input.clone()],
+            },
+            selected_tab: selected_chat_tab(&[], description, |_| Ok(None)),
+        };
+        let expected = CursorComposer::capture(&without_tabs, &input.element).unwrap();
+        assert!(CursorComposer::capture(&unreadable, &input.element).is_err());
+        assert!(!expected.matches(&unreadable, &input.element));
     }
 
     #[test]
