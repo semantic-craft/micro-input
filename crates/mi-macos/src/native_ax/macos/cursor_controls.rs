@@ -3,14 +3,17 @@ use crate::antigravity_ax_labels::{is_dictation_stop, is_send_message};
 use mi_model::host_router::CURSOR_BUNDLE_ID;
 
 const AGENTS_WEB_AREA: &str = "Cursor Agents";
+const SHOW_APPS: &[&str] = &["Show Apps", "显示应用"];
+const HIDE_APPS: &[&str] = &["Hide Apps", "隐藏应用"];
+const BROWSER: &[&str] = &["Browser", "浏览器"];
+const NEW_AGENT: &[&str] = &["New Agent", "新建 Agent"];
+const MODEL_SEARCH: &[&str] = &["Search models", "Add or search model", "搜索模型"];
 const PTT_BUSY: &[&str] = &[
     "Starting voice input…",
     "Processing voice input…",
     "正在启动语音输入…",
     "正在处理语音输入…",
 ];
-const CONTROL_M: u16 = 0x2e;
-
 fn is_start_voice(label: &str) -> bool {
     matches!(label, "Start voice input" | "开始语音输入")
 }
@@ -25,7 +28,7 @@ fn is_generation_stop(label: &str) -> bool {
 
 #[derive(Default)]
 pub(crate) struct CursorControls {
-    dictation: Option<CursorDictation>,
+    dictation: Option<CursorComposer>,
     pending_submission: Option<CursorComposer>,
 }
 
@@ -59,11 +62,17 @@ impl CursorComposer {
                 _ => false,
             }
     }
-}
 
-struct CursorDictation {
-    composer: CursorComposer,
-    key_down: bool,
+    fn control<'a>(
+        &self,
+        current: &'a CursorWindow,
+        label: impl Fn(&str) -> bool,
+    ) -> Result<&'a ObservedNode, String> {
+        if !self.matches(current, &self.input) {
+            return Err(blocked("cursor_composer_changed"));
+        }
+        current.composer_button(&self.input, label)
+    }
 }
 
 struct CursorWindow {
@@ -94,12 +103,27 @@ impl CursorWindow {
                     return Ok(None);
                 }
                 let deadline = Instant::now() + Duration::from_millis(180);
-                read_observed_node(
+                let mut observed = read_observed_node(
                     ObservationPurpose::Controls,
                     |names| element.attributes(names, deadline),
                     |name| element.settable(name),
                     || element.actions(),
-                )
+                )?;
+                if let Some(data) = observed.as_mut() {
+                    if data.label.is_empty()
+                        && matches!(data.role.as_str(), "AXTextField" | "AXComboBox")
+                    {
+                        for attribute in ["AXPlaceholderValue", "AXValue"] {
+                            if let Some(label) = element.string_attr(attribute)? {
+                                if MODEL_SEARCH.contains(&label.as_str()) {
+                                    data.label = label;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(observed)
             },
         )?;
         let selected_tab = selected_chat_tab(
@@ -284,9 +308,10 @@ impl CursorWindow {
         check_admitted(admitted)?;
         self.focused_key_target()?;
         let current = Self::read(self.window.clone())?;
-        if !current.overlay(model) {
-            return Err(blocked("cursor_overlay_not_open"));
+        if !model {
+            current.overlay_field(false)?;
         }
+        let scope = current.overlay_results(model)?;
         let focused = current.window.application.attr("AXFocusedWindow")?;
         if !focused
             .as_ref()
@@ -294,7 +319,61 @@ impl CursorWindow {
         {
             return Err(blocked("cursor_window_focus_unconfirmed"));
         }
-        current.post_shortcut(key, &[], admitted)
+        let focused = current.window.application.attr("AXFocusedUIElement")?;
+        let mut options = current.overlay_options(scope);
+        let first = options.next();
+        let last = options.last().or(first);
+        let selected = current.overlay_selection(scope, model, focused.as_ref());
+        if model
+            && selected.is_none()
+            && !focused.as_ref().is_some_and(|focus| {
+                current
+                    .overlay_field(true)
+                    .is_ok_and(|field| same(focus, &field.element))
+            })
+        {
+            return Err(blocked("cursor_overlay_focus_unconfirmed"));
+        }
+        if key == 0x24 {
+            current.press(
+                selected.ok_or_else(|| blocked("cursor_overlay_selection_unavailable"))?,
+                admitted,
+            )?;
+        } else {
+            current.post_shortcut(key, &[], admitted)?;
+        }
+        match key {
+            0x24 | 0x35 => {
+                current.wait_for("cursor_overlay_close_readback", |snapshot| {
+                    !snapshot.overlay_visible(model) && snapshot.composer().is_ok()
+                })?;
+            }
+            0x7e | 0x7d => {
+                let edge = if key == 0x7e { first } else { last };
+                let starts_at_edge = selected
+                    .zip(edge)
+                    .is_some_and(|(selected, edge)| same(&selected.element, &edge.element));
+                current.wait_for("cursor_overlay_step_readback", |snapshot| {
+                    let Ok(scope) = snapshot.overlay_results(model) else {
+                        return false;
+                    };
+                    let focused = snapshot
+                        .window
+                        .application
+                        .attr("AXFocusedUIElement")
+                        .ok()
+                        .flatten();
+                    snapshot
+                        .overlay_selection(scope, model, focused.as_ref())
+                        .is_some_and(|next| {
+                            starts_at_edge
+                                || selected.is_none_or(|old| !same(&old.element, &next.element))
+                        })
+                })?;
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     fn post_shortcut(
@@ -343,20 +422,65 @@ impl CursorWindow {
     }
 
     fn sidebar_rows(&self) -> Vec<(usize, &ObservedNode)> {
+        let Ok(selected) = self.selected_tab else {
+            return Vec::new();
+        };
+        let apps = self.tree.nodes.iter().position(|node| {
+            is_button(node, "AXButton", SHOW_APPS) || is_button(node, "AXButton", HIDE_APPS)
+        });
+        let Some(transcript_boundary) = selected.into_iter().chain(apps).min() else {
+            return Vec::new();
+        };
         self.tree
             .nodes
             .iter()
+            .take(transcript_boundary)
             .enumerate()
-            .filter(|(_, node)| {
+            .filter(|(index, node)| {
                 node.data.role == "AXCheckBox"
                     && node.data.enabled
                     && node.data.pressable
                     && !node.data.label.is_empty()
-                    && node
-                        .parent
-                        .is_some_and(|parent| self.tree.nodes[parent].data.role == "AXList")
+                    && self.enclosing_list(*index).is_some()
             })
             .collect()
+    }
+
+    fn enclosing_list(&self, index: usize) -> Option<usize> {
+        let nodes = &self.tree.nodes;
+        ancestors(index, |index| nodes[index].parent)
+            .skip(1)
+            .find(|&ancestor| nodes[ancestor].data.role == "AXList")
+    }
+
+    fn archive_button(&self, row: usize) -> Result<&ObservedNode, String> {
+        let list = self
+            .enclosing_list(row)
+            .ok_or_else(|| blocked("cursor_archive_unavailable"))?;
+        let nodes = &self.tree.nodes;
+        let mut buttons = nodes
+            .iter()
+            .enumerate()
+            .skip(row + 1)
+            .take_while(|(index, node)| {
+                node.data.role != "AXCheckBox"
+                    && ancestors(*index, |index| nodes[index].parent)
+                        .skip(1)
+                        .any(|ancestor| ancestor == list)
+            })
+            .filter(|(index, node)| {
+                node.data.enabled
+                    && node.data.pressable
+                    && node.data.label == "Archive"
+                    && self.enclosing_list(*index) == Some(list)
+            });
+        let (_, button) = buttons
+            .next()
+            .ok_or_else(|| blocked("cursor_archive_unavailable"))?;
+        if buttons.next().is_some() {
+            return Err(blocked("cursor_archive_unavailable"));
+        }
+        Ok(button)
     }
 
     fn selected_tab(&self) -> Result<Option<&ObservedNode>, String> {
@@ -420,6 +544,7 @@ impl CursorWindow {
         let rows = self.sidebar_rows();
         let selected = self.selected_row(&rows)?;
         let (row_index, row) = rows[selected];
+        let button = self.archive_button(row_index)?;
         let next = adjacent_after_archive(&rows, selected).map(|(_, node)| node.element.clone());
         check_admitted(admitted)?;
         if !confirm_archive()? {
@@ -430,26 +555,14 @@ impl CursorWindow {
         let current = Self::read(self.window.clone())?;
         let current_rows = current.sidebar_rows();
         let (new_index, new_row) = current_rows[current.selected_row(&current_rows)?];
-        if row_index != new_index
-            || !same(&row.element, &new_row.element)
-            || new_row.data.label != row.data.label
-        {
+        if !same(&row.element, &new_row.element) || new_row.data.label != row.data.label {
             return Err(blocked("cursor_session_changed"));
         }
-        let mut archive = current
-            .tree
-            .nodes
-            .iter()
-            .skip(new_index + 1)
-            .take_while(|node| node.data.role != "AXCheckBox")
-            .filter(|node| node.parent == new_row.parent && node.data.label == "Archive");
-        let button = archive
-            .next()
-            .ok_or_else(|| blocked("cursor_archive_unavailable"))?;
-        if archive.next().is_some() {
-            return Err(blocked("cursor_archive_unavailable"));
+        let current_button = current.archive_button(new_index)?;
+        if !same(&button.element, &current_button.element) {
+            return Err(blocked("cursor_control_changed"));
         }
-        current.press(button, admitted)?;
+        current.press(current_button, admitted)?;
         let refreshed = current.wait_for("cursor_archive_readback", |snapshot| {
             snapshot
                 .sidebar_rows()
@@ -468,77 +581,253 @@ impl CursorWindow {
         Ok(())
     }
 
+    fn project_new_agent(&self, row: usize) -> Result<&ObservedNode, String> {
+        let section = self
+            .enclosing_list(row)
+            .ok_or_else(|| blocked("cursor_project_unavailable"))?;
+        let nodes = &self.tree.nodes;
+        for scope in ancestors(section, |index| nodes[index].parent).skip(1) {
+            let mut buttons = nodes[scope + 1..section]
+                .iter()
+                .rev()
+                .take_while(|node| node.data.role != "AXList")
+                .filter(|node| is_button(node, "AXButton", NEW_AGENT));
+            if let Some(button) = buttons.next() {
+                return if buttons.next().is_none() {
+                    Ok(button)
+                } else {
+                    Err(blocked("cursor_project_ambiguous"))
+                };
+            }
+        }
+        Err(blocked("cursor_project_unavailable"))
+    }
+
     fn new_in_project(&self, admitted: &dyn Fn() -> bool) -> Result<(), String> {
         let rows = self.sidebar_rows();
-        let (_, row) = rows[self.selected_row(&rows)?];
-        let section = row
-            .parent
-            .ok_or_else(|| blocked("cursor_project_unavailable"))?;
-        let group = self.tree.nodes[section].parent;
-        let button = self.tree.nodes[..section]
-            .iter()
-            .rev()
-            .filter(|node| node.parent == group)
-            .take_while(|node| node.data.role != "AXList")
-            .find(|node| node.data.role == "AXButton" && node.data.label == "New Agent")
-            .ok_or_else(|| blocked("cursor_project_unavailable"))?;
+        let (row, _) = rows[self.selected_row(&rows)?];
         let previous = self.composer()?.element.clone();
-        self.press(button, admitted)?;
+        self.press(self.project_new_agent(row)?, admitted)?;
         self.wait_for("cursor_new_agent_readback", |snapshot| {
-            snapshot
-                .composer()
-                .is_ok_and(|input| input.data.focused && !same(&input.element, &previous))
+            snapshot.selected_title() == Ok(None)
+                && snapshot
+                    .composer()
+                    .is_ok_and(|input| !same(&input.element, &previous))
         })?;
         Ok(())
     }
 
-    fn apps_panel_open(&self) -> Result<bool, String> {
-        let mut panels = self.tree.nodes.iter().filter(|node| {
-            matches!(
-                node.data.role.as_str(),
-                "AXGroup" | "AXTabGroup" | "AXToolbar"
-            ) && node_name(node).is_some_and(|name| matches!(name.as_str(), "Apps" | "应用"))
+    fn apps_toggle(&self) -> Result<(bool, &ObservedNode), String> {
+        let mut toggles = self.tree.nodes.iter().filter_map(|node| {
+            if is_button(node, "AXButton", SHOW_APPS) {
+                Some((false, node))
+            } else if is_button(node, "AXButton", HIDE_APPS) {
+                Some((true, node))
+            } else {
+                None
+            }
         });
-        let is_open = panels.next().is_some();
-        if panels.next().is_some() {
+        let toggle = toggles
+            .next()
+            .ok_or_else(|| blocked("cursor_apps_toggle_unavailable"))?;
+        if toggles.next().is_some() {
             return Err(blocked("cursor_apps_panel_ambiguous"));
         }
-        Ok(is_open)
+        Ok(toggle)
+    }
+
+    fn set_apps_panel(&self, desired: bool, admitted: &dyn Fn() -> bool) -> Result<(), String> {
+        let (open, toggle) = self.apps_toggle()?;
+        if open != desired {
+            self.press(toggle, admitted)?;
+            self.wait_for("cursor_apps_panel_readback", |snapshot| {
+                snapshot
+                    .apps_toggle()
+                    .is_ok_and(|(open, _)| open == desired)
+            })?;
+        }
+        Ok(())
+    }
+
+    fn apps_tab_group(&self) -> Result<usize, String> {
+        self.named_scope(&["AXTabGroup"], &["Apps", "应用"])
     }
 
     fn browser_visible(&self) -> bool {
-        self.tree.nodes.iter().any(|node| {
-            matches!(node.data.role.as_str(), "AXComboBox" | "AXTextField")
-                && matches!(
-                    node.data.label.as_str(),
-                    "Search or enter URL" | "Search history or enter a URL" | "搜索或输入网址"
-                )
+        let Ok(apps) = self.apps_tab_group() else {
+            return false;
+        };
+        self.scoped_control(apps, |data| {
+            data.role == "AXRadioButton" && BROWSER.contains(&data.label.as_str())
+        })
+        .is_ok_and(|tab| tab.is_some_and(|tab| tab.element.bool_attr("AXValue") == Ok(Some(true))))
+            && self.tree.nodes.iter().any(|node| {
+                matches!(node.data.role.as_str(), "AXComboBox" | "AXTextField")
+                    && matches!(
+                        node.data.label.as_str(),
+                        "Search or enter URL" | "Search history or enter a URL" | "搜索或输入网址"
+                    )
+            })
+    }
+
+    fn open_browser(&self, admitted: &dyn Fn() -> bool) -> Result<(), String> {
+        if self.browser_visible() {
+            return Ok(());
+        }
+        let nodes = &self.tree.nodes;
+        if let Ok(apps) = self.apps_tab_group() {
+            if let Some(tab) = self.scoped_control(apps, |data| {
+                data.role == "AXRadioButton"
+                    && data.pressable
+                    && BROWSER.contains(&data.label.as_str())
+            })? {
+                self.press(tab, admitted)?;
+                self.wait_for("cursor_browser_readback", Self::browser_visible)?;
+                return Ok(());
+            }
+        }
+        let chooser = self.button(&["Collapse", "折叠"])?;
+        let anchor = nodes
+            .iter()
+            .position(|node| same(&node.element, &chooser.element))
+            .ok_or_else(|| blocked("cursor_apps_chooser_unavailable"))?;
+        let button = ancestors(anchor, |index| nodes[index].parent)
+            .skip(1)
+            .find_map(|scope| {
+                nodes[anchor + 1..]
+                    .iter()
+                    .enumerate()
+                    .take_while(|(offset, _)| {
+                        ancestors(anchor + 1 + offset, |index| nodes[index].parent)
+                            .any(|index| index == scope)
+                    })
+                    .find(|(_, node)| is_button(node, "AXButton", BROWSER))
+                    .map(|(_, node)| node)
+            })
+            .ok_or_else(|| blocked("cursor_browser_unavailable"))?;
+        self.press(button, admitted)?;
+        self.wait_for("cursor_browser_readback", Self::browser_visible)?;
+        Ok(())
+    }
+
+    fn named_scopes<'a>(
+        &'a self,
+        roles: &'a [&str],
+        labels: &'a [&str],
+    ) -> impl Iterator<Item = usize> + 'a {
+        self.tree
+            .nodes
+            .iter()
+            .enumerate()
+            .filter_map(move |(index, node)| {
+                (roles.contains(&node.data.role.as_str())
+                    && node_name(node).is_some_and(|name| labels.contains(&name.as_str())))
+                .then_some(index)
+            })
+    }
+
+    fn named_scope(&self, roles: &[&str], labels: &[&str]) -> Result<usize, String> {
+        let mut scopes = self.named_scopes(roles, labels);
+        let index = scopes
+            .next()
+            .ok_or_else(|| blocked("cursor_scope_unavailable"))?;
+        if scopes.next().is_some() {
+            return Err(blocked("cursor_scope_ambiguous"));
+        }
+        Ok(index)
+    }
+
+    fn overlay_results(&self, model: bool) -> Result<usize, String> {
+        if model {
+            self.named_scope(&["AXList", "AXMenu"], &["Model selection", "选择模型"])
+        } else {
+            self.named_scope(&["AXList"], &["Results", "结果"])
+        }
+    }
+
+    fn overlay_options(&self, scope: usize) -> impl Iterator<Item = &ObservedNode> {
+        let nodes = &self.tree.nodes;
+        nodes.iter().enumerate().filter_map(move |(index, node)| {
+            (node.data.role == "AXMenuItem"
+                && node.data.enabled
+                && node.data.pressable
+                && ancestors(index, |index| nodes[index].parent).any(|index| index == scope))
+            .then_some(node)
         })
     }
 
-    fn overlay(&self, model: bool) -> bool {
-        self.tree.nodes.iter().any(|node| {
-            let label = node.data.label.as_str();
+    fn overlay_selection(
+        &self,
+        scope: usize,
+        model: bool,
+        focused: Option<&Owned>,
+    ) -> Option<&ObservedNode> {
+        let mut selected = self.overlay_options(scope).filter(|node| {
             if model {
-                (matches!(node.data.role.as_str(), "AXTextField" | "AXComboBox")
-                    && matches!(label, "Add or search model" | "Search models" | "搜索模型"))
-                    || (matches!(node.data.role.as_str(), "AXDialog" | "AXMenu" | "AXList")
-                        && node_name(node).as_deref().is_some_and(|name| {
-                            matches!(
-                                name,
-                                "Select Model" | "Model selection" | "Models" | "选择模型"
-                            )
-                        }))
+                focused.is_some_and(|focus| same(focus, &node.element))
             } else {
-                matches!(node.data.role.as_str(), "AXTextField" | "AXComboBox")
-                    && node.data.focused
-                    && matches!(
-                        label,
-                        "Search" | "Search anything" | "Search agents" | "搜索" | "搜索会话"
-                    )
+                node.element.bool_attr("AXSelected") == Ok(Some(true))
             }
+        });
+        let option = selected.next()?;
+        selected.next().is_none().then_some(option)
+    }
+
+    fn overlay_fields(&self, model: bool) -> impl Iterator<Item = &ObservedNode> {
+        self.tree.nodes.iter().filter(move |node| {
+            node.data.enabled
+                && (if model {
+                    matches!(node.data.role.as_str(), "AXTextField" | "AXComboBox")
+                        && MODEL_SEARCH.contains(&node.data.label.as_str())
+                } else {
+                    node.data.role == "AXComboBox"
+                })
         })
     }
+
+    fn overlay_visible(&self, model: bool) -> bool {
+        if model {
+            self.overlay_fields(true).next().is_some()
+                || self
+                    .named_scopes(&["AXList", "AXMenu"], &["Model selection", "选择模型"])
+                    .next()
+                    .is_some()
+        } else {
+            self.named_scopes(&["AXTabGroup"], &["Filter results", "筛选结果"])
+                .next()
+                .is_some()
+        }
+    }
+
+    fn overlay_field(&self, model: bool) -> Result<&ObservedNode, String> {
+        self.overlay_results(model)?;
+        if !model {
+            self.named_scope(&["AXTabGroup"], &["Filter results", "筛选结果"])?;
+            if self
+                .tree
+                .nodes
+                .iter()
+                .any(|node| node.data.role == "AXTextArea" && node.data.editable)
+            {
+                return Err(blocked("cursor_search_not_modal"));
+            }
+        }
+        let mut fields = self.overlay_fields(model);
+        let field = fields
+            .next()
+            .ok_or_else(|| blocked("cursor_overlay_not_open"))?;
+        if fields.next().is_some() {
+            return Err(blocked("cursor_overlay_ambiguous"));
+        }
+        Ok(field)
+    }
+}
+
+fn is_button(node: &ObservedNode, role: &str, labels: &[&str]) -> bool {
+    node.data.role == role
+        && node.data.enabled
+        && node.data.pressable
+        && labels.contains(&node.data.label.as_str())
 }
 
 fn ancestors(index: usize, parent: impl Fn(usize) -> Option<usize>) -> impl Iterator<Item = usize> {
@@ -570,19 +859,54 @@ fn node_name(node: &ObservedNode) -> Option<String> {
 }
 
 fn agents_web_area(window: &Owned) -> Result<Option<Owned>, String> {
-    let Some(children) = window.attr("AXChildren")? else {
-        return Ok(None);
-    };
-    let mut root = None;
-    for child in children.array()? {
-        if child.string_attr("AXRole")?.as_deref() == Some("AXWebArea")
-            && child.string_attr("AXTitle")?.as_deref() == Some(AGENTS_WEB_AREA)
-        {
-            if root.is_some() {
-                return Err(blocked("cursor_agents_window_ambiguous"));
+    find_agents_web_area(window, |element| {
+        let role = element.string_attr("AXRole")?.unwrap_or_default();
+        let label = if role == "AXWebArea" {
+            let title = element.string_attr("AXTitle")?;
+            if title.as_deref() == Some(AGENTS_WEB_AREA) {
+                title.unwrap_or_default()
+            } else {
+                element.string_attr("AXDescription")?.unwrap_or_default()
             }
-            root = Some(child);
-        }
+        } else {
+            String::new()
+        };
+        let children = element
+            .attr("AXChildren")?
+            .map(|children| children.array())
+            .transpose()?
+            .unwrap_or_default();
+        Ok(NodeData {
+            role,
+            label,
+            children,
+            ..NodeData::default()
+        })
+    })
+}
+
+fn find_agents_web_area(
+    window: &Owned,
+    mut read: impl FnMut(&Owned) -> Result<NodeData, String>,
+) -> Result<Option<Owned>, String> {
+    let tree = observe_tree(
+        window.clone(),
+        Instant::now() + Duration::from_secs(1),
+        |element| {
+            let mut data = read(element)?;
+            if data.role == "AXWebArea" {
+                data.children.clear();
+            }
+            Ok(Some(data))
+        },
+    )?;
+    let mut matches = tree.nodes.into_iter().filter_map(|node| {
+        (node.data.role == "AXWebArea" && node.data.label == AGENTS_WEB_AREA)
+            .then_some(node.element)
+    });
+    let root = matches.next();
+    if matches.next().is_some() {
+        return Err(blocked("cursor_agents_window_ambiguous"));
     }
     Ok(root)
 }
@@ -705,82 +1029,77 @@ impl CursorControls {
             return Err(blocked("dictation_cleanup_unconfirmed"));
         }
         let target = CursorWindow::capture()?;
-        let composer = target.composer()?.element.clone();
-        target.composer_button(&composer, is_start_voice)?;
-        let expected = CursorComposer::capture(&target, &composer)?;
-        target.focused_key_target()?;
-        composer.set("AXFocused", unsafe { kCFBooleanTrue })?;
-        if composer.bool_attr("AXFocused")? != Some(true) {
-            return Err(blocked("cursor_composer_focus_unconfirmed"));
+        if target.is_transcribing() {
+            return Err(blocked("dictation_finishing"));
         }
-        let down = key_event(CONTROL_M, &["control".into()], true)?;
-        check_admitted(admitted)?;
-        post_key(target.window.pid, &down);
+        let composer = target.composer()?.element.clone();
+        let expected = CursorComposer::capture(&target, &composer)?;
+        let start = expected.control(&target, is_start_voice)?;
+        let press = target.press(start, admitted);
+        if matches!(&press, Err(error) if !error.starts_with("unconfirmed:ax_action_")) {
+            return press;
+        }
         self.pending_submission = None;
-        self.dictation = Some(CursorDictation {
-            composer: expected,
-            key_down: true,
-        });
+        self.dictation = Some(expected);
+        press?;
+        let lease = self.dictation.as_ref().unwrap();
         target.wait_for("cursor_recording_readback", |snapshot| {
-            snapshot
-                .composer_button(&composer, is_dictation_stop)
-                .is_ok()
+            lease.control(snapshot, is_dictation_stop).is_ok()
         })?;
         Ok(())
     }
 
     pub(crate) fn stop_dictation(&mut self) -> Result<(), String> {
-        let Some(lease) = self.dictation.as_mut() else {
+        let Some(lease) = self.dictation.as_ref() else {
             return Ok(());
         };
-        let window = &lease.composer.window;
+        let window = &lease.window;
         if unsafe { libc::kill(window.pid, 0) } == -1
             && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
         {
-            self.pending_submission = self.dictation.take().map(|lease| lease.composer);
+            self.pending_submission = self.dictation.take();
             return Ok(());
         }
         if crate::executor::find_pid_for_bundle_id(CURSOR_BUNDLE_ID) != Some(window.pid) {
             return Err("unconfirmed:cursor_dictation_process_identity".into());
         }
-        if lease.key_down {
-            let up = key_event(CONTROL_M, &["control".into()], false)?;
-            post_key(window.pid, &up);
-            lease.key_down = false;
-        }
-        match CursorWindow::read(window.clone()) {
-            Ok(current) => {
-                let idle = |snapshot: &CursorWindow| {
-                    !snapshot.is_transcribing()
-                        && snapshot
-                            .composer_button(&lease.composer.input, is_start_voice)
-                            .is_ok()
-                };
-                if let Err(initial_error) = current.wait_for("cursor_transcription_readback", idle)
-                {
-                    let refreshed = CursorWindow::read(window.clone()).map_err(unconfirmed)?;
-                    let input = refreshed.composer().map_err(unconfirmed)?;
-                    if !lease.composer.matches(&refreshed, &input.element) {
-                        return Err(initial_error);
-                    }
-                    let Ok(stop) = refreshed.composer_button(&input.element, is_dictation_stop)
-                    else {
-                        return Err(initial_error);
-                    };
-                    refreshed.press(stop, &|| true).map_err(unconfirmed)?;
-                    refreshed.wait_for("cursor_transcription_readback", idle)?;
+        let idle = |snapshot: &CursorWindow| {
+            !snapshot.is_transcribing() && lease.control(snapshot, is_start_voice).is_ok()
+        };
+        let ready = |snapshot: &CursorWindow| {
+            idle(snapshot) || lease.control(snapshot, is_dictation_stop).is_ok()
+        };
+        let current = match CursorWindow::read(window.clone()) {
+            Ok(current) => current,
+            Err(error) => {
+                let windows = window
+                    .application
+                    .attr("AXWindows")
+                    .and_then(|value| value.map(|value| value.array()).transpose());
+                if windows.is_ok_and(|windows| {
+                    windows.is_some_and(|windows| {
+                        windows.iter().all(|other| !same(other, &window.element))
+                    })
+                }) {
+                    self.pending_submission = self.dictation.take();
+                    return Ok(());
                 }
+                return Err(unconfirmed(error));
             }
-            Err(error)
-                if matches!(
-                    error.as_str(),
-                    "blocked:target_window_lost"
-                        | "blocked:target_window_changed"
-                        | "blocked:cursor_agents_window_missing"
-                ) => {}
-            Err(error) => return Err(unconfirmed(error)),
+        };
+        let current = if ready(&current) {
+            current
+        } else {
+            current.wait_for("cursor_dictation_release_readback", ready)?
+        };
+        if !idle(&current) {
+            let stop = lease
+                .control(&current, is_dictation_stop)
+                .map_err(unconfirmed)?;
+            current.press(stop, &|| true).map_err(unconfirmed)?;
+            current.wait_for("cursor_transcription_readback", idle)?;
         }
-        self.pending_submission = self.dictation.take().map(|lease| lease.composer);
+        self.pending_submission = self.dictation.take();
         Ok(())
     }
 
@@ -788,11 +1107,7 @@ impl CursorControls {
         let target = CursorWindow::capture()?;
         let composer = target.composer()?;
         let expected = CursorComposer::capture(&target, &composer.element)?;
-        let lease = self
-            .dictation
-            .as_ref()
-            .map(|lease| &lease.composer)
-            .or(self.pending_submission.as_ref());
+        let lease = self.dictation.as_ref().or(self.pending_submission.as_ref());
         if lease.is_some_and(|prior| !prior.matches(&target, &composer.element)) {
             self.stop_dictation()?;
             self.pending_submission = None;
@@ -872,13 +1187,7 @@ impl CursorControls {
             }
             "archive-conversation" => target.archive(admitted),
             "new-conversation-in-project" => target.new_in_project(admitted),
-            "browser" => {
-                if !target.browser_visible() {
-                    target.press(target.button(&["Browser", "浏览器"])?, admitted)?;
-                    target.wait_for("cursor_browser_readback", CursorWindow::browser_visible)?;
-                }
-                Ok(())
-            }
+            "browser" => target.open_browser(admitted),
             "side-question" => {
                 let previous = target.composer()?.element.clone();
                 target.press(target.button(&["Side Chat", "侧边聊天"])?, admitted)?;
@@ -890,27 +1199,22 @@ impl CursorControls {
                 Ok(())
             }
             "open-side-panel" | "close-side-panel" => {
-                let desired = command == "open-side-panel";
-                if target.apps_panel_open()? != desired {
-                    target.key(0x0b, &["command".into(), "option".into()], admitted)?;
-                    target.wait_for("cursor_apps_panel_readback", |snapshot| {
-                        snapshot.apps_panel_open() == Ok(desired)
-                    })?;
-                }
-                Ok(())
+                target.set_apps_panel(command == "open-side-panel", admitted)
             }
             "search" => {
                 target.press(target.button(&["Search", "搜索"])?, admitted)?;
-                target.wait_for("cursor_search_readback", |snapshot| snapshot.overlay(false))?;
+                target.wait_for("cursor_search_readback", |snapshot| {
+                    snapshot.overlay_field(false).is_ok()
+                })?;
                 Ok(())
             }
             "model" | "model-picker-open" | "model-picker-prev" | "model-picker-next" => {
-                let active = if target.overlay(true) {
+                let active = if target.overlay_visible(true) {
                     target
                 } else {
                     target.key(0x2c, &["command".into()], admitted)?;
                     target.wait_for("cursor_model_picker_readback", |snapshot| {
-                        snapshot.overlay(true)
+                        snapshot.overlay_field(true).is_ok()
                     })?
                 };
                 if matches!(command, "model-picker-prev" | "model-picker-next") {
@@ -931,17 +1235,14 @@ impl CursorControls {
             | "search-prev"
             | "search-next"
             | "search-confirm" => {
-                if !target.overlay(command.starts_with("model")) {
-                    return Err(blocked("cursor_overlay_not_open"));
-                }
+                let model = command.starts_with("model");
                 let key = match command {
                     "search-prev" => 0x7e,
                     "search-next" => 0x7d,
                     "model-picker-cancel" => 0x35,
                     _ => 0x24,
                 };
-                target.key_in_overlay(key, command.starts_with("model"), admitted)?;
-                Ok(())
+                target.key_in_overlay(key, model, admitted)
             }
             _ => Err(blocked("cursor_command_unavailable")),
         }
@@ -965,6 +1266,138 @@ mod tests {
                 ..NodeData::default()
             },
         }
+    }
+
+    #[test]
+    fn wrapped_sidebar_rows_keep_their_scoped_archive_buttons() {
+        let window = CapturedWindow {
+            bundle_id: CURSOR_BUNDLE_ID.into(),
+            pid: 1,
+            application: Owned::text("application").unwrap(),
+            element: Owned::text("window").unwrap(),
+            title: String::new(),
+        };
+        let mut nodes = vec![
+            observed("root", "AXWebArea", AGENTS_WEB_AREA, None),
+            observed("sidebar", "AXList", "", Some(0)),
+            observed("first wrapper", "AXGroup", "", Some(1)),
+            observed("first inner", "AXGroup", "", Some(2)),
+            observed("first row", "AXCheckBox", "First", Some(3)),
+            observed("first archive", "AXButton", "Archive", Some(2)),
+            observed("second wrapper", "AXGroup", "", Some(1)),
+            observed("second row", "AXCheckBox", "Second", Some(6)),
+            observed("second archive", "AXButton", "Archive", Some(6)),
+            observed("chat tabs", "AXTabGroup", "Chats", Some(0)),
+            observed("selected tab", "AXRadioButton", "First", Some(9)),
+            observed("transcript checklist", "AXList", "", Some(0)),
+            observed("transcript task", "AXCheckBox", "Task", Some(11)),
+        ];
+        nodes[4].data.pressable = true;
+        nodes[7].data.pressable = true;
+        nodes[12].data.pressable = true;
+        let snapshot = CursorWindow {
+            window,
+            tree: WindowObservation { nodes },
+            selected_tab: Ok(Some(10)),
+        };
+        let rows = snapshot.sidebar_rows();
+        assert_eq!(
+            rows.iter()
+                .map(|(_, row)| row.data.label.as_str())
+                .collect::<Vec<_>>(),
+            ["First", "Second"]
+        );
+        assert_eq!(snapshot.selected_row(&rows), Ok(0));
+        for (row, button) in [(4, 5), (7, 8)] {
+            assert!(same(
+                &snapshot.archive_button(row).unwrap().element,
+                &snapshot.tree.nodes[button].element,
+            ));
+        }
+    }
+
+    #[test]
+    fn project_creation_and_picker_actions_stay_in_the_requested_ax_scope() {
+        let window = CapturedWindow {
+            bundle_id: CURSOR_BUNDLE_ID.into(),
+            pid: 1,
+            application: Owned::text("application").unwrap(),
+            element: Owned::text("window").unwrap(),
+            title: String::new(),
+        };
+        let mut nodes = vec![
+            observed("root", "AXWebArea", AGENTS_WEB_AREA, None),
+            observed("other header", "AXGroup", "", Some(0)),
+            observed("other new", "AXButton", "New Agent", Some(1)),
+            observed("other list", "AXList", "", Some(0)),
+            observed("other chat", "AXCheckBox", "Other chat", Some(3)),
+            observed("project header", "AXGroup", "", Some(0)),
+            observed("project new", "AXButton", "New Agent", Some(5)),
+            observed("project wrapper", "AXGroup", "", Some(0)),
+            observed("project list", "AXList", "", Some(7)),
+            observed("project chat", "AXCheckBox", "Project chat", Some(8)),
+            observed("apps toggle", "AXButton", "Show Apps", Some(0)),
+            observed("transcript", "AXList", "", Some(0)),
+            observed("transcript task", "AXCheckBox", "Transcript task", Some(11)),
+            observed("unrelated menu", "AXMenuItem", "Same label", Some(0)),
+            observed("model list", "AXList", "Model selection", Some(0)),
+            observed("model wrapper", "AXGroup", "", Some(14)),
+            observed("model row", "AXMenuItem", "Same label", Some(15)),
+        ];
+        for index in [4, 9, 12, 13, 16] {
+            nodes[index].data.pressable = true;
+        }
+        let snapshot = CursorWindow {
+            window,
+            tree: WindowObservation { nodes },
+            selected_tab: Ok(None),
+        };
+        assert_eq!(
+            snapshot
+                .sidebar_rows()
+                .iter()
+                .map(|(index, _)| *index)
+                .collect::<Vec<_>>(),
+            [4, 9]
+        );
+        assert!(same(
+            &snapshot.project_new_agent(9).unwrap().element,
+            &snapshot.tree.nodes[6].element
+        ));
+        assert!(same(
+            &snapshot
+                .overlay_selection(14, true, Some(&snapshot.tree.nodes[16].element))
+                .unwrap()
+                .element,
+            &snapshot.tree.nodes[16].element
+        ));
+        assert!(snapshot
+            .overlay_selection(14, true, Some(&snapshot.tree.nodes[13].element))
+            .is_none());
+    }
+
+    #[test]
+    fn finds_the_agents_web_area_beneath_native_groups_without_entering_embedded_pages() {
+        let mut window = observed("window", "AXWindow", AGENTS_WEB_AREA, None);
+        let mut wrapper = observed("wrapper", "AXGroup", AGENTS_WEB_AREA, None);
+        let mut content = observed("content", "AXGroup", "", None);
+        let mut agents = observed("agents", "AXWebArea", AGENTS_WEB_AREA, None);
+        let embedded = observed("embedded", "AXWebArea", AGENTS_WEB_AREA, None);
+        window.data.children = vec![wrapper.element.clone()];
+        wrapper.data.children = vec![content.element.clone()];
+        content.data.children = vec![agents.element.clone()];
+        agents.data.children = vec![embedded.element.clone()];
+        let read = |element: &Owned| {
+            [&window, &wrapper, &content, &agents]
+                .into_iter()
+                .find(|node| same(&node.element, element))
+                .map(|node| node.data.clone())
+                .ok_or_else(|| "embedded page was visited".into())
+        };
+        let found = find_agents_web_area(&window.element, read)
+            .unwrap()
+            .unwrap();
+        assert!(same(&agents.element, &found));
     }
 
     #[test]

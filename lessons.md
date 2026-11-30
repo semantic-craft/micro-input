@@ -1,5 +1,10 @@
 # 项目教训
 
+## Cursor Agents 必须验证原生 AX 层级和录音控件
+
+- 起因与后果：Cursor 3.32.10 的快照工具把多个原生容器折叠成一层，实机 `AXWebArea` 只查直系子节点会遗漏。找窗修复后，设置 `AXFocused` 仍不能确认输入框焦点。安装版中原有的 Antigravity 锁定也会覆盖板载第 4 层。
+- 修复与验证点：`cursor_controls.rs` 在窗口的有界 AX 树内定位唯一的 Agents 网页区，遇到网页区即停止下钻。按住和松开分别调用原输入框的原生录音控件。普通会话的侧栏行也经多个容器才能到达 `AXList`，归档前后需核对同一行及同一个按钮。分别运行 `finds_the_agents_web_area_beneath_native_groups_without_entering_embedded_pages` 和 `wrapped_sidebar_rows_keep_their_scoped_archive_buttons`，再用安装版在解除方案锁定后核对真实状态。脱敏桥接输入和实体按键分别记证。Seen 1x（2026-11-30）。
+
 ## Antigravity AX 控件标签必须单源双语注册，禁止在匹配器中散落纯英文字面量
 
 - 起因与后果：`crates/mi-macos/src/` 下 `ax_dictation.rs`、`executor.rs`、`managed_controls.rs`、`native_ax.rs` 四处散落硬编码纯英文 Antigravity AX 标签（如 `"Record Audio"`、`"Start Voice mode"`、`"Toggle Side Panel"`、`"Browser"`、`"Stop execution"` 等），当 Antigravity 切换至中文界面时，控件扫描仅剩裸 `AXTextArea`，导致语音听写、实时语音、模型选择、侧边面板、内置浏览器、旁路提问、新建对话及侧栏会话三态成片失效。
