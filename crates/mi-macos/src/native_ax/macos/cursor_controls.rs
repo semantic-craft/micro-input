@@ -347,20 +347,63 @@ impl CursorWindow {
     }
 
     fn sidebar_rows(&self) -> Vec<(usize, &ObservedNode)> {
+        let transcript_boundary = self
+            .selected_tab
+            .as_ref()
+            .ok()
+            .copied()
+            .flatten()
+            .unwrap_or(self.tree.nodes.len());
         self.tree
             .nodes
             .iter()
+            .take(transcript_boundary)
             .enumerate()
-            .filter(|(_, node)| {
+            .filter(|(index, node)| {
                 node.data.role == "AXCheckBox"
                     && node.data.enabled
                     && node.data.pressable
                     && !node.data.label.is_empty()
-                    && node
-                        .parent
-                        .is_some_and(|parent| self.tree.nodes[parent].data.role == "AXList")
+                    && self.enclosing_list(*index).is_some()
             })
             .collect()
+    }
+
+    fn enclosing_list(&self, index: usize) -> Option<usize> {
+        let nodes = &self.tree.nodes;
+        ancestors(index, |index| nodes[index].parent)
+            .skip(1)
+            .find(|&ancestor| nodes[ancestor].data.role == "AXList")
+    }
+
+    fn archive_button(&self, row: usize) -> Result<&ObservedNode, String> {
+        let list = self
+            .enclosing_list(row)
+            .ok_or_else(|| blocked("cursor_archive_unavailable"))?;
+        let nodes = &self.tree.nodes;
+        let mut buttons = nodes
+            .iter()
+            .enumerate()
+            .skip(row + 1)
+            .take_while(|(index, node)| {
+                node.data.role != "AXCheckBox"
+                    && ancestors(*index, |index| nodes[index].parent)
+                        .skip(1)
+                        .any(|ancestor| ancestor == list)
+            })
+            .filter(|(index, node)| {
+                node.data.enabled
+                    && node.data.pressable
+                    && node.data.label == "Archive"
+                    && self.enclosing_list(*index) == Some(list)
+            });
+        let (_, button) = buttons
+            .next()
+            .ok_or_else(|| blocked("cursor_archive_unavailable"))?;
+        if buttons.next().is_some() {
+            return Err(blocked("cursor_archive_unavailable"));
+        }
+        Ok(button)
     }
 
     fn selected_tab(&self) -> Result<Option<&ObservedNode>, String> {
@@ -424,6 +467,7 @@ impl CursorWindow {
         let rows = self.sidebar_rows();
         let selected = self.selected_row(&rows)?;
         let (row_index, row) = rows[selected];
+        let button = self.archive_button(row_index)?;
         let next = adjacent_after_archive(&rows, selected).map(|(_, node)| node.element.clone());
         check_admitted(admitted)?;
         if !confirm_archive()? {
@@ -434,26 +478,14 @@ impl CursorWindow {
         let current = Self::read(self.window.clone())?;
         let current_rows = current.sidebar_rows();
         let (new_index, new_row) = current_rows[current.selected_row(&current_rows)?];
-        if row_index != new_index
-            || !same(&row.element, &new_row.element)
-            || new_row.data.label != row.data.label
-        {
+        if !same(&row.element, &new_row.element) || new_row.data.label != row.data.label {
             return Err(blocked("cursor_session_changed"));
         }
-        let mut archive = current
-            .tree
-            .nodes
-            .iter()
-            .skip(new_index + 1)
-            .take_while(|node| node.data.role != "AXCheckBox")
-            .filter(|node| node.parent == new_row.parent && node.data.label == "Archive");
-        let button = archive
-            .next()
-            .ok_or_else(|| blocked("cursor_archive_unavailable"))?;
-        if archive.next().is_some() {
-            return Err(blocked("cursor_archive_unavailable"));
+        let current_button = current.archive_button(new_index)?;
+        if !same(&button.element, &current_button.element) {
+            return Err(blocked("cursor_control_changed"));
         }
-        current.press(button, admitted)?;
+        current.press(current_button, admitted)?;
         let refreshed = current.wait_for("cursor_archive_readback", |snapshot| {
             snapshot
                 .sidebar_rows()
@@ -474,9 +506,9 @@ impl CursorWindow {
 
     fn new_in_project(&self, admitted: &dyn Fn() -> bool) -> Result<(), String> {
         let rows = self.sidebar_rows();
-        let (_, row) = rows[self.selected_row(&rows)?];
-        let section = row
-            .parent
+        let (row, _) = rows[self.selected_row(&rows)?];
+        let section = self
+            .enclosing_list(row)
             .ok_or_else(|| blocked("cursor_project_unavailable"))?;
         let group = self.tree.nodes[section].parent;
         let button = self.tree.nodes[..section]
@@ -982,6 +1014,54 @@ mod tests {
                 pressable: role == "AXButton",
                 ..NodeData::default()
             },
+        }
+    }
+
+    #[test]
+    fn wrapped_sidebar_rows_keep_their_scoped_archive_buttons() {
+        let window = CapturedWindow {
+            bundle_id: CURSOR_BUNDLE_ID.into(),
+            pid: 1,
+            application: Owned::text("application").unwrap(),
+            element: Owned::text("window").unwrap(),
+            title: String::new(),
+        };
+        let mut nodes = vec![
+            observed("root", "AXWebArea", AGENTS_WEB_AREA, None),
+            observed("sidebar", "AXList", "", Some(0)),
+            observed("first wrapper", "AXGroup", "", Some(1)),
+            observed("first inner", "AXGroup", "", Some(2)),
+            observed("first row", "AXCheckBox", "First", Some(3)),
+            observed("first archive", "AXButton", "Archive", Some(2)),
+            observed("second wrapper", "AXGroup", "", Some(1)),
+            observed("second row", "AXCheckBox", "Second", Some(6)),
+            observed("second archive", "AXButton", "Archive", Some(6)),
+            observed("chat tabs", "AXTabGroup", "Chats", Some(0)),
+            observed("selected tab", "AXRadioButton", "First", Some(9)),
+            observed("transcript checklist", "AXList", "", Some(0)),
+            observed("transcript task", "AXCheckBox", "Task", Some(11)),
+        ];
+        nodes[4].data.pressable = true;
+        nodes[7].data.pressable = true;
+        nodes[12].data.pressable = true;
+        let snapshot = CursorWindow {
+            window,
+            tree: WindowObservation { nodes },
+            selected_tab: Ok(Some(10)),
+        };
+        let rows = snapshot.sidebar_rows();
+        assert_eq!(
+            rows.iter()
+                .map(|(_, row)| row.data.label.as_str())
+                .collect::<Vec<_>>(),
+            ["First", "Second"]
+        );
+        assert_eq!(snapshot.selected_row(&rows), Ok(0));
+        for (row, button) in [(4, 5), (7, 8)] {
+            assert!(same(
+                &snapshot.archive_button(row).unwrap().element,
+                &snapshot.tree.nodes[button].element,
+            ));
         }
     }
 
