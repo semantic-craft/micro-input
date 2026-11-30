@@ -1,6 +1,6 @@
 # Micro Input
 
-[简体中文](#简体中文) · [English](#english) · [最新发行版 v0.12.6](docs/releases/v0.12.6.md) · [24 秒演示短片](https://github.com/semantic-craft/micro-input/releases/download/v0.12.0/micro-input-landing-zh.mp4) · [开发状态与历史验收日志](docs/status.md)
+[简体中文](#简体中文) · [English](#english) · [下载 v0.12.6](https://github.com/semantic-craft/micro-input/releases/download/v0.12.6/Micro-Input-v0.12.6-macos-arm64.zip) · [发行说明](docs/releases/v0.12.6.md) · [24 秒演示短片](https://github.com/semantic-craft/micro-input/releases/download/v0.12.0/micro-input-landing-zh.mp4) · [开发状态与历史验收日志](docs/status.md)
 
 [![Micro Input v0.12.0 演示短片](https://github.com/semantic-craft/micro-input/releases/download/v0.12.0/micro-input-readme-preview.webp)](https://github.com/semantic-craft/micro-input/releases/download/v0.12.0/micro-input-landing-zh.mp4)
 
@@ -9,6 +9,10 @@
 面向 macOS 开发者的独立 AI Coding 工作台与 **Work Louder Creator Micro 2** 原生配置器。哪怕手头没有 Creator Micro 2，仓库里已经跑通的本机 **Antigravity** 状态解析与低延迟辅助功能控制链依然与硬件协议完全解耦，可以直接帮你为自己桌面上的 QMK 或 VIA 键盘、Stream Deck、Loupedeck、多键鼠标、语音脚踏板或 DIY 控制器开发 Antigravity 联动功能，同时也能不接硬件直接运行软件查看与直达会话；而接上 Creator Micro 2 后，它则一站取代官方 `Input.app` 与固定插件，覆盖通用键位映射、安全固件升级、Antigravity 深度控制与可自定义 Codex 交互。
 
 Micro Input 采用纯 Rust 内核、极简 C-ABI 边界与原生 SwiftUI 和 AppKit 薄壳架构，已通过 Apple 公证的安装版完整包体为 18 MB（发布压缩包 8.5 MB），遵循 [MIT 许可证](LICENSE)。它不依赖 Electron，不在未确认硬件状态时静默改写设备 Flash，也不在文档中隐瞒尚未验证的固件能力。
+
+### 安装与更新
+
+安装包适用于 Apple 芯片 Mac，要求 macOS 14 或更新版本。解压后将 Micro Input 拖入「应用程序」。已安装的用户可在 Micro Input 菜单中选择「检查更新…」。
 
 ### 谁能用上 Micro Input
 
@@ -88,7 +92,9 @@ Micro Input 针对每个关键子系统吸收了同类开源项目的成熟结�
 
 ### 面向每日编码的实用细节
 
-- **开箱即用的 5+1 应用预设。** 以 Antigravity 为主要工作台预设，同时提供可自由定制的 **Codex**、**Deepseek Harness**、**Herdr**（会话导航、待处理 Agent 与终端滚动）与 **Cursor Agents Window**（会话导航、按住听写与发送）四套 Agent 方案，外加通配任意应用的「其他软件」方案，默认将底部中键映射为 macOS 原生 `Fn` 听写键，支持在工作台内联录制快捷键。外部应用全部基于原生辅助功能或公开接口适配，零第三方 `.patch` 补丁。
+- **开箱即用的 5+1 应用预设。** 为 **Antigravity**、**Codex**、**DeepSeek Harness**、**Cursor Agents Window** 和 **Herdr** 提供可定制方案。「其他软件」方案默认用底部中键触发 Apple `Fn` 听写，支持在工作台内联录制快捷键。
+- **Cursor Agents Window。** 可显式应用到 Creator Micro 2 的第 4 层。六个侧栏槽位可直达会话，归档后可切到相邻会话。支持按住听写、发送、模型选择和搜索结果导航。
+- **Herdr。** 在菜单栏选择或锁定方案后，可以切换 Space、Tab 和会话历史，用旋钮滚动终端，并跳到下一条待处理会话。摇杆右推填写 `Continue` 草稿，发送键只提交由 Micro Input 在同一终端填入的草稿。轮盘停止会复核目标和运行状态。审批与听写键位目前为预留。
 - **不打断肌肉记忆的路由规则。** 项目依据 `R-C11` 退役了容易误触发的「跟随前台应用自动切方案」，改由六层板载路由、菜单栏手动选择和「锁定当前方案」决定当前生效目标，浏览和编辑本地草稿都不会更改运行中的键位归属。
 - **状态可核验且防漂移锁死的语音听写。** 区分「按住说话，松开停止」与 Codex「点击听写」两种手势。`DictationLeaseRegistry` 按窗口容器身份（`bundle_id + pid + window_id + scope_id`）追踪听写租约，在 Antigravity 切换对话导致窗口标题变化后，若只读核验已回落 `Idle` 即零按压自动核销，且旋钮选模型、内置浏览器、侧栏与 Subagent 选择等非听写控件完全与听写护栏解耦。按住模式具备 120 秒安全上限与原目标锁，点击听写等待转写完成后提交；若宿主清理无法确认，菜单栏常驻图标与弹层立即展示本地化警示卡并提供一键「重试清理」。
 - **多窗口焦点隔离与 50 步往返导航。** 在 Antigravity 零弹窗跳转之外，Codex 等多窗口桌面应用也会锁定当前焦点窗口执行命令，防止误发给背景项目；工作台同时维护最多 50 条跨 Agent 打开历史栈，可用导航前进与后退动作快速回到上一个处理中的窗口或会话。
@@ -142,6 +148,10 @@ A standalone macOS AI coding workbench and native **Work Louder Creator Micro 2*
 Micro Input uses a pure Rust core, a minimal C-ABI static boundary, and a native SwiftUI and AppKit shell weighing 18 MB in its Apple-notarized installed app bundle (8.5 MB zipped release archive) under the [MIT License](LICENSE). Latest release: [v0.12.6](docs/releases/v0.12.6.md) ([24s Demo Video](https://github.com/semantic-craft/micro-input/releases/download/v0.12.0/micro-input-landing-en.mp4)). It drops Electron, refuses silent Flash writes on unverified hardware states, and tracks unverified firmware behaviors openly in repository documentation.
 
 [![Micro Input v0.12.0 Demo Video](https://github.com/semantic-craft/micro-input/releases/download/v0.12.0/micro-input-readme-preview-en.webp)](https://github.com/semantic-craft/micro-input/releases/download/v0.12.0/micro-input-landing-en.mp4)
+
+### Install or Update
+
+[Download Micro Input v0.12.6](https://github.com/semantic-craft/micro-input/releases/download/v0.12.6/Micro-Input-v0.12.6-macos-arm64.zip) for Apple silicon Macs running macOS 14 or later. Unzip the archive and drag Micro Input into Applications. To upgrade an existing installation, choose **Check for Updates…** from the Micro Input menu.
 
 ### Who Micro Input Is For
 
@@ -221,7 +231,9 @@ Micro Input opens an exclusive macOS Vendor HID link to `303A:8298` over 267-byt
 
 ### Daily Coding Details
 
-- **5+1 ready-to-use profiles.** Ships tailored profiles for **Antigravity**, customizable **Codex**, **Deepseek Harness**, **Herdr** (session navigation, agent attention, and terminal scrolling), and **Cursor Agents Window** (session navigation, push-to-talk dictation, and send), plus an **Other Apps** profile pre-mapped with Apple `Fn` dictation and inline shortcut recording using zero external `.patch` files.
+- **5+1 ready-to-use profiles.** Customize the profiles for **Antigravity**, **Codex**, **DeepSeek Harness**, **Cursor Agents Window**, and **Herdr**. The **Other Apps** profile maps the bottom-middle key to Apple `Fn` dictation by default and supports inline shortcut recording.
+- **Cursor Agents Window.** Assign it to layer 4 on Creator Micro 2. Six sidebar slots jump directly to conversations, and archiving can move to the adjacent conversation. The profile supports push-to-talk dictation, send, model selection, and search result navigation.
+- **Herdr.** Select or lock the profile from the menu bar to switch Spaces and Tabs, revisit sessions, scroll the terminal, and jump to the next agent that needs attention. Push the stick right to draft `Continue`. The send key submits only a draft that Micro Input inserted in the same terminal. The Wheel Menu checks the target and its running state before stopping it. Approval and dictation bindings are reserved.
 - **Muscle-memory-safe routing.** Gate `R-C11` retired error-prone foreground-app auto-switching in favor of six-layer onboard routing, manual menu-bar selection, and a hard profile lock toggle.
 - **Verified, title-drift-resilient dictation state machine.** Separates hold-to-talk with a 120-second limit and original target lock from Codex click-to-dictate with automatic wait-for-transcription submission. `DictationLeaseRegistry` tracks leases by window container identity (`bundle_id + pid + window_id + scope_id`), reconciles `Idle` containers with zero presses when Antigravity conversation switches mutate `AXTitle`, decouples non-dictation controls (knobs, model picker, browser, side panel, subagent picker) from dictation cleanup fences, and surfaces localized menu-bar caution cards with one-click cleanup retry whenever cleanup cannot be confirmed.
 - **Multi-window focus locking and 50-step navigation stack.** Pins Codex actions to the currently focused window across multiple open projects and maintains a 50-entry cross-agent back and forward navigation stack.
