@@ -620,6 +620,7 @@ pub fn modifiers_to_cg_flags(modifiers: &[String]) -> u64 {
 pub fn bundle_id_for_adapter(adapter: &str) -> Option<&'static str> {
     match adapter.trim().to_ascii_lowercase().as_str() {
         "antigravity" => Some("com.google.antigravity"),
+        "cursor" => Some(mi_model::host_router::CURSOR_BUNDLE_ID),
         "codex" => Some("com.openai.codex"),
         "chatgpt" => Some("com.openai.atlas"),
         "dsh-desktop" | "dsh" | "deepseek" => Some("com.deepseek.dsh"),
@@ -861,6 +862,12 @@ pub trait HostOsDriver: Send + Sync {
     fn stop_active_dictation(&self, adapter: &str) -> Result<bool, String>;
     fn toggle_dictation(&self, _adapter: &str) -> Result<ObservedDictationState, String> {
         Err("blocked:dictation_toggle_unavailable".into())
+    }
+    fn cursor_action(&self, _command: &str, _admitted: &dyn Fn() -> bool) -> Result<(), String> {
+        Err("blocked:cursor_controls_unavailable".into())
+    }
+    fn stop_owned_cursor_dictation(&self) -> Result<(), String> {
+        Ok(())
     }
     fn start_owned_dictation(&self, _adapter: &str) -> Result<(), String> {
         Err("blocked:bound_dictation_unavailable".into())
@@ -1908,6 +1915,8 @@ pub struct MacOsSystemDriver {
     clipboard_backend: Arc<dyn ClipboardBackend>,
     snapshot_empty_flags: Mutex<HashMap<u64, bool>>,
     managed_controls: ManagedAxControls<NativeAxProvider>,
+    #[cfg(target_os = "macos")]
+    cursor_controls: Mutex<crate::native_ax::CursorControls>,
     isolated: AtomicBool,
     model_picker_mouse_deltas: Arc<Mutex<Vec<(f64, f64)>>>,
     model_picker_mouse_tap: Mutex<Option<ModelPickerMouseTap>>,
@@ -1935,6 +1944,8 @@ impl Default for MacOsSystemDriver {
             clipboard_backend,
             snapshot_empty_flags: Mutex::new(HashMap::new()),
             managed_controls: ManagedAxControls::default(),
+            #[cfg(target_os = "macos")]
+            cursor_controls: Mutex::default(),
             isolated: AtomicBool::new(false),
             model_picker_mouse_deltas: Arc::new(Mutex::new(Vec::new())),
             model_picker_mouse_tap: Mutex::new(None),
@@ -1957,6 +1968,8 @@ impl MacOsSystemDriver {
             clipboard_backend: Arc::new(InMemoryClipboardBackend::default()),
             snapshot_empty_flags: Mutex::new(HashMap::new()),
             managed_controls: ManagedAxControls::default(),
+            #[cfg(target_os = "macos")]
+            cursor_controls: Mutex::default(),
             isolated: AtomicBool::new(true),
             model_picker_mouse_deltas: Arc::new(Mutex::new(Vec::new())),
             model_picker_mouse_tap: Mutex::new(None),
@@ -1970,6 +1983,8 @@ impl MacOsSystemDriver {
             clipboard_backend,
             snapshot_empty_flags: Mutex::new(HashMap::new()),
             managed_controls: ManagedAxControls::default(),
+            #[cfg(target_os = "macos")]
+            cursor_controls: Mutex::default(),
             isolated: AtomicBool::new(true),
             model_picker_mouse_deltas: Arc::new(Mutex::new(Vec::new())),
             model_picker_mouse_tap: Mutex::new(None),
@@ -2227,12 +2242,36 @@ impl HostOsDriver for MacOsSystemDriver {
         self.managed_controls.toggle_dictation(adapter)
     }
 
+    fn cursor_action(&self, command: &str, admitted: &dyn Fn() -> bool) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        if !self.is_isolated_environment() {
+            return self
+                .cursor_controls
+                .lock()
+                .unwrap()
+                .execute(command, admitted);
+        }
+        let _ = (command, admitted);
+        Err("blocked:cursor_controls_unavailable".into())
+    }
+
     fn start_owned_dictation(&self, adapter: &str) -> Result<(), String> {
+        if adapter == "cursor" {
+            return self.cursor_action("push-to-talk", &|| true);
+        }
         self.managed_controls.start_dictation(adapter)
     }
 
+    fn stop_owned_cursor_dictation(&self) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        return self.cursor_controls.lock().unwrap().stop_dictation();
+        #[cfg(not(target_os = "macos"))]
+        Ok(())
+    }
+
     fn stop_owned_dictations(&self) -> Result<(), String> {
-        self.managed_controls.stop_owned_dictations()
+        let cursor = self.stop_owned_cursor_dictation();
+        self.managed_controls.stop_owned_dictations().and(cursor)
     }
 
     fn submit_agent_input(&self, adapter: &str, prompt: Option<&str>) -> Result<(), String> {
@@ -2743,6 +2782,7 @@ impl HostOsDriver for MacOsSystemDriver {
         }
         for (bundle, adapter) in [
             ("com.google.antigravity", "antigravity"),
+            (mi_model::host_router::CURSOR_BUNDLE_ID, "cursor"),
             ("com.openai.codex", "codex"),
             ("com.deepseek.dsh", "dsh-desktop"),
         ] {
@@ -3596,6 +3636,25 @@ impl<D: HostOsDriver> LiveHostActionExecutor<D> {
         self.driver.start_owned_dictation(adapter)
     }
 
+    pub fn finish_owned_cursor_dictation(&self, profile: &str, binding: &str) -> HostActionReceipt {
+        let _execution = self.execution_lock.lock().unwrap();
+        let operation = self.driver.stop_owned_cursor_dictation();
+        let (outcome, detail) = match operation {
+            Ok(()) => ("executed", "cursor/dictation-stopped".to_owned()),
+            Err(error) => (managed_error_outcome(&error), error),
+        };
+        HostActionReceipt {
+            action_type: "agent_command".into(),
+            binding_id: binding.into(),
+            detail,
+            outcome: outcome.into(),
+            profile_id: profile.into(),
+            target: "cursor".into(),
+            text_byte_len: None,
+            timestamp_ms: now_timestamp_ms(),
+        }
+    }
+
     pub fn stop_owned_dictations(&self) -> Result<(), String> {
         let _execution = self.execution_lock.lock().unwrap();
         self.driver.stop_owned_dictations()
@@ -3757,7 +3816,7 @@ impl<D: HostOsDriver> LiveHostActionExecutor<D> {
         profile_id: &str,
         binding_id: &str,
         action: &ResolvedHostAction,
-        admitted: impl FnOnce() -> bool,
+        admitted: impl Fn() -> bool,
     ) -> HostActionReceipt {
         let execution = self.execution_lock.lock().unwrap();
         let desc = describe_resolved_action(action);
@@ -3980,6 +4039,12 @@ impl<D: HostOsDriver> LiveHostActionExecutor<D> {
                 } else {
                     adapter.as_str()
                 };
+                if effective_adapter == "cursor" {
+                    return match self.driver.cursor_action(command, &admitted) {
+                        Ok(()) => make_receipt("executed", desc.detail),
+                        Err(error) => make_receipt(managed_error_outcome(&error), error),
+                    };
+                }
                 if bundle_id_for_adapter(effective_adapter).is_none() {
                     return make_receipt("blocked", "unsupported_agent_adapter".into());
                 }

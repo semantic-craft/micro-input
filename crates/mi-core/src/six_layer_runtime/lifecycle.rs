@@ -107,15 +107,9 @@ pub async fn apply(
     let receiver = Arc::new(UserCommandReceiver::bind_default().map_err(|e| e.to_string())?);
     let patch = prepare_apply_karabiner_patch(&saved, &target, &receiver, plan.bottom_row_layout)?;
     let (session, candidate) = connect(transport.as_ref(), &target, budget_registry.as_ref())?;
-    let layer_modes: [Option<String>; 6] = plan
-        .board_layer_joystick_modes()
-        .map(|mode| mode.map(str::to_owned));
     let outcome: Result<RunningSixLayer, String> = async {
         let prepared = session
-            .prepare_six_layer_write_with_layer_modes(
-                document_dir,
-                Some(layer_modes.each_ref().map(|mode| mode.as_deref())),
-            )
+            .prepare_six_layer_write_for_plan(document_dir, &plan)
             .await
             .map_err(|e| e.to_string())?;
         let candidate_bytes = prepared.candidate.clone();

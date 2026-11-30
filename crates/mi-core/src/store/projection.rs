@@ -178,6 +178,7 @@ impl ProjectionInputs<'_> {
             CanonicalAgent::Codex => Some("codex".to_string()),
             CanonicalAgent::DeepseekHarness => Some("dsh-desktop".to_string()),
             CanonicalAgent::GrokBot => Some("grokbot".to_string()),
+            CanonicalAgent::Cursor => Some("cursor".into()),
             CanonicalAgent::OtherApps => None,
         }
     }

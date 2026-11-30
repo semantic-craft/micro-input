@@ -291,6 +291,7 @@ fn custom_codex_routes_layer_one_vendor_in_manual_and_board_layer_modes() {
             layer_one: Some(Box::new(custom.clone())),
             layer_two: None,
             layer_three: None,
+            layer_four: None,
         },
     ] {
         let mut context = RoutingContext::default();
@@ -332,6 +333,7 @@ fn custom_codex_vendor_dispatches_in_each_mode_and_stops_when_exclusive_session_
             layer_one: Some(Box::new(custom.clone())),
             layer_two: None,
             layer_three: None,
+            layer_four: None,
         },
     ] {
         let (link, _writes) = mi_transport::MockLink::new();
@@ -490,6 +492,7 @@ fn board_layers_route_by_physical_layer_regardless_of_foreground_app() {
             layer_one: Some(Box::new(layer_one)),
             layer_two: None,
             layer_three: None,
+            layer_four: None,
         },
         Some("com.google.antigravity"),
     );
@@ -2380,6 +2383,7 @@ fn interleaved_karabiner_l2_and_vendor_l1_and_expired_l1_never_misroute() {
             layer_one: Some(Box::new(custom_codex)),
             layer_two: None,
             layer_three: None,
+            layer_four: None,
         },
         bundle_id: None,
     });
@@ -2786,6 +2790,7 @@ fn six_layer_custom_and_unassigned_encoder_hold_and_live_board_layer_override() 
             layer_one: None,
             layer_two: Some(Box::new(l2_unassigned)),
             layer_three: None,
+            layer_four: None,
         },
         None,
     );
@@ -4517,4 +4522,101 @@ fn serial_less_usb_keyboard_shares_single_budget_key_across_sync_firmware_and_si
         3
     );
     runtime.block_on(six_layer_session.shutdown());
+}
+
+#[test]
+fn cursor_merged_vendor_dictation_releases_after_both_switches_or_pause() {
+    let receiver = UserCommandReceiver::bind().unwrap();
+    let base = Instant::now();
+    let policy = ExecutionPolicy::default();
+    policy.set(true, true, base);
+    let mut plan = test_plan();
+    plan.bottom_row_layout = BottomRowLayout::Merged;
+    let mut actions = std::array::from_fn(|_| None);
+    actions[10] = Some(ResolvedHostAction::AgentCommand {
+        adapter: "cursor".into(),
+        command: "push-to-talk".into(),
+    });
+    let routing = Mutex::new(RoutingContext {
+        mode: SixLayerRoutingMode::ManualPinned(Box::new(PinnedProfilePlan {
+            profile_id: "cursor-profile".into(),
+            bundle_id: Some(mi_model::host_router::CURSOR_BUNDLE_ID.into()),
+            actions,
+            encoder_hold_action: None,
+        })),
+        bundle_id: None,
+    });
+    let stop = AtomicBool::new(false);
+    let (tx, rx) = std::sync::mpsc::sync_channel(16);
+    let mut sequence = 0;
+    let mut dispatched = Vec::new();
+    execute_clicks_with_encoder_picker(
+        &receiver,
+        &plan,
+        &stop,
+        &policy,
+        &AtomicU8::new(0),
+        &AtomicBool::new(false),
+        &routing,
+        &tx,
+        None,
+        || {
+            sequence += 1;
+            let (control, released) = match sequence {
+                1 => (10, false),
+                2 => (11, false),
+                3 => (10, true),
+                4 => {
+                    assert_eq!(rx.try_iter().count(), 1);
+                    (11, true)
+                }
+                5 => (10, false),
+                6 => {
+                    assert_eq!(rx.try_iter().count(), 2);
+                    policy.set(false, false, Instant::now());
+                    return Ok(None);
+                }
+                _ => {
+                    stop.store(true, Ordering::Release);
+                    return Ok(None);
+                }
+            };
+            Ok(Some(mi_transport::Activation {
+                control,
+                released,
+                layer_override: Some(1),
+                generation: receiver.generation().into(),
+                received_sequence: sequence,
+                received_at: Instant::now(),
+            }))
+        },
+        || Ok(()),
+        |_| {},
+        Vec::new,
+        |profile, binding, action, _| {
+            let ResolvedHostAction::AgentCommand { command, .. } = action else {
+                panic!("unexpected action: {action:?}");
+            };
+            dispatched.push(command.clone());
+            mi_macos::HostActionReceipt {
+                action_type: "agent_command".into(),
+                binding_id: binding.into(),
+                detail: command.clone(),
+                outcome: "executed".into(),
+                profile_id: profile.into(),
+                target: "cursor".into(),
+                text_byte_len: None,
+                timestamp_ms: 0,
+            }
+        },
+    );
+    assert_eq!(
+        dispatched,
+        [
+            "push-to-talk",
+            "finish-owned-dictation",
+            "push-to-talk",
+            "finish-owned-dictation",
+        ]
+    );
 }

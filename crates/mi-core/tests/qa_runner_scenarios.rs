@@ -74,7 +74,7 @@ fn qa_runner_executes_all_six_synthetic_scenarios_with_isolated_evidence() {
         match scenario {
             SyntheticScenario9::HostExecution => {
                 let lines = fs::read_to_string(&audit_path).expect("audit.jsonl");
-                assert_eq!(lines.lines().count(), 20);
+                assert_eq!(lines.lines().count(), 33);
             }
             SyntheticScenario9::DshNavigation => {
                 let doc: Value = serde_json::from_slice(

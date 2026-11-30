@@ -611,3 +611,85 @@ fn starter_plan_compiles_antigravity_layer_as_radial_and_codex_dsh_as_mouse_on_v
         Some("0.7.0-rc.16"),
     ));
 }
+
+#[test]
+fn cursor_fourth_layer_preserves_push_to_talk_and_uses_its_own_codes() {
+    let mut draft = mi_model::draft::Draft::default();
+    mi_model::preset::install_agent_starter_profiles(&mut draft).unwrap();
+    let id = |name: &str| {
+        draft
+            .document
+            .editable
+            .graph
+            .profiles
+            .iter()
+            .find(|(_, profile)| profile.name == name)
+            .unwrap_or_else(|| panic!("missing preset: {name}"))
+            .0
+            .clone()
+    };
+    let mut desired =
+        BoardLayerPlan::recommended(id("Codex"), id("Antigravity"), id("DeepSeek Coder (DSH)"));
+    let layer = BoardLayer::ALL[3];
+    desired.replace(
+        layer,
+        BoardLayerRoute::HostProfile {
+            profile_id: id("Cursor"),
+        },
+    );
+    let applied =
+        AppliedSixLayerPlan::compile(&desired, &draft.document, BottomRowLayout::Merged, true)
+            .unwrap();
+    let host = &applied.hosts[2];
+    assert_eq!(host.adapter, "cursor");
+    assert!(host.actions[6].is_none());
+    assert!(
+        matches!(&host.actions[10], Some(ResolvedHostAction::AgentCommand { command, .. }) if command == "push-to-talk")
+    );
+    let firmware = applied.compiled_board_layer(layer);
+    assert_eq!(firmware.name, "Cursor");
+    assert_eq!(firmware.joystick.kind, serde_json::json!("RADIAL"));
+    let mut legacy_desired = applied.desired.clone();
+    legacy_desired.replace(layer, BoardLayerRoute::Unassigned);
+    let legacy_plan = AppliedSixLayerPlan::compile(
+        &legacy_desired,
+        &draft.document,
+        BottomRowLayout::Merged,
+        true,
+    )
+    .unwrap();
+    let legacy =
+        mi_model::apply::compile_six_layer_profile_for_plan(ORIGINAL, None, None, &legacy_plan)
+            .unwrap();
+    let compiled =
+        mi_model::apply::compile_six_layer_profile_for_plan(&legacy.keymap, None, None, &applied)
+            .unwrap();
+    assert_eq!(compiled.profile_index, legacy.profile_index);
+    assert_eq!(
+        recognize_six_layer_profile(&compiled.keymap, None).unwrap(),
+        Some(1)
+    );
+    let old: Value = serde_json::from_slice(&legacy.keymap).unwrap();
+    let new: Value = serde_json::from_slice(&compiled.keymap).unwrap();
+    let old_layers = old["profiles"][1]["layers"].as_array().unwrap();
+    let new_layers = new["profiles"][1]["layers"].as_array().unwrap();
+    assert_eq!(&old_layers[..3], &new_layers[..3]);
+    assert_eq!(&old_layers[4..], &new_layers[4..]);
+    let layout = &new_layers[3]["layout"];
+    assert_eq!(layout["keymap"][0], json!(["KC_HELP", "KC_MENU"]));
+    assert_eq!(layout["joystick"]["sectors"][0]["k"], "KC_OPER");
+    assert!(mi_model::apply::planned_keymap_matches_plan_joystick_modes(
+        &compiled.keymap,
+        1,
+        &applied,
+        None
+    ));
+    assert!(
+        !mi_model::apply::planned_keymap_matches_plan_joystick_modes(
+            &legacy.keymap,
+            1,
+            &applied,
+            None
+        )
+    );
+}

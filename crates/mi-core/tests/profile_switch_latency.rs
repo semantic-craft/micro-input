@@ -12,7 +12,7 @@ fn switching_across_all_canonical_profiles_stays_under_two_milliseconds_with_zer
         .iter()
         .map(|row| row.profile_id.clone())
         .collect();
-    assert_eq!(profile_ids.len(), 5);
+    assert_eq!(profile_ids.len(), 6);
 
     let per_switch_ceiling = if std::env::var_os("CI").is_some() {
         Duration::from_millis(15)
@@ -21,11 +21,13 @@ fn switching_across_all_canonical_profiles_stays_under_two_milliseconds_with_zer
     };
     store.select_and_activate_profile(&profile_ids[0]).unwrap();
 
-    let mut samples_us: Vec<u128> = Vec::with_capacity(35);
+    let rounds = 7;
+    let expected_switches = rounds * profile_ids.len();
+    let mut samples_us: Vec<u128> = Vec::with_capacity(expected_switches);
     let mut completed_switches = 0usize;
     let mut error_count = 0usize;
 
-    for _round in 0..7 {
+    for _round in 0..rounds {
         for pid in &profile_ids {
             let started = Instant::now();
             match store.select_and_activate_profile(pid) {
@@ -63,12 +65,12 @@ fn switching_across_all_canonical_profiles_stays_under_two_milliseconds_with_zer
     let min_us = samples_us[0];
     let max_us = *samples_us.last().unwrap();
     println!(
-        "BENCHMARK_SWITCH_5_PROFILES rounds=7 switches={completed_switches} errors={error_count} median_us={median_us} range_us={min_us}..={max_us} banner_flashes={}",
+        "BENCHMARK_PROFILE_SWITCH rounds={rounds} switches={completed_switches} errors={error_count} median_us={median_us} range_us={min_us}..={max_us} banner_flashes={}",
         store.banner_flash_count()
     );
 
     assert_eq!(error_count, 0);
-    assert_eq!(completed_switches, 35);
+    assert_eq!(completed_switches, expected_switches);
     assert!(
         median_us < 2_000,
         "median profile switch {median_us}us exceeded 2000us budget"

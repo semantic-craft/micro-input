@@ -120,7 +120,7 @@ pub fn observe_codex_live_window_signals() -> Option<crate::codex_sessions::Code
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) use macos::activate_focused_codex_window;
+pub(crate) use macos::{activate_focused_codex_window, CursorControls};
 #[cfg(target_os = "macos")]
 pub use macos::{
     frontmost_selected_antigravity_conversation, observe_antigravity_sidebar_conversations,
@@ -130,8 +130,10 @@ pub use macos::{
 
 #[cfg(target_os = "macos")]
 mod macos {
+    mod cursor_controls;
     use super::*;
     use crate::managed_controls::ManagedControl;
+    pub(crate) use cursor_controls::CursorControls;
     use std::ffi::c_void;
     use std::time::{Duration, Instant};
 
@@ -1155,6 +1157,14 @@ mod macos {
     }
     impl CapturedWindow {
         fn capture(bundle: &str, prefer_focused: bool) -> Result<Self, String> {
+            Self::capture_matching(bundle, prefer_focused, |_| Ok(true))
+        }
+
+        fn capture_matching(
+            bundle: &str,
+            prefer_focused: bool,
+            mut include: impl FnMut(&Owned) -> Result<bool, String>,
+        ) -> Result<Self, String> {
             if !unsafe { AXIsProcessTrusted() } {
                 return Err(blocked("accessibility_untrusted"));
             }
@@ -1185,7 +1195,7 @@ mod macos {
                     .ok_or_else(|| blocked("ax_role_unavailable"))?;
                 let minimized = bool_attribute(attrs.next().flatten())?.unwrap_or(false);
                 let title = text_attribute(attrs.next().flatten())?.unwrap_or_default();
-                if role == "AXWindow" && !minimized {
+                if role == "AXWindow" && !minimized && include(&element)? {
                     visible.push((element, title));
                 }
             }

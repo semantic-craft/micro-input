@@ -7,11 +7,17 @@ impl WorkbenchStore {
         let required = |id: Option<String>| {
             id.ok_or_else(|| WorkbenchError::Preset("默认六层所需的软件方案未就绪".into()))
         };
-        Ok(BoardLayerPlan::recommended(
+        let mut plan = BoardLayerPlan::recommended(
             required(self.find_canonical_profile_id(CanonicalAgent::Codex))?,
             required(self.find_canonical_profile_id(CanonicalAgent::Antigravity))?,
             required(self.find_canonical_profile_id(CanonicalAgent::DeepseekHarness))?,
-        ))
+        );
+        let profile_id = required(self.find_canonical_profile_id(CanonicalAgent::Cursor))?;
+        plan.replace(
+            BoardLayer::ALL[3],
+            BoardLayerRoute::HostProfile { profile_id },
+        );
+        Ok(plan)
     }
 
     pub(super) fn initialize_board_plan(&mut self) -> Result<(), WorkbenchError> {

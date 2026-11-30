@@ -76,6 +76,7 @@ pub fn run_host_execution_scenario(run_dir: &Path) -> Result<ScenarioResultSumma
     let dsh_pid = find_profile_id(&draft, "DeepSeek Coder (DSH)")?;
     let grokbot_pid = find_profile_id(&draft, "Grok Bot")?;
     let other_apps_pid = find_profile_id(&draft, "其他软件")?;
+    let cursor_pid = find_profile_id(&draft, "Cursor")?;
 
     let simulator = SimulatedHostActionExecutor::new();
     let mut receipts = Vec::new();
@@ -148,6 +149,25 @@ pub fn run_host_execution_scenario(run_dir: &Path) -> Result<ScenarioResultSumma
         let apple_fn = find_catalog_action("apple-fn-key")?;
         draft.assign(&json!(other_apps_pid), &json!(other_lid), 0, apple_fn)?;
         fire_binding(&mut receipts, &draft.document, &other_apps_pid, "AG00")?;
+    }
+
+    if resolve_host_action_with_layout(
+        &draft.document,
+        Some(&cursor_pid),
+        "AG06",
+        true,
+        false,
+        BottomRowLayout::Merged,
+    )
+    .is_some()
+    {
+        return Err("Cursor realtime voice must remain unbound".into());
+    }
+    for binding in [
+        "AG00", "AG07", "AG08", "AG09", "AG11", "AG12", "AG13", "AG14", "ENC_CLK", "AG15", "AG16",
+        "AG17", "AG18",
+    ] {
+        fire_binding(&mut receipts, &draft.document, &cursor_pid, binding)?;
     }
 
     let mut nav = NavigationHistory::default();

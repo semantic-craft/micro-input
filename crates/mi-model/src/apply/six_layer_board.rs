@@ -5,7 +5,7 @@ use crate::{
     document::LocalDocumentV2,
     host_router::{
         resolve_encoder_hold_action, resolve_host_action_with_layout, BottomRowLayout,
-        ResolvedHostAction,
+        ResolvedHostAction, CURSOR_BUNDLE_ID,
     },
     parse_device_files,
 };
@@ -93,6 +93,16 @@ fn codex_profile_hardware_joystick_mode(
 }
 
 impl AppliedSixLayerPlan {
+    pub fn has_cursor_layer(&self) -> bool {
+        matches!(
+            self.desired.route(BoardLayer::ALL[3]),
+            BoardLayerRoute::HostProfile { .. }
+        ) && self
+            .hosts
+            .get(2)
+            .is_some_and(|host| host.adapter == "cursor")
+    }
+
     pub fn board_layer_joystick_modes(&self) -> [Option<&str>; 6] {
         let codex = self
             .codex_joystick_mode
@@ -109,7 +119,12 @@ impl AppliedSixLayerPlan {
             .and_then(|h| h.joystick_mode.as_deref())
             .filter(|m| matches!(*m, "MOUSE" | "SCROLL"));
         let unassigned = codex.or(ag).or(dsh);
-        [codex, ag, dsh, unassigned, unassigned, unassigned]
+        let fourth = if self.has_cursor_layer() {
+            None
+        } else {
+            unassigned
+        };
+        [codex, ag, dsh, fourth, unassigned, unassigned]
     }
 
     pub fn uses_v070_joystick_hardware_mode(&self) -> bool {
@@ -124,14 +139,19 @@ impl AppliedSixLayerPlan {
     }
 
     pub fn validate_current(&self) -> Result<(), String> {
+        let fourth_layer_matches = match self.desired.route(BoardLayer::ALL[3]) {
+            BoardLayerRoute::Unassigned => self.hosts.len() == 2,
+            BoardLayerRoute::HostProfile { .. } => self.hosts.len() == 3 && self.has_cursor_layer(),
+            BoardLayerRoute::Native { .. } => false,
+        };
         if !matches!(
             self.desired.route(BoardLayer::ALL[0]),
             BoardLayerRoute::Native {
                 owner: NativeLayerOwner::Codex,
                 ..
             }
-        ) || self.hosts.len() != 2
-            || [3, 4, 5].iter().any(|&index| {
+        ) || !fourth_layer_matches
+            || [4, 5].iter().any(|&index| {
                 self.desired.route(BoardLayer::ALL[index]) != &BoardLayerRoute::Unassigned
             })
         {
@@ -142,7 +162,11 @@ impl AppliedSixLayerPlan {
                 return Err("六层摇杆硬件模式不受支持，请先恢复原设备配置".into());
             }
         }
-        for (index, adapter) in ["antigravity", "dsh-desktop"].iter().enumerate() {
+        for (index, adapter) in ["antigravity", "dsh-desktop", "cursor"]
+            .iter()
+            .take(self.hosts.len())
+            .enumerate()
+        {
             let host = &self.hosts[index];
             if host.adapter != *adapter
                 || self.desired.route(BoardLayer::ALL[index + 1])
@@ -201,24 +225,34 @@ impl AppliedSixLayerPlan {
                 .into_iter()
                 .chain(DIRECT_CONTROLS[26..40].iter().map(|control| control.token))
                 .collect(),
+            3 if self.has_cursor_layer() => DIRECT_CONTROLS[40..60]
+                .iter()
+                .map(|control| control.token)
+                .collect(),
             _ => vec!["KC_NONE"; 20],
         };
-        let name = [
-            "Codex",
-            "Antigravity",
-            "DeepSeek Harness",
-            "Unassigned 4",
-            "Unassigned 5",
-            "Unassigned 6",
-        ]
-        .get(index)
-        .copied()
-        .unwrap_or("Unassigned");
+        let name = if index == 3 && self.has_cursor_layer() {
+            "Cursor"
+        } else {
+            [
+                "Codex",
+                "Antigravity",
+                "DeepSeek Harness",
+                "Unassigned 4",
+                "Unassigned 5",
+                "Unassigned 6",
+            ]
+            .get(index)
+            .copied()
+            .unwrap_or("Unassigned")
+        };
         let hardware_joystick_mode = if (1..=2).contains(&index) {
             self.hosts
                 .get(index - 1)
                 .and_then(|h| h.joystick_mode.as_deref())
                 .filter(|m| matches!(*m, "MOUSE" | "SCROLL"))
+        } else if index == 3 && self.has_cursor_layer() {
+            None
         } else {
             self.codex_joystick_mode
                 .as_deref()
@@ -271,18 +305,25 @@ impl AppliedSixLayerPlan {
         {
             return Err("第 1 层未引用受保护的 Codex 原生方案".into());
         }
-        if [3, 4, 5]
+        if [4, 5]
             .iter()
             .any(|&index| plan.route(BoardLayer::ALL[index]) != &BoardLayerRoute::Unassigned)
         {
-            return Err("当前第 4、5、6 层必须留空，尚无额外输入编码".into());
+            return Err("当前第 5、6 层必须留空，尚无额外输入编码".into());
         }
         let codex_joystick_mode = codex_profile_hardware_joystick_mode(doc, codex_profile_id);
-        let names = ["Antigravity", "DeepSeek Coder (DSH)"];
-        let adapters = ["antigravity", "dsh-desktop"];
-        let bundles = ["com.google.antigravity", "com.deepseek.dsh"];
+        let names = ["Antigravity", "DeepSeek Coder (DSH)", "Cursor"];
+        let adapters = ["antigravity", "dsh-desktop", "cursor"];
+        let bundles = [
+            "com.google.antigravity",
+            "com.deepseek.dsh",
+            CURSOR_BUNDLE_ID,
+        ];
         let mut hosts = Vec::new();
-        for index in 0..2 {
+        for index in 0..3 {
+            if index == 2 && plan.route(BoardLayer::ALL[3]) == &BoardLayerRoute::Unassigned {
+                break;
+            }
             let BoardLayerRoute::HostProfile { profile_id } =
                 plan.route(BoardLayer::ALL[index + 1])
             else {
@@ -306,7 +347,11 @@ impl AppliedSixLayerPlan {
                     names[index]
                 ));
             }
-            let joystick_mode = profile_hardware_joystick_mode(doc, profile_id);
+            let joystick_mode = if index == 2 {
+                None
+            } else {
+                profile_hardware_joystick_mode(doc, profile_id)
+            };
             let normalize_action = |mut action: ResolvedHostAction| -> ResolvedHostAction {
                 if let ResolvedHostAction::AgentCommand { adapter, command } = &mut action {
                     if matches!(adapter.as_str(), "host" | "active-agent")
@@ -314,7 +359,9 @@ impl AppliedSixLayerPlan {
                     {
                         *adapter = adapters[index].into();
                     }
-                    if matches!(command.as_str(), "push-to-talk" | "dictation") {
+                    if adapter != "cursor"
+                        && matches!(command.as_str(), "push-to-talk" | "dictation")
+                    {
                         *command = "toggle-dictation".into();
                     }
                 }
@@ -506,6 +553,10 @@ fn managed_layer(index: usize) -> Value {
 }
 
 fn managed_layer_with_joystick_mode(index: usize, joystick_mode: Option<&str>) -> Value {
+    managed_layer_for_plan(index, joystick_mode, false)
+}
+
+fn managed_layer_for_plan(index: usize, joystick_mode: Option<&str>, cursor_layer: bool) -> Value {
     let tokens: Vec<&str> = match index {
         1 => LAYER2_VENDOR_SLOTS
             .into_iter()
@@ -515,6 +566,10 @@ fn managed_layer_with_joystick_mode(index: usize, joystick_mode: Option<&str>) -
             .into_iter()
             .chain(DIRECT_CONTROLS[26..40].iter().map(|control| control.token))
             .collect(),
+        3 if cursor_layer => DIRECT_CONTROLS[40..60]
+            .iter()
+            .map(|control| control.token)
+            .collect(),
         _ => vec!["KC_NONE"; 20],
     };
     let rows = [
@@ -523,14 +578,18 @@ fn managed_layer_with_joystick_mode(index: usize, joystick_mode: Option<&str>) -
         &tokens[6..10],
         &tokens[10..13],
     ];
-    let name = [
-        "Codex",
-        "Antigravity",
-        "DeepSeek Harness",
-        "Unassigned 4",
-        "Unassigned 5",
-        "Unassigned 6",
-    ][index];
+    let name = if index == 3 && cursor_layer {
+        "Cursor"
+    } else {
+        [
+            "Codex",
+            "Antigravity",
+            "DeepSeek Harness",
+            "Unassigned 4",
+            "Unassigned 5",
+            "Unassigned 6",
+        ][index]
+    };
     let joystick = match joystick_mode {
         Some("MOUSE") => json!({"type": "MOUSE"}),
         Some("SCROLL") => json!({"type": "SCROLL"}),
@@ -551,6 +610,9 @@ fn managed_layer_with_joystick_mode(index: usize, joystick_mode: Option<&str>) -
 }
 
 fn matches_canonical_managed_layer(index: usize, layer: &Value, allow_v070_joystick: bool) -> bool {
+    if index == 3 && *layer == managed_layer_for_plan(3, None, true) {
+        return true;
+    }
     let radial = managed_layer(index);
     if layer == &radial {
         return true;
@@ -790,6 +852,7 @@ pub fn compile_six_layer_profile_for_firmware(
         smart,
         firmware,
         joystick_mode.map(|mode| [Some(mode); 6]),
+        None,
     )
 }
 
@@ -804,6 +867,23 @@ pub fn compile_six_layer_profile_for_firmware_layers(
         smart,
         firmware,
         Some(layer_joystick_modes),
+        None,
+    )
+}
+
+pub fn compile_six_layer_profile_for_plan(
+    keymap: &[u8],
+    smart: Option<&[u8]>,
+    firmware: Option<&str>,
+    plan: &AppliedSixLayerPlan,
+) -> Result<CompiledSixLayerProfile, String> {
+    plan.validate_for_firmware(firmware)?;
+    compile_six_layer_profile_for_firmware_inner(
+        keymap,
+        smart,
+        firmware,
+        Some(plan.board_layer_joystick_modes()),
+        Some(plan.has_cursor_layer()),
     )
 }
 
@@ -813,9 +893,6 @@ pub fn planned_keymap_matches_plan_joystick_modes(
     plan: &AppliedSixLayerPlan,
     firmware: Option<&str>,
 ) -> bool {
-    if firmware.is_some_and(|fw| !crate::supports_v070_mouse_tokens(fw)) {
-        return true;
-    }
     let Ok(config) = parse_device_files(keymap, None) else {
         return false;
     };
@@ -829,8 +906,13 @@ pub fn planned_keymap_matches_plan_joystick_modes(
     else {
         return false;
     };
-    if layers.len() != 6 {
+    if layers.len() != 6
+        || plan.has_cursor_layer() != (layers[3] == managed_layer_for_plan(3, None, true))
+    {
         return false;
+    }
+    if firmware.is_some_and(|fw| !crate::supports_v070_mouse_tokens(fw)) {
+        return true;
     }
     let desired = plan.board_layer_joystick_modes();
     (0..3).all(|idx| {
@@ -848,6 +930,7 @@ fn compile_six_layer_profile_for_firmware_inner(
     smart: Option<&[u8]>,
     firmware: Option<&str>,
     layer_joystick_modes: Option<[Option<&str>; 6]>,
+    cursor_layer: Option<bool>,
 ) -> Result<CompiledSixLayerProfile, String> {
     let requested_modes: Option<[Option<&'static str>; 6]> = match layer_joystick_modes {
         Some(modes) => Some([
@@ -889,6 +972,12 @@ fn compile_six_layer_profile_for_firmware_inner(
                 }
                 return Err("六层专用方案同名、重复或已修改，原映射保留".into());
             }
+            let existing_cursor = layers[3] == managed_layer_for_plan(3, None, true);
+            let cursor_layer = cursor_layer.unwrap_or(existing_cursor);
+            if cursor_layer && !matches_canonical_managed_layer(3, &layers[3], allow_v070_joystick)
+            {
+                return Err("第 4 层已被修改，原映射保留".into());
+            }
             let has_conflict = (1..6)
                 .any(|layer_index| managed_layer_has_conflict(layer_index, &layers[layer_index]));
             if has_conflict {
@@ -906,10 +995,19 @@ fn compile_six_layer_profile_for_firmware_inner(
             }
             let needs_managed_update = match requested_modes {
                 Some(modes) => {
-                    !(1..6).all(|i| layers[i] == managed_layer_with_joystick_mode(i, modes[i]))
-                        || (modes[0].is_some()
-                            && layers[0]["layout"]["joystick"]
-                                != json!({"type": modes[0].unwrap()}))
+                    !(1..6).all(|i| {
+                        layers[i]
+                            == managed_layer_for_plan(
+                                i,
+                                if i == 3 && cursor_layer {
+                                    None
+                                } else {
+                                    modes[i]
+                                },
+                                cursor_layer,
+                            )
+                    }) || (modes[0].is_some()
+                        && layers[0]["layout"]["joystick"] != json!({"type": modes[0].unwrap()}))
                         || (modes[0].is_none()
                             && layers[0]["layout"]["joystick"]["type"] != "VENDOR")
                 }
@@ -945,8 +1043,12 @@ fn compile_six_layer_profile_for_firmware_inner(
                             .as_str()
                             .filter(|m| allow_v070_joystick && matches!(*m, "MOUSE" | "SCROLL"))
                     };
-                    upgraded_layers
-                        .push(managed_layer_with_joystick_mode(i, preserved_mode).to_string());
+                    let mode = if i == 3 && cursor_layer {
+                        None
+                    } else {
+                        preserved_mode
+                    };
+                    upgraded_layers.push(managed_layer_for_plan(i, mode, cursor_layer).to_string());
                 }
                 let start = offset(keymap, layers_raw)?;
                 edits.push((
@@ -994,7 +1096,7 @@ fn compile_six_layer_profile_for_firmware_inner(
             let mut layers = vec![codex_layer_str];
             layers.extend((1..6).map(|i| {
                 let mode = requested_modes.and_then(|modes| modes[i]);
-                managed_layer_with_joystick_mode(i, mode).to_string()
+                managed_layer_for_plan(i, mode, cursor_layer.unwrap_or(false)).to_string()
             }));
             let profile = format!(
                 "{{\"id\":{index},\"name\":\"{SIX_LAYER_PROFILE_NAME}\",\"layers\":[{}]}}",

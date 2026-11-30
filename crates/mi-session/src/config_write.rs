@@ -448,12 +448,38 @@ impl DeviceSession {
         backup_parent: &Path,
         layer_joystick_modes: Option<[Option<&str>; 6]>,
     ) -> Result<PreparedSixLayerWrite, SessionError> {
+        self.prepare_six_layer_write_inner(backup_parent, layer_joystick_modes, None)
+            .await
+    }
+
+    pub async fn prepare_six_layer_write_for_plan(
+        &self,
+        backup_parent: &Path,
+        plan: &mi_model::apply::AppliedSixLayerPlan,
+    ) -> Result<PreparedSixLayerWrite, SessionError> {
+        self.prepare_six_layer_write_inner(backup_parent, None, Some(plan))
+            .await
+    }
+
+    async fn prepare_six_layer_write_inner(
+        &self,
+        backup_parent: &Path,
+        layer_joystick_modes: Option<[Option<&str>; 6]>,
+        plan: Option<&mi_model::apply::AppliedSixLayerPlan>,
+    ) -> Result<PreparedSixLayerWrite, SessionError> {
         self.guarded(async {
             let mut queue = self.queue.lock().await;
             let before = self.three_layer_position(&mut queue).await?;
             let original = self.read_files_locked(&mut queue).await?;
             let fw = self.observed_firmware_version();
-            let compiled = if let Some(layer_modes) = layer_joystick_modes {
+            let compiled = if let Some(plan) = plan {
+                mi_model::apply::compile_six_layer_profile_for_plan(
+                    &original.keymap.bytes,
+                    smart_bytes(&original),
+                    fw.as_deref(),
+                    plan,
+                )
+            } else if let Some(layer_modes) = layer_joystick_modes {
                 mi_model::apply::compile_six_layer_profile_for_firmware_layers(
                     &original.keymap.bytes,
                     smart_bytes(&original),

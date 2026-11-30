@@ -531,6 +531,7 @@ pub enum SixLayerRoutingMode {
         layer_one: Option<Box<PinnedProfilePlan>>,
         layer_two: Option<Box<PinnedProfilePlan>>,
         layer_three: Option<Box<PinnedProfilePlan>>,
+        layer_four: Option<Box<PinnedProfilePlan>>,
     },
 }
 
@@ -540,6 +541,7 @@ impl Default for SixLayerRoutingMode {
             layer_one: None,
             layer_two: None,
             layer_three: None,
+            layer_four: None,
         }
     }
 }

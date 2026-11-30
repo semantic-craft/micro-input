@@ -108,6 +108,7 @@ impl WorkbenchStore {
             Some(CanonicalAgent::Codex) => Some("codex"),
             Some(CanonicalAgent::DeepseekHarness) => Some("dsh-desktop"),
             Some(CanonicalAgent::GrokBot) => Some("grokbot"),
+            Some(CanonicalAgent::Cursor) => Some("cursor"),
             _ => None,
         };
         let action_profile_id = self.runtime_action_profile_id(profile_id);
@@ -129,7 +130,7 @@ impl WorkbenchStore {
                         *adapter = target_adapter.into();
                     }
                 }
-                if matches!(command.as_str(), "push-to-talk" | "dictation") {
+                if adapter != "cursor" && matches!(command.as_str(), "push-to-talk" | "dictation") {
                     *command = "toggle-dictation".into();
                 }
             }
@@ -244,10 +245,18 @@ impl WorkbenchStore {
             1,
             CanonicalAgent::DeepseekHarness,
         );
+        let layer_four = self
+            .six_layer_state
+            .installation
+            .as_ref()
+            .and_then(|installation| installation.plan.hosts.get(2))
+            .and_then(|host| self.compile_profile_twenty_slots(&host.profile_id))
+            .map(Box::new);
         six_layer_runtime::SixLayerRoutingMode::BoardLayers {
             layer_one,
             layer_two,
             layer_three,
+            layer_four,
         }
     }
 
@@ -763,6 +772,7 @@ mod tests {
             layer_one,
             layer_two,
             layer_three,
+            ..
         } = store.build_six_layer_routing_mode()
         else {
             panic!("expected fresh store to start in board-layers mode");
@@ -828,6 +838,7 @@ mod tests {
                 layer_one: Some(_),
                 layer_two: Some(_),
                 layer_three: Some(_),
+                ..
             }
         ));
 
