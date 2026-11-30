@@ -3,6 +3,11 @@ use crate::antigravity_ax_labels::{is_dictation_stop, is_send_message};
 use mi_model::host_router::CURSOR_BUNDLE_ID;
 
 const AGENTS_WEB_AREA: &str = "Cursor Agents";
+const SHOW_APPS: &[&str] = &["Show Apps", "显示应用"];
+const HIDE_APPS: &[&str] = &["Hide Apps", "隐藏应用"];
+const BROWSER: &[&str] = &["Browser", "浏览器"];
+const NEW_AGENT: &[&str] = &["New Agent", "新建 Agent"];
+const MODEL_SEARCH: &[&str] = &["Search models", "Add or search model", "搜索模型"];
 const PTT_BUSY: &[&str] = &[
     "Starting voice input…",
     "Processing voice input…",
@@ -98,12 +103,27 @@ impl CursorWindow {
                     return Ok(None);
                 }
                 let deadline = Instant::now() + Duration::from_millis(180);
-                read_observed_node(
+                let mut observed = read_observed_node(
                     ObservationPurpose::Controls,
                     |names| element.attributes(names, deadline),
                     |name| element.settable(name),
                     || element.actions(),
-                )
+                )?;
+                if let Some(data) = observed.as_mut() {
+                    if data.label.is_empty()
+                        && matches!(data.role.as_str(), "AXTextField" | "AXComboBox")
+                    {
+                        for attribute in ["AXPlaceholderValue", "AXValue"] {
+                            if let Some(label) = element.string_attr(attribute)? {
+                                if MODEL_SEARCH.contains(&label.as_str()) {
+                                    data.label = label;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(observed)
             },
         )?;
         let selected_tab = selected_chat_tab(
@@ -288,9 +308,10 @@ impl CursorWindow {
         check_admitted(admitted)?;
         self.focused_key_target()?;
         let current = Self::read(self.window.clone())?;
-        if !current.overlay(model) {
-            return Err(blocked("cursor_overlay_not_open"));
+        if !model {
+            current.overlay_field(false)?;
         }
+        let scope = current.overlay_results(model)?;
         let focused = current.window.application.attr("AXFocusedWindow")?;
         if !focused
             .as_ref()
@@ -298,7 +319,61 @@ impl CursorWindow {
         {
             return Err(blocked("cursor_window_focus_unconfirmed"));
         }
-        current.post_shortcut(key, &[], admitted)
+        let focused = current.window.application.attr("AXFocusedUIElement")?;
+        let mut options = current.overlay_options(scope);
+        let first = options.next();
+        let last = options.last().or(first);
+        let selected = current.overlay_selection(scope, model, focused.as_ref());
+        if model
+            && selected.is_none()
+            && !focused.as_ref().is_some_and(|focus| {
+                current
+                    .overlay_field(true)
+                    .is_ok_and(|field| same(focus, &field.element))
+            })
+        {
+            return Err(blocked("cursor_overlay_focus_unconfirmed"));
+        }
+        if key == 0x24 {
+            current.press(
+                selected.ok_or_else(|| blocked("cursor_overlay_selection_unavailable"))?,
+                admitted,
+            )?;
+        } else {
+            current.post_shortcut(key, &[], admitted)?;
+        }
+        match key {
+            0x24 | 0x35 => {
+                current.wait_for("cursor_overlay_close_readback", |snapshot| {
+                    !snapshot.overlay_visible(model) && snapshot.composer().is_ok()
+                })?;
+            }
+            0x7e | 0x7d => {
+                let edge = if key == 0x7e { first } else { last };
+                let starts_at_edge = selected
+                    .zip(edge)
+                    .is_some_and(|(selected, edge)| same(&selected.element, &edge.element));
+                current.wait_for("cursor_overlay_step_readback", |snapshot| {
+                    let Ok(scope) = snapshot.overlay_results(model) else {
+                        return false;
+                    };
+                    let focused = snapshot
+                        .window
+                        .application
+                        .attr("AXFocusedUIElement")
+                        .ok()
+                        .flatten();
+                    snapshot
+                        .overlay_selection(scope, model, focused.as_ref())
+                        .is_some_and(|next| {
+                            starts_at_edge
+                                || selected.is_none_or(|old| !same(&old.element, &next.element))
+                        })
+                })?;
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     fn post_shortcut(
@@ -347,13 +422,15 @@ impl CursorWindow {
     }
 
     fn sidebar_rows(&self) -> Vec<(usize, &ObservedNode)> {
-        let transcript_boundary = self
-            .selected_tab
-            .as_ref()
-            .ok()
-            .copied()
-            .flatten()
-            .unwrap_or(self.tree.nodes.len());
+        let Ok(selected) = self.selected_tab else {
+            return Vec::new();
+        };
+        let apps = self.tree.nodes.iter().position(|node| {
+            is_button(node, "AXButton", SHOW_APPS) || is_button(node, "AXButton", HIDE_APPS)
+        });
+        let Some(transcript_boundary) = selected.into_iter().chain(apps).min() else {
+            return Vec::new();
+        };
         self.tree
             .nodes
             .iter()
@@ -504,82 +581,253 @@ impl CursorWindow {
         Ok(())
     }
 
-    fn new_in_project(&self, admitted: &dyn Fn() -> bool) -> Result<(), String> {
-        let rows = self.sidebar_rows();
-        let (row, _) = rows[self.selected_row(&rows)?];
+    fn project_new_agent(&self, row: usize) -> Result<&ObservedNode, String> {
         let section = self
             .enclosing_list(row)
             .ok_or_else(|| blocked("cursor_project_unavailable"))?;
-        let group = self.tree.nodes[section].parent;
-        let button = self.tree.nodes[..section]
-            .iter()
-            .rev()
-            .filter(|node| node.parent == group)
-            .take_while(|node| node.data.role != "AXList")
-            .find(|node| node.data.role == "AXButton" && node.data.label == "New Agent")
-            .ok_or_else(|| blocked("cursor_project_unavailable"))?;
+        let nodes = &self.tree.nodes;
+        for scope in ancestors(section, |index| nodes[index].parent).skip(1) {
+            let mut buttons = nodes[scope + 1..section]
+                .iter()
+                .rev()
+                .take_while(|node| node.data.role != "AXList")
+                .filter(|node| is_button(node, "AXButton", NEW_AGENT));
+            if let Some(button) = buttons.next() {
+                return if buttons.next().is_none() {
+                    Ok(button)
+                } else {
+                    Err(blocked("cursor_project_ambiguous"))
+                };
+            }
+        }
+        Err(blocked("cursor_project_unavailable"))
+    }
+
+    fn new_in_project(&self, admitted: &dyn Fn() -> bool) -> Result<(), String> {
+        let rows = self.sidebar_rows();
+        let (row, _) = rows[self.selected_row(&rows)?];
         let previous = self.composer()?.element.clone();
-        self.press(button, admitted)?;
+        self.press(self.project_new_agent(row)?, admitted)?;
         self.wait_for("cursor_new_agent_readback", |snapshot| {
-            snapshot
-                .composer()
-                .is_ok_and(|input| input.data.focused && !same(&input.element, &previous))
+            snapshot.selected_title() == Ok(None)
+                && snapshot
+                    .composer()
+                    .is_ok_and(|input| !same(&input.element, &previous))
         })?;
         Ok(())
     }
 
-    fn apps_panel_open(&self) -> Result<bool, String> {
-        let mut panels = self.tree.nodes.iter().filter(|node| {
-            matches!(
-                node.data.role.as_str(),
-                "AXGroup" | "AXTabGroup" | "AXToolbar"
-            ) && node_name(node).is_some_and(|name| matches!(name.as_str(), "Apps" | "应用"))
+    fn apps_toggle(&self) -> Result<(bool, &ObservedNode), String> {
+        let mut toggles = self.tree.nodes.iter().filter_map(|node| {
+            if is_button(node, "AXButton", SHOW_APPS) {
+                Some((false, node))
+            } else if is_button(node, "AXButton", HIDE_APPS) {
+                Some((true, node))
+            } else {
+                None
+            }
         });
-        let is_open = panels.next().is_some();
-        if panels.next().is_some() {
+        let toggle = toggles
+            .next()
+            .ok_or_else(|| blocked("cursor_apps_toggle_unavailable"))?;
+        if toggles.next().is_some() {
             return Err(blocked("cursor_apps_panel_ambiguous"));
         }
-        Ok(is_open)
+        Ok(toggle)
+    }
+
+    fn set_apps_panel(&self, desired: bool, admitted: &dyn Fn() -> bool) -> Result<(), String> {
+        let (open, toggle) = self.apps_toggle()?;
+        if open != desired {
+            self.press(toggle, admitted)?;
+            self.wait_for("cursor_apps_panel_readback", |snapshot| {
+                snapshot
+                    .apps_toggle()
+                    .is_ok_and(|(open, _)| open == desired)
+            })?;
+        }
+        Ok(())
+    }
+
+    fn apps_tab_group(&self) -> Result<usize, String> {
+        self.named_scope(&["AXTabGroup"], &["Apps", "应用"])
     }
 
     fn browser_visible(&self) -> bool {
-        self.tree.nodes.iter().any(|node| {
-            matches!(node.data.role.as_str(), "AXComboBox" | "AXTextField")
-                && matches!(
-                    node.data.label.as_str(),
-                    "Search or enter URL" | "Search history or enter a URL" | "搜索或输入网址"
-                )
+        let Ok(apps) = self.apps_tab_group() else {
+            return false;
+        };
+        self.scoped_control(apps, |data| {
+            data.role == "AXRadioButton" && BROWSER.contains(&data.label.as_str())
+        })
+        .is_ok_and(|tab| tab.is_some_and(|tab| tab.element.bool_attr("AXValue") == Ok(Some(true))))
+            && self.tree.nodes.iter().any(|node| {
+                matches!(node.data.role.as_str(), "AXComboBox" | "AXTextField")
+                    && matches!(
+                        node.data.label.as_str(),
+                        "Search or enter URL" | "Search history or enter a URL" | "搜索或输入网址"
+                    )
+            })
+    }
+
+    fn open_browser(&self, admitted: &dyn Fn() -> bool) -> Result<(), String> {
+        if self.browser_visible() {
+            return Ok(());
+        }
+        let nodes = &self.tree.nodes;
+        if let Ok(apps) = self.apps_tab_group() {
+            if let Some(tab) = self.scoped_control(apps, |data| {
+                data.role == "AXRadioButton"
+                    && data.pressable
+                    && BROWSER.contains(&data.label.as_str())
+            })? {
+                self.press(tab, admitted)?;
+                self.wait_for("cursor_browser_readback", Self::browser_visible)?;
+                return Ok(());
+            }
+        }
+        let chooser = self.button(&["Collapse", "折叠"])?;
+        let anchor = nodes
+            .iter()
+            .position(|node| same(&node.element, &chooser.element))
+            .ok_or_else(|| blocked("cursor_apps_chooser_unavailable"))?;
+        let button = ancestors(anchor, |index| nodes[index].parent)
+            .skip(1)
+            .find_map(|scope| {
+                nodes[anchor + 1..]
+                    .iter()
+                    .enumerate()
+                    .take_while(|(offset, _)| {
+                        ancestors(anchor + 1 + offset, |index| nodes[index].parent)
+                            .any(|index| index == scope)
+                    })
+                    .find(|(_, node)| is_button(node, "AXButton", BROWSER))
+                    .map(|(_, node)| node)
+            })
+            .ok_or_else(|| blocked("cursor_browser_unavailable"))?;
+        self.press(button, admitted)?;
+        self.wait_for("cursor_browser_readback", Self::browser_visible)?;
+        Ok(())
+    }
+
+    fn named_scopes<'a>(
+        &'a self,
+        roles: &'a [&str],
+        labels: &'a [&str],
+    ) -> impl Iterator<Item = usize> + 'a {
+        self.tree
+            .nodes
+            .iter()
+            .enumerate()
+            .filter_map(move |(index, node)| {
+                (roles.contains(&node.data.role.as_str())
+                    && node_name(node).is_some_and(|name| labels.contains(&name.as_str())))
+                .then_some(index)
+            })
+    }
+
+    fn named_scope(&self, roles: &[&str], labels: &[&str]) -> Result<usize, String> {
+        let mut scopes = self.named_scopes(roles, labels);
+        let index = scopes
+            .next()
+            .ok_or_else(|| blocked("cursor_scope_unavailable"))?;
+        if scopes.next().is_some() {
+            return Err(blocked("cursor_scope_ambiguous"));
+        }
+        Ok(index)
+    }
+
+    fn overlay_results(&self, model: bool) -> Result<usize, String> {
+        if model {
+            self.named_scope(&["AXList", "AXMenu"], &["Model selection", "选择模型"])
+        } else {
+            self.named_scope(&["AXList"], &["Results", "结果"])
+        }
+    }
+
+    fn overlay_options(&self, scope: usize) -> impl Iterator<Item = &ObservedNode> {
+        let nodes = &self.tree.nodes;
+        nodes.iter().enumerate().filter_map(move |(index, node)| {
+            (node.data.role == "AXMenuItem"
+                && node.data.enabled
+                && node.data.pressable
+                && ancestors(index, |index| nodes[index].parent).any(|index| index == scope))
+            .then_some(node)
         })
     }
 
-    fn overlay(&self, model: bool) -> bool {
-        self.tree.nodes.iter().any(|node| {
-            let label = node.data.label.as_str();
+    fn overlay_selection(
+        &self,
+        scope: usize,
+        model: bool,
+        focused: Option<&Owned>,
+    ) -> Option<&ObservedNode> {
+        let mut selected = self.overlay_options(scope).filter(|node| {
             if model {
-                (matches!(node.data.role.as_str(), "AXTextField" | "AXComboBox")
-                    && matches!(label, "Add or search model" | "Search models" | "搜索模型"))
-                    || (matches!(node.data.role.as_str(), "AXDialog" | "AXMenu" | "AXList")
-                        && node_name(node).as_deref().is_some_and(|name| {
-                            matches!(
-                                name,
-                                "Select Model" | "Model selection" | "Models" | "选择模型"
-                            )
-                        }))
+                focused.is_some_and(|focus| same(focus, &node.element))
             } else {
-                matches!(node.data.role.as_str(), "AXTextField" | "AXComboBox")
-                    && node.data.focused
-                    && matches!(
-                        label,
-                        "Search"
-                            | "Search anything"
-                            | "Search agents"
-                            | "Search chats, files, and actions..."
-                            | "搜索"
-                            | "搜索会话"
-                    )
+                node.element.bool_attr("AXSelected") == Ok(Some(true))
             }
+        });
+        let option = selected.next()?;
+        selected.next().is_none().then_some(option)
+    }
+
+    fn overlay_fields(&self, model: bool) -> impl Iterator<Item = &ObservedNode> {
+        self.tree.nodes.iter().filter(move |node| {
+            node.data.enabled
+                && (if model {
+                    matches!(node.data.role.as_str(), "AXTextField" | "AXComboBox")
+                        && MODEL_SEARCH.contains(&node.data.label.as_str())
+                } else {
+                    node.data.role == "AXComboBox"
+                })
         })
     }
+
+    fn overlay_visible(&self, model: bool) -> bool {
+        if model {
+            self.overlay_fields(true).next().is_some()
+                || self
+                    .named_scopes(&["AXList", "AXMenu"], &["Model selection", "选择模型"])
+                    .next()
+                    .is_some()
+        } else {
+            self.named_scopes(&["AXTabGroup"], &["Filter results", "筛选结果"])
+                .next()
+                .is_some()
+        }
+    }
+
+    fn overlay_field(&self, model: bool) -> Result<&ObservedNode, String> {
+        self.overlay_results(model)?;
+        if !model {
+            self.named_scope(&["AXTabGroup"], &["Filter results", "筛选结果"])?;
+            if self
+                .tree
+                .nodes
+                .iter()
+                .any(|node| node.data.role == "AXTextArea" && node.data.editable)
+            {
+                return Err(blocked("cursor_search_not_modal"));
+            }
+        }
+        let mut fields = self.overlay_fields(model);
+        let field = fields
+            .next()
+            .ok_or_else(|| blocked("cursor_overlay_not_open"))?;
+        if fields.next().is_some() {
+            return Err(blocked("cursor_overlay_ambiguous"));
+        }
+        Ok(field)
+    }
+}
+
+fn is_button(node: &ObservedNode, role: &str, labels: &[&str]) -> bool {
+    node.data.role == role
+        && node.data.enabled
+        && node.data.pressable
+        && labels.contains(&node.data.label.as_str())
 }
 
 fn ancestors(index: usize, parent: impl Fn(usize) -> Option<usize>) -> impl Iterator<Item = usize> {
@@ -821,7 +1069,24 @@ impl CursorControls {
         let ready = |snapshot: &CursorWindow| {
             idle(snapshot) || lease.control(snapshot, is_dictation_stop).is_ok()
         };
-        let current = CursorWindow::read(window.clone()).map_err(unconfirmed)?;
+        let current = match CursorWindow::read(window.clone()) {
+            Ok(current) => current,
+            Err(error) => {
+                let windows = window
+                    .application
+                    .attr("AXWindows")
+                    .and_then(|value| value.map(|value| value.array()).transpose());
+                if windows.is_ok_and(|windows| {
+                    windows.is_some_and(|windows| {
+                        windows.iter().all(|other| !same(other, &window.element))
+                    })
+                }) {
+                    self.pending_submission = self.dictation.take();
+                    return Ok(());
+                }
+                return Err(unconfirmed(error));
+            }
+        };
         let current = if ready(&current) {
             current
         } else {
@@ -922,13 +1187,7 @@ impl CursorControls {
             }
             "archive-conversation" => target.archive(admitted),
             "new-conversation-in-project" => target.new_in_project(admitted),
-            "browser" => {
-                if !target.browser_visible() {
-                    target.press(target.button(&["Browser", "浏览器"])?, admitted)?;
-                    target.wait_for("cursor_browser_readback", CursorWindow::browser_visible)?;
-                }
-                Ok(())
-            }
+            "browser" => target.open_browser(admitted),
             "side-question" => {
                 let previous = target.composer()?.element.clone();
                 target.press(target.button(&["Side Chat", "侧边聊天"])?, admitted)?;
@@ -940,27 +1199,22 @@ impl CursorControls {
                 Ok(())
             }
             "open-side-panel" | "close-side-panel" => {
-                let desired = command == "open-side-panel";
-                if target.apps_panel_open()? != desired {
-                    target.key(0x0b, &["command".into(), "option".into()], admitted)?;
-                    target.wait_for("cursor_apps_panel_readback", |snapshot| {
-                        snapshot.apps_panel_open() == Ok(desired)
-                    })?;
-                }
-                Ok(())
+                target.set_apps_panel(command == "open-side-panel", admitted)
             }
             "search" => {
                 target.press(target.button(&["Search", "搜索"])?, admitted)?;
-                target.wait_for("cursor_search_readback", |snapshot| snapshot.overlay(false))?;
+                target.wait_for("cursor_search_readback", |snapshot| {
+                    snapshot.overlay_field(false).is_ok()
+                })?;
                 Ok(())
             }
             "model" | "model-picker-open" | "model-picker-prev" | "model-picker-next" => {
-                let active = if target.overlay(true) {
+                let active = if target.overlay_visible(true) {
                     target
                 } else {
                     target.key(0x2c, &["command".into()], admitted)?;
                     target.wait_for("cursor_model_picker_readback", |snapshot| {
-                        snapshot.overlay(true)
+                        snapshot.overlay_field(true).is_ok()
                     })?
                 };
                 if matches!(command, "model-picker-prev" | "model-picker-next") {
@@ -981,17 +1235,14 @@ impl CursorControls {
             | "search-prev"
             | "search-next"
             | "search-confirm" => {
-                if !target.overlay(command.starts_with("model")) {
-                    return Err(blocked("cursor_overlay_not_open"));
-                }
+                let model = command.starts_with("model");
                 let key = match command {
                     "search-prev" => 0x7e,
                     "search-next" => 0x7d,
                     "model-picker-cancel" => 0x35,
                     _ => 0x24,
                 };
-                target.key_in_overlay(key, command.starts_with("model"), admitted)?;
-                Ok(())
+                target.key_in_overlay(key, model, admitted)
             }
             _ => Err(blocked("cursor_command_unavailable")),
         }
@@ -1063,6 +1314,66 @@ mod tests {
                 &snapshot.tree.nodes[button].element,
             ));
         }
+    }
+
+    #[test]
+    fn project_creation_and_picker_actions_stay_in_the_requested_ax_scope() {
+        let window = CapturedWindow {
+            bundle_id: CURSOR_BUNDLE_ID.into(),
+            pid: 1,
+            application: Owned::text("application").unwrap(),
+            element: Owned::text("window").unwrap(),
+            title: String::new(),
+        };
+        let mut nodes = vec![
+            observed("root", "AXWebArea", AGENTS_WEB_AREA, None),
+            observed("other header", "AXGroup", "", Some(0)),
+            observed("other new", "AXButton", "New Agent", Some(1)),
+            observed("other list", "AXList", "", Some(0)),
+            observed("other chat", "AXCheckBox", "Other chat", Some(3)),
+            observed("project header", "AXGroup", "", Some(0)),
+            observed("project new", "AXButton", "New Agent", Some(5)),
+            observed("project wrapper", "AXGroup", "", Some(0)),
+            observed("project list", "AXList", "", Some(7)),
+            observed("project chat", "AXCheckBox", "Project chat", Some(8)),
+            observed("apps toggle", "AXButton", "Show Apps", Some(0)),
+            observed("transcript", "AXList", "", Some(0)),
+            observed("transcript task", "AXCheckBox", "Transcript task", Some(11)),
+            observed("unrelated menu", "AXMenuItem", "Same label", Some(0)),
+            observed("model list", "AXList", "Model selection", Some(0)),
+            observed("model wrapper", "AXGroup", "", Some(14)),
+            observed("model row", "AXMenuItem", "Same label", Some(15)),
+        ];
+        for index in [4, 9, 12, 13, 16] {
+            nodes[index].data.pressable = true;
+        }
+        let snapshot = CursorWindow {
+            window,
+            tree: WindowObservation { nodes },
+            selected_tab: Ok(None),
+        };
+        assert_eq!(
+            snapshot
+                .sidebar_rows()
+                .iter()
+                .map(|(index, _)| *index)
+                .collect::<Vec<_>>(),
+            [4, 9]
+        );
+        assert!(same(
+            &snapshot.project_new_agent(9).unwrap().element,
+            &snapshot.tree.nodes[6].element
+        ));
+        assert!(same(
+            &snapshot
+                .overlay_selection(14, true, Some(&snapshot.tree.nodes[16].element))
+                .unwrap()
+                .element,
+            &snapshot.tree.nodes[16].element
+        ));
+        assert!(snapshot
+            .overlay_selection(14, true, Some(&snapshot.tree.nodes[13].element))
+            .is_none());
     }
 
     #[test]
