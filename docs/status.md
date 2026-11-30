@@ -4,8 +4,8 @@
 
 ## 当前版本与架构基线
 
-- **最新发行标签**：[v0.12.5](releases/v0.12.5.md)（`CFBundleShortVersionString = 0.12.5`；历次发行说明归档于 [releases/](releases/v0.12.5.md)）。
-- **主线演进（v0.12.5 基线）**：合入 Karabiner-Elements 17.0.0 CLI 路径与轮转日志兼容、指数退避六层自愈、`resume()` 失败回滚以及 Antigravity 摇杆侧栏会话步进与一键归档自动切入下一条会话（PR #189），以及注释与历史文档精简（PR #188）。
+- **最新发行标签**：[v0.12.6](releases/v0.12.6.md)（`CFBundleShortVersionString = 0.12.6`，build `23`；上一版见 [v0.12.5](releases/v0.12.5.md)）。
+- **主线演进（v0.12.6 基线）**：新增 Cursor Agents Window 预设和可显式应用的第 4 层板载路由（PR #191、#192）。Herdr 接替未定制的内置 Grok Bot 方案，经本机窗口与 Core 接口控制会话，支持四向摇杆和定向草稿提交。
 - **技术架构**：七个纯 Rust 内核 crate（`mi-proto`、`mi-transport`、`mi-model`、`mi-session`、`mi-bridge`、`mi-macos`、`mi-core`）+ `crates/mi-ffi` 9 函数 `extern "C"` 静态库 + 13 个原生 SwiftUI/AppKit 源文件（`app/MicroInput`），经 `CoreStore` `@Observable` + 12 个 `Equatable` 域切片驱动界面；静态与安全边界由 `scripts/check-boundaries.py` 强制执行 `R-C01` 至 `R-C16`。
 
 ## 已实现与已验证能力
