@@ -198,9 +198,9 @@ fn resolve_host_action_routes_pressed_events_and_supports_wide_key_fallback() {
         .iter()
         .find(|pid| draft.document.editable.graph.profiles[*pid].name == "DeepSeek Coder (DSH)")
         .unwrap();
-    let grokbot_pid = created
+    let herdr_pid = created
         .iter()
-        .find(|pid| draft.document.editable.graph.profiles[*pid].name == "Grok Bot")
+        .find(|pid| draft.document.editable.graph.profiles[*pid].name == "Herdr")
         .unwrap();
     assert!(resolve_host_action(&draft.document, Some(ag_pid), "AG00", false).is_none());
 
@@ -272,41 +272,27 @@ fn resolve_host_action_routes_pressed_events_and_supports_wide_key_fallback() {
             command: "search".into(),
         })
     );
-    assert_eq!(
-        resolve_host_action(&draft.document, Some(grokbot_pid), "AG06", true).unwrap(),
-        ResolvedHostAction::AgentCommand {
-            adapter: "grokbot".into(),
-            command: "live-voice".into(),
-        }
-    );
-    assert_eq!(
-        resolve_host_action(&draft.document, Some(grokbot_pid), "AG10", true).unwrap(),
-        ResolvedHostAction::AgentCommand {
-            adapter: "grokbot".into(),
-            command: "toggle-dictation".into(),
-        }
-    );
-    assert_eq!(
-        resolve_host_action(&draft.document, Some(grokbot_pid), "AG11", true).unwrap(),
-        ResolvedHostAction::AgentCommand {
-            adapter: "grokbot".into(),
-            command: "toggle-dictation".into(),
-        }
-    );
-    assert_eq!(
-        resolve_host_action(&draft.document, Some(grokbot_pid), "AG12", true).unwrap(),
-        ResolvedHostAction::AgentCommand {
-            adapter: "grokbot".into(),
-            command: "submit".into(),
-        }
-    );
-    for binding in [
-        "AG00", "AG01", "AG02", "AG03", "AG04", "AG05", "AG07", "AG08", "AG09", "AG13", "AG14",
-        "ENC_CLK", "AG15", "AG16", "AG17", "AG18",
+    for (binding, command) in [
+        ("AG00", "history-back"),
+        ("AG01", "history-forward"),
+        ("AG05", "space-next"),
+        ("AG06", "next-attention"),
+        ("AG07", "approve-reserved"),
+        ("AG08", "deny-reserved"),
+        ("AG09", "new-agent"),
+        ("AG10", "dictation-reserved"),
+        ("AG11", "dictation-reserved"),
+        ("AG12", "submit"),
+        ("AG13", "scroll-up"),
+        ("AG14", "scroll-down"),
+        ("ENC_CLK", "scroll-to-bottom"),
     ] {
-        assert!(
-            resolve_host_action(&draft.document, Some(grokbot_pid), binding, true).is_none(),
-            "Grok Bot {binding} must remain unbound"
+        assert_eq!(
+            resolve_host_action(&draft.document, Some(herdr_pid), binding, true),
+            Some(ResolvedHostAction::AgentCommand {
+                adapter: "herdr".into(),
+                command: command.into()
+            })
         );
     }
 
@@ -980,9 +966,9 @@ fn bottom_row_split_and_merge_layout_routing_and_persistence() {
         .find(|pid| store.draft.document.editable.graph.profiles[*pid].name == "Antigravity")
         .unwrap()
         .clone();
-    let grokbot_pid = ids
+    let herdr_pid = ids
         .iter()
-        .find(|pid| store.draft.document.editable.graph.profiles[*pid].name == "Grok Bot")
+        .find(|pid| store.draft.document.editable.graph.profiles[*pid].name == "Herdr")
         .unwrap()
         .clone();
 
@@ -1042,7 +1028,7 @@ fn bottom_row_split_and_merge_layout_routing_and_persistence() {
 
     assert!(resolve_host_action_with_layout(
         &store.draft.document,
-        Some(&grokbot_pid),
+        Some(&herdr_pid),
         "AG10",
         true,
         false,
@@ -1052,15 +1038,15 @@ fn bottom_row_split_and_merge_layout_routing_and_persistence() {
     assert_eq!(
         resolve_host_action_with_layout(
             &store.draft.document,
-            Some(&grokbot_pid),
+            Some(&herdr_pid),
             "AG11",
             true,
             false,
             BottomRowLayout::Split
         ),
         Some(ResolvedHostAction::AgentCommand {
-            adapter: "grokbot".into(),
-            command: "toggle-dictation".into(),
+            adapter: "herdr".into(),
+            command: "dictation-reserved".into(),
         })
     );
 
@@ -1101,29 +1087,29 @@ fn bottom_row_split_and_merge_layout_routing_and_persistence() {
     assert_eq!(
         resolve_host_action_with_layout(
             &store.draft.document,
-            Some(&grokbot_pid),
+            Some(&herdr_pid),
             "AG10",
             true,
             false,
             BottomRowLayout::Merged
         ),
         Some(ResolvedHostAction::AgentCommand {
-            adapter: "grokbot".into(),
-            command: "toggle-dictation".into(),
+            adapter: "herdr".into(),
+            command: "dictation-reserved".into(),
         })
     );
     assert_eq!(
         resolve_host_action_with_layout(
             &store.draft.document,
-            Some(&grokbot_pid),
+            Some(&herdr_pid),
             "AG11",
             true,
             false,
             BottomRowLayout::Merged
         ),
         Some(ResolvedHostAction::AgentCommand {
-            adapter: "grokbot".into(),
-            command: "toggle-dictation".into(),
+            adapter: "herdr".into(),
+            command: "dictation-reserved".into(),
         })
     );
 

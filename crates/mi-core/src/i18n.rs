@@ -1,6 +1,18 @@
 use mi_model::ResolvedLocale;
 
 pub const CORE_EN_TABLE: &[(&str, &str)] = &[
+    ("无法读取 Herdr 本机窗口或 Core 的状态", "Could not read the local Herdr window or Core"),
+    ("无法验证 Herdr 本机连接的身份", "Could not verify the local Herdr connection"),
+    ("Herdr 拒绝了窗口操作", "Herdr declined the window action"),
+    ("Herdr Core 拒绝了终端操作", "Herdr Core declined the terminal action"),
+    ("找不到已确认的 Herdr 终端", "No confirmed Herdr terminal"),
+    ("Herdr 没有待处理的 Agent", "No Herdr agents need attention"),
+    ("Herdr 没有可跳转的历史会话", "No Herdr session in this direction"),
+    ("Herdr 未确认可输入的草稿或目标", "Herdr could not confirm a draft or input target"),
+    ("Herdr 焦点或终端已经变化", "Herdr focus or terminal changed"),
+    ("请在 Herdr 的权限提示中处理", "Respond in the Herdr permission prompt"),
+    ("停止需要旋钮确认", "Stopping requires dial confirmation"),
+    ("Herdr 未确认正在工作的目标", "Herdr has no confirmed working target"),
     ("已就绪", "Ready"),
     ("就绪", "Ready"),
     ("待授权辅助功能", "Accessibility Permission Needed"),
@@ -684,6 +696,20 @@ fn localize_managed_error_segment(segment: &str, locale: ResolvedLocale) -> Stri
         "unsupported_agent_adapter" => Some("当前目标应用暂不支持该动作"),
         "unsupported_dictation_adapter" => Some("当前目标应用暂不支持托管听写"),
         "unsupported_agent_command" => Some("当前目标应用不支持此指令"),
+        "herdr_read_unavailable"
+        | "herdr_connection_unavailable"
+        | "herdr_core_unavailable"
+        | "herdr_home_unavailable" => Some("无法读取 Herdr 本机窗口或 Core 的状态"),
+        "herdr_unexpected_peer" => Some("无法验证 Herdr 本机连接的身份"),
+        "herdr_window_rejected" => Some("Herdr 拒绝了窗口操作"),
+        "herdr_core_rejected" => Some("Herdr Core 拒绝了终端操作"),
+        "herdr_terminal_unavailable" => Some("找不到已确认的 Herdr 终端"),
+        "herdr_attention_empty" => Some("Herdr 没有待处理的 Agent"),
+        "herdr_history_empty" => Some("Herdr 没有可跳转的历史会话"),
+        "herdr_input_unavailable" => Some("Herdr 未确认可输入的草稿或目标"),
+        "herdr_focus_changed" | "herdr_terminal_changed" => Some("Herdr 焦点或终端已经变化"),
+        "herdr_permission_unavailable" => Some("请在 Herdr 的权限提示中处理"),
+
         "session_navigation_unavailable" => Some("当前无法执行会话切换"),
         "subagent_picker_unavailable" => Some("当前目标应用不支持 Subagent 选择"),
         "input_retired" => Some("按键输入已失效，未执行动作"),

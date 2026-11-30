@@ -18,7 +18,7 @@ use mi_session::{DeviceSession, ReadOnlySchema, SessionConfig};
 use mi_transport::{HidTransport, SyntheticDiscovery, SyntheticFiles};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
@@ -74,7 +74,7 @@ pub fn run_host_execution_scenario(run_dir: &Path) -> Result<ScenarioResultSumma
 
     let antigravity_pid = find_profile_id(&draft, "Antigravity")?;
     let dsh_pid = find_profile_id(&draft, "DeepSeek Coder (DSH)")?;
-    let grokbot_pid = find_profile_id(&draft, "Grok Bot")?;
+    let herdr_pid = find_profile_id(&draft, "Herdr")?;
     let other_apps_pid = find_profile_id(&draft, "其他软件")?;
     let cursor_pid = find_profile_id(&draft, "Cursor")?;
 
@@ -125,23 +125,9 @@ pub fn run_host_execution_scenario(run_dir: &Path) -> Result<ScenarioResultSumma
         fire_binding(&mut receipts, &draft.document, &dsh_pid, binding)?;
     }
 
-    fire_binding(&mut receipts, &draft.document, &grokbot_pid, "AG06")?;
-    {
-        let mut held_groups = BTreeSet::new();
-        for raw_switch in ["AG10", "AG11"] {
-            let spec = verified_physical_mapping_for_layout(raw_switch, BottomRowLayout::Merged)
-                .ok_or_else(|| format!("missing spec for {raw_switch}"))?;
-            if held_groups.insert(spec.keycap_group.to_string()) {
-                fire_binding(
-                    &mut receipts,
-                    &draft.document,
-                    &grokbot_pid,
-                    spec.binding_id,
-                )?;
-            }
-        }
+    for binding in ["AG00", "AG06", "AG09", "AG12", "ENC_CLK"] {
+        fire_binding(&mut receipts, &draft.document, &herdr_pid, binding)?;
     }
-    fire_binding(&mut receipts, &draft.document, &grokbot_pid, "AG12")?;
 
     {
         let other_lid =
@@ -174,7 +160,7 @@ pub fn run_host_execution_scenario(run_dir: &Path) -> Result<ScenarioResultSumma
     for target in [
         "com.google.antigravity",
         "com.deepseek.dsh",
-        "com.anysphere.sand",
+        "dev.herdr.app",
     ] {
         nav.visit(NavigationPlace::app(target));
     }
@@ -183,7 +169,7 @@ pub fn run_host_execution_scenario(run_dir: &Path) -> Result<ScenarioResultSumma
         .ok_or_else(|| "navigation back target missing".to_string())?;
     let back_receipt = simulator
         .execute_and_record(
-            &grokbot_pid,
+            &herdr_pid,
             "menu-navigate-back",
             &ResolvedHostAction::OpenApp {
                 bundle_id: back_place.target_id(),

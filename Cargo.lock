@@ -736,6 +736,7 @@ name = "mi-bridge"
 version = "0.2.0"
 dependencies = [
  "libc",
+ "mi-ipc",
  "serde",
  "serde_json",
  "tempfile",
@@ -772,10 +773,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "mi-ipc"
+version = "0.2.0"
+dependencies = [
+ "libc",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "mi-macos"
 version = "0.2.0"
 dependencies = [
  "libc",
+ "mi-ipc",
  "mi-model",
  "mi-proto",
  "mi-session",

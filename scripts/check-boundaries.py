@@ -346,7 +346,7 @@ def find_clean_room_leaks(
 
 def find_forbidden_unix_connect(rel_path: str, text: str) -> list[str]:
     if (
-        rel_path == 'crates/mi-bridge/src/ipc.rs'
+        rel_path == 'crates/mi-ipc/src/lib.rs'
         or rel_path.endswith('_tests.rs')
         or '/tests/' in rel_path
     ):
@@ -1298,7 +1298,7 @@ def run_boundary_checks(root: Path = ROOT) -> None:
             find_forbidden_unix_connect(rel, rust_path.read_text(encoding='utf-8'))
         )
     assert not unix_connect_violations, (
-        'R-C14 violation: non-test UnixStream::connect( is confined to crates/mi-bridge/src/ipc.rs:\n  '
+        'R-C14 violation: non-test UnixStream::connect( is confined to crates/mi-ipc/src/lib.rs:\n  '
         + '\n  '.join(unix_connect_violations)
     )
 

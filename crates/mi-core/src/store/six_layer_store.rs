@@ -107,7 +107,7 @@ impl WorkbenchStore {
             Some(CanonicalAgent::Antigravity) => Some("antigravity"),
             Some(CanonicalAgent::Codex) => Some("codex"),
             Some(CanonicalAgent::DeepseekHarness) => Some("dsh-desktop"),
-            Some(CanonicalAgent::GrokBot) => Some("grokbot"),
+            Some(CanonicalAgent::Herdr) => Some("herdr"),
             Some(CanonicalAgent::Cursor) => Some("cursor"),
             _ => None,
         };

@@ -949,31 +949,27 @@ final class MicroInputTests: XCTestCase {
             XCTAssertEqual(kind, .grokBot)
             XCTAssertFalse(kind.supportsLiveSessionSlots)
         }
-        let agent = DesktopAgent.named("Grok Bot")
-        XCTAssertEqual(agent?.bundleID, "com.anysphere.sand")
-        XCTAssertEqual(agent?.symbol, "waveform")
-        XCTAssertNil(DesktopAgent.named("Herdr"))
+        XCTAssertEqual(AgentProfileKind.from(profileName: "Herdr"), .herdr)
+        XCTAssertEqual(DesktopAgent.named("Herdr")?.bundleID, "dev.herdr.app")
+        XCTAssertNil(DesktopAgent.named("Grok Bot"))
     }
 
     @MainActor
-    func testGrokBotProfileProjectsThreeKeyStarterLayout() throws {
-        let dir = try makeIsolatedTempDir("grokbot-starter")
+    func testHerdrProfileProjectsNavigationAndReservedControls() throws {
+        let dir = try makeIsolatedTempDir("herdr-starter")
         defer { try? FileManager.default.removeItem(at: dir) }
 
         let store = CoreStore(isolatedDirectory: dir.path)
-        let grokRow = try XCTUnwrap(store.model.sidebarRows.first(where: { $0.displayName == "Grok Bot" }))
-        XCTAssertEqual(grokRow.badgeMonogram, "GB")
-        store.dispatch("sidebar", ["SelectProfile": grokRow.profileId])
+        let row = try XCTUnwrap(store.model.sidebarRows.first(where: { $0.displayName == "Herdr" }))
+        XCTAssertEqual(row.badgeMonogram, "HD")
+        store.dispatch("sidebar", ["SelectProfile": row.profileId])
 
         let byBinding = Dictionary(uniqueKeysWithValues: store.canvas.keycapCells.map { ($0.bindingId, $0) })
-        XCTAssertEqual(byBinding["AG06"]?.keycapId, "Party")
-        XCTAssertEqual(byBinding["AG06"]?.isAvailable, true)
-        XCTAssertEqual(byBinding["AG11"]?.keycapId, "Mic")
-        XCTAssertEqual(byBinding["AG11"]?.isAvailable, true)
-        XCTAssertEqual(byBinding["AG12"]?.keycapId, "Play")
-        XCTAssertEqual(byBinding["AG12"]?.isAvailable, true)
-        for binding in ["AG00", "AG01", "AG02", "AG05", "AG07", "AG08", "AG09", "AG10"] {
-            XCTAssertEqual(byBinding[binding]?.isAvailable, false, "Grok Bot \(binding) should remain unbound")
+        for binding in ["AG00", "AG01", "AG06", "AG09", "AG12"] {
+            XCTAssertEqual(byBinding[binding]?.isAvailable, true)
+        }
+        for binding in ["AG07", "AG08", "AG11"] {
+            XCTAssertEqual(byBinding[binding]?.isAvailable, false)
         }
     }
 

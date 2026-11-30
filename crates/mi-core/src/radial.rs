@@ -281,7 +281,7 @@ impl RadialSlotConfig {
     pub fn default_app_launcher_slots() -> [Self; RADIAL_SECTOR_COUNT] {
         let agents = [
             CanonicalAgent::Codex,
-            CanonicalAgent::GrokBot,
+            CanonicalAgent::Herdr,
             CanonicalAgent::Antigravity,
             CanonicalAgent::DeepseekHarness,
         ];
@@ -703,6 +703,8 @@ pub struct RadialMenuSession {
     pub slots: [RadialSlot; RADIAL_SECTOR_COUNT],
     pub selected: Option<SectorIndex>,
     pub anchor_frame: ScreenRect,
+    #[serde(skip)]
+    pub herdr_stop_target: Option<String>,
 }
 
 impl RadialMenuSession {

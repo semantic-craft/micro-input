@@ -1,12 +1,12 @@
 # Micro Input 产品规格
 
-面向 macOS 14+ 的独立 AI Coding 工作台与 **Work Louder Creator Micro 2** 原生配置器。全部协议分帧、本地文档、设备会话、Agent 桥接、macOS 辅助功能执行与工作台状态机收敛于七个纯 Rust crate（`mi-proto`、`mi-transport`、`mi-model`、`mi-session`、`mi-bridge`、`mi-macos`、`mi-core`），经 `crates/mi-ffi` 的 9 个 `extern "C"` 函数驱动 `app/MicroInput` 原生 SwiftUI 与 AppKit 薄壳。
+面向 macOS 14+ 的独立 AI Coding 工作台与 **Work Louder Creator Micro 2** 原生配置器。全部协议分帧、本地文档、设备会话、Agent 桥接、macOS 辅助功能执行与工作台状态机收敛于八个纯 Rust crate（`mi-proto`、`mi-transport`、`mi-model`、`mi-session`、`mi-ipc`、`mi-bridge`、`mi-macos`、`mi-core`），经 `crates/mi-ffi` 的 9 个 `extern "C"` 函数驱动 `app/MicroInput` 原生 SwiftUI 与 AppKit 薄壳。
 
 术语定义见 [GLOSSARY](../../GLOSSARY.md)，当前进度见 [status.md](../status.md)，模块边界见 [module-contracts.md](../module-contracts.md)，底层约束见 [DECISIONS.md](../DECISIONS.md)，未决项见 [UNKNOWNS](UNKNOWNS.md)。仓库静态门禁 `R-C01` 至 `R-C16` 对照表维护在 [AGENTS.md](../../AGENTS.md)。
 
 ## 目标与闭环
 
-产品服务三类日常需求：为任意桌面外设复用本机 Antigravity 状态解析与无障碍控制链、在不连接硬件时通过工作台与 `⇧⌘M` 菜单栏查看并直达会话、以及连接 Creator Micro 2（USB `303A:8298`）接管 281 项键码配置、官方固件升级与六层板载路由。内置 5+1 套桌面方案：`Antigravity`、`Codex · Micro Input`、`DeepSeek Harness`、`Grok Bot`、`Cursor` 与通配「其他软件」。核心工作流保持「浏览与草稿分离 → 本地撤销与差异检查 → 显式备份与应用 → 逐字节读回核验」，未知协议不发送，合成验证不冒充实体硬件签收。
+产品服务三类日常需求：为任意桌面外设复用本机 Antigravity 状态解析与无障碍控制链、在不连接硬件时通过工作台与 `⇧⌘M` 菜单栏查看并直达会话、以及连接 Creator Micro 2（USB `303A:8298`）接管 281 项键码配置、官方固件升级与六层板载路由。内置 5+1 套桌面方案：`Antigravity`、`Codex · Micro Input`、`DeepSeek Harness`、`Herdr`、`Cursor` 与通配「其他软件」。核心工作流保持「浏览与草稿分离 → 本地撤销与差异检查 → 显式备份与应用 → 逐字节读回核验」，未知协议不发送，合成验证不冒充实体硬件签收。
 
 ## 产品、交互与权限边界
 
@@ -27,7 +27,7 @@
 | R-E10 | 被引用对象拒绝删除并列出引用；重连冲突须由用户在保留本地、采用设备或取消之间作整份选择。 |
 | R-E11 | 原生 `Preview::begin_native` 仅向已核验固件（`0.6.3` / `0.7.0*`）发送两区已知灯光参数，结束只排空在途请求，不宣称硬件自动恢复原运行态。 |
 | R-K01 | 统一可搜索动作库，按意图分类并支持收藏；每个条目披露目标、前置条件、宿主依赖与不可用原因。 |
-| R-K02 | 通配「其他软件」与专用方案（`Antigravity`、`Codex · Micro Input`、`DeepSeek Harness`、`Grok Bot`、`Cursor`）并存；专用能力逐应用核验窗口定位、控件确认与回读，未验证适配器不标已支持。 |
+| R-K02 | 通配「其他软件」与专用方案（`Antigravity`、`Codex · Micro Input`、`DeepSeek Harness`、`Herdr`、`Cursor`）并存；专用能力逐应用核验窗口定位、控件确认与回读，未验证适配器不标已支持。 |
 | R-K03 | 宿主动作绑定明确目标窗口与控件身份，对双微动 2U 宽键与按住状态去重，听写租约按容器身份追踪并在未确认清理时熔断告警。 |
 | R-K04 | 运行期路由仅由六层板载路由、菜单栏手动选择方案与锁定当前方案决定；前台应用自动跟随已退役（`R-C11`），编辑浏览不改变生效目标。 |
 | R-K05 | 动作采用结构化参数模型（快捷键、文本粘贴、打开应用/URL、Agent 命令、会话直达、宏与鼠标控制），Rust 统一校验参数，收藏独立存于宿主偏好。 |
@@ -44,7 +44,7 @@
 | 规则 | 决定 |
 | --- | --- |
 | R-A01 | 纯 Rust 内核加原生 macOS 14+ SwiftUI/AppKit 薄壳，非输入法或 Electron 客户端，完整公证安装包保持轻量独立分发。 |
-| R-A02 | 七个 Rust 内核 crate 持有全部协议、存储、桥接、宿主执行与状态机，`crates/mi-ffi` 仅暴露 9 个 `ffi_guard` 保护的 `extern "C"` 函数并按 `projection_generation` 短路无变化投影。 |
+| R-A02 | 八个 Rust 内核 crate 持有全部协议、存储、桥接、宿主执行与状态机，`crates/mi-ffi` 仅暴露 9 个 `ffi_guard` 保护的 `extern "C"` 函数并按 `projection_generation` 短路无变化投影。 |
 | R-A03 | 菜单栏、主窗口与被动浮层共享同一 `CoreStore` 的 `Equatable` 域切片，禁止整树广播模型。 |
 | R-A04 | `mi-bridge` 与 `mi-macos` 进程内承载本地守护进程轮询、Karabiner 联动、辅助功能核验与被动浮层，不引入常驻特权守护进程。 |
 | R-A05 | 通用会话出口维持四项只读方法与两份配置文件白名单；配置写入、灯光预览与 `0.7.0` 扩展命令均走专用受控入口。 |

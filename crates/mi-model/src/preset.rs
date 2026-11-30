@@ -1197,44 +1197,7 @@ fn agent_starter_specs() -> (Vec<AgentProfileSpec>, Vec<AgentProfileSpec>) {
             _ => {}
         }
     }
-    specs.push((
-        "Grok Bot",
-        vec![
-            (
-                6,
-                "desktop-live-voice",
-                "语音聊天",
-                "Agent",
-                "发起或挂断 Grok Bot 语音聊天（原生控件）",
-                ActionKind::AgentCommand {
-                    adapter: "grokbot".into(),
-                    command: "live-voice".into(),
-                },
-            ),
-            (
-                11,
-                "desktop-dictation",
-                "点击听写",
-                "Agent",
-                "按一次开始语音输入，再按一次停止听写",
-                ActionKind::AgentCommand {
-                    adapter: "grokbot".into(),
-                    command: "toggle-dictation".into(),
-                },
-            ),
-            (
-                12,
-                "desktop-submit",
-                "发送消息（听写后发送）",
-                "提交控制",
-                "听写激活时直触发送（自动停录并转写后提交），空闲时提交当前输入",
-                ActionKind::AgentCommand {
-                    adapter: "grokbot".into(),
-                    command: "submit".into(),
-                },
-            ),
-        ],
-    ));
+    specs.push(("Herdr", herdr_starter_assignments()));
     specs.push((
         "其他软件",
         vec![(
@@ -2020,6 +1983,135 @@ pub fn canonical_encoder_hold_action() -> crate::draft::Action {
     }
 }
 
+fn grokbot_starter_assignments() -> Vec<AgentAssignment> {
+    vec![
+        (
+            6,
+            "desktop-live-voice",
+            "语音聊天",
+            "Agent",
+            "发起或挂断 Grok Bot 语音聊天（原生控件）",
+            ActionKind::AgentCommand {
+                adapter: "grokbot".into(),
+                command: "live-voice".into(),
+            },
+        ),
+        (
+            11,
+            "desktop-dictation",
+            "点击听写",
+            "Agent",
+            "按一次开始语音输入，再按一次停止听写",
+            ActionKind::AgentCommand {
+                adapter: "grokbot".into(),
+                command: "toggle-dictation".into(),
+            },
+        ),
+        (
+            12,
+            "desktop-submit",
+            "发送消息（听写后发送）",
+            "提交控制",
+            "听写激活时直触发送（自动停录并转写后提交），空闲时提交当前输入",
+            ActionKind::AgentCommand {
+                adapter: "grokbot".into(),
+                command: "submit".into(),
+            },
+        ),
+    ]
+}
+
+fn herdr_starter_assignments() -> Vec<AgentAssignment> {
+    [
+        (0, "herdr-history-back", "会话后退", "history-back"),
+        (1, "herdr-history-forward", "会话前进", "history-forward"),
+        (2, "herdr-space-prev", "上一个 Space", "space-prev"),
+        (3, "herdr-tab-prev", "上一个 Tab", "tab-prev"),
+        (4, "herdr-tab-next", "下一个 Tab", "tab-next"),
+        (5, "herdr-space-next", "下一个 Space", "space-next"),
+        (6, "herdr-next-attention", "下一条待处理", "next-attention"),
+        (7, "herdr-approve", "批准（预留）", "approve-reserved"),
+        (8, "herdr-deny", "拒绝（预留）", "deny-reserved"),
+        (9, "herdr-new-agent", "新建 Agent", "new-agent"),
+        (
+            11,
+            "herdr-dictation",
+            "按住听写（预留）",
+            "dictation-reserved",
+        ),
+        (12, "herdr-submit", "发送", "submit"),
+        (13, "herdr-scroll-up", "向上滚动终端", "scroll-up"),
+        (14, "herdr-scroll-down", "向下滚动终端", "scroll-down"),
+        (
+            15,
+            "herdr-scroll-bottom",
+            "跳到终端底部",
+            "scroll-to-bottom",
+        ),
+        (16, "herdr-stick-back", "会话后退", "history-back"),
+        (18, "herdr-stick-forward", "会话前进", "history-forward"),
+        (
+            19,
+            "herdr-stick-continue",
+            "继续（草稿）",
+            "prompt:Continue",
+        ),
+    ]
+    .into_iter()
+    .map(|(slot, id, label, command)| {
+        (
+            slot,
+            id,
+            label,
+            "Agent",
+            "Herdr",
+            ActionKind::AgentCommand {
+                adapter: "herdr".into(),
+                command: command.into(),
+            },
+        )
+    })
+    .collect()
+}
+
+pub fn herdr_starter_profile_id(doc: &LocalDocumentV2) -> Option<&str> {
+    doc.editable.graph.profile_order.iter().find_map(|id| {
+        (doc.editable.graph.profiles[id].name == "Herdr"
+            && doc.editable.source_refs.get(id).is_some_and(|source| {
+                source["kind"] == "starter-profile" && source["preset"] == "herdr"
+            }))
+        .then_some(id.as_str())
+    })
+}
+
+fn unmodified_grokbot_profile(doc: &LocalDocumentV2) -> Option<(&str, &str)> {
+    if herdr_starter_profile_id(doc).is_some() {
+        return None;
+    }
+    let assignments = grokbot_starter_assignments();
+    doc.editable.graph.profile_order.iter().find_map(|id| {
+        let profile = doc.editable.graph.profiles.get(id)?;
+        let [layer_id] = profile.layer_order.as_slice() else {
+            return None;
+        };
+        let layer = doc.editable.graph.layers.get(layer_id)?;
+        (profile.name == "Grok Bot"
+            && layer.name == "基础层"
+            && !doc.editable.source_refs.contains_key(id)
+            && layer.control_settings.as_ref().is_some_and(|settings| {
+                settings.joystick_mode == "mouse"
+                    && settings.active_sectors == 0
+                    && settings.encoder_hold_action_id.is_none()
+            })
+            && layer
+                .controls
+                .values()
+                .all(|control| control.original == json!("Empty"))
+            && layer_matches_retired_starter(doc, layer, &assignments))
+        .then_some((id.as_str(), layer_id.as_str()))
+    })
+}
+
 fn retired_starter_specs() -> Vec<AgentProfileSpec> {
     let mut specs: Vec<AgentProfileSpec> = Vec::new();
     let mut herdr_desktop: Vec<AgentAssignment> = vec![(
@@ -2478,7 +2570,17 @@ fn retired_unmodified_starter_profile_ids(doc: &LocalDocumentV2) -> Vec<String> 
                 return None;
             }
             let layer = doc.editable.graph.layers.get(&p.layer_order[0])?;
-            let is_unmodified_empty = layer_matches_retired_starter(doc, layer, &[]);
+            if p.name == "Herdr"
+                && (layer.name != "基础层"
+                    || layer
+                        .controls
+                        .values()
+                        .any(|control| control.original != json!("Empty")))
+            {
+                return None;
+            }
+            let is_unmodified_empty =
+                p.name != "Herdr" && layer_matches_retired_starter(doc, layer, &[]);
             let matches_canonical = retired_specs
                 .iter()
                 .filter(|(name, _)| *name == p.name.as_str())
@@ -2545,16 +2647,31 @@ pub fn install_agent_starter_profiles(draft: &mut Draft) -> Result<Vec<String>, 
     for pid in retired_unmodified_starter_profile_ids(&work.document) {
         work.delete_profile(&pid)?;
     }
+    let migrated_herdr_id = unmodified_grokbot_profile(&work.document)
+        .map(|(profile, layer)| (profile.to_owned(), layer.to_owned()));
+    if let Some((profile, layer)) = &migrated_herdr_id {
+        for (slot, ..) in grokbot_starter_assignments() {
+            work.unassign(&json!(profile), &json!(layer), slot)?;
+        }
+        work.rename_profile(profile, "Herdr")?;
+    }
     for (profile_name, assignments) in specs {
         let is_native_oai_profile = matches!(profile_name, "Codex");
-        let existing_id = work
-            .document
-            .editable
-            .graph
-            .profiles
-            .iter()
-            .find(|(_, p)| p.name == profile_name)
-            .map(|(id, _)| id.clone());
+        let existing_id = if profile_name == "Herdr" {
+            if let Some(id) = herdr_starter_profile_id(&work.document) {
+                created_ids.push(id.to_owned());
+                continue;
+            }
+            None
+        } else {
+            work.document
+                .editable
+                .graph
+                .profiles
+                .iter()
+                .find(|(_, p)| p.name == profile_name)
+                .map(|(id, _)| id.clone())
+        };
         let pid = if let Some(pid) = existing_id {
             let p = &work.document.editable.graph.profiles[&pid];
             if is_native_oai_profile
@@ -3068,6 +3185,11 @@ pub fn install_agent_starter_profiles(draft: &mut Draft) -> Result<Vec<String>, 
                 Ok(())
             })?;
             pid
+        } else if let Some((profile, _)) = migrated_herdr_id
+            .as_ref()
+            .filter(|_| profile_name == "Herdr")
+        {
+            profile.clone()
         } else {
             work.create_profile(profile_name)?
         };
@@ -3123,6 +3245,12 @@ pub fn install_agent_starter_profiles(draft: &mut Draft) -> Result<Vec<String>, 
             },
         )?;
         work.mutate(|doc| {
+            if profile_name == "Herdr" {
+                doc.editable.source_refs.insert(
+                    pid.clone(),
+                    json!({"kind":"starter-profile", "preset":"herdr"}),
+                );
+            }
             let p = doc
                 .editable
                 .graph
@@ -3270,7 +3398,7 @@ pub fn local_codex_profile_needs_starter_slot_migration(
 }
 
 fn starter_joystick_defaults(profile_name: &str) -> (&'static str, u32) {
-    if matches!(profile_name, "Antigravity" | "Cursor") {
+    if matches!(profile_name, "Antigravity" | "Cursor" | "Herdr") {
         ("logical_sectors", 4)
     } else {
         ("mouse", 0)
@@ -4144,31 +4272,25 @@ mod agent_migration_tests {
             }
         }
 
-        let grokbot_pid = draft
+        let herdr_pid = draft
             .document
             .editable
             .graph
             .profiles
             .iter()
-            .find(|(_, p)| p.name == "Grok Bot")
+            .find(|(_, p)| p.name == "Herdr")
             .unwrap()
             .0
             .clone();
-        let grokbot_lid =
-            draft.document.editable.graph.profiles[&grokbot_pid].layer_order[0].clone();
+        let herdr_lid = draft.document.editable.graph.profiles[&herdr_pid].layer_order[0].clone();
         let prompt_continue = crate::draft::actions()
             .into_iter()
             .find(|a| a.id == "prompt-continue")
             .unwrap();
         draft
-            .assign(
-                &json!(grokbot_pid),
-                &json!(grokbot_lid),
-                16,
-                prompt_continue,
-            )
+            .assign(&json!(herdr_pid), &json!(herdr_lid), 16, prompt_continue)
             .unwrap();
-        let grokbot_before = draft.document.editable.graph.layers[&grokbot_lid].clone();
+        let herdr_before = draft.document.editable.graph.layers[&herdr_lid].clone();
 
         let upgraded_ids = install_agent_starter_profiles(&mut draft).unwrap();
         assert_eq!(
@@ -4205,9 +4327,41 @@ mod agent_migration_tests {
         }
 
         assert!(
-            draft.document.editable.graph.layers[&grokbot_lid] == grokbot_before,
-            "User-customized Grok Bot profile (with joystick prompt) must remain untouched"
+            draft.document.editable.graph.layers[&herdr_lid] == herdr_before,
+            "User-customized Herdr profile (with joystick prompt) must remain untouched"
         );
+    }
+
+    #[test]
+    fn shipped_herdr_profile_routes_navigation_and_preserves_cursor() {
+        let mut draft = Draft::default();
+        let ids = install_agent_starter_profiles(&mut draft).unwrap();
+        let profiles = &draft.document.editable.graph.profiles;
+        let herdr = ids.iter().find(|id| profiles[*id].name == "Herdr").unwrap();
+        assert!(ids.iter().all(|id| profiles[id].name != "Grok Bot"));
+        assert!(ids.iter().any(|id| profiles[id].name == "Cursor"));
+        for (binding, command) in [
+            ("AG00", "history-back"),
+            ("AG05", "space-next"),
+            ("AG06", "next-attention"),
+            ("AG09", "new-agent"),
+            ("AG12", "submit"),
+            ("ENC_CLK", "scroll-to-bottom"),
+        ] {
+            assert_eq!(
+                crate::host_router::resolve_host_action(
+                    &draft.document,
+                    Some(herdr),
+                    binding,
+                    true
+                )
+                .unwrap(),
+                crate::host_router::ResolvedHostAction::AgentCommand {
+                    adapter: "herdr".into(),
+                    command: command.into(),
+                }
+            );
+        }
     }
 
     fn install_canonical_legacy_herdr(draft: &mut Draft) -> (String, String) {
@@ -4248,77 +4402,66 @@ mod agent_migration_tests {
     }
 
     #[test]
-    fn grokbot_starter_profile_binds_exact_three_keys_and_retires_unmodified_herdr() {
+    fn herdr_migrates_only_the_grokbot_default_in_place() {
         let mut draft = Draft::default();
-        install_canonical_legacy_herdr(&mut draft);
-        assert!(has_retired_unmodified_starter_profiles(&draft.document));
-
-        let ids = install_agent_starter_profiles(&mut draft).unwrap();
-        assert_eq!(ids.len(), 7);
-        assert!(!has_retired_unmodified_starter_profiles(&draft.document));
-        assert!(
-            !draft
-                .document
-                .editable
-                .graph
-                .profiles
-                .values()
-                .any(|p| p.name == "Herdr"),
-            "unmodified Herdr profile must be retired"
-        );
-
-        let grokbot_pid = ids
-            .iter()
-            .find(|pid| draft.document.editable.graph.profiles[*pid].name == "Grok Bot")
-            .expect("Grok Bot profile installed")
-            .clone();
-        let grokbot_lid =
-            draft.document.editable.graph.profiles[&grokbot_pid].layer_order[0].clone();
-        let layer = &draft.document.editable.graph.layers[&grokbot_lid];
-        let cs = layer.control_settings.as_ref().unwrap();
-        assert_eq!(cs.joystick_mode, "mouse");
-        assert_eq!(cs.active_sectors, 0);
-        assert!(cs.encoder_hold_action_id.is_none());
-
-        let bound_slots: Vec<u32> = (0..20u32)
-            .filter(|slot| {
-                layer
-                    .controls
-                    .values()
-                    .find(|b| b.logical_control == format!("logical-{slot}"))
-                    .and_then(|b| b.action_id.as_ref())
-                    .is_some()
-            })
-            .collect();
-        assert_eq!(bound_slots, vec![6, 11, 12]);
-
-        let action_for_slot = |slot: u32| -> &crate::draft::Action {
-            let aid = layer
-                .controls
-                .values()
-                .find(|b| b.logical_control == format!("logical-{slot}"))
-                .and_then(|b| b.action_id.as_ref())
+        let (old_herdr, _) = install_canonical_legacy_herdr(&mut draft);
+        let customized_herdr = draft.create_profile("Herdr").unwrap();
+        let customized_layer =
+            draft.document.editable.graph.profiles[&customized_herdr].layer_order[0].clone();
+        draft
+            .rename_layer(&customized_layer, "Custom layer")
+            .unwrap();
+        let install_grok = |draft: &mut Draft| {
+            let profile = draft.create_profile("Grok Bot").unwrap();
+            let layer = draft.document.editable.graph.profiles[&profile].layer_order[0].clone();
+            draft
+                .set_control_settings(
+                    &profile,
+                    &layer,
+                    crate::control_settings::ControlSettings {
+                        joystick_mode: "mouse".into(),
+                        active_sectors: 0,
+                        encoder_hold_action_id: None,
+                    },
+                )
                 .unwrap();
-            &draft.document.editable.graph.actions[aid]
+            for (slot, id, name, category, detail, kind) in grokbot_starter_assignments() {
+                draft
+                    .assign(
+                        &json!(profile),
+                        &json!(layer),
+                        slot,
+                        crate::draft::Action {
+                            id: id.into(),
+                            name: name.into(),
+                            category: category.into(),
+                            detail: detail.into(),
+                            payload: serde_json::to_value(kind).unwrap(),
+                        },
+                    )
+                    .unwrap();
+            }
+            (profile, layer)
         };
-        let a6 = action_for_slot(6);
-        assert_eq!(a6.id, "desktop-live-voice");
-        assert_eq!(a6.name, "语音聊天");
-        assert_eq!(a6.payload["adapter"], "grokbot");
-        assert_eq!(a6.payload["command"], "live-voice");
-
-        let a11 = action_for_slot(11);
-        assert_eq!(a11.id, "desktop-dictation");
-        assert_eq!(a11.name, "点击听写");
-        assert_eq!(a11.payload["adapter"], "grokbot");
-        assert_eq!(a11.payload["command"], "toggle-dictation");
-
-        let a12 = action_for_slot(12);
-        assert_eq!(a12.id, "desktop-submit");
-        assert_eq!(a12.name, "发送消息（听写后发送）");
-        assert_eq!(a12.category, "提交控制");
-        assert_eq!(a12.payload["adapter"], "grokbot");
-        assert_eq!(a12.payload["command"], "submit");
+        let (default_id, layer_id) = install_grok(&mut draft);
+        let (custom_id, custom_layer) = install_grok(&mut draft);
+        draft.rename_layer(&custom_layer, "Custom").unwrap();
+        let ids = install_agent_starter_profiles(&mut draft).unwrap();
+        let doc = &draft.document;
+        assert_eq!(ids.len(), 7);
+        assert_eq!(herdr_starter_profile_id(doc), Some(default_id.as_str()));
+        assert_eq!(
+            doc.editable.graph.profiles[&default_id].layer_order,
+            [layer_id]
+        );
+        assert!(!doc.editable.graph.profiles.contains_key(&old_herdr));
+        assert_eq!(
+            doc.editable.graph.layers[&customized_layer].name,
+            "Custom layer"
+        );
+        assert_eq!(doc.editable.graph.layers[&custom_layer].name, "Custom");
+        assert_eq!(doc.editable.graph.profiles[&custom_id].name, "Grok Bot");
+        assert_eq!(install_agent_starter_profiles(&mut draft).unwrap(), ids);
 
         let custom_herdr_pid = draft.create_profile("Herdr").unwrap();
         let custom_herdr_lid =

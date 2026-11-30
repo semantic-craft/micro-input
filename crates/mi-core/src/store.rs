@@ -1267,6 +1267,9 @@ impl WorkbenchStore {
                         return false;
                     }
 
+                    if *canonical_name == "Herdr" {
+                        return mi_model::preset::herdr_starter_profile_id(doc) == Some(pid);
+                    }
                     if *canonical_name == "Codex" {
                         return p
                             .layer_order

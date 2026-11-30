@@ -177,7 +177,7 @@ impl ProjectionInputs<'_> {
             CanonicalAgent::Antigravity => Some("antigravity".to_string()),
             CanonicalAgent::Codex => Some("codex".to_string()),
             CanonicalAgent::DeepseekHarness => Some("dsh-desktop".to_string()),
-            CanonicalAgent::GrokBot => Some("grokbot".to_string()),
+            CanonicalAgent::Herdr => Some("herdr".to_string()),
             CanonicalAgent::Cursor => Some("cursor".into()),
             CanonicalAgent::OtherApps => None,
         }
@@ -638,7 +638,9 @@ impl ProjectionInputs<'_> {
                 full_action_title,
                 is_session_slot,
                 is_selected: self.selected_surface == surface,
-                is_available: action_obj.is_some() || is_protected,
+                is_available: action_obj.is_some_and(|action| {
+                    !mi_model::host_router::is_reserved_herdr_action(&action.payload)
+                }) || is_protected,
                 per_key_led_hex,
             });
         }
@@ -2148,6 +2150,12 @@ impl ProjectionInputs<'_> {
         }
     }
 
+    pub(super) fn is_herdr_starter_active(&self) -> bool {
+        let doc = &self.document_store.host_store().draft.document;
+        mi_model::preset::herdr_starter_profile_id(doc)
+            .is_some_and(|id| self.resolved_active_profile_id().as_deref() == Some(id))
+    }
+
     pub(super) fn resolve_current_radial_slots(&self) -> [RadialSlot; RADIAL_SECTOR_COUNT] {
         let locale = self.resolved_locale;
         let active_agent = self.active_canonical_agent();
@@ -2167,6 +2175,25 @@ impl ProjectionInputs<'_> {
             can_navigate_back: self.navigation_history.can_go_back(|_| true),
             can_navigate_forward: self.navigation_history.can_go_forward(|_| true),
         };
+        if self.is_herdr_starter_active() {
+            let ctx = RadialSlotResolutionContext {
+                can_navigate_back: true,
+                can_navigate_forward: true,
+                ..ctx
+            };
+            let mut slots = crate::radial::resolve_radial_slots_localized(
+                &RadialSlotConfig::four_app_engineering_slots(),
+                &ctx,
+                |_| false,
+                locale,
+            );
+            if self.radial_state.confirm_mode() != crate::radial::RadialConfirmMode::EncoderPress {
+                slots[6].intent = None;
+                slots[6].unavailable_reason =
+                    Some(crate::i18n::tr("停止需要旋钮确认", locale).into());
+            }
+            return slots;
+        }
         crate::radial::resolve_radial_slots_localized(
             self.radial_slot_configs,
             &ctx,

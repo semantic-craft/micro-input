@@ -121,7 +121,7 @@ class CheckBoundariesTests(unittest.TestCase):
             [],
         )
 
-    def test_non_test_unix_stream_connect_is_confined_to_bridge_ipc(self):
+    def test_non_test_unix_stream_connect_is_confined_to_ipc(self):
         sample = """
 fn prod() {
     let _ = UnixStream::connect("/tmp/a.sock");
@@ -134,7 +134,8 @@ mod tests {
 }
 """
         self.assertTrue(module.find_forbidden_unix_connect("crates/mi-core/src/store.rs", sample))
-        self.assertEqual(module.find_forbidden_unix_connect("crates/mi-bridge/src/ipc.rs", sample), [])
+        self.assertEqual(module.find_forbidden_unix_connect("crates/mi-ipc/src/lib.rs", sample), [])
+        self.assertTrue(module.find_forbidden_unix_connect("crates/mi-bridge/src/ipc.rs", sample))
 
         test_only_sample = """
 fn prod() {}

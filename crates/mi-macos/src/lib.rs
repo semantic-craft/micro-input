@@ -5,6 +5,8 @@ pub mod codex_sessions;
 pub mod diagnostics;
 pub mod executor;
 pub(crate) mod grokbot_ax_labels;
+#[cfg(target_os = "macos")]
+mod herdr;
 pub mod instance_lock;
 pub mod managed_controls;
 pub mod native_ax;

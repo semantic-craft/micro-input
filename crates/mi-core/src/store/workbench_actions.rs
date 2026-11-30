@@ -695,6 +695,10 @@ impl WorkbenchStore {
     }
 
     pub fn find_canonical_profile_id(&self, agent: CanonicalAgent) -> Option<String> {
+        if agent == CanonicalAgent::Herdr {
+            return mi_model::preset::herdr_starter_profile_id(&self.document_store.draft.document)
+                .map(str::to_owned);
+        }
         self.document_store
             .draft
             .document
@@ -722,6 +726,12 @@ impl WorkbenchStore {
     }
 
     pub(super) fn default_host_profile_id(&self, agent: CanonicalAgent) -> Option<String> {
+        if agent == CanonicalAgent::Herdr {
+            return mi_model::preset::herdr_starter_profile_id(
+                &self.document_store.host_store().draft.document,
+            )
+            .map(str::to_owned);
+        }
         let profiles = &self
             .document_store
             .host_store()
@@ -1749,6 +1759,7 @@ impl WorkbenchStore {
             timestamp_ms: 0,
         };
         let previous_history = self.navigation_history.clone();
+        let active_herdr = self.projection_inputs().is_herdr_starter_active();
         let action = match intent {
             RadialIntent::CheatSheet => {
                 let sheet = self.build_cheat_sheet_projection();
@@ -1779,6 +1790,18 @@ impl WorkbenchStore {
                     if *submit { "submit-prompt" } else { "prompt" }
                 ),
             },
+            RadialIntent::Stop { .. } if active_herdr => {
+                let Some(target) = &session.herdr_stop_target else {
+                    let receipt = local_receipt("blocked", "herdr_terminal_unavailable");
+                    self.update_host_caution_from_receipt(&receipt, self.update_now);
+                    self.record_host_action_receipt(receipt.clone());
+                    return receipt;
+                };
+                ResolvedHostAction::AgentCommand {
+                    adapter: "herdr".into(),
+                    command: format!("stop:{target}"),
+                }
+            }
             RadialIntent::Submit { adapter } | RadialIntent::Stop { adapter } => {
                 ResolvedHostAction::AgentCommand {
                     adapter: adapter
@@ -1789,6 +1812,17 @@ impl WorkbenchStore {
                         "submit"
                     } else {
                         "deny"
+                    }
+                    .into(),
+                }
+            }
+            RadialIntent::NavigateBack | RadialIntent::NavigateForward if active_herdr => {
+                ResolvedHostAction::AgentCommand {
+                    adapter: "herdr".into(),
+                    command: if matches!(intent, RadialIntent::NavigateBack) {
+                        "history-back"
+                    } else {
+                        "history-forward"
                     }
                     .into(),
                 }
@@ -1926,19 +1960,35 @@ impl WorkbenchStore {
                         dispatched_receipt: None,
                     };
                 }
-                let slots = self.resolve_current_radial_slots();
+                let mut slots = self.resolve_current_radial_slots();
+                let locale = self.projection_inputs().resolved_locale;
+                let herdr_executor = self
+                    .projection_inputs()
+                    .is_herdr_starter_active()
+                    .then(|| Arc::clone(&self.live_executor));
                 let anchor_frame = PassivePanelFrameSpec::for_radial(
                     self.last_cursor_position,
                     &self.screen_geometry,
                 )
                 .frame;
                 let confirmed = self.radial_state.update(sample, now, || {
+                    let herdr_stop_target = herdr_executor.and_then(|executor| {
+                        slots[6].intent.as_ref()?;
+                        let target = executor.capture_herdr_stop_target();
+                        if target.is_none() {
+                            slots[6].intent = None;
+                            slots[6].unavailable_reason =
+                                Some(crate::i18n::tr("Herdr 未确认正在工作的目标", locale).into());
+                        }
+                        target
+                    });
                     Some(RadialMenuSession {
                         input_session: session_id,
                         route: current_route,
                         slots,
                         selected: None,
                         anchor_frame,
+                        herdr_stop_target,
                     })
                 });
                 if let Some((confirmed_session, intent)) = confirmed {

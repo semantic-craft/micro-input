@@ -845,6 +845,7 @@ fn real_radial_menu_state_confirms_captures_confirm_and_settling_center_return()
             can_navigate_forward: true,
         };
         Some(RadialMenuSession {
+            herdr_stop_target: None,
             input_session: 1,
             route: RadialRouteStamp {
                 document_revision: 1,
