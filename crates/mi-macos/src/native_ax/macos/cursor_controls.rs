@@ -9,8 +9,6 @@ const PTT_BUSY: &[&str] = &[
     "正在启动语音输入…",
     "正在处理语音输入…",
 ];
-const CONTROL_M: u16 = 0x2e;
-
 fn is_start_voice(label: &str) -> bool {
     matches!(label, "Start voice input" | "开始语音输入")
 }
@@ -25,7 +23,7 @@ fn is_generation_stop(label: &str) -> bool {
 
 #[derive(Default)]
 pub(crate) struct CursorControls {
-    dictation: Option<CursorDictation>,
+    dictation: Option<CursorComposer>,
     pending_submission: Option<CursorComposer>,
 }
 
@@ -59,11 +57,17 @@ impl CursorComposer {
                 _ => false,
             }
     }
-}
 
-struct CursorDictation {
-    composer: CursorComposer,
-    key_down: bool,
+    fn control<'a>(
+        &self,
+        current: &'a CursorWindow,
+        label: impl Fn(&str) -> bool,
+    ) -> Result<&'a ObservedNode, String> {
+        if !self.matches(current, &self.input) {
+            return Err(blocked("cursor_composer_changed"));
+        }
+        current.composer_button(&self.input, label)
+    }
 }
 
 struct CursorWindow {
@@ -534,7 +538,12 @@ impl CursorWindow {
                     && node.data.focused
                     && matches!(
                         label,
-                        "Search" | "Search anything" | "Search agents" | "搜索" | "搜索会话"
+                        "Search"
+                            | "Search anything"
+                            | "Search agents"
+                            | "Search chats, files, and actions..."
+                            | "搜索"
+                            | "搜索会话"
                     )
             }
         })
@@ -570,19 +579,54 @@ fn node_name(node: &ObservedNode) -> Option<String> {
 }
 
 fn agents_web_area(window: &Owned) -> Result<Option<Owned>, String> {
-    let Some(children) = window.attr("AXChildren")? else {
-        return Ok(None);
-    };
-    let mut root = None;
-    for child in children.array()? {
-        if child.string_attr("AXRole")?.as_deref() == Some("AXWebArea")
-            && child.string_attr("AXTitle")?.as_deref() == Some(AGENTS_WEB_AREA)
-        {
-            if root.is_some() {
-                return Err(blocked("cursor_agents_window_ambiguous"));
+    find_agents_web_area(window, |element| {
+        let role = element.string_attr("AXRole")?.unwrap_or_default();
+        let label = if role == "AXWebArea" {
+            let title = element.string_attr("AXTitle")?;
+            if title.as_deref() == Some(AGENTS_WEB_AREA) {
+                title.unwrap_or_default()
+            } else {
+                element.string_attr("AXDescription")?.unwrap_or_default()
             }
-            root = Some(child);
-        }
+        } else {
+            String::new()
+        };
+        let children = element
+            .attr("AXChildren")?
+            .map(|children| children.array())
+            .transpose()?
+            .unwrap_or_default();
+        Ok(NodeData {
+            role,
+            label,
+            children,
+            ..NodeData::default()
+        })
+    })
+}
+
+fn find_agents_web_area(
+    window: &Owned,
+    mut read: impl FnMut(&Owned) -> Result<NodeData, String>,
+) -> Result<Option<Owned>, String> {
+    let tree = observe_tree(
+        window.clone(),
+        Instant::now() + Duration::from_secs(1),
+        |element| {
+            let mut data = read(element)?;
+            if data.role == "AXWebArea" {
+                data.children.clear();
+            }
+            Ok(Some(data))
+        },
+    )?;
+    let mut matches = tree.nodes.into_iter().filter_map(|node| {
+        (node.data.role == "AXWebArea" && node.data.label == AGENTS_WEB_AREA)
+            .then_some(node.element)
+    });
+    let root = matches.next();
+    if matches.next().is_some() {
+        return Err(blocked("cursor_agents_window_ambiguous"));
     }
     Ok(root)
 }
@@ -705,82 +749,60 @@ impl CursorControls {
             return Err(blocked("dictation_cleanup_unconfirmed"));
         }
         let target = CursorWindow::capture()?;
-        let composer = target.composer()?.element.clone();
-        target.composer_button(&composer, is_start_voice)?;
-        let expected = CursorComposer::capture(&target, &composer)?;
-        target.focused_key_target()?;
-        composer.set("AXFocused", unsafe { kCFBooleanTrue })?;
-        if composer.bool_attr("AXFocused")? != Some(true) {
-            return Err(blocked("cursor_composer_focus_unconfirmed"));
+        if target.is_transcribing() {
+            return Err(blocked("dictation_finishing"));
         }
-        let down = key_event(CONTROL_M, &["control".into()], true)?;
-        check_admitted(admitted)?;
-        post_key(target.window.pid, &down);
+        let composer = target.composer()?.element.clone();
+        let expected = CursorComposer::capture(&target, &composer)?;
+        let start = expected.control(&target, is_start_voice)?;
+        let press = target.press(start, admitted);
+        if matches!(&press, Err(error) if !error.starts_with("unconfirmed:ax_action_")) {
+            return press;
+        }
         self.pending_submission = None;
-        self.dictation = Some(CursorDictation {
-            composer: expected,
-            key_down: true,
-        });
+        self.dictation = Some(expected);
+        press?;
+        let lease = self.dictation.as_ref().unwrap();
         target.wait_for("cursor_recording_readback", |snapshot| {
-            snapshot
-                .composer_button(&composer, is_dictation_stop)
-                .is_ok()
+            lease.control(snapshot, is_dictation_stop).is_ok()
         })?;
         Ok(())
     }
 
     pub(crate) fn stop_dictation(&mut self) -> Result<(), String> {
-        let Some(lease) = self.dictation.as_mut() else {
+        let Some(lease) = self.dictation.as_ref() else {
             return Ok(());
         };
-        let window = &lease.composer.window;
+        let window = &lease.window;
         if unsafe { libc::kill(window.pid, 0) } == -1
             && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
         {
-            self.pending_submission = self.dictation.take().map(|lease| lease.composer);
+            self.pending_submission = self.dictation.take();
             return Ok(());
         }
         if crate::executor::find_pid_for_bundle_id(CURSOR_BUNDLE_ID) != Some(window.pid) {
             return Err("unconfirmed:cursor_dictation_process_identity".into());
         }
-        if lease.key_down {
-            let up = key_event(CONTROL_M, &["control".into()], false)?;
-            post_key(window.pid, &up);
-            lease.key_down = false;
+        let idle = |snapshot: &CursorWindow| {
+            !snapshot.is_transcribing() && lease.control(snapshot, is_start_voice).is_ok()
+        };
+        let ready = |snapshot: &CursorWindow| {
+            idle(snapshot) || lease.control(snapshot, is_dictation_stop).is_ok()
+        };
+        let current = CursorWindow::read(window.clone()).map_err(unconfirmed)?;
+        let current = if ready(&current) {
+            current
+        } else {
+            current.wait_for("cursor_dictation_release_readback", ready)?
+        };
+        if !idle(&current) {
+            let stop = lease
+                .control(&current, is_dictation_stop)
+                .map_err(unconfirmed)?;
+            current.press(stop, &|| true).map_err(unconfirmed)?;
+            current.wait_for("cursor_transcription_readback", idle)?;
         }
-        match CursorWindow::read(window.clone()) {
-            Ok(current) => {
-                let idle = |snapshot: &CursorWindow| {
-                    !snapshot.is_transcribing()
-                        && snapshot
-                            .composer_button(&lease.composer.input, is_start_voice)
-                            .is_ok()
-                };
-                if let Err(initial_error) = current.wait_for("cursor_transcription_readback", idle)
-                {
-                    let refreshed = CursorWindow::read(window.clone()).map_err(unconfirmed)?;
-                    let input = refreshed.composer().map_err(unconfirmed)?;
-                    if !lease.composer.matches(&refreshed, &input.element) {
-                        return Err(initial_error);
-                    }
-                    let Ok(stop) = refreshed.composer_button(&input.element, is_dictation_stop)
-                    else {
-                        return Err(initial_error);
-                    };
-                    refreshed.press(stop, &|| true).map_err(unconfirmed)?;
-                    refreshed.wait_for("cursor_transcription_readback", idle)?;
-                }
-            }
-            Err(error)
-                if matches!(
-                    error.as_str(),
-                    "blocked:target_window_lost"
-                        | "blocked:target_window_changed"
-                        | "blocked:cursor_agents_window_missing"
-                ) => {}
-            Err(error) => return Err(unconfirmed(error)),
-        }
-        self.pending_submission = self.dictation.take().map(|lease| lease.composer);
+        self.pending_submission = self.dictation.take();
         Ok(())
     }
 
@@ -788,11 +810,7 @@ impl CursorControls {
         let target = CursorWindow::capture()?;
         let composer = target.composer()?;
         let expected = CursorComposer::capture(&target, &composer.element)?;
-        let lease = self
-            .dictation
-            .as_ref()
-            .map(|lease| &lease.composer)
-            .or(self.pending_submission.as_ref());
+        let lease = self.dictation.as_ref().or(self.pending_submission.as_ref());
         if lease.is_some_and(|prior| !prior.matches(&target, &composer.element)) {
             self.stop_dictation()?;
             self.pending_submission = None;
@@ -965,6 +983,30 @@ mod tests {
                 ..NodeData::default()
             },
         }
+    }
+
+    #[test]
+    fn finds_the_agents_web_area_beneath_native_groups_without_entering_embedded_pages() {
+        let mut window = observed("window", "AXWindow", AGENTS_WEB_AREA, None);
+        let mut wrapper = observed("wrapper", "AXGroup", AGENTS_WEB_AREA, None);
+        let mut content = observed("content", "AXGroup", "", None);
+        let mut agents = observed("agents", "AXWebArea", AGENTS_WEB_AREA, None);
+        let embedded = observed("embedded", "AXWebArea", AGENTS_WEB_AREA, None);
+        window.data.children = vec![wrapper.element.clone()];
+        wrapper.data.children = vec![content.element.clone()];
+        content.data.children = vec![agents.element.clone()];
+        agents.data.children = vec![embedded.element.clone()];
+        let read = |element: &Owned| {
+            [&window, &wrapper, &content, &agents]
+                .into_iter()
+                .find(|node| same(&node.element, element))
+                .map(|node| node.data.clone())
+                .ok_or_else(|| "embedded page was visited".into())
+        };
+        let found = find_agents_web_area(&window.element, read)
+            .unwrap()
+            .unwrap();
+        assert!(same(&agents.element, &found));
     }
 
     #[test]

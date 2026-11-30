@@ -7,7 +7,7 @@
 | Antigravity | [会话目录与原生导航](../integrations/antigravity/README.md)。工作台直接读取 hub 元数据并通过原窗口 AX 回读确认；[Rust 桥](../crates/mi-bridge/src/antigravity.rs)保留独立协议回归。 |
 | Grok Bot | [原生辅助功能标签](../crates/mi-macos/src/grokbot_ax_labels.rs)与[宿主控件状态机](../crates/mi-macos/src/managed_controls.rs)。仅对 `com.anysphere.sand` 派发三键控制：语音聊天、点击听写（含 `AXApplicationStatus` 转写状态门禁）与录音态直触发送。 |
 | Codex | [原生执行器](../crates/mi-macos/src/executor.rs)和[受保护层测试](../crates/mi-model/tests/protected_oai_layer.rs)。设备层识别与应用快捷键分开。 |
-| Cursor | macOS Agents Window 无障碍动作，侧栏会话按次序直达，听写使用原生 `Ctrl+M` 按下和松开。实时语音键不绑定。 [Cursor 文档](https://cursor.com/docs/agent/agents-window) |
+| Cursor | macOS Agents Window 无障碍动作，侧栏会话按次序直达。按住和松开分别触发同一输入框内的原生听写启动和停止控件。实时语音键不绑定。 [Cursor 文档](https://cursor.com/docs/agent/agents-window) |
 | DeepSeek Harness | [同 Host 桥](../integrations/dsh/README.md)和 [Rust 实现](../crates/mi-bridge/src/dsh.rs)。目录、订阅和命令受授权范围与目标身份限制。 |
 
 [预设生成](../crates/mi-model/src/preset.rs)定义内置按键动作与「其他软件」。[宿主路由](../crates/mi-model/src/host_router.rs)解析物理输入；[工作台状态仓](../crates/mi-core/src/store.rs)连接设备会话、宿主执行和界面投影。
