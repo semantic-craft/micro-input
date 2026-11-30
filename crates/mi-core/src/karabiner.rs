@@ -68,13 +68,19 @@ pub fn rules(
             ])
         } else { json!([send]) };
         let mut manipulator = json!({"type":"basic", "from":{"key_code":control.key_code,"modifiers":{"optional":["any"]}}, "conditions":[condition.clone()], "to":to});
-        if CONTROL_BINDINGS[control.slot as usize] == "ENC_CLK" {
-            manipulator["to_after_key_up"] = json!([{
+        if matches!(CONTROL_BINDINGS[control.slot as usize], "ENC_CLK" | "AG10" | "AG11") {
+            let mut release = json!({
                 "send_user_command": {
                     "endpoint": receiver.path(),
                     "payload": ActivationPayload::new_release(receiver.generation(), id),
                 }
-            }]);
+            });
+            if merged {
+                let other_slot = if control.slot == 10 { 11 } else { 10 };
+                let other = format!("mi_{}_l{}_s{other_slot}", receiver.generation(), control.layer);
+                release["conditions"] = json!([{"type":"variable_if","name":other,"value":0}]);
+            }
+            manipulator["to_after_key_up"] = json!([release]);
         }
         manipulator
     }).collect();
@@ -759,7 +765,26 @@ mod tests {
                 release_controls.push((idx, payload["control"].as_u64().unwrap()));
             }
         }
-        assert_eq!(release_controls, vec![(15, 15), (35, 35), (55, 55)]);
+        assert_eq!(
+            release_controls,
+            vec![
+                (10, 10),
+                (11, 10),
+                (15, 15),
+                (30, 30),
+                (31, 30),
+                (35, 35),
+                (50, 50),
+                (51, 50),
+                (55, 55)
+            ]
+        );
+        for (control, other_slot) in [(50, 11), (51, 10)] {
+            assert_eq!(
+                manipulators[control]["to_after_key_up"][0]["conditions"],
+                json!([{"type":"variable_if", "name":format!("mi_{}_l4_s{other_slot}", receiver.generation()), "value":0}])
+            );
+        }
     }
 
     #[test]

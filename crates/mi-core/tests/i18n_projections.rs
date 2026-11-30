@@ -423,7 +423,7 @@ fn english_cheat_sheet_and_joystick_modes_fit_spatial_budgets_without_cjk_or_ell
         .iter()
         .map(|r| r.profile_id.clone())
         .collect();
-    assert_eq!(profile_ids.len(), 5);
+    assert_eq!(profile_ids.len(), 6);
 
     for pid in &profile_ids {
         store

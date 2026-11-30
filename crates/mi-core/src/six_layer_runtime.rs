@@ -131,6 +131,7 @@ impl RoutingContext {
                 layer_one,
                 layer_two,
                 layer_three,
+                layer_four,
             } => match physical_layer {
                 1 => layer_one.as_ref().map(|p| p.profile_id.as_str()),
                 2 => layer_two
@@ -141,6 +142,10 @@ impl RoutingContext {
                     .as_ref()
                     .map(|p| p.profile_id.as_str())
                     .or_else(|| plan.hosts.get(1).map(|h| h.profile_id.as_str())),
+                4 if plan.has_cursor_layer() => layer_four
+                    .as_ref()
+                    .map(|p| p.profile_id.as_str())
+                    .or_else(|| plan.hosts.get(2).map(|h| h.profile_id.as_str())),
                 _ => None,
             },
         }
@@ -173,6 +178,7 @@ impl RoutingContext {
                 layer_one,
                 layer_two,
                 layer_three,
+                layer_four,
             } => match control_layer {
                 1 => {
                     if let Some(layer1) = layer_one.as_ref() {
@@ -201,6 +207,16 @@ impl RoutingContext {
                     let host = plan.hosts.get(1)?;
                     let action = host.actions.get(slot)?.as_ref()?;
                     Some((host.profile_id.as_str(), action))
+                }
+                4 if plan.has_cursor_layer() => {
+                    if let Some(layer) = layer_four.as_deref() {
+                        return Some((
+                            layer.profile_id.as_str(),
+                            layer.actions.get(slot)?.as_ref()?,
+                        ));
+                    }
+                    let host = plan.hosts.get(2)?;
+                    Some((host.profile_id.as_str(), host.actions.get(slot)?.as_ref()?))
                 }
                 _ => None,
             },
@@ -232,6 +248,7 @@ impl RoutingContext {
                 layer_one,
                 layer_two,
                 layer_three,
+                layer_four,
             } => match control_layer {
                 1 => {
                     if let Some(layer1) = layer_one.as_ref() {
@@ -275,6 +292,16 @@ impl RoutingContext {
                             .map(|a| (h.profile_id.clone(), a.clone()))
                     })
                 }
+                4 if plan.has_cursor_layer() => {
+                    if let Some(layer) = layer_four.as_deref() {
+                        return layer
+                            .encoder_hold_action
+                            .as_ref()
+                            .map(|action| (layer.profile_id.clone(), action.clone()));
+                    }
+                    let host = plan.hosts.get(2)?;
+                    Some((host.profile_id.clone(), host.encoder_hold_action.clone()?))
+                }
                 _ => None,
             },
         }
@@ -289,6 +316,7 @@ impl RoutingContext {
             match bundle_id.map(str::trim) {
                 Some("com.google.antigravity") => Some("antigravity"),
                 Some("com.openai.codex") => Some("codex"),
+                Some(mi_model::host_router::CURSOR_BUNDLE_ID) => Some("cursor"),
                 Some("com.deepseek.dsh" | "com.deepseek.dsh.desktop") => Some("dsh-desktop"),
                 _ => None,
             }
@@ -297,6 +325,7 @@ impl RoutingContext {
             match adapter.trim() {
                 "antigravity" => Some("antigravity"),
                 "codex" => Some("codex"),
+                "cursor" => Some("cursor"),
                 "dsh-desktop" => Some("dsh-desktop"),
                 _ => None,
             }
@@ -332,6 +361,7 @@ impl RoutingContext {
                 layer_one,
                 layer_two,
                 layer_three,
+                layer_four,
             } => match control_layer {
                 1 => {
                     let pid = layer_one
@@ -369,6 +399,13 @@ impl RoutingContext {
                     let host = plan.hosts.get(1)?;
                     let adapter = adapter_from_name(host.adapter.as_str())?;
                     Some((host.profile_id.as_str(), adapter))
+                }
+                4 if plan.has_cursor_layer() => {
+                    let profile_id = layer_four
+                        .as_deref()
+                        .map(|layer| layer.profile_id.as_str())
+                        .or_else(|| plan.hosts.get(2).map(|host| host.profile_id.as_str()))?;
+                    Some((profile_id, "cursor"))
                 }
                 _ => None,
             },
@@ -704,6 +741,14 @@ impl RunningSixLayer {
                 |enabled| executor.set_model_picker_mouse_capture(enabled),
                 || executor.drain_model_picker_mouse_deltas(),
                 |profile, binding, action, admission| {
+                    if matches!(action, ResolvedHostAction::AgentCommand { adapter, command }
+                        if adapter == "cursor" && command == "finish-owned-dictation")
+                    {
+                        return executor.finish_owned_cursor_dictation(profile, binding);
+                    }
+                    let cursor = matches!(action, ResolvedHostAction::AgentCommand { adapter, .. }
+                        if adapter == "cursor");
+                    let originating_layer = observed.load(Ordering::Acquire);
                     executor.execute_when(profile, binding, action, || {
                         !stop.load(Ordering::Acquire)
                             && receiver.failure().is_none()
@@ -711,9 +756,22 @@ impl RunningSixLayer {
                                 .as_ref()
                                 .is_none_or(|transport| transport.has_vendor_lease())
                             && policy.admits(admission, action)
+                            && (!cursor
+                                || (observed.load(Ordering::Acquire) == originating_layer
+                                    && routing
+                                        .lock()
+                                        .unwrap()
+                                        .effective_profile_id_str(&plan, originating_layer)
+                                        == Some(profile)))
                     })
                 },
             );
+            let cleanup = executor.finish_owned_cursor_dictation("", "AG11");
+            if !cleanup.succeeded() {
+                let detail = cleanup.detail.clone();
+                let _ = tx.try_send(cleanup);
+                return Err(detail);
+            }
             Ok(())
         }));
     }

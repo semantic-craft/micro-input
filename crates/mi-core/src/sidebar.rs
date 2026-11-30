@@ -8,15 +8,17 @@ pub enum CanonicalAgent {
     Codex = 1,
     DeepseekHarness = 2,
     GrokBot = 3,
-    OtherApps = 4,
+    Cursor = 4,
+    OtherApps = 5,
 }
 
 impl CanonicalAgent {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Antigravity,
         Self::Codex,
         Self::DeepseekHarness,
         Self::GrokBot,
+        Self::Cursor,
         Self::OtherApps,
     ];
 
@@ -30,6 +32,7 @@ impl CanonicalAgent {
             Self::Codex => "Codex",
             Self::DeepseekHarness => "DeepSeek Coder (DSH)",
             Self::GrokBot => "Grok Bot",
+            Self::Cursor => "Cursor",
             Self::OtherApps => "其他软件",
         }
     }
@@ -40,6 +43,7 @@ impl CanonicalAgent {
             Self::Codex => "Codex",
             Self::DeepseekHarness => "Deepseek Harness",
             Self::GrokBot => "Grok Bot",
+            Self::Cursor => "Cursor",
             Self::OtherApps => "其他软件",
         }
     }
@@ -57,6 +61,7 @@ impl CanonicalAgent {
             Self::Codex => "com.openai.codex",
             Self::DeepseekHarness => "com.deepseek.dsh",
             Self::GrokBot => "com.anysphere.sand",
+            Self::Cursor => mi_model::host_router::CURSOR_BUNDLE_ID,
             Self::OtherApps => "*",
         }
     }
@@ -67,6 +72,7 @@ impl CanonicalAgent {
             Self::Codex => "CX",
             Self::DeepseekHarness => "DS",
             Self::GrokBot => "GB",
+            Self::Cursor => "CU",
             Self::OtherApps => "通用",
         }
     }

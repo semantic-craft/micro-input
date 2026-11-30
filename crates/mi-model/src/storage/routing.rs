@@ -189,12 +189,12 @@ impl DocumentStore {
                         "forward" | "navigate-forward" => "前进到下一个打开目标",
                         "next-attention" => "下一个需要我",
                         "submit" => "停止听写并提交",
-                        "slot-open:0" => "会话 1",
-                        "slot-open:1" => "会话 2",
-                        "slot-open:2" => "会话 3",
-                        "slot-open:3" => "会话 4",
-                        "slot-open:4" => "会话 5",
-                        "slot-open:5" => "会话 6",
+                        "slot-open:0" | "sidebar-slot:0" => "会话 1",
+                        "slot-open:1" | "sidebar-slot:1" => "会话 2",
+                        "slot-open:2" | "sidebar-slot:2" => "会话 3",
+                        "slot-open:3" | "sidebar-slot:3" => "会话 4",
+                        "slot-open:4" | "sidebar-slot:4" => "会话 5",
+                        "slot-open:5" | "sidebar-slot:5" => "会话 6",
                         "new-tab" => "新建标签页",
                         "cycle-workspace-layout" => "内置浏览器 · 布局",
                         "toggle-dictation" => "点击听写",
@@ -396,10 +396,10 @@ mod tests {
     }
 
     #[test]
-    fn cheat_sheet_hud_displays_all_6_agent_presets_dial_joystick_and_redacts_custom_text() {
+    fn cheat_sheet_hud_displays_all_agent_presets_dial_joystick_and_redacts_custom_text() {
         let mut store = DocumentStore::default();
         let ids = crate::preset::install_agent_starter_profiles(&mut store.draft).unwrap();
-        assert_eq!(ids.len(), 6);
+        assert_eq!(ids.len(), 7);
 
         for pid in &ids {
             let sel = request(&store, json!({"kind":"select","profile_id":pid}));
@@ -448,6 +448,22 @@ mod tests {
                 assert_eq!(by_id("AG14")["label"], "选择下一模型 / 档位");
                 assert_eq!(by_id("ENC_CLK")["label"], "搜索会话");
                 assert_eq!(state["encoder_hold_label"], "搜索会话");
+                continue;
+            }
+
+            if profile_name == "Cursor" {
+                for slot in 0..6 {
+                    assert_eq!(
+                        by_id(&format!("AG{slot:02}"))["label"],
+                        format!("会话 {}", slot + 1)
+                    );
+                }
+                assert_eq!(by_id("AG06")["available"], false);
+                assert_eq!(by_id("AG11")["available"], true);
+                assert_eq!(by_id("ENC_CLK")["label"], "搜索会话");
+                for binding in ["AG15", "AG16", "AG17", "AG18"] {
+                    assert_eq!(by_id(binding)["available"], true);
+                }
                 continue;
             }
 

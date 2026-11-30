@@ -43,6 +43,7 @@ fn navigation_source_for_dispatch(
             layer_one,
             layer_two,
             layer_three,
+            ..
         } => {
             let layer_plan = match control_layer {
                 1 => layer_one.as_deref(),
@@ -269,6 +270,16 @@ fn dispatch_hold_action(
     true
 }
 
+struct CursorHold {
+    layer: u8,
+    slot: usize,
+    members: u64,
+    profile: String,
+    binding: &'static str,
+    started_at: Instant,
+    admission: ExecutionAdmission,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn execute_clicks_with_encoder_picker(
     receiver: &UserCommandReceiver,
@@ -298,6 +309,15 @@ pub(super) fn execute_clicks_with_encoder_picker(
     };
 
     let mut picker = EncoderModelPicker::new();
+    let mut cursor_hold: Option<CursorHold> = None;
+    let cursor_release = ResolvedHostAction::AgentCommand {
+        adapter: "cursor".into(),
+        command: "finish-owned-dictation".into(),
+    };
+    let cursor_start = ResolvedHostAction::AgentCommand {
+        adapter: "cursor".into(),
+        command: "push-to-talk".into(),
+    };
     let mut mouse_capture_enabled = false;
     let mut pending_hold: Option<PendingSixLayerEncoderHold> = None;
     let mut active_picker_context: Option<(u8, String, Option<String>)> = None;
@@ -312,6 +332,26 @@ pub(super) fn execute_clicks_with_encoder_picker(
 
     while !stop.load(Ordering::Acquire) {
         let loop_now = Instant::now();
+        if cursor_hold.as_ref().is_some_and(|hold| {
+            loop_now.saturating_duration_since(hold.started_at) >= Duration::from_secs(120)
+                || observed.load(Ordering::Acquire) != hold.layer
+                || !policy.admits(hold.admission, &cursor_start)
+                || routing
+                    .lock()
+                    .unwrap()
+                    .resolve_control(plan, hold.layer, hold.slot)
+                    .is_none_or(|(profile, action)| {
+                        profile != hold.profile || action != &cursor_start
+                    })
+                || check_connection().is_err()
+        }) {
+            let hold = cursor_hold.take().unwrap();
+            let receipt = execute(&hold.profile, hold.binding, &cursor_release, hold.admission);
+            if receipts.try_send(receipt).is_err() {
+                receiver.invalidate("执行回执积压，输入已暂停");
+                return;
+            }
+        }
         if !policy.state.lock().unwrap().enabled {
             if picker.hold_state().is_some()
                 || picker.active_session().is_some()
@@ -492,8 +532,69 @@ pub(super) fn execute_clicks_with_encoder_picker(
         let binding = CONTROL_BINDINGS[control.slot as usize];
         let context = routing.lock().unwrap().clone();
         let control_layer = event.layer_override.unwrap_or(control.layer);
-        observed.store(control_layer, Ordering::Release);
-        first.store(true, Ordering::Release);
+        if !event.released || binding == "ENC_CLK" {
+            observed.store(control_layer, Ordering::Release);
+            first.store(true, Ordering::Release);
+        }
+
+        let slot = control.slot as usize;
+        let is_bottom = matches!(slot, 10 | 11);
+        let bit = 1u64 << event.control;
+        let combined = plan.bottom_row_layout.is_merged() && is_bottom;
+        let slot = if combined { 10 } else { slot };
+
+        if let Some(hold) = cursor_hold.as_mut() {
+            if hold.layer == control_layer && hold.slot == slot && is_bottom {
+                if event.released {
+                    hold.members &= !bit;
+                    if hold.members == 0 {
+                        let hold = cursor_hold.take().unwrap();
+                        let receipt =
+                            execute(&hold.profile, hold.binding, &cursor_release, hold.admission);
+                        if receipts.try_send(receipt).is_err() {
+                            receiver.invalidate("执行回执积压，输入已暂停");
+                            return;
+                        }
+                    }
+                } else {
+                    hold.members |= bit;
+                }
+                continue;
+            }
+            if !event.released && hold.layer != control_layer {
+                let hold = cursor_hold.take().unwrap();
+                let receipt = execute(&hold.profile, hold.binding, &cursor_release, hold.admission);
+                if receipts.try_send(receipt).is_err() {
+                    receiver.invalidate("执行回执积压，输入已暂停");
+                    return;
+                }
+            }
+        }
+        if !event.released && is_bottom && !event.is_expired_at(Instant::now()) {
+            if let Some((profile, action)) = context.resolve_control(plan, control_layer, slot) {
+                if action == &cursor_start {
+                    if policy.admits(admission, action) && check_connection().is_ok() {
+                        let receipt = execute(profile, binding, action, admission);
+                        if receipt.succeeded() || receipt.outcome == "unconfirmed" {
+                            cursor_hold = Some(CursorHold {
+                                layer: control_layer,
+                                slot,
+                                members: bit,
+                                profile: profile.to_owned(),
+                                binding,
+                                started_at: event.received_at,
+                                admission,
+                            });
+                        }
+                        if receipts.try_send(receipt).is_err() {
+                            receiver.invalidate("执行回执积压，输入已暂停");
+                            return;
+                        }
+                    }
+                    continue;
+                }
+            }
+        }
 
         let current_eff_profile = context.effective_profile_id(plan, control_layer);
         if let Some((active_layer, ref active_profile, _)) = active_picker_context {

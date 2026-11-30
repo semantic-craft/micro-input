@@ -76,7 +76,7 @@ description: End-to-end acceptance and self-verification skill for Micro Input (
    {
      "cleanup_confirmed": true,
      "git_sha": "<head-sha>",
-     "receipt_count": 20,
+     "receipt_count": 33,
      "run_id": "<run-id>",
      "scenario": "host-execution",
      "status": "PASS",

@@ -46,7 +46,7 @@ fn canonical_sidebar_profiles_preserve_strict_order_and_idempotent_ready_status(
 
     assert!(
         store.has_all_desktop_agent_presets(),
-        "initial isolated store must install all 5 canonical desktop agent presets"
+        "initial isolated store must install all 6 canonical desktop agent presets"
     );
 
     let expected_display_names = [
@@ -54,6 +54,7 @@ fn canonical_sidebar_profiles_preserve_strict_order_and_idempotent_ready_status(
         "Codex",
         "Deepseek Harness",
         "Grok Bot",
+        "Cursor",
         "其他软件",
     ];
     let actual_display_names: Vec<&str> = store
@@ -68,6 +69,7 @@ fn canonical_sidebar_profiles_preserve_strict_order_and_idempotent_ready_status(
         mi_model::preset::LOCAL_CODEX_PROFILE_NAME,
         "DeepSeek Coder (DSH)",
         "Grok Bot",
+        "Cursor",
         "其他软件",
     ];
     let actual_raw_names: Vec<&str> = store
@@ -88,7 +90,7 @@ fn canonical_sidebar_profiles_preserve_strict_order_and_idempotent_ready_status(
     assert_eq!(
         store.status_message(),
         "已就绪",
-        "prepare_desktop_profiles must be idempotent and never clobber ready status when all 5 presets exist"
+        "prepare_desktop_profiles must be idempotent and never clobber ready status when all 6 presets exist"
     );
     assert_eq!(store.projection().document_revision, rev_before);
     assert_eq!(
@@ -1669,7 +1671,7 @@ fn six_layer_defaults_and_edits_preserve_running_target_and_empty_slots() {
             "Codex",
             "Antigravity",
             "DeepSeek Coder (DSH)",
-            "未分配",
+            "Cursor",
             "未分配",
             "未分配"
         ]
@@ -2214,9 +2216,10 @@ fn board_layer_preview_browses_assigned_profile_and_clears_empty_editor() {
         .unwrap();
     assert_eq!(
         store.projection().sidebar.selected_display_name.as_deref(),
-        None
+        Some("Cursor")
     );
-    assert_eq!(store.projection().canvas.profile_display_name, "");
+    assert_eq!(store.projection().canvas.profile_display_name, "Cursor");
+    assert_eq!(store.projection().canvas.board_preview_layer, Some(4));
     assert_eq!(store.active_host_profile_id(), active);
 
     store

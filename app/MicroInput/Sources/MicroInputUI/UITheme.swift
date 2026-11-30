@@ -847,6 +847,7 @@ public struct DesktopAgent: Identifiable, Sendable {
         .init(name: "Antigravity", bundleID: "com.google.antigravity", symbol: "sparkles"),
         .init(name: "DeepSeek Coder (DSH)", bundleID: "com.deepseek.dsh", symbol: "terminal"),
         .init(name: "Grok Bot", bundleID: "com.anysphere.sand", symbol: "waveform"),
+        .init(name: "Cursor", bundleID: "com.todesktop.230313mzl4w4u92", symbol: "cursorarrow"),
         .init(name: "其他软件", bundleID: otherAppsWildcardBundleID, symbol: "keyboard"),
     ]
 
@@ -916,6 +917,7 @@ public enum AgentProfileKind: String, Sendable {
     case antigravity = "Antigravity"
     case dsh = "DeepSeek Coder (DSH)"
     case grokBot = "Grok Bot"
+    case cursor = "Cursor"
     case custom = "Custom"
 
     public static func from(profileName: String?) -> AgentProfileKind {
@@ -929,7 +931,7 @@ public enum AgentProfileKind: String, Sendable {
     public var supportsLiveSessionSlots: Bool {
         switch self {
         case .codex, .antigravity, .dsh: return true
-        case .grokBot, .custom: return false
+        case .grokBot, .cursor, .custom: return false
         }
     }
 
@@ -943,6 +945,8 @@ public enum AgentProfileKind: String, Sendable {
         case (.dsh, .en): return "Supports live steering, stop generation, and voice replies"
         case (.grokBot, .zhHans): return "支持语音聊天、点击听写与听写后直接发送"
         case (.grokBot, .en): return "Supports voice chat, toggle dictation, and send during dictation"
+        case (.cursor, .zhHans): return "支持 Agents Window 会话切换、模型选择与按住听写"
+        case (.cursor, .en): return "Supports Agents Window navigation, model selection, and push-to-talk dictation"
         case (.custom, .zhHans): return "其他软件与通用快捷键映射（默认底排麦克风键触发苹果 Fn 语音输入）"
         case (.custom, .en): return "General shortcuts & media keys (bottom mic key triggers Apple Fn dictation)"
         }

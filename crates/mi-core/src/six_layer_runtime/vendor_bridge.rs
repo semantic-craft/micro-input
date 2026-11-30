@@ -163,11 +163,11 @@ pub(super) fn handle_vendor_slot_notification(
                 *pressed_mask &= !bit;
                 if was_pressed {
                     if let Some(control) = control {
-                        let is_enc_clk = DIRECT_CONTROLS
+                        let emits_release = DIRECT_CONTROLS
                             .get(control as usize)
                             .and_then(|c| CONTROL_BINDINGS.get(c.slot as usize).copied())
-                            == Some("ENC_CLK");
-                        if is_enc_clk {
+                            .is_some_and(|binding| matches!(binding, "ENC_CLK" | "AG10" | "AG11"));
+                        if emits_release {
                             let _ = if layer1 {
                                 receiver.push_layer1_vendor_release(control)
                             } else {

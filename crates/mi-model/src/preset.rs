@@ -1567,7 +1567,142 @@ fn agent_starter_specs() -> (Vec<AgentProfileSpec>, Vec<AgentProfileSpec>) {
         replace_codex_top_six_with_session_keys(codex_assignments);
     }
 
+    specs.push(("Cursor", cursor_assignments()));
     (specs, legacy_specs)
+}
+
+fn cursor_assignments() -> Vec<AgentAssignment> {
+    let action = |slot, id, label, detail, command: String| {
+        (
+            slot,
+            id,
+            label,
+            "Agent",
+            detail,
+            ActionKind::AgentCommand {
+                adapter: "cursor".into(),
+                command,
+            },
+        )
+    };
+    let session_labels = ["会话 1", "会话 2", "会话 3", "会话 4", "会话 5", "会话 6"];
+    let session_ids = [
+        "cursor-session-0",
+        "cursor-session-1",
+        "cursor-session-2",
+        "cursor-session-3",
+        "cursor-session-4",
+        "cursor-session-5",
+    ];
+    let mut assignments: Vec<_> = (0..6)
+        .map(|slot| {
+            action(
+                slot as u32,
+                session_ids[slot],
+                session_labels[slot],
+                "打开侧栏对应会话",
+                format!("sidebar-slot:{slot}"),
+            )
+        })
+        .collect();
+    assignments.extend(
+        [
+            (
+                7,
+                "cursor-archive",
+                "归档当前会话",
+                "确认后归档当前会话并切换相邻会话",
+                "archive-conversation",
+            ),
+            (
+                8,
+                "cursor-browser",
+                "打开内置浏览器",
+                "打开或聚焦 Cursor 内置浏览器",
+                "browser",
+            ),
+            (
+                9,
+                "cursor-side-chat",
+                "打开 Side Chat",
+                "在当前 Agent 下打开 Side Chat",
+                "side-question",
+            ),
+            (
+                10,
+                "cursor-new-agent",
+                "在项目中新建 Agent",
+                "在当前项目打开新会话输入框",
+                "new-conversation-in-project",
+            ),
+            (
+                11,
+                "cursor-dictation",
+                "按住说话 · 松开停止",
+                "按住启动听写，松手转写",
+                "push-to-talk",
+            ),
+            (
+                12,
+                "cursor-submit",
+                "发送消息（先停听写）",
+                "确认转写完成后发送当前输入",
+                "submit",
+            ),
+            (
+                13,
+                "cursor-model-prev",
+                "选择上一模型",
+                "在模型选择器中向上移动",
+                "model-picker-prev",
+            ),
+            (
+                14,
+                "cursor-model-next",
+                "选择下一模型",
+                "在模型选择器中向下移动",
+                "model-picker-next",
+            ),
+            (
+                15,
+                "cursor-search",
+                "搜索会话",
+                "打开 Agents Window 会话搜索",
+                "search",
+            ),
+            (
+                16,
+                "cursor-sidebar-up",
+                "侧栏上一会话",
+                "切换并滚动至侧栏上一会话",
+                "sidebar-scroll-up",
+            ),
+            (
+                17,
+                "cursor-pane-open",
+                "打开右边栏",
+                "展开右侧 Apps 面板",
+                "open-side-panel",
+            ),
+            (
+                18,
+                "cursor-sidebar-down",
+                "侧栏下一会话",
+                "切换并滚动至侧栏下一会话",
+                "sidebar-scroll-down",
+            ),
+            (
+                19,
+                "cursor-pane-close",
+                "关闭右边栏",
+                "收起右侧 Apps 面板",
+                "close-side-panel",
+            ),
+        ]
+        .into_iter()
+        .map(|(slot, id, label, detail, command)| action(slot, id, label, detail, command.into())),
+    );
+    assignments
 }
 
 fn canonical_codex_session_top_six_assignments() -> [AgentAssignment; 6] {
@@ -2977,11 +3112,7 @@ pub fn install_agent_starter_profiles(draft: &mut Draft) -> Result<Vec<String>, 
             created_ids.push(pid);
             continue;
         }
-        let (joystick_mode, active_sectors) = if profile_name == "Antigravity" {
-            ("logical_sectors", 4)
-        } else {
-            ("mouse", 0)
-        };
+        let (joystick_mode, active_sectors) = starter_joystick_defaults(profile_name);
         work.set_control_settings(
             &pid,
             &lid,
@@ -3138,16 +3269,21 @@ pub fn local_codex_profile_needs_starter_slot_migration(
             .any(|(_, assignments)| layer_matches_starter_assignments(doc, layer, assignments))
 }
 
+fn starter_joystick_defaults(profile_name: &str) -> (&'static str, u32) {
+    if matches!(profile_name, "Antigravity" | "Cursor") {
+        ("logical_sectors", 4)
+    } else {
+        ("mouse", 0)
+    }
+}
+
 fn layer_has_expected_starter_joystick(
     profile_name: &str,
     layer: &crate::document::LayerNode,
 ) -> bool {
-    layer.control_settings.as_ref().is_some_and(|cs| {
-        if profile_name == "Antigravity" {
-            cs.joystick_mode == "logical_sectors" && cs.active_sectors == 4
-        } else {
-            cs.joystick_mode == "mouse" && cs.active_sectors == 0
-        }
+    let (mode, sectors) = starter_joystick_defaults(profile_name);
+    layer.control_settings.as_ref().is_some_and(|settings| {
+        settings.joystick_mode == mode && settings.active_sectors == sectors
     })
 }
 
@@ -3158,7 +3294,10 @@ pub fn starter_profile_needs_hardware_mouse_migration(
     let Some(profile) = doc.editable.graph.profiles.get(profile_id) else {
         return false;
     };
-    if profile.name == "Codex" || profile.name == "Antigravity" || profile.layer_order.len() != 1 {
+    if profile.name == "Codex"
+        || starter_joystick_defaults(&profile.name).0 != "mouse"
+        || profile.layer_order.len() != 1
+    {
         return false;
     }
     let Some(layer) = doc.editable.graph.layers.get(&profile.layer_order[0]) else {
@@ -3925,7 +4064,7 @@ mod agent_migration_tests {
     fn upgrades_pre_dial_conversational_presets_while_preserving_customized_profiles() {
         let mut draft = Draft::default();
         let ids = install_agent_starter_profiles(&mut draft).unwrap();
-        assert_eq!(ids.len(), 6);
+        assert_eq!(ids.len(), 7);
 
         let native_name = "Codex";
         let pid = draft
@@ -4115,7 +4254,7 @@ mod agent_migration_tests {
         assert!(has_retired_unmodified_starter_profiles(&draft.document));
 
         let ids = install_agent_starter_profiles(&mut draft).unwrap();
-        assert_eq!(ids.len(), 6);
+        assert_eq!(ids.len(), 7);
         assert!(!has_retired_unmodified_starter_profiles(&draft.document));
         assert!(
             !draft
