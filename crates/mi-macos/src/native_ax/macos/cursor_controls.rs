@@ -19,6 +19,10 @@ fn is_submit(label: &str) -> bool {
     is_send_message(label) || matches!(label, "Queue message" | "将消息加入队列")
 }
 
+fn is_generation_stop(label: &str) -> bool {
+    matches!(label, "Stop generation" | "停止生成")
+}
+
 #[derive(Default)]
 pub(crate) struct CursorControls {
     dictation: Option<CursorDictation>,
@@ -33,12 +37,24 @@ struct CursorComposer {
 }
 
 impl CursorComposer {
+    fn capture(current: &CursorWindow, input: &Owned) -> Self {
+        let selected = current.selected_tab();
+        Self {
+            window: current.window.clone(),
+            input: input.clone(),
+            session_tab: selected.map(|tab| tab.element.clone()),
+            session_title: selected.map(|tab| tab.data.label.clone()),
+        }
+    }
+
     fn matches(&self, current: &CursorWindow, input: &Owned) -> bool {
         same(&self.window.element, &current.window.element)
             && same(&self.input, input)
-            && self.session_title.as_deref() == current.selected_title()
             && match (&self.session_tab, current.selected_tab()) {
-                (Some(prior), Some(tab)) => same(prior, &tab.element),
+                (Some(prior), Some(tab)) => {
+                    same(prior, &tab.element)
+                        && self.session_title.as_deref() == Some(tab.data.label.as_str())
+                }
                 (None, None) => true,
                 _ => false,
             }
@@ -106,6 +122,14 @@ impl CursorWindow {
         composer: &Owned,
         matches_label: impl Fn(&str) -> bool,
     ) -> Result<&ObservedNode, String> {
+        let scope = self.composer_scope(composer)?;
+        self.scoped_control(scope, |data| {
+            data.enabled && data.pressable && matches_label(&data.label)
+        })?
+        .ok_or_else(|| blocked("cursor_control_unavailable"))
+    }
+
+    fn composer_scope(&self, composer: &Owned) -> Result<usize, String> {
         let nodes = &self.tree.nodes;
         let inputs: Vec<_> = nodes
             .iter()
@@ -120,17 +144,21 @@ impl CursorWindow {
             .copied()
             .find(|&index| same(&nodes[index].element, composer))
             .ok_or_else(|| blocked("cursor_composer_changed"))?;
-        let scope = exclusive_composer_scope(index, &inputs, |index| nodes[index].parent)
-            .ok_or_else(|| blocked("cursor_composer_control_scope_unavailable"))?;
+        exclusive_composer_scope(index, &inputs, |index| nodes[index].parent)
+            .ok_or_else(|| blocked("cursor_composer_control_scope_unavailable"))
+    }
+
+    fn scoped_control(
+        &self,
+        scope: usize,
+        matches: impl Fn(&NodeData) -> bool,
+    ) -> Result<Option<&ObservedNode>, String> {
+        let nodes = &self.tree.nodes;
         let mut results = nodes.iter().enumerate().filter(|&(index, node)| {
-            node.data.enabled
-                && node.data.pressable
-                && matches_label(&node.data.label)
+            matches(&node.data)
                 && ancestors(index, |index| nodes[index].parent).any(|index| index == scope)
         });
-        let (_, found) = results
-            .next()
-            .ok_or_else(|| blocked("cursor_control_unavailable"))?;
+        let found = results.next().map(|(_, node)| node);
         if results.next().is_some() {
             return Err(blocked("cursor_control_ambiguous"));
         }
@@ -141,6 +169,39 @@ impl CursorWindow {
         self.tree.nodes.iter().any(|node| {
             PTT_BUSY.contains(&node.data.label.as_str()) || is_dictation_stop(&node.data.label)
         })
+    }
+
+    fn submit_observed(&self, previous: &Self, composer: &CursorComposer) -> bool {
+        if !self
+            .composer()
+            .is_ok_and(|input| composer.matches(self, &input.element))
+        {
+            return false;
+        }
+        let (Ok(scope), Ok(previous_scope)) = (
+            self.composer_scope(&composer.input),
+            previous.composer_scope(&composer.input),
+        ) else {
+            return false;
+        };
+        if !same(
+            &self.tree.nodes[scope].element,
+            &previous.tree.nodes[previous_scope].element,
+        ) {
+            return false;
+        }
+        let generation_stop =
+            |data: &NodeData| data.enabled && data.pressable && is_generation_stop(&data.label);
+        let (Ok(stop), Ok(previous_stop), Ok(send)) = (
+            self.scoped_control(scope, generation_stop),
+            previous.scoped_control(previous_scope, generation_stop),
+            self.scoped_control(scope, |data| {
+                (data.role == "AXButton" || data.pressable) && is_submit(&data.label)
+            }),
+        ) else {
+            return false;
+        };
+        (stop.is_some() && previous_stop.is_none()) || send.is_none_or(|node| !node.data.enabled)
     }
 
     fn composer(&self) -> Result<&ObservedNode, String> {
@@ -621,12 +682,7 @@ impl CursorControls {
         post_key(target.window.pid, &down);
         self.pending_submission = None;
         self.dictation = Some(CursorDictation {
-            composer: CursorComposer {
-                window: target.window.clone(),
-                input: composer.clone(),
-                session_title: target.selected_title().map(str::to_owned),
-                session_tab: target.selected_tab().map(|tab| tab.element.clone()),
-            },
+            composer: CursorComposer::capture(&target, &composer),
             key_down: true,
         });
         target.wait_for("cursor_recording_readback", |snapshot| {
@@ -695,6 +751,7 @@ impl CursorControls {
     fn submit(&mut self, admitted: &dyn Fn() -> bool) -> Result<(), String> {
         let target = CursorWindow::capture()?;
         let composer = target.composer()?;
+        let expected = CursorComposer::capture(&target, &composer.element);
         let lease = self
             .dictation
             .as_ref()
@@ -708,10 +765,11 @@ impl CursorControls {
         self.stop_dictation()?;
         let target = CursorWindow::read(target.window)?;
         let composer = target.composer()?;
-        if self
-            .pending_submission
-            .as_ref()
-            .is_some_and(|prior| !prior.matches(&target, &composer.element))
+        if !expected.matches(&target, &composer.element)
+            || self
+                .pending_submission
+                .as_ref()
+                .is_some_and(|prior| !prior.matches(&target, &composer.element))
         {
             return Err(blocked("cursor_composer_changed"));
         }
@@ -722,14 +780,7 @@ impl CursorControls {
         target.press(send, admitted)?;
         self.pending_submission = None;
         target.wait_for("cursor_submit_readback", |snapshot| {
-            snapshot
-                .composer_button(&composer.element, |label| {
-                    matches!(label, "Stop generation" | "停止生成")
-                })
-                .is_ok()
-                || snapshot
-                    .composer_button(&composer.element, is_submit)
-                    .is_err()
+            snapshot.submit_observed(&target, &expected)
         })?;
         Ok(())
     }
@@ -863,7 +914,82 @@ impl CursorControls {
 
 #[cfg(test)]
 mod tests {
-    use super::{adjacent_after_archive, exclusive_composer_scope};
+    use super::*;
+
+    fn observed(id: &str, role: &str, label: &str, parent: Option<usize>) -> ObservedNode {
+        ObservedNode {
+            element: Owned::text(id).unwrap(),
+            parent,
+            data: NodeData {
+                role: role.into(),
+                label: label.into(),
+                enabled: true,
+                editable: role == "AXTextArea",
+                pressable: role == "AXButton",
+                ..NodeData::default()
+            },
+        }
+    }
+
+    #[test]
+    fn submit_readback_requires_the_original_composer_and_unambiguous_controls() {
+        let root = observed("root", "AXWebArea", "", None);
+        let input = observed("input", "AXTextArea", "", Some(0));
+        let send = observed("send", "AXButton", "Send message", Some(0));
+        let stop = observed("stop", "AXButton", "Stop generation", Some(0));
+        let window = CapturedWindow {
+            bundle_id: CURSOR_BUNDLE_ID.into(),
+            pid: 1,
+            application: Owned::text("application").unwrap(),
+            element: Owned::text("window").unwrap(),
+            title: String::new(),
+        };
+        let snapshot = |nodes| CursorWindow {
+            window: window.clone(),
+            tree: WindowObservation { nodes },
+        };
+        let composer = CursorComposer {
+            window: window.clone(),
+            input: input.element.clone(),
+            session_tab: None,
+            session_title: None,
+        };
+        let previous = snapshot(vec![root.clone(), input.clone(), send.clone()]);
+        assert!(previous.composer_button(&composer.input, is_submit).is_ok());
+        assert!(snapshot(vec![root.clone(), input.clone(), stop.clone()])
+            .submit_observed(&previous, &composer));
+        assert!(snapshot(vec![root.clone(), input.clone()]).submit_observed(&previous, &composer));
+        let mut disabled_send = send.clone();
+        disabled_send.data.enabled = false;
+        assert!(snapshot(vec![root.clone(), input.clone(), disabled_send])
+            .submit_observed(&previous, &composer));
+        assert!(!previous.submit_observed(&previous, &composer));
+        let already_generating = snapshot(vec![
+            root.clone(),
+            input.clone(),
+            send.clone(),
+            stop.clone(),
+        ]);
+        assert!(!already_generating.submit_observed(&already_generating, &composer));
+        assert!(!snapshot(vec![
+            observed("other-root", "AXWebArea", "", None),
+            input.clone(),
+        ])
+        .submit_observed(&previous, &composer));
+        assert!(!snapshot(vec![
+            root.clone(),
+            observed("other-input", "AXTextArea", "", Some(0)),
+            stop,
+        ])
+        .submit_observed(&previous, &composer));
+        assert!(!snapshot(vec![
+            root,
+            input,
+            send,
+            observed("other-send", "AXButton", "Queue message", Some(0)),
+        ])
+        .submit_observed(&previous, &composer));
+    }
 
     #[test]
     fn two_composers_require_distinct_button_containers() {
