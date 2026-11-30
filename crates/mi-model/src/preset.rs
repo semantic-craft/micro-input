@@ -1197,7 +1197,6 @@ fn agent_starter_specs() -> (Vec<AgentProfileSpec>, Vec<AgentProfileSpec>) {
             _ => {}
         }
     }
-    specs.push(("Herdr", herdr_starter_assignments()));
     specs.push((
         "其他软件",
         vec![(
@@ -1530,6 +1529,7 @@ fn agent_starter_specs() -> (Vec<AgentProfileSpec>, Vec<AgentProfileSpec>) {
         replace_codex_top_six_with_session_keys(codex_assignments);
     }
 
+    specs.push(("Herdr", herdr_starter_assignments()));
     specs.push(("Cursor", cursor_assignments()));
     (specs, legacy_specs)
 }
@@ -2082,6 +2082,30 @@ pub fn herdr_starter_profile_id(doc: &LocalDocumentV2) -> Option<&str> {
             }))
         .then_some(id.as_str())
     })
+}
+
+pub fn herdr_starter_needs_joystick_migration(doc: &LocalDocumentV2, profile_id: &str) -> bool {
+    if herdr_starter_profile_id(doc) != Some(profile_id)
+        || doc.editable.source_refs[profile_id]
+            .get("version")
+            .is_some()
+    {
+        return false;
+    }
+    let [lid] = doc.editable.graph.profiles[profile_id]
+        .layer_order
+        .as_slice()
+    else {
+        return false;
+    };
+    let layer = &doc.editable.graph.layers[lid];
+    let old_assignments: Vec<_> = herdr_starter_assignments()
+        .into_iter()
+        .filter(|(slot, ..)| *slot < 16)
+        .collect();
+    layer.name == "基础层"
+        && layer_has_expected_starter_joystick("Herdr", layer)
+        && layer_matches_starter_assignments(doc, layer, &old_assignments)
 }
 
 fn unmodified_grokbot_profile(doc: &LocalDocumentV2) -> Option<(&str, &str)> {
@@ -2658,8 +2682,31 @@ pub fn install_agent_starter_profiles(draft: &mut Draft) -> Result<Vec<String>, 
     for (profile_name, assignments) in specs {
         let is_native_oai_profile = matches!(profile_name, "Codex");
         let existing_id = if profile_name == "Herdr" {
-            if let Some(id) = herdr_starter_profile_id(&work.document) {
-                created_ids.push(id.to_owned());
+            if let Some(id) = herdr_starter_profile_id(&work.document).map(str::to_owned) {
+                if herdr_starter_needs_joystick_migration(&work.document, &id) {
+                    let lid = work.document.editable.graph.profiles[&id].layer_order[0].clone();
+                    for (slot, action_id, name, category, detail, kind) in
+                        assignments.into_iter().filter(|(slot, ..)| *slot >= 16)
+                    {
+                        work.assign(
+                            &json!(id),
+                            &json!(lid),
+                            slot,
+                            crate::draft::Action {
+                                id: action_id.into(),
+                                name: name.into(),
+                                category: category.into(),
+                                detail: detail.into(),
+                                payload: serde_json::to_value(kind).map_err(|e| e.to_string())?,
+                            },
+                        )?;
+                    }
+                    work.mutate(|doc| {
+                        doc.editable.source_refs.get_mut(&id).unwrap()["version"] = json!(2);
+                        Ok(())
+                    })?;
+                }
+                created_ids.push(id);
                 continue;
             }
             None
@@ -3248,7 +3295,7 @@ pub fn install_agent_starter_profiles(draft: &mut Draft) -> Result<Vec<String>, 
             if profile_name == "Herdr" {
                 doc.editable.source_refs.insert(
                     pid.clone(),
-                    json!({"kind":"starter-profile", "preset":"herdr"}),
+                    json!({"kind":"starter-profile", "preset":"herdr", "version":2}),
                 );
             }
             let p = doc
@@ -4347,6 +4394,9 @@ mod agent_migration_tests {
             ("AG09", "new-agent"),
             ("AG12", "submit"),
             ("ENC_CLK", "scroll-to-bottom"),
+            ("AG15", "history-back"),
+            ("AG17", "history-forward"),
+            ("AG18", "prompt:Continue"),
         ] {
             assert_eq!(
                 crate::host_router::resolve_host_action(
@@ -4361,6 +4411,53 @@ mod agent_migration_tests {
                     command: command.into(),
                 }
             );
+        }
+    }
+
+    #[test]
+    fn restores_herdr_joystick_bindings_only_for_the_unchanged_incomplete_starter() {
+        let mut draft = Draft::default();
+        install_agent_starter_profiles(&mut draft).unwrap();
+        let id = herdr_starter_profile_id(&draft.document)
+            .unwrap()
+            .to_owned();
+        let lid = draft.document.editable.graph.profiles[&id].layer_order[0].clone();
+        let complete = draft.document.clone();
+        for slot in [16, 18, 19] {
+            draft.unassign(&json!(id), &json!(lid), slot).unwrap();
+        }
+        assert!(!herdr_starter_needs_joystick_migration(
+            &draft.document,
+            &id
+        ));
+        draft
+            .document
+            .editable
+            .source_refs
+            .get_mut(&id)
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove("version");
+        assert!(herdr_starter_needs_joystick_migration(&draft.document, &id));
+
+        let incomplete = draft.document.clone();
+        draft.unassign(&json!(id), &json!(lid), 0).unwrap();
+        assert!(!herdr_starter_needs_joystick_migration(
+            &draft.document,
+            &id
+        ));
+        draft.document = incomplete;
+        install_agent_starter_profiles(&mut draft).unwrap();
+        assert_eq!(herdr_starter_profile_id(&draft.document), Some(id.as_str()));
+        assert!(!herdr_starter_needs_joystick_migration(
+            &draft.document,
+            &id
+        ));
+        for binding in ["AG00", "AG15", "AG17", "AG18"] {
+            let resolve =
+                |doc| crate::host_router::resolve_host_action(doc, Some(&id), binding, true);
+            assert_eq!(resolve(&draft.document), resolve(&complete));
         }
     }
 
