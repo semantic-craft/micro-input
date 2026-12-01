@@ -124,7 +124,7 @@ public struct StatusMenuPopoverView: View {
                 if let notice = sm.competingHostNotice {
                     Text(notice).font(UITheme.micro).foregroundStyle(UITheme.textSecondary)
                 } else if sm.isProfileLocked {
-                    Text(store.tr("固定响应当前方案，屏蔽前台切换与层漂移")).font(UITheme.micro).foregroundStyle(UITheme.textSecondary)
+                    Text(store.tr("固定响应当前方案，屏蔽外部切档与干扰")).font(UITheme.micro).foregroundStyle(UITheme.textSecondary)
                 }
             }
 

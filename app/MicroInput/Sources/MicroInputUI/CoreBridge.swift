@@ -497,8 +497,8 @@ private struct SidebarDTO: Decodable {
             m.boardLayers.usbPreviewSelected = board.usbPreviewSelected ?? false
             m.boardLayers.observedLayer = board.observedLayer
             m.boardLayers.observedProfileKind = board.observedProfileKind
-            m.boardLayers.observedStatus = board.observedStatus ?? "设备层未确认"
-            m.boardLayers.applyBlockReason = board.applyBlockReason ?? "六层应用尚未可用"
+            m.boardLayers.observedStatus = board.observedStatus ?? "当前档位未确认"
+            m.boardLayers.applyBlockReason = board.applyBlockReason ?? "写入小键盘尚未可用"
             m.boardLayers.canApply = board.canApply ?? false
             m.boardLayers.configurationObserved = board.configurationObserved ?? false
             m.boardLayers.keyboardGrabbed = board.keyboardGrabbed ?? false
@@ -549,7 +549,7 @@ private struct CanvasDTO: Decodable {
         m.underglowHex = underglowHex ?? "#3B82F6"
         if let leds = touchLedStates, leds.count == 3 { m.touchLedStates = leds }
         m.boardPreviewLayer = boardPreviewLayer
-        m.boardPreviewLabel = boardPreviewLabel ?? "USB 启动方案预览"
+        m.boardPreviewLabel = boardPreviewLabel ?? "USB 默认方案预览"
         m.canEditBindings = canEditBindings ?? true
         m.canAddLighting = canAddLighting ?? true
         m.canExportOrCopyLayer = canExportOrCopyLayer ?? true

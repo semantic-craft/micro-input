@@ -1270,3 +1270,118 @@ fn antigravity_copy_conversation_id_and_archive_i18n_and_no_active_conversation_
         )
     ));
 }
+
+#[test]
+fn keypad_slot_copy_projections_pin_zh_and_en_while_preserving_software_layers() {
+    use mi_model::board_layers::BoardLayer;
+
+    let temp = TempDir::new().unwrap();
+    let mut store = open_persisted_isolated_store(temp.path());
+
+    assert_eq!(
+        mi_core::CanvasProjection::default().board_preview_label,
+        "USB 默认方案预览"
+    );
+    assert_eq!(
+        store.projection().sidebar.board_layers.layers[0]
+            .assignment_issue
+            .as_deref(),
+        Some("未接管时保留原厂按键；接管后按当前方案执行")
+    );
+    assert_eq!(
+        store.projection().sidebar.board_layers.observed_status,
+        "当前档位未确认"
+    );
+    assert_eq!(
+        store.projection().sidebar.board_layers.apply_block_reason,
+        "隔离工作台不能写入实体小键盘档位"
+    );
+
+    store
+        .dispatch_command(WorkbenchCommand::Sidebar(SidebarAction::PreviewBoardLayer(
+            BoardLayer::ALL[1],
+        )))
+        .unwrap();
+    assert_eq!(store.projection().canvas.board_preview_label, "档位 2 预览");
+
+    store
+        .dispatch_command(WorkbenchCommand::Sidebar(SidebarAction::PreviewUsbStartup))
+        .unwrap();
+    assert_eq!(
+        store.projection().canvas.board_preview_label,
+        "USB 默认方案预览"
+    );
+
+    store.set_host_execution_enabled(true).unwrap();
+    assert_eq!(
+        store.projection().status_menu.routing_mode_summary,
+        "手动选择方案 · 按键映射已启用"
+    );
+
+    store
+        .dispatch_command(WorkbenchCommand::Inspector(
+            InspectorAction::CreateCustomLayer {
+                name: "默认层".to_string(),
+            },
+        ))
+        .unwrap();
+    assert!(store
+        .projection()
+        .canvas
+        .layer_tabs
+        .iter()
+        .any(|tab| tab.name == "默认层"));
+
+    store
+        .dispatch_command(WorkbenchCommand::Header(HeaderAction::SetUiLanguage {
+            language: UiLanguagePreference::En,
+        }))
+        .unwrap();
+    assert_eq!(
+        store.projection().sidebar.board_layers.layers[0]
+            .assignment_issue
+            .as_deref(),
+        Some("Keeps factory keys until taken over; runs the active Micro Input profile once connected")
+    );
+    assert_eq!(
+        store.projection().sidebar.board_layers.observed_status,
+        "Active slot unverified"
+    );
+    assert_eq!(
+        store.projection().sidebar.board_layers.apply_block_reason,
+        "Isolated workbench cannot write physical keypad slots"
+    );
+    assert_eq!(
+        store.projection().canvas.board_preview_label,
+        "USB Default Preview"
+    );
+    assert_eq!(
+        store.projection().status_menu.routing_mode_summary,
+        "Manual Profile · Key Mapping Active"
+    );
+    assert!(store
+        .projection()
+        .canvas
+        .layer_tabs
+        .iter()
+        .any(|tab| tab.name == "Default Layer"));
+
+    store
+        .dispatch_command(WorkbenchCommand::Sidebar(SidebarAction::PreviewBoardLayer(
+            BoardLayer::ALL[1],
+        )))
+        .unwrap();
+    assert_eq!(
+        store.projection().canvas.board_preview_label,
+        "Slot 2 Preview"
+    );
+    assert!(!contains_cjk(
+        &store.projection().canvas.board_preview_label
+    ));
+    assert!(!contains_cjk(
+        store.projection().sidebar.board_layers.layers[0]
+            .assignment_issue
+            .as_deref()
+            .unwrap()
+    ));
+}

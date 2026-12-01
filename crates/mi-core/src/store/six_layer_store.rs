@@ -917,7 +917,7 @@ mod tests {
         assert_eq!(
             store.projection.header.banner,
             OwnershipBannerState::Ready {
-                summary: "六层标准键输入已连接".into(),
+                summary: "小键盘档位输入已连接".into(),
             }
         );
         store.set_host_execution_enabled(false).unwrap();
@@ -1419,7 +1419,7 @@ mod tests {
         assert!(!store.lighting_arbiter.hardware_synced);
         assert_eq!(
             store.projection.sidebar.board_layers.observed_status,
-            "六层配置已核验 · 最近确认第 1 层 · 等待首次实体输入"
+            "档位配置已核验 · 最近确认档位 1 · 等待首次实体输入"
         );
 
         let fail_first = Arc::new(AtomicBool::new(true));
@@ -1825,7 +1825,7 @@ mod tests {
                 .board_layers
                 .apply_block_reason
                 .as_str(),
-            "六层恢复记录尚未处理，请先恢复原设备配置"
+            "档位恢复记录尚未处理，请先恢复原键盘配置"
         );
     }
 
@@ -2510,6 +2510,45 @@ mod tests {
         assert_eq!(
             store.six_layer_next_auto_resume_at,
             Some(failure_time + Duration::from_secs(5))
+        );
+    }
+
+    #[test]
+    fn six_layer_runtime_projections_use_keypad_slot_copy_in_zh_and_en() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = WorkbenchStore::open_isolated(directory.path()).unwrap();
+        let closed_session = mock_session(&store.tokio_runtime);
+        store.tokio_runtime.block_on(closed_session.shutdown());
+        let mut running =
+            six_layer_runtime::RunningSixLayer::isolated(closed_session, directory.path());
+        running.readiness.configuration_observed = true;
+        running.readiness.keyboard_grabbed = true;
+        store.connected_candidate = Some(running.candidate.clone());
+        store.six_layer_state.installation = Some(running.installation.clone());
+        store.six_layer_running = Some(running);
+        store.set_host_execution_enabled(true).unwrap();
+
+        assert_eq!(
+            store.projection.sidebar.board_layers.observed_status,
+            "档位配置已核验 · 最近确认档位 1 · 等待首次实体输入"
+        );
+        assert_eq!(
+            store.projection.status_menu.routing_mode_summary,
+            "小键盘档位路由 · 按键映射已启用"
+        );
+
+        store
+            .dispatch_command(WorkbenchCommand::Header(HeaderAction::SetUiLanguage {
+                language: mi_model::UiLanguagePreference::En,
+            }))
+            .unwrap();
+        assert_eq!(
+            store.projection.sidebar.board_layers.observed_status,
+            "Slot config verified · Last confirmed Slot 1 · Waiting for first physical input"
+        );
+        assert_eq!(
+            store.projection.status_menu.routing_mode_summary,
+            "Keypad Slot Routing · Key Mapping Active"
         );
     }
 }

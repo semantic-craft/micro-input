@@ -329,11 +329,11 @@ private struct WorkbenchSidebarView: View {
 
             let showHardwareLayerSync = store.v070Hardware.supported || store.v070Hardware.autoLayerSyncEnabled
             VStack(alignment: .leading, spacing: 10) {
-                SettingsSectionHeader(store.tr("方案与硬件层选项"))
+                SettingsSectionHeader(store.tr("方案与档位选项"))
                 SettingsCard {
                     SettingsRow(
                         store.tr("显示其他自定义方案"),
-                        subtitle: store.tr("在方案列表中一并展示原生保护方案与自定义草稿"),
+                        subtitle: store.tr("在上方列表中一并显示原厂备份与自建方案"),
                         showsDivider: showHardwareLayerSync
                     ) {
                         Toggle(
@@ -348,8 +348,8 @@ private struct WorkbenchSidebarView: View {
                     }
                     if showHardwareLayerSync {
                         SettingsRow(
-                            store.tr("同步切换键盘硬件层"),
-                            subtitle: store.tr("在桌面端切换或激活方案时，同步切换已连接键盘的硬件层"),
+                            store.tr("同步切换小键盘档位"),
+                            subtitle: store.tr("在电脑切换或激活方案时，同步切换已连接小键盘的档位"),
                             showsDivider: false
                         ) {
                             Toggle(
@@ -487,12 +487,12 @@ struct BoardLayersPanel: View {
         let locale = store.locale
         let options = profileOptions
         VStack(alignment: .leading, spacing: 10) {
-            SettingsSectionHeader(store.tr("本地六层方案")) {
+            SettingsSectionHeader(store.tr("小键盘档位")) {
                 Button(store.tr("默认")) {
                     store.dispatch("sidebar", "ResetBoardLayerPlan")
                 }
                 .surfaceButton(.ghost)
-                .help(store.tr("第 1 层保留 OAI 映射，USB 独占后由 Micro Input 当前方案控制；第 2 / 3 层为 Antigravity / DeepSeek Harness，4 / 5 / 6 层留空"))
+                .help(store.tr("档位 1 未接管时保留原厂按键，接管后按当前方案执行；档位 2 / 3 / 4 默认为 Antigravity / DeepSeek Harness / Cursor，档位 5 / 6 留空"))
             }
 
             SettingsCard {
@@ -521,9 +521,10 @@ struct BoardLayersPanel: View {
                                             .foregroundStyle(UITheme.textSecondary)
                                             .fixedSize(horizontal: false, vertical: true)
                                     } else if row.owner == "MicroInput" {
-                                        Text(store.tr("由 Micro Input 控制"))
+                                        Text(store.tr("切到此档位时由 Micro Input 接管"))
                                             .font(.system(size: 12.5))
                                             .foregroundStyle(UITheme.textSecondary)
+                                            .fixedSize(horizontal: false, vertical: true)
                                     }
                                 }
                                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -554,7 +555,7 @@ struct BoardLayersPanel: View {
                     }
                 }
 
-                SettingsRow(store.tr("USB 启动方案"), subtitle: board.observedStatus, showsDivider: true) {
+                SettingsRow(store.tr("USB 默认方案"), subtitle: board.observedStatus, showsDivider: true) {
                     HStack(spacing: 8) {
                         Button(store.tr("预览")) {
                             store.dispatch("sidebar", "PreviewUsbStartup")
@@ -574,8 +575,8 @@ struct BoardLayersPanel: View {
                 }
 
                 SettingsRow(
-                    store.tr("同步六层到小键盘"),
-                    subtitle: board.applyBlockReason.isEmpty ? store.tr("托管层需要 Karabiner 保持运行。") : board.applyBlockReason
+                    store.tr("写入小键盘"),
+                    subtitle: board.applyBlockReason.isEmpty ? store.tr("需保持 Karabiner 运行，托管档位才会生效。") : board.applyBlockReason
                 ) {
                     HStack(spacing: 8) {
                         if board.restoreAvailable {
@@ -747,7 +748,7 @@ private struct WorkbenchSettingsPage: View {
                                 }
                                 .surfaceButton(.primary)
                             }
-                            SettingsRow(store.tr("物理层观测"), subtitle: store.sidebar.boardLayers.observedStatus)
+                            SettingsRow(store.tr("当前档位状态"), subtitle: store.sidebar.boardLayers.observedStatus)
                         }
                     }
                     VStack(alignment: .leading, spacing: 10) {
@@ -909,7 +910,7 @@ struct BoardLayerOverview: View {
     var body: some View {
         let locale = store.locale
         VStack(alignment: .leading, spacing: 12) {
-            SettingsSectionHeader(store.tr("键盘层"))
+            SettingsSectionHeader(store.tr("小键盘档位"))
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 104), spacing: 8)], spacing: 10) {
                 ForEach(board.layers) { layer in
                     let isCurrent = layer.isPreviewSelected && layer.profileId == store.sidebar.selectedProfileId

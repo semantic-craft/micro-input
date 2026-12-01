@@ -39,8 +39,8 @@ public struct BoardLayersModel: Equatable {
     public var usbPreviewSelected: Bool = true
     public var observedLayer: Int? = nil
     public var observedProfileKind: String? = nil
-    public var observedStatus: String = "设备层未确认"
-    public var applyBlockReason: String = "六层输入与写入协议尚未验证，当前仅保存本地方案"
+    public var observedStatus: String = "当前档位未确认"
+    public var applyBlockReason: String = "档位写入协议尚未验证，当前仅保存本地配置"
     public var canApply: Bool = false
     public var configurationObserved: Bool = false
     public var keyboardGrabbed: Bool = false
@@ -669,7 +669,7 @@ public struct CanvasSliceModel: Equatable {
     public var underglowHex: String = "#3B82F6"
     public var boardPreviewLayer: Int? = nil
     public var touchLedStates: [Bool] = [true, true, true]
-    public var boardPreviewLabel: String = "USB 启动方案预览"
+    public var boardPreviewLabel: String = "USB 默认方案预览"
     public var protectedLock: ProtectedLockModel? = nil
     public var canEditBindings: Bool = true
     public var canAddLighting: Bool = true
@@ -895,7 +895,7 @@ public struct ProjectionModel: Equatable {
     public var underglowHex: String = "#3B82F6"
     public var boardPreviewLayer: Int? = nil
     public var touchLedStates: [Bool] = [true, true, true]
-    public var boardPreviewLabel: String = "USB 启动方案预览"
+    public var boardPreviewLabel: String = "USB 默认方案预览"
     public var protectedLock: ProtectedLockModel? = nil
     public var canEditBindings: Bool = true
     public var canAddLighting: Bool = true
