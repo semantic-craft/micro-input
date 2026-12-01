@@ -928,6 +928,9 @@ pub trait HostOsDriver: Send + Sync {
     fn archive_conversation(&self, _adapter: &str) -> Result<(), String> {
         Err("blocked:unsupported_agent_command".into())
     }
+    fn active_conversation_id(&self, _adapter: &str) -> Result<String, String> {
+        Err("blocked:unsupported_agent_command".into())
+    }
     fn send_model_picker_key(&self, adapter: &str, key_code: u16) -> Result<(), String> {
         Err(format!(
             "blocked:model_picker_key_unavailable:{adapter}:{key_code:x}"
@@ -2741,6 +2744,16 @@ impl HostOsDriver for MacOsSystemDriver {
         self.managed_controls.archive_conversation(adapter)
     }
 
+    fn active_conversation_id(&self, adapter: &str) -> Result<String, String> {
+        if adapter != "antigravity" {
+            return Err("blocked:unsupported_agent_adapter".into());
+        }
+        if !self.is_accessibility_trusted() {
+            return Err("accessibility_untrusted".to_string());
+        }
+        self.managed_controls.active_conversation_id(adapter)
+    }
+
     fn send_model_picker_key(&self, adapter: &str, key_code: u16) -> Result<(), String> {
         if !self.is_accessibility_trusted() {
             return Err("accessibility_untrusted".to_string());
@@ -2909,6 +2922,7 @@ pub enum RecordedOsEvent {
     OpenSidePanel(String),
     CloseSidePanel(String),
     ArchiveConversation(String),
+    CopyConversationId(String),
     SendModelPickerKey {
         adapter: String,
         key_code: u16,
@@ -2920,6 +2934,7 @@ struct RecordingState {
     dictation_active: bool,
     clipboard: ClipboardSnapshot,
     clipboard_write_error: Option<String>,
+    active_conversation_id_result: Option<Result<String, String>>,
     events: Vec<RecordedOsEvent>,
     model_picker_mouse_capture: bool,
     model_picker_mouse_deltas: Vec<(f64, f64)>,
@@ -2948,6 +2963,7 @@ impl RecordingOsDriver {
                     items: Vec::new(),
                 },
                 clipboard_write_error: None,
+                active_conversation_id_result: None,
                 events: Vec::new(),
                 model_picker_mouse_capture: false,
                 model_picker_mouse_deltas: Vec::new(),
@@ -2957,6 +2973,10 @@ impl RecordingOsDriver {
 
     pub fn set_clipboard_write_error(&self, err: Option<String>) {
         self.state.lock().unwrap().clipboard_write_error = err;
+    }
+
+    pub fn set_active_conversation_id_result(&self, result: Option<Result<String, String>>) {
+        self.state.lock().unwrap().active_conversation_id_result = result;
     }
 
     pub fn push_model_picker_mouse_delta(&self, dx: f64, dy: f64) {
@@ -3278,6 +3298,18 @@ impl HostOsDriver for RecordingOsDriver {
         st.events
             .push(RecordedOsEvent::ArchiveConversation(adapter.to_string()));
         Ok(())
+    }
+    fn active_conversation_id(&self, adapter: &str) -> Result<String, String> {
+        let mut st = self.state.lock().unwrap();
+        if !self.accessibility_trusted.load(Ordering::SeqCst) {
+            return Err("accessibility_untrusted".to_string());
+        }
+        st.events
+            .push(RecordedOsEvent::CopyConversationId(adapter.to_string()));
+        match st.active_conversation_id_result.clone() {
+            Some(result) => result,
+            None => Ok("recorded-conversation-id".to_string()),
+        }
     }
     fn send_model_picker_key(&self, adapter: &str, key_code: u16) -> Result<(), String> {
         let mut st = self.state.lock().unwrap();
@@ -4288,6 +4320,27 @@ impl<D: HostOsDriver> LiveHostActionExecutor<D> {
                     }
                     match self.driver.archive_conversation(effective_adapter) {
                         Ok(()) => make_receipt("executed", desc.detail),
+                        Err(error) => make_receipt(managed_error_outcome(&error), error),
+                    }
+                } else if command == "copy-conversation-id" && effective_adapter == "antigravity" {
+                    if !self.driver.is_accessibility_trusted() {
+                        return make_receipt("blocked", "accessibility_untrusted".to_string());
+                    }
+                    match self.driver.active_conversation_id(effective_adapter) {
+                        Ok(conversation_id) => {
+                            let trimmed = conversation_id.trim();
+                            if trimmed.is_empty() {
+                                make_receipt(
+                                    "blocked",
+                                    "blocked:no_active_conversation".to_string(),
+                                )
+                            } else {
+                                match self.driver.write_clipboard_plain_text_checked(trimmed) {
+                                    Ok(_) => make_receipt("executed", desc.detail),
+                                    Err(err) => make_receipt("failed", err),
+                                }
+                            }
+                        }
                         Err(error) => make_receipt(managed_error_outcome(&error), error),
                     }
                 } else if command == "live-voice" && adapter != "codex" {

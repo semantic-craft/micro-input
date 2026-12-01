@@ -1315,8 +1315,26 @@ fn manual_managed_ax_control() {
                 sidebar: false,
             })
             .expect("scroll target"),
+        "copy-conversation-id" => {
+            let started = std::time::Instant::now();
+            let result = driver.active_conversation_id(&adapter);
+            let elapsed = started.elapsed();
+            let outcome = match &result {
+                Ok(_) => "success",
+                Err(error) if error.starts_with("unconfirmed:") => "unconfirmed",
+                Err(error) if error.starts_with("blocked:") => "blocked",
+                Err(_) => "error",
+            };
+            println!(
+                "managed_ax_timing action=copy-conversation-id elapsed_us={} result={outcome} cid={:?}",
+                elapsed.as_micros(),
+                result.as_deref().ok()
+            );
+            let cid = result.expect("read active conversation id");
+            println!("active_conversation_id={cid}");
+        }
         _ => panic!(
-            "allowed actions: inspect, focus, browser, toggle, scroll-up, scroll-down, bottom"
+            "allowed actions: inspect, focus, browser, toggle, scroll-up, scroll-down, bottom, copy-conversation-id"
         ),
     }
 }
@@ -6380,6 +6398,7 @@ struct SidebarAndArchiveFixture {
     events: Vec<String>,
     archive_result: Option<Result<(), String>>,
     step_result: Option<Result<(), String>>,
+    active_cid_result: Option<Result<String, String>>,
 }
 
 #[derive(Clone, Default)]
@@ -6418,6 +6437,23 @@ impl ManagedAxProvider for SidebarAndArchiveProvider {
                 title: "Antigravity".into(),
             },
             controls: Vec::new(),
+        })
+    }
+    fn capture_window_identity(
+        &mut self,
+        bundle_id: &str,
+    ) -> Result<ManagedWindowIdentity, String> {
+        self.0
+            .lock()
+            .unwrap()
+            .events
+            .push(format!("capture_window_identity:{bundle_id}"));
+        Ok(ManagedWindowIdentity {
+            bundle_id: bundle_id.into(),
+            pid: 4242,
+            window_id: 9,
+            scope_id: 0,
+            title: "Antigravity".into(),
         })
     }
     fn read(&mut self, target: &ManagedWindowIdentity) -> Result<ManagedWindow, String> {
@@ -6466,6 +6502,14 @@ impl ManagedAxProvider for SidebarAndArchiveProvider {
         assert_eq!(target.bundle_id, "com.google.antigravity");
         st.events.push("archive_conversation".into());
         st.archive_result.clone().unwrap_or(Ok(()))
+    }
+    fn active_conversation_id(&mut self, target: &ManagedWindowIdentity) -> Result<String, String> {
+        let mut st = self.0.lock().unwrap();
+        assert_eq!(target.bundle_id, "com.google.antigravity");
+        st.events.push("active_conversation_id".into());
+        st.active_cid_result
+            .clone()
+            .unwrap_or_else(|| Ok("2a74c36b-2003-4686-aa90-8d2b1c138820".into()))
     }
 }
 
@@ -6641,4 +6685,130 @@ fn live_executor_dispatches_archive_conversation_and_surfaces_managed_errors() {
     let blocked_perm = untrusted.execute("Antigravity", "AG07", &action);
     assert_eq!(blocked_perm.outcome, "blocked");
     assert_eq!(blocked_perm.detail, "accessibility_untrusted");
+}
+
+#[test]
+fn antigravity_active_conversation_id_reads_trimmed_uuid_and_rejects_empty_or_unsupported() {
+    let provider = SidebarAndArchiveProvider::default();
+    let controls =
+        ManagedAxControls::with_readback_timeout(provider.clone(), Duration::from_millis(20));
+
+    provider.0.lock().unwrap().active_cid_result =
+        Some(Ok("  2a74c36b-2003-4686-aa90-8d2b1c138820 \n ".into()));
+    assert_eq!(
+        controls.active_conversation_id("antigravity"),
+        Ok("2a74c36b-2003-4686-aa90-8d2b1c138820".into())
+    );
+    assert_eq!(
+        provider.0.lock().unwrap().events,
+        vec![
+            "capture_window_identity:com.google.antigravity",
+            "active_conversation_id",
+        ]
+    );
+
+    for empty in ["", "   \t\n "] {
+        provider.0.lock().unwrap().active_cid_result = Some(Ok(empty.into()));
+        assert_eq!(
+            controls.active_conversation_id("antigravity"),
+            Err(blocked("no_active_conversation"))
+        );
+    }
+
+    provider.0.lock().unwrap().active_cid_result = Some(Err(blocked("no_active_conversation")));
+    assert_eq!(
+        controls.active_conversation_id("antigravity"),
+        Err(blocked("no_active_conversation"))
+    );
+
+    for unsupported in ["codex", "dsh-desktop", "cursor"] {
+        assert_eq!(
+            controls.active_conversation_id(unsupported),
+            Err(blocked("unsupported_agent_adapter"))
+        );
+    }
+}
+
+#[test]
+fn live_executor_copy_conversation_id_writes_bare_uuid_without_restoring_and_preserves_clipboard_on_errors(
+) {
+    use mi_macos::executor::{ClipboardItemSnapshot, RecordedOsEvent, RecordingOsDriver};
+
+    let seed_item = |text: &str| {
+        vec![ClipboardItemSnapshot {
+            types_and_bytes: vec![("public.utf8-plain-text".into(), text.as_bytes().to_vec())],
+        }]
+    };
+    let clipboard_text = |driver: &RecordingOsDriver| -> String {
+        let snap = driver.current_clipboard();
+        String::from_utf8(snap.items[0].types_and_bytes[0].1.clone()).unwrap()
+    };
+
+    let action = ResolvedHostAction::AgentCommand {
+        adapter: "antigravity".into(),
+        command: "copy-conversation-id".into(),
+    };
+
+    let driver = RecordingOsDriver::new(true);
+    driver.seed_clipboard(seed_item("prior-clipboard-content"), 10);
+    driver.set_active_conversation_id_result(Some(Ok(
+        " 44056ef1-e4cf-4089-9ceb-8ed6d5ec54af \n".into()
+    )));
+    let executor = LiveHostActionExecutor::new(driver.clone());
+    let ok = executor.execute("Antigravity", "AG07", &action);
+    assert_eq!(ok.outcome, "executed");
+    assert_eq!(ok.detail, "antigravity/copy-conversation-id");
+    assert_eq!(
+        clipboard_text(&driver),
+        "44056ef1-e4cf-4089-9ceb-8ed6d5ec54af"
+    );
+    assert_eq!(
+        driver.events(),
+        vec![
+            RecordedOsEvent::CheckAccessibilityTrusted,
+            RecordedOsEvent::CopyConversationId("antigravity".into()),
+            RecordedOsEvent::WriteClipboardPlainText("44056ef1-e4cf-4089-9ceb-8ed6d5ec54af".into()),
+        ]
+    );
+
+    let driver_no_conv = RecordingOsDriver::new(true);
+    driver_no_conv.seed_clipboard(seed_item("must-stay-untouched"), 20);
+    driver_no_conv.set_active_conversation_id_result(Some(Err(blocked("no_active_conversation"))));
+    let exec_no_conv = LiveHostActionExecutor::new(driver_no_conv.clone());
+    let blocked_no_conv = exec_no_conv.execute("Antigravity", "AG07", &action);
+    assert_eq!(blocked_no_conv.outcome, "blocked");
+    assert_eq!(blocked_no_conv.detail, "blocked:no_active_conversation");
+    assert_eq!(clipboard_text(&driver_no_conv), "must-stay-untouched");
+    assert_eq!(driver_no_conv.current_clipboard().change_count, 20);
+
+    let driver_blank = RecordingOsDriver::new(true);
+    driver_blank.seed_clipboard(seed_item("still-untouched"), 21);
+    driver_blank.set_active_conversation_id_result(Some(Ok("   \n ".into())));
+    let exec_blank = LiveHostActionExecutor::new(driver_blank.clone());
+    let blocked_blank = exec_blank.execute("Antigravity", "AG07", &action);
+    assert_eq!(blocked_blank.outcome, "blocked");
+    assert_eq!(blocked_blank.detail, "blocked:no_active_conversation");
+    assert_eq!(clipboard_text(&driver_blank), "still-untouched");
+    assert_eq!(driver_blank.current_clipboard().change_count, 21);
+
+    let driver_untrusted = RecordingOsDriver::new(false);
+    driver_untrusted.seed_clipboard(seed_item("untrusted-untouched"), 30);
+    let exec_untrusted = LiveHostActionExecutor::new(driver_untrusted.clone());
+    let blocked_perm = exec_untrusted.execute("Antigravity", "AG07", &action);
+    assert_eq!(blocked_perm.outcome, "blocked");
+    assert_eq!(blocked_perm.detail, "accessibility_untrusted");
+    assert_eq!(clipboard_text(&driver_untrusted), "untrusted-untouched");
+    assert_eq!(driver_untrusted.current_clipboard().change_count, 30);
+
+    let driver_write_err = RecordingOsDriver::new(true);
+    driver_write_err.seed_clipboard(seed_item("before-write-failure"), 40);
+    driver_write_err
+        .set_active_conversation_id_result(Some(Ok("44056ef1-e4cf-4089-9ceb-8ed6d5ec54af".into())));
+    driver_write_err.set_clipboard_write_error(Some("clipboard_write_failed".into()));
+    let exec_write_err = LiveHostActionExecutor::new(driver_write_err.clone());
+    let failed = exec_write_err.execute("Antigravity", "AG07", &action);
+    assert_eq!(failed.outcome, "failed");
+    assert_eq!(failed.detail, "clipboard_write_failed");
+    assert_eq!(clipboard_text(&driver_write_err), "before-write-failure");
+    assert_eq!(driver_write_err.current_clipboard().change_count, 40);
 }
