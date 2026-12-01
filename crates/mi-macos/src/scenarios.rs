@@ -74,7 +74,7 @@ pub fn run_host_execution_scenario(run_dir: &Path) -> Result<ScenarioResultSumma
 
     let antigravity_pid = find_profile_id(&draft, "Antigravity")?;
     let dsh_pid = find_profile_id(&draft, "DeepSeek Coder (DSH)")?;
-    let herdr_pid = find_profile_id(&draft, "Herdr")?;
+    let rex_pid = find_profile_id(&draft, "Rex")?;
     let other_apps_pid = find_profile_id(&draft, "其他软件")?;
     let cursor_pid = find_profile_id(&draft, "Cursor")?;
 
@@ -126,7 +126,7 @@ pub fn run_host_execution_scenario(run_dir: &Path) -> Result<ScenarioResultSumma
     }
 
     for binding in ["AG00", "AG06", "AG09", "AG12", "ENC_CLK"] {
-        fire_binding(&mut receipts, &draft.document, &herdr_pid, binding)?;
+        fire_binding(&mut receipts, &draft.document, &rex_pid, binding)?;
     }
 
     {
@@ -160,7 +160,7 @@ pub fn run_host_execution_scenario(run_dir: &Path) -> Result<ScenarioResultSumma
     for target in [
         "com.google.antigravity",
         "com.deepseek.dsh",
-        "dev.herdr.app",
+        mi_model::host_router::REX_BUNDLE_ID,
     ] {
         nav.visit(NavigationPlace::app(target));
     }
@@ -169,7 +169,7 @@ pub fn run_host_execution_scenario(run_dir: &Path) -> Result<ScenarioResultSumma
         .ok_or_else(|| "navigation back target missing".to_string())?;
     let back_receipt = simulator
         .execute_and_record(
-            &herdr_pid,
+            &rex_pid,
             "menu-navigate-back",
             &ResolvedHostAction::OpenApp {
                 bundle_id: back_place.target_id(),

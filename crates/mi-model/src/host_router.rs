@@ -31,20 +31,20 @@ fn default_true() -> bool {
     true
 }
 
-pub const HERDR_BUNDLE_ID: &str = "dev.herdr.app";
+pub const REX_BUNDLE_ID: &str = "com.superlogical.rex";
 pub const CURSOR_BUNDLE_ID: &str = "com.todesktop.230313mzl4w4u92";
 
 pub const CANONICAL_DESKTOP_AGENT_PROFILES: [&str; 6] = [
     "Antigravity",
     "Codex",
     "DeepSeek Coder (DSH)",
-    "Herdr",
+    "Rex",
     "Cursor",
     "其他软件",
 ];
 
-pub fn is_reserved_herdr_action(payload: &serde_json::Value) -> bool {
-    payload["adapter"] == "herdr"
+pub fn is_reserved_rex_action(payload: &serde_json::Value) -> bool {
+    payload["adapter"] == "rex"
         && matches!(
             payload["command"].as_str(),
             Some("approve-reserved" | "deny-reserved" | "dictation-reserved")
@@ -56,7 +56,7 @@ pub fn canonical_desktop_agent_rank(name: &str) -> Option<usize> {
         "Antigravity" => Some(0),
         "Codex" => Some(1),
         "DeepSeek Coder (DSH)" | "DSH" | "DeepSeek Harness" | "Deepseek Harness" => Some(2),
-        "Herdr" => Some(3),
+        "Rex" => Some(3),
         "Cursor" => Some(4),
         "其他软件" => Some(5),
         _ => None,
@@ -67,7 +67,7 @@ pub fn desktop_agent_for_profile_name(name: &str) -> Option<(&'static str, &'sta
     match name.trim() {
         "Antigravity" => Some(("antigravity", "com.google.antigravity")),
         "Cursor" => Some(("cursor", CURSOR_BUNDLE_ID)),
-        "Herdr" => Some(("herdr", HERDR_BUNDLE_ID)),
+        "Rex" => Some(("rex", REX_BUNDLE_ID)),
         "Codex" | "Codex · Micro Input" => Some(("codex", "com.openai.codex")),
         "DeepSeek Coder (DSH)" | "DSH" | "DeepSeek Harness" | "Deepseek Harness" => {
             Some(("dsh-desktop", "com.deepseek.dsh"))

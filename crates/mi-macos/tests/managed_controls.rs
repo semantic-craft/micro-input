@@ -966,7 +966,7 @@ fn live_executor_reports_confirmed_toggle_and_explicit_failure() {
 
 #[test]
 fn live_executor_blocks_unknown_native_and_untrusted_adapters_before_actions() {
-    for (adapter, trusted) in [("unknown", true), ("herdr", true), ("dsh-desktop", false)] {
+    for (adapter, trusted) in [("unknown", true), ("rex", true), ("dsh-desktop", false)] {
         let provider = Provider::dsh();
         let executor = LiveHostActionExecutor::new(Driver {
             controls: provider.controls(),
@@ -1390,7 +1390,7 @@ fn rejected_owned_start_never_claims_user_recording_or_unsupported_adapter() {
         .unwrap_err()
         .starts_with("blocked:"));
     assert!(controls
-        .start_dictation("herdr")
+        .start_dictation("rex")
         .unwrap_err()
         .starts_with("blocked:"));
     controls.stop_owned_dictations().unwrap();

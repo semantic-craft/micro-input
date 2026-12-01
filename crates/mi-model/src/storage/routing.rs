@@ -154,7 +154,7 @@ impl DocumentStore {
                     crate::ResolvedLocale::En => format!("Command · {working_directory}"),
                 },
                 Some(OpenUrl{..}) => crate::i18n::tr("打开网址", locale).into(),
-                Some(AgentCommand{adapter, ..}) if adapter == "herdr" => bound_action
+                Some(AgentCommand{adapter, ..}) if adapter == "rex" => bound_action
                     .map(|a| crate::i18n::localize_action(a, locale).name)
                     .unwrap_or_else(|| crate::i18n::tr("Agent 动作", locale).into()),
                 Some(AgentCommand{adapter, command}) => {
@@ -245,7 +245,7 @@ impl DocumentStore {
                 None => crate::i18n::tr("不可用 / 未配置", locale).into(),
             };
             let spec = crate::host_router::verified_physical_mapping_for_layout(binding, layout).unwrap();
-            json!({"binding_id":binding,"control":spec.physical_control,"label":label,"available":action.is_some() && !bound_action.is_some_and(|action| crate::host_router::is_reserved_herdr_action(&action.payload))})
+            json!({"binding_id":binding,"control":spec.physical_control,"label":label,"available":action.is_some() && !bound_action.is_some_and(|action| crate::host_router::is_reserved_rex_action(&action.payload))})
         }).collect();
         let encoder_hold_label = crate::host_router::resolve_encoder_hold_action(
             &self.draft.document,
@@ -470,9 +470,10 @@ mod tests {
                 continue;
             }
 
-            if profile_name == "Herdr" {
+            if profile_name == "Rex" {
                 for binding in [
-                    "AG00", "AG01", "AG06", "AG09", "AG12", "AG13", "AG14", "ENC_CLK",
+                    "AG00", "AG01", "AG02", "AG03", "AG04", "AG05", "AG06", "AG09", "AG12", "AG13",
+                    "AG14", "ENC_CLK",
                 ] {
                     assert_eq!(by_id(binding)["available"], true, "{binding}");
                 }
@@ -766,9 +767,9 @@ mod tests {
             .find(|id| store.draft.document.editable.graph.profiles[*id].name == "Antigravity")
             .unwrap()
             .clone();
-        let herdr_id = ids
+        let rex_id = ids
             .iter()
-            .find(|id| store.draft.document.editable.graph.profiles[*id].name == "Herdr")
+            .find(|id| store.draft.document.editable.graph.profiles[*id].name == "Rex")
             .unwrap()
             .clone();
 
@@ -792,11 +793,11 @@ mod tests {
         store
             .update_routing(request(
                 &store,
-                json!({"kind":"select","profile_id":herdr_id}),
+                json!({"kind":"select","profile_id":rex_id}),
             ))
             .unwrap();
-        assert_eq!(store.locked_profile_id(), Some(herdr_id.clone()));
-        assert_eq!(store.host_active_profile_id(), Some(herdr_id.clone()));
+        assert_eq!(store.locked_profile_id(), Some(rex_id.clone()));
+        assert_eq!(store.host_active_profile_id(), Some(rex_id.clone()));
 
         store
             .update_routing(request(
@@ -805,18 +806,16 @@ mod tests {
             ))
             .unwrap();
         assert_eq!(store.locked_profile_id(), None);
-        assert_eq!(store.host_active_profile_id(), Some(herdr_id.clone()));
+        assert_eq!(store.host_active_profile_id(), Some(rex_id.clone()));
 
         store
             .update_routing(request(
                 &store,
-                json!({"kind":"lock_profile","profile_id":herdr_id}),
+                json!({"kind":"lock_profile","profile_id":rex_id}),
             ))
             .unwrap();
-        assert_eq!(store.locked_profile_id(), Some(herdr_id.clone()));
-        store
-            .update(|draft| draft.delete_profile(&herdr_id))
-            .unwrap();
+        assert_eq!(store.locked_profile_id(), Some(rex_id.clone()));
+        store.update(|draft| draft.delete_profile(&rex_id)).unwrap();
         assert_eq!(store.locked_profile_id(), None);
         assert_eq!(store.routing_state()["locked_profile_id"], Value::Null);
 

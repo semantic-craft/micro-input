@@ -37,7 +37,7 @@ Micro Input 一方面在 macOS 上完整接管日常配置、通用快捷键映�
 
 - **接管日常按键配置与最新固件更新，不必再依赖 Electron 版官方软件。** 支持 281 项设备硬件键码、系统快捷键与苹果专属 `Fn` 语音键录制、本地宏、文本指令安全粘贴、桌面鼠标控制及直连键盘原生 `lights.preview` 的两区实时灯效预览，并可直接下载、校验并安全刷入含 `0.7.0-rc.16` 在内的官方最新固件，解锁板载硬件鼠标与无写 Flash 切层。
 - **从盲按快捷键变成只报待办、不造噪音的余光收件箱。** 顶部机械键按「运行静默、待办亮灯」原则指示后台会话，进行中的推理默认保持熄灯零干扰，已完成未读仅点亮对应单键常亮海洋蓝，仅当主会话或子代理卡在待审批输入或出现未读报错时才呼吸琥珀金或珊瑚红并联动底部氛围光（`sa: true`），单键直达或前台检视即刻核销熄灯。
-- **突破原生插件限制，按个人习惯重塑 Codex 与多 Agent 手感。** 针对 **Antigravity** 打磨全套物理键位与零弹窗直达链路，同时接管并扩展固定死的官方 **Codex** 插件，允许自由重绑所有 20 个控制位，并与 **Deepseek Harness**、**Herdr** 及「其他软件」共用同一套稳健路由。
+- **突破原生插件限制，按个人习惯重塑 Codex 与多 Agent 手感。** 针对 **Antigravity** 打磨全套物理键位与零弹窗直达链路，同时接管并扩展固定死的官方 **Codex** 插件，允许自由重绑所有 20 个控制位，并与 **Deepseek Harness**、**Rex** 及「其他软件」共用同一套稳健路由。
 
 #### 专为 Antigravity 优化的物理工作流
 
@@ -92,9 +92,9 @@ Micro Input 针对每个关键子系统吸收了同类开源项目的成熟结�
 
 ### 面向每日编码的实用细节
 
-- **开箱即用的 5+1 应用预设。** 为 **Antigravity**、**Codex**、**DeepSeek Harness**、**Cursor Agents Window** 和 **Herdr** 提供可定制方案。「其他软件」方案默认用底部中键触发 Apple `Fn` 听写，支持在工作台内联录制快捷键。
+- **开箱即用的 5+1 应用预设。** 为 **Antigravity**、**Codex**、**DeepSeek Harness**、**Cursor Agents Window** 和 **Rex** 提供可定制方案。「其他软件」方案默认用底部中键触发 Apple `Fn` 听写，支持在工作台内联录制快捷键。
 - **Cursor Agents Window。** 可显式应用到 Creator Micro 2 的第 4 层。六个侧栏槽位可直达会话，归档后可切到相邻会话。支持按住听写、发送、模型选择和搜索结果导航。
-- **Herdr。** 在菜单栏选择或锁定方案后，可以切换 Space、Tab 和会话历史，用旋钮滚动终端，并跳到下一条待处理会话。摇杆右推填写 `Continue` 草稿，发送键只提交由 Micro Input 在同一终端填入的草稿。轮盘停止会复核目标和运行状态。审批与听写键位目前为预留。
+- **Rex。** 在菜单栏选择或锁定方案后，经本机 `rex.control.v1` Unix Socket WebSocket 切换 Session、Tab 和会话历史，用旋钮滚动终端，并跳到下一条待处理终端。摇杆右推填写 `Continue` 草稿，发送键只提交由 Micro Input 在同一终端填入的草稿。轮盘停止会复核目标和运行状态。窗口级动作需在 Rex 设置中开启 Remote Control；审批与听写键位目前为预留。
 - **不打断肌肉记忆的路由规则。** 项目依据 `R-C11` 退役了容易误触发的「跟随前台应用自动切方案」，改由六层板载路由、菜单栏手动选择和「锁定当前方案」决定当前生效目标，浏览和编辑本地草稿都不会更改运行中的键位归属。
 - **状态可核验且防漂移锁死的语音听写。** 区分「按住说话，松开停止」与 Codex「点击听写」两种手势。`DictationLeaseRegistry` 按窗口容器身份（`bundle_id + pid + window_id + scope_id`）追踪听写租约，在 Antigravity 切换对话导致窗口标题变化后，若只读核验已回落 `Idle` 即零按压自动核销，且旋钮选模型、内置浏览器、侧栏与 Subagent 选择等非听写控件完全与听写护栏解耦。按住模式具备 120 秒安全上限与原目标锁，点击听写等待转写完成后提交；若宿主清理无法确认，菜单栏常驻图标与弹层立即展示本地化警示卡并提供一键「重试清理」。
 - **多窗口焦点隔离与 50 步往返导航。** 在 Antigravity 零弹窗跳转之外，Codex 等多窗口桌面应用也会锁定当前焦点窗口执行命令，防止误发给背景项目；工作台同时维护最多 50 条跨 Agent 打开历史栈，可用导航前进与后退动作快速回到上一个处理中的窗口或会话。
@@ -176,7 +176,7 @@ Micro Input handles daily macOS key configuration and official firmware updates 
 
 - **Replaces daily macOS `Input.app` setup and handles official firmware upgrades.** Supports 281 onboard `DEVICE_KEY_TOKENS`, inline shortcut recording with Apple `Fn` voice triggers, local macros, clipboard-safe prompt snippets, CoreGraphics pointer control, live two-zone native `lights.preview` editing on connected hardware, and downloading, verifying, and flashing official `0.7.0-rc.16` firmware with pre-write Flash backups.
 - **Turns top mechanical switches into response-driven status monitors.** Top switches keep running tasks dark by default, hold steady ocean-blue (`solid`) on unread completed sessions, and pulse amber or coral-red with synchronized underglow when an agent or subagent needs approval, input, or attention.
-- **Removes fixed plugin limits across Antigravity and Codex.** Combines a dedicated Antigravity physical layout with an editable `Codex · Micro Input` profile across all 20 controls alongside **Deepseek Harness**, **Herdr**, and **Other Apps**.
+- **Removes fixed plugin limits across Antigravity and Codex.** Combines a dedicated Antigravity physical layout with an editable `Codex · Micro Input` profile across all 20 controls alongside **Deepseek Harness**, **Rex**, and **Other Apps**.
 
 #### Dedicated Physical Workflows for Antigravity
 
@@ -231,9 +231,9 @@ Micro Input opens an exclusive macOS Vendor HID link to `303A:8298` over 267-byt
 
 ### Daily Coding Details
 
-- **5+1 ready-to-use profiles.** Customize the profiles for **Antigravity**, **Codex**, **DeepSeek Harness**, **Cursor Agents Window**, and **Herdr**. The **Other Apps** profile maps the bottom-middle key to Apple `Fn` dictation by default and supports inline shortcut recording.
+- **5+1 ready-to-use profiles.** Customize the profiles for **Antigravity**, **Codex**, **DeepSeek Harness**, **Cursor Agents Window**, and **Rex**. The **Other Apps** profile maps the bottom-middle key to Apple `Fn` dictation by default and supports inline shortcut recording.
 - **Cursor Agents Window.** Assign it to layer 4 on Creator Micro 2. Six sidebar slots jump directly to conversations, and archiving can move to the adjacent conversation. The profile supports push-to-talk dictation, send, model selection, and search result navigation.
-- **Herdr.** Select or lock the profile from the menu bar to switch Spaces and Tabs, revisit sessions, scroll the terminal, and jump to the next agent that needs attention. Push the stick right to draft `Continue`. The send key submits only a draft that Micro Input inserted in the same terminal. The Wheel Menu checks the target and its running state before stopping it. Approval and dictation bindings are reserved.
+- **Rex.** Select or lock the profile from the menu bar to switch Sessions and Tabs, revisit history, scroll the terminal, and jump to the next terminal that needs attention over the local `rex.control.v1` Unix socket WebSocket. Push the stick right to draft `Continue`. The send key submits only a draft that Micro Input inserted in the same terminal. The Wheel Menu checks the target and its running state before stopping it. Window-level actions require Remote Control enabled in Rex Settings; approval and dictation bindings are reserved.
 - **Muscle-memory-safe routing.** Gate `R-C11` retired error-prone foreground-app auto-switching in favor of six-layer onboard routing, manual menu-bar selection, and a hard profile lock toggle.
 - **Verified, title-drift-resilient dictation state machine.** Separates hold-to-talk with a 120-second limit and original target lock from Codex click-to-dictate with automatic wait-for-transcription submission. `DictationLeaseRegistry` tracks leases by window container identity (`bundle_id + pid + window_id + scope_id`), reconciles `Idle` containers with zero presses when Antigravity conversation switches mutate `AXTitle`, decouples non-dictation controls (knobs, model picker, browser, side panel, subagent picker) from dictation cleanup fences, and surfaces localized menu-bar caution cards with one-click cleanup retry whenever cleanup cannot be confirmed.
 - **Multi-window focus locking and 50-step navigation stack.** Pins Codex actions to the currently focused window across multiple open projects and maintains a 50-entry cross-agent back and forward navigation stack.
