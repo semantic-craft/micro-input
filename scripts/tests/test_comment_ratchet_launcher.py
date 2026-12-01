@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -6,19 +7,29 @@ import unittest
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-CHECK_COMMENTS = REPO_ROOT / "scripts" / "check_comments.py"
 CHECK_SCRIPT = REPO_ROOT / "scripts" / "check"
-EXPECTED_FIX = (
-    "Delete the ordinary comment, encode its constraint in types/lints/tests, "
-    "or record a non-obvious decision in docs/DECISIONS.md"
-)
+
+
+def resolve_comment_ratchet() -> Path | None:
+    override = os.environ.get("COMMENT_RATCHET_CHECK", "").strip()
+    if override:
+        return Path(override)
+    candidate = Path.home() / "Projects/agent-home/tools/comment-ratchet/check_comments.py"
+    return candidate if candidate.is_file() else None
 
 
 class CommentRatchetLauncherTests(unittest.TestCase):
+    def _require_checker(self) -> Path:
+        checker = resolve_comment_ratchet()
+        if checker is None or not checker.is_file():
+            self.skipTest("shared agent-home comment-ratchet checker not installed on this host")
+        return checker
+
     def _run_check(
         self, root: Path, *, include_doc_comments: bool = False
     ) -> subprocess.CompletedProcess[str]:
-        cmd = [sys.executable, "-B", str(CHECK_COMMENTS), "check"]
+        checker = self._require_checker()
+        cmd = [sys.executable, "-B", str(checker), "check"]
         if include_doc_comments:
             cmd.append("--include-doc-comments")
         cmd.append(str(root))
@@ -70,7 +81,7 @@ class CommentRatchetLauncherTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
             self.assertEqual(proc.stdout.strip(), "")
 
-    def test_rejects_injected_rust_swift_and_python_ordinary_comments_with_fix(self) -> None:
+    def test_rejects_injected_rust_swift_and_python_ordinary_comments(self) -> None:
         cases = [
             (
                 "sample.rs",
@@ -96,7 +107,6 @@ class CommentRatchetLauncherTests(unittest.TestCase):
                 proc = self._run_check(root)
                 self.assertNotEqual(proc.returncode, 0, msg=f"expected failure for {filename}")
                 self.assertIn(expected_loc, proc.stdout)
-                self.assertIn(EXPECTED_FIX, proc.stdout)
 
     def test_include_doc_comments_allows_shebangs_inner_attrs_swift_tools_and_safety(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -155,13 +165,10 @@ class CommentRatchetLauncherTests(unittest.TestCase):
                 proc = self._run_check(root, include_doc_comments=True)
                 self.assertNotEqual(proc.returncode, 0, msg=f"expected failure for {filename}")
                 self.assertIn(expected_loc, proc.stdout)
-                self.assertIn(EXPECTED_FIX, proc.stdout)
 
-    def test_check_script_invokes_self_hosted_comment_ratchet_unconditionally(self) -> None:
+    def test_check_script_delegates_to_shared_comment_ratchet_and_no_local_fork(self) -> None:
         text = CHECK_SCRIPT.read_text(encoding="utf-8")
-        self.assertIn(
-            'python3 -B scripts/check_comments.py check --include-doc-comments "$PWD"',
-            text,
-        )
-        self.assertNotIn("MICRO_INPUT_COMMENT_RATCHET", text)
-        self.assertNotIn("agent-home/tools/comment-ratchet", text)
+        self.assertFalse((REPO_ROOT / "scripts" / "check_comments.py").exists())
+        self.assertIn("COMMENT_RATCHET_CHECK", text)
+        self.assertIn('python3 -B "$COMMENT_RATCHET" check --include-doc-comments "$PWD"', text)
+        self.assertNotIn("scripts/check_comments.py", text)

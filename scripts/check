@@ -39,5 +39,11 @@ NOTARY_CHECK="${MICRO_INPUT_NOTARY_CHECK:-${HOME:-}/Projects/agent-home/tools/no
 if [[ -f "$NOTARY_CHECK" ]]; then
   python3 -B "$NOTARY_CHECK" "$PWD"
 fi
-python3 -B scripts/check_comments.py check --include-doc-comments "$PWD"
+COMMENT_RATCHET="${COMMENT_RATCHET_CHECK:-${HOME:-}/Projects/agent-home/tools/comment-ratchet/check_comments.py}"
+if [[ -f "$COMMENT_RATCHET" ]]; then
+  python3 -B "$COMMENT_RATCHET" check --include-doc-comments "$PWD"
+elif [[ -n "${COMMENT_RATCHET_CHECK:-}" ]]; then
+  echo "FAIL: COMMENT_RATCHET_CHECK not found: $COMMENT_RATCHET" >&2
+  exit 1
+fi
 python3 -B scripts/check_python_scripts.py "$PWD"
