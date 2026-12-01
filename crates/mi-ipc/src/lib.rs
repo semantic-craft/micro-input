@@ -1,10 +1,14 @@
+mod ws;
+
 use std::io::{Read, Write};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+
+pub use ws::{UnixWebSocketConfig, UnixWebSocketStream};
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum UnixTransportError {
@@ -29,9 +33,76 @@ impl Drop for PathLockGuard {
     }
 }
 
-enum SocketPolicy {
+pub(crate) enum SocketPolicy {
     Private,
     OwnerWritable,
+}
+
+pub(crate) fn validate_socket_path(
+    path: &Path,
+    policy: SocketPolicy,
+) -> Result<libc::uid_t, UnixTransportError> {
+    let uid = unsafe { libc::getuid() };
+    let metadata = std::fs::symlink_metadata(path).map_err(|error| {
+        if matches!(policy, SocketPolicy::OwnerWritable)
+            && error.kind() == std::io::ErrorKind::NotFound
+        {
+            UnixTransportError::Unavailable
+        } else {
+            UnixTransportError::InvalidPeer
+        }
+    })?;
+    if metadata.uid() != uid || !metadata.file_type().is_socket() {
+        return Err(UnixTransportError::InvalidPeer);
+    }
+    match policy {
+        SocketPolicy::Private if metadata.mode() & 0o077 != 0 => {
+            return Err(UnixTransportError::InvalidPeer);
+        }
+        SocketPolicy::OwnerWritable => {
+            let parent = path.parent().ok_or(UnixTransportError::InvalidPeer)?;
+            let parent =
+                std::fs::symlink_metadata(parent).map_err(|_| UnixTransportError::InvalidPeer)?;
+            if metadata.mode() & 0o022 != 0
+                || !parent.is_dir()
+                || parent.uid() != uid
+                || parent.mode() & 0o022 != 0
+            {
+                return Err(UnixTransportError::InvalidPeer);
+            }
+        }
+        SocketPolicy::Private => {}
+    }
+    Ok(uid)
+}
+
+pub(crate) fn connect_unix_with_peer_uid(
+    path: &Path,
+    timeout: Duration,
+    expected_uid: libc::uid_t,
+) -> Result<UnixStream, UnixTransportError> {
+    let stream = UnixStream::connect(path).map_err(|_| UnixTransportError::Unavailable)?;
+    stream
+        .set_read_timeout(Some(timeout))
+        .map_err(|_| UnixTransportError::Unavailable)?;
+    stream
+        .set_write_timeout(Some(timeout))
+        .map_err(|_| UnixTransportError::Unavailable)?;
+    let mut peer_uid: libc::uid_t = 0;
+    let mut peer_gid: libc::gid_t = 0;
+    let peer_rc = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut peer_uid, &mut peer_gid) };
+    if peer_rc != 0 || peer_uid != expected_uid {
+        return Err(UnixTransportError::InvalidPeer);
+    }
+    Ok(stream)
+}
+
+pub(crate) fn connect_owner_writable_unix_stream(
+    path: &Path,
+    timeout: Duration,
+) -> Result<UnixStream, UnixTransportError> {
+    let uid = validate_socket_path(path, SocketPolicy::OwnerWritable)?;
+    connect_unix_with_peer_uid(path, timeout, uid)
 }
 
 #[derive(Debug, Clone)]
@@ -86,54 +157,11 @@ impl UnixJsonTransport {
         policy: SocketPolicy,
     ) -> Result<Vec<u8>, UnixTransportError> {
         let _guard = self.lock_path();
-        let uid = unsafe { libc::getuid() };
-        let metadata = std::fs::symlink_metadata(&self.path).map_err(|error| {
-            if matches!(policy, SocketPolicy::OwnerWritable)
-                && error.kind() == std::io::ErrorKind::NotFound
-            {
-                UnixTransportError::Unavailable
-            } else {
-                UnixTransportError::InvalidPeer
-            }
-        })?;
-        if metadata.uid() != uid || !metadata.file_type().is_socket() {
-            return Err(UnixTransportError::InvalidPeer);
-        }
-        match policy {
-            SocketPolicy::Private if metadata.mode() & 0o077 != 0 => {
-                return Err(UnixTransportError::InvalidPeer);
-            }
-            SocketPolicy::OwnerWritable => {
-                let parent = self.path.parent().ok_or(UnixTransportError::InvalidPeer)?;
-                let parent = std::fs::symlink_metadata(parent)
-                    .map_err(|_| UnixTransportError::InvalidPeer)?;
-                if metadata.mode() & 0o022 != 0
-                    || !parent.is_dir()
-                    || parent.uid() != uid
-                    || parent.mode() & 0o022 != 0
-                {
-                    return Err(UnixTransportError::InvalidPeer);
-                }
-            }
-            SocketPolicy::Private => {}
-        }
+        let uid = validate_socket_path(&self.path, policy)?;
         if request_bytes.len() > self.request_limit || request_bytes.contains(&b'\n') {
             return Err(UnixTransportError::InvalidReply);
         }
-        let mut stream =
-            UnixStream::connect(&self.path).map_err(|_| UnixTransportError::Unavailable)?;
-        stream
-            .set_read_timeout(Some(self.timeout))
-            .map_err(|_| UnixTransportError::Unavailable)?;
-        stream
-            .set_write_timeout(Some(self.timeout))
-            .map_err(|_| UnixTransportError::Unavailable)?;
-        let mut peer_uid: libc::uid_t = 0;
-        let mut peer_gid: libc::gid_t = 0;
-        let peer_rc = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut peer_uid, &mut peer_gid) };
-        if peer_rc != 0 || peer_uid != uid {
-            return Err(UnixTransportError::InvalidPeer);
-        }
+        let mut stream = connect_unix_with_peer_uid(&self.path, self.timeout, uid)?;
         let mut frame = Vec::with_capacity(request_bytes.len() + 1);
         frame.extend_from_slice(request_bytes);
         frame.push(b'\n');
