@@ -1819,3 +1819,82 @@ fn desktop_browser_infers_nav_keycap_for_slot_8() {
         CodexKeycapId::Nav
     );
 }
+
+#[test]
+fn antigravity_copy_conversation_id_and_archive_project_expected_keycaps_and_silkscreen() {
+    let copy_cid = mi_model::draft::actions()
+        .into_iter()
+        .find(|a| a.id == "ag-copy-conversation-id")
+        .expect("ag-copy-conversation-id in catalog");
+    let archive = mi_model::draft::actions()
+        .into_iter()
+        .find(|a| a.id == "ag-archive-conversation")
+        .expect("ag-archive-conversation in catalog");
+
+    assert_eq!(
+        CodexKeycapId::infer_for_slot(7, Some(&copy_cid)),
+        CodexKeycapId::Upload
+    );
+    assert_eq!(
+        CodexKeycapId::infer_for_slot(7, Some(&archive)),
+        CodexKeycapId::Delete
+    );
+
+    let temp = tempfile::tempdir().unwrap();
+    let mut store = WorkbenchStore::open_isolated(temp.path()).unwrap();
+    let ag_pid = store
+        .sidebar_rows()
+        .iter()
+        .find(|r| r.canonical_agent == Some(CanonicalAgent::Antigravity))
+        .unwrap()
+        .profile_id
+        .clone();
+    store.select_and_activate_profile(&ag_pid).unwrap();
+    store
+        .dispatch_inspector_action(InspectorAction::SelectSlot(7))
+        .unwrap();
+
+    let cell7 = store
+        .projection()
+        .canvas
+        .keycap_cells
+        .iter()
+        .find(|c| c.binding_id == "AG07")
+        .unwrap()
+        .clone();
+    assert_eq!(cell7.silkscreen_icon.as_deref(), Some("📋"));
+    assert_eq!(
+        store
+            .projection()
+            .inspector
+            .editable()
+            .unwrap()
+            .selected_keycap,
+        CodexKeycapId::Upload
+    );
+
+    store
+        .dispatch_inspector_action(InspectorAction::AssignCatalogAction(
+            "ag-archive-conversation".into(),
+        ))
+        .unwrap();
+
+    let cell7_archive = store
+        .projection()
+        .canvas
+        .keycap_cells
+        .iter()
+        .find(|c| c.binding_id == "AG07")
+        .unwrap()
+        .clone();
+    assert_eq!(cell7_archive.silkscreen_icon.as_deref(), Some("🗄"));
+    assert_eq!(
+        store
+            .projection()
+            .inspector
+            .editable()
+            .unwrap()
+            .selected_keycap,
+        CodexKeycapId::Delete
+    );
+}

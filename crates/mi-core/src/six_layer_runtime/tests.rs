@@ -70,7 +70,7 @@ fn executor_runs_after_verification_rpc_closes_and_stops_on_input_loss() {
         .recv_timeout(Duration::from_secs(3))
         .unwrap();
     assert_eq!(receipt.outcome, "executed");
-    assert_eq!(receipt.detail, "antigravity/archive-conversation");
+    assert_eq!(receipt.detail, "antigravity/copy-conversation-id");
     assert_eq!(
         receipt.profile_id,
         running.installation.plan.hosts[0].profile_id
@@ -79,8 +79,16 @@ fn executor_runs_after_verification_rpc_closes_and_stops_on_input_loss() {
         driver.events(),
         vec![
             mi_macos::executor::RecordedOsEvent::CheckAccessibilityTrusted,
-            mi_macos::executor::RecordedOsEvent::ArchiveConversation("antigravity".into()),
+            mi_macos::executor::RecordedOsEvent::CopyConversationId("antigravity".into()),
+            mi_macos::executor::RecordedOsEvent::WriteClipboardPlainText(
+                "recorded-conversation-id".into()
+            ),
         ]
+    );
+    let clip = driver.current_clipboard();
+    assert_eq!(
+        clip.items[0].types_and_bytes[0].1,
+        b"recorded-conversation-id"
     );
     assert!(link.writes.lock().unwrap().is_empty());
     assert!(running.receiver.failure().is_none());
@@ -90,7 +98,7 @@ fn executor_runs_after_verification_rpc_closes_and_stops_on_input_loss() {
     send(&running.receiver, 7);
     running.executor.take().unwrap().join().unwrap().unwrap();
     assert!(running.receipts.as_ref().unwrap().try_recv().is_err());
-    assert_eq!(driver.events().len(), 2);
+    assert_eq!(driver.events().len(), 3);
     running.shutdown(&runtime).unwrap();
 }
 
@@ -541,7 +549,7 @@ fn board_layers_route_by_physical_layer_regardless_of_foreground_app() {
     assert_eq!(receipts[0].profile_id, plan.hosts[1].profile_id);
     assert_eq!(receipts[0].detail, "dsh-desktop/browser");
     assert_eq!(receipts[1].profile_id, plan.hosts[0].profile_id);
-    assert_eq!(receipts[1].detail, "antigravity/archive-conversation");
+    assert_eq!(receipts[1].detail, "antigravity/copy-conversation-id");
     assert_eq!(observed.load(Ordering::Acquire), 2);
     let mut ctx = routing.lock().unwrap();
     ctx.update(Some("com.apple.finder"));
@@ -1209,7 +1217,7 @@ fn saved_state_migrates_antigravity_slot7_archive_and_sidebar_scroll_joystick_pr
         migrated_ag.actions[7],
         Some(ResolvedHostAction::AgentCommand {
             adapter: "antigravity".into(),
-            command: "archive-conversation".into(),
+            command: "copy-conversation-id".into(),
         })
     );
     assert_eq!(
@@ -1231,6 +1239,113 @@ fn saved_state_migrates_antigravity_slot7_archive_and_sidebar_scroll_joystick_pr
         Some(ResolvedHostAction::AgentCommand {
             adapter: "antigravity".into(),
             command: "sidebar-scroll-down".into(),
+        })
+    );
+
+    saved
+        .installation
+        .as_mut()
+        .unwrap()
+        .plan
+        .hosts
+        .iter_mut()
+        .find(|h| h.profile_id == ag_pid)
+        .unwrap()
+        .actions[7] = Some(ResolvedHostAction::AgentCommand {
+        adapter: "antigravity".into(),
+        command: "archive-conversation".into(),
+    });
+    assert!(saved.migrate_saved_encoder_defaults(&draft.document));
+    assert!(!saved.migrate_saved_encoder_defaults(&draft.document));
+    let migrated_from_archive = saved
+        .installation
+        .as_ref()
+        .unwrap()
+        .plan
+        .hosts
+        .iter()
+        .find(|h| h.profile_id == ag_pid)
+        .unwrap();
+    assert_eq!(
+        migrated_from_archive.actions[7],
+        Some(ResolvedHostAction::AgentCommand {
+            adapter: "antigravity".into(),
+            command: "copy-conversation-id".into(),
+        })
+    );
+
+    let ag_lid = draft.document.editable.graph.profiles[&ag_pid].layer_order[0].clone();
+    let archive_action = mi_model::draft::actions()
+        .into_iter()
+        .find(|a| a.id == "ag-archive-conversation")
+        .unwrap();
+    draft
+        .assign(
+            &serde_json::json!(ag_pid),
+            &serde_json::json!(ag_lid),
+            7,
+            archive_action,
+        )
+        .unwrap();
+    saved
+        .installation
+        .as_mut()
+        .unwrap()
+        .plan
+        .hosts
+        .iter_mut()
+        .find(|h| h.profile_id == ag_pid)
+        .unwrap()
+        .actions[7] = Some(ResolvedHostAction::AgentCommand {
+        adapter: "antigravity".into(),
+        command: "archive-conversation".into(),
+    });
+    assert!(!saved.migrate_saved_encoder_defaults(&draft.document));
+    assert_eq!(
+        saved
+            .installation
+            .as_ref()
+            .unwrap()
+            .plan
+            .hosts
+            .iter()
+            .find(|h| h.profile_id == ag_pid)
+            .unwrap()
+            .actions[7],
+        Some(ResolvedHostAction::AgentCommand {
+            adapter: "antigravity".into(),
+            command: "archive-conversation".into(),
+        })
+    );
+
+    saved
+        .installation
+        .as_mut()
+        .unwrap()
+        .plan
+        .hosts
+        .iter_mut()
+        .find(|h| h.profile_id == ag_pid)
+        .unwrap()
+        .actions[7] = Some(ResolvedHostAction::AgentCommand {
+        adapter: "antigravity".into(),
+        command: "focus-input".into(),
+    });
+    assert!(saved.migrate_saved_encoder_defaults(&draft.document));
+    assert_eq!(
+        saved
+            .installation
+            .as_ref()
+            .unwrap()
+            .plan
+            .hosts
+            .iter()
+            .find(|h| h.profile_id == ag_pid)
+            .unwrap()
+            .actions[7],
+        Some(ResolvedHostAction::AgentCommand {
+            adapter: "antigravity".into(),
+            command: "archive-conversation".into(),
         })
     );
 }
