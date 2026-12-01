@@ -360,6 +360,7 @@ pub fn capability(action: &Action, command_execution_enabled: bool) -> ActionCap
                                     | "open-side-panel"
                                     | "close-side-panel"
                                     | "archive-conversation"
+                                    | "copy-conversation-id"
                             ))))
                     || (adapter == "grokbot"
                         && matches!(

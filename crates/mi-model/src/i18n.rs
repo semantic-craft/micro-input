@@ -356,6 +356,7 @@ fn compact_zh_cheat(raw: &str) -> String {
         "打开右边栏" => "开右边栏".into(),
         "关闭右边栏" => "关右边栏".into(),
         "归档当前会话" => "归档会话".into(),
+        "复制当前会话 ID" => "复制 ID".into(),
         "侧栏上一会话" => "侧栏上条".into(),
         "侧栏下一会话" => "侧栏下条".into(),
         "快速向右分栏" => "向右分栏".into(),
@@ -697,6 +698,12 @@ const ACTION_NAME_EN_TABLE: &[(&str, &str, &str, &str)] = &[
         "Archive Current Conversation",
         "Archive Chat",
         "Archive",
+    ),
+    (
+        "复制当前会话 ID",
+        "Copy Conversation ID",
+        "Copy Conv ID",
+        "Copy ID",
     ),
     (
         "侧栏上一会话",
@@ -1842,6 +1849,10 @@ const ACTION_DETAIL_EN_TABLE: &[(&str, &str)] = &[
         "Archives the active Antigravity conversation",
     ),
     (
+        "复制 Antigravity 当前打开会话的 ID 到剪贴板",
+        "Copies the active Antigravity conversation ID to the clipboard",
+    ),
+    (
         "在 Antigravity 左侧对话导航栏向上切换并滚动对话",
         "Steps to and scrolls to the previous conversation in the Antigravity left sidebar",
     ),
@@ -2253,6 +2264,7 @@ const MODEL_EN_TABLE: &[(&str, &str)] = &[
     ("Antigravity · 打开右边栏", "Antigravity · Open Right Panel"),
     ("Antigravity · 关闭右边栏", "Antigravity · Close Right Panel"),
     ("归档当前会话", "Archive Current Conversation"),
+    ("复制当前会话 ID", "Copy Conversation ID"),
     ("侧栏上一会话", "Previous Sidebar Conversation"),
     ("侧栏下一会话", "Next Sidebar Conversation"),
     ("Antigravity 会话", "Antigravity Session"),

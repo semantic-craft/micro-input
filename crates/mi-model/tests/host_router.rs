@@ -215,7 +215,7 @@ fn resolve_host_action_routes_pressed_events_and_supports_wide_key_fallback() {
     }
     for (binding, command) in [
         ("AG06", "live-voice"),
-        ("AG07", "archive-conversation"),
+        ("AG07", "copy-conversation-id"),
         ("AG08", "browser"),
         ("AG09", "side-question"),
         ("AG10", "push-to-talk"),
@@ -1004,7 +1004,7 @@ fn bottom_row_split_and_merge_layout_routing_and_persistence() {
         store.resolve_host_input("AG07", true),
         Some(ResolvedHostAction::AgentCommand {
             adapter: "antigravity".into(),
-            command: "archive-conversation".into(),
+            command: "copy-conversation-id".into(),
         })
     );
     assert_eq!(

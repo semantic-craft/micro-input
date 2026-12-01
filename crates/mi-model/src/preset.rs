@@ -721,6 +721,7 @@ fn legacy_agent_specs() -> Vec<AgentProfileSpec> {
 }
 
 pub const LOCAL_CODEX_PROFILE_NAME: &str = "Codex · Micro Input";
+pub const ANTIGRAVITY_STARTER_VERSION_COPY_CID_SLOT7: u64 = 2;
 
 fn agent_starter_specs() -> (Vec<AgentProfileSpec>, Vec<AgentProfileSpec>) {
     let mut legacy_specs = legacy_agent_specs();
@@ -1518,7 +1519,7 @@ fn agent_starter_specs() -> (Vec<AgentProfileSpec>, Vec<AgentProfileSpec>) {
         legacy_specs.push(("Antigravity", prev_ag));
 
         ag_assignments.retain(|(slot, ..)| *slot != 7);
-        ag_assignments.push(canonical_antigravity_archive_slot7());
+        ag_assignments.push(canonical_antigravity_copy_conversation_id_slot7());
         ag_assignments.extend(canonical_antigravity_joystick_assignments());
         ag_assignments.sort_by_key(|(slot, ..)| *slot);
     }
@@ -1816,16 +1817,16 @@ fn canonical_antigravity_session_top_six_assignments() -> [AgentAssignment; 6] {
     ]
 }
 
-fn canonical_antigravity_archive_slot7() -> AgentAssignment {
+fn canonical_antigravity_copy_conversation_id_slot7() -> AgentAssignment {
     (
         7,
-        "ag-archive-conversation",
-        "归档当前会话",
+        "ag-copy-conversation-id",
+        "复制当前会话 ID",
         "Agent",
-        "归档 Antigravity 当前打开的会话",
+        "复制 Antigravity 当前打开会话的 ID 到剪贴板",
         ActionKind::AgentCommand {
             adapter: "antigravity".into(),
-            command: "archive-conversation".into(),
+            command: "copy-conversation-id".into(),
         },
     )
 }
@@ -2838,6 +2839,9 @@ pub fn install_agent_starter_profiles(draft: &mut Draft) -> Result<Vec<String>, 
                                             .layers
                                             .get(&lid)
                                             .is_some_and(|l| l.name == "基础层");
+                                    let slot7_archive_migration_pending =
+                                        antigravity_starter_version(doc, &pid)
+                                            < ANTIGRAVITY_STARTER_VERSION_COPY_CID_SLOT7;
                                     let should_update_7 = doc
                                         .editable
                                         .graph
@@ -2851,10 +2855,13 @@ pub fn install_agent_starter_profiles(draft: &mut Draft) -> Result<Vec<String>, 
                                                     && is_unmodified_antigravity_focus_input_slot7(
                                                         a,
                                                     ))
+                                                || (is_base_layer
+                                                    && slot7_archive_migration_pending
+                                                    && is_unmodified_antigravity_archive_slot7(a))
                                         });
                                     if should_update_7 {
                                         let (_, id, name, category, detail, kind) =
-                                            canonical_antigravity_archive_slot7();
+                                            canonical_antigravity_copy_conversation_id_slot7();
                                         let new_action = crate::draft::Action {
                                             id: id.into(),
                                             name: name.into(),
@@ -2869,6 +2876,7 @@ pub fn install_agent_starter_profiles(draft: &mut Draft) -> Result<Vec<String>, 
                                             "logical-7",
                                             new_action,
                                         );
+                                        stamp_antigravity_starter_version(doc, &pid);
                                     }
                                 }
                                 if let Some(id8) = &aid8 {
@@ -3350,6 +3358,9 @@ pub fn install_agent_starter_profiles(draft: &mut Draft) -> Result<Vec<String>, 
                     json!({"kind":"starter-profile", "preset":"rex", "version":1}),
                 );
             }
+            if profile_name == "Antigravity" {
+                stamp_antigravity_starter_version(doc, &pid);
+            }
             let p = doc
                 .editable
                 .graph
@@ -3622,10 +3633,53 @@ fn rebind_starter_slot_action(
     }
 }
 
+fn antigravity_starter_version(doc: &LocalDocumentV2, profile_id: &str) -> u64 {
+    doc.editable
+        .source_refs
+        .get(profile_id)
+        .filter(|source| {
+            source.get("kind").and_then(Value::as_str) == Some("starter-profile")
+                && source.get("preset").and_then(Value::as_str) == Some("antigravity")
+        })
+        .and_then(|source| source.get("version").and_then(Value::as_u64))
+        .unwrap_or(0)
+}
+
+fn antigravity_profile_id_for_layer<'a>(
+    doc: &'a LocalDocumentV2,
+    layer_id: &str,
+) -> Option<&'a str> {
+    doc.editable
+        .graph
+        .profiles
+        .iter()
+        .find(|(_, p)| {
+            p.name == "Antigravity" && p.layer_order.first().map(String::as_str) == Some(layer_id)
+        })
+        .map(|(id, _)| id.as_str())
+}
+
+fn stamp_antigravity_starter_version(doc: &mut LocalDocumentV2, profile_id: &str) {
+    doc.editable.source_refs.insert(
+        profile_id.to_owned(),
+        json!({
+            "kind": "starter-profile",
+            "preset": "antigravity",
+            "version": ANTIGRAVITY_STARTER_VERSION_COPY_CID_SLOT7,
+        }),
+    );
+}
+
 fn is_unmodified_antigravity_focus_input_slot7(action: &crate::draft::Action) -> bool {
     action.id == "desktop-input"
         && action.payload.get("adapter").and_then(Value::as_str) == Some("antigravity")
         && action.payload.get("command").and_then(Value::as_str) == Some("focus-input")
+}
+
+fn is_unmodified_antigravity_archive_slot7(action: &crate::draft::Action) -> bool {
+    action.id == "ag-archive-conversation"
+        && action.payload.get("adapter").and_then(Value::as_str) == Some("antigravity")
+        && action.payload.get("command").and_then(Value::as_str) == Some("archive-conversation")
 }
 
 fn is_unmodified_antigravity_scroll_up_slot16(action: &crate::draft::Action) -> bool {
@@ -3687,8 +3741,15 @@ pub fn antigravity_layer_needs_starter_slot_migration(
     let legacy_2u_dictation = is_cmd(a10, "desktop-dictation", &["push-to-talk", "dictation"])
         && is_cmd(a11, "desktop-dictation-r", &["push-to-talk", "dictation"]);
     let is_base_layer = !doc.is_protected_oai_layer(layer_id) && layer.name == "基础层";
+    let slot7_archive_migration_pending = antigravity_profile_id_for_layer(doc, layer_id)
+        .is_none_or(|pid| {
+            antigravity_starter_version(doc, pid) < ANTIGRAVITY_STARTER_VERSION_COPY_CID_SLOT7
+        });
     let previous_starter_slots = is_cmd(a7, "desktop-browser", &["browser"])
         || (is_base_layer && a7.is_some_and(is_unmodified_antigravity_focus_input_slot7))
+        || (is_base_layer
+            && slot7_archive_migration_pending
+            && a7.is_some_and(is_unmodified_antigravity_archive_slot7))
         || a8.is_some_and(is_unmodified_antigravity_terminal_slot8)
         || (is_cmd(a10, "desktop-input", &["focus-input"])
             && is_cmd(a11, "desktop-dictation", &["push-to-talk", "dictation"]))
@@ -5158,7 +5219,7 @@ mod agent_migration_tests {
             .unwrap();
         assert_eq!(
             d.document.editable.graph.actions[aid7].id,
-            "ag-archive-conversation"
+            "ag-copy-conversation-id"
         );
         assert_eq!(d.document.editable.graph.actions[aid8].id, "user-rebound-8");
         assert_eq!(d.document.editable.graph.actions[aid8].name, "自定义槽位 8");
