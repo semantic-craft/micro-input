@@ -108,6 +108,21 @@ impl ManagedAxProvider for NativeAxProvider {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) struct PidFocusedWindow {
+    pub role: Option<String>,
+    pub subrole: Option<String>,
+    pub title: Option<String>,
+    pub has_sheet: bool,
+}
+
+#[cfg(not(target_os = "macos"))]
+#[allow(dead_code)]
+pub(crate) fn observe_pid_focused_window(_pid: i32) -> Option<PidFocusedWindow> {
+    None
+}
+
 #[cfg(not(target_os = "macos"))]
 pub fn observe_codex_window_state() -> Result<crate::codex_sessions::CodexWindowSnapshot, String> {
     Err(blocked("macos_required"))
@@ -120,7 +135,7 @@ pub fn observe_codex_live_window_signals() -> Option<crate::codex_sessions::Code
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) use macos::{activate_focused_codex_window, CursorControls};
+pub(crate) use macos::{activate_focused_codex_window, observe_pid_focused_window, CursorControls};
 #[cfg(target_os = "macos")]
 pub use macos::{
     frontmost_selected_antigravity_conversation, observe_antigravity_sidebar_conversations,
@@ -1286,6 +1301,63 @@ mod macos {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    pub(crate) fn observe_pid_focused_window(pid: i32) -> Option<PidFocusedWindow> {
+        if pid <= 0 || !unsafe { AXIsProcessTrusted() } {
+            return None;
+        }
+        let application = unsafe { Owned::from_create(AXUIElementCreateApplication(pid)) }?;
+        let deadline = Instant::now() + Duration::from_millis(150);
+        if unsafe { AXUIElementSetMessagingTimeout(application.0, 0.15) } != 0 {
+            return None;
+        }
+        let focused = application
+            .attributes(&["AXFocusedWindow"], deadline)
+            .ok()?
+            .into_iter()
+            .next()
+            .flatten()?;
+        if Instant::now() >= deadline {
+            return None;
+        }
+        let mut attrs = focused
+            .attributes(
+                &["AXRole", "AXSubrole", "AXTitle", "AXSheets", "AXChildren"],
+                deadline,
+            )
+            .ok()?
+            .into_iter();
+        let role = text_attribute(attrs.next().flatten()).ok().flatten();
+        let subrole = text_attribute(attrs.next().flatten()).ok().flatten();
+        let title = text_attribute(attrs.next().flatten()).ok().flatten();
+        let sheets = attrs.next().flatten().and_then(|value| value.array().ok());
+        let children = attrs.next().flatten().and_then(|value| value.array().ok());
+        let mut has_sheet = sheets.is_some_and(|items| !items.is_empty());
+        if !has_sheet {
+            if let Some(children) = children {
+                for child in children.into_iter().take(64) {
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    let child_role = child
+                        .attributes(&["AXRole"], deadline)
+                        .ok()
+                        .and_then(|mut values| values.pop().flatten())
+                        .and_then(|value| value.string());
+                    if child_role.as_deref() == Some("AXSheet") {
+                        has_sheet = true;
+                        break;
+                    }
+                }
+            }
+        }
+        Some(PidFocusedWindow {
+            role,
+            subrole,
+            title,
+            has_sheet,
+        })
     }
 
     #[derive(Debug, Default)]

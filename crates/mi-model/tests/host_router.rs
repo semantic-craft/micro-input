@@ -198,9 +198,9 @@ fn resolve_host_action_routes_pressed_events_and_supports_wide_key_fallback() {
         .iter()
         .find(|pid| draft.document.editable.graph.profiles[*pid].name == "DeepSeek Coder (DSH)")
         .unwrap();
-    let herdr_pid = created
+    let rex_pid = created
         .iter()
-        .find(|pid| draft.document.editable.graph.profiles[*pid].name == "Herdr")
+        .find(|pid| draft.document.editable.graph.profiles[*pid].name == "Rex")
         .unwrap();
     assert!(resolve_host_action(&draft.document, Some(ag_pid), "AG00", false).is_none());
 
@@ -275,7 +275,10 @@ fn resolve_host_action_routes_pressed_events_and_supports_wide_key_fallback() {
     for (binding, command) in [
         ("AG00", "history-back"),
         ("AG01", "history-forward"),
-        ("AG05", "space-next"),
+        ("AG02", "session-prev"),
+        ("AG03", "tab-prev"),
+        ("AG04", "tab-next"),
+        ("AG05", "session-next"),
         ("AG06", "next-attention"),
         ("AG07", "approve-reserved"),
         ("AG08", "deny-reserved"),
@@ -288,9 +291,9 @@ fn resolve_host_action_routes_pressed_events_and_supports_wide_key_fallback() {
         ("ENC_CLK", "scroll-to-bottom"),
     ] {
         assert_eq!(
-            resolve_host_action(&draft.document, Some(herdr_pid), binding, true),
+            resolve_host_action(&draft.document, Some(rex_pid), binding, true),
             Some(ResolvedHostAction::AgentCommand {
-                adapter: "herdr".into(),
+                adapter: "rex".into(),
                 command: command.into()
             })
         );
@@ -966,9 +969,9 @@ fn bottom_row_split_and_merge_layout_routing_and_persistence() {
         .find(|pid| store.draft.document.editable.graph.profiles[*pid].name == "Antigravity")
         .unwrap()
         .clone();
-    let herdr_pid = ids
+    let rex_pid = ids
         .iter()
-        .find(|pid| store.draft.document.editable.graph.profiles[*pid].name == "Herdr")
+        .find(|pid| store.draft.document.editable.graph.profiles[*pid].name == "Rex")
         .unwrap()
         .clone();
 
@@ -1028,7 +1031,7 @@ fn bottom_row_split_and_merge_layout_routing_and_persistence() {
 
     assert!(resolve_host_action_with_layout(
         &store.draft.document,
-        Some(&herdr_pid),
+        Some(&rex_pid),
         "AG10",
         true,
         false,
@@ -1038,14 +1041,14 @@ fn bottom_row_split_and_merge_layout_routing_and_persistence() {
     assert_eq!(
         resolve_host_action_with_layout(
             &store.draft.document,
-            Some(&herdr_pid),
+            Some(&rex_pid),
             "AG11",
             true,
             false,
             BottomRowLayout::Split
         ),
         Some(ResolvedHostAction::AgentCommand {
-            adapter: "herdr".into(),
+            adapter: "rex".into(),
             command: "dictation-reserved".into(),
         })
     );
@@ -1087,28 +1090,28 @@ fn bottom_row_split_and_merge_layout_routing_and_persistence() {
     assert_eq!(
         resolve_host_action_with_layout(
             &store.draft.document,
-            Some(&herdr_pid),
+            Some(&rex_pid),
             "AG10",
             true,
             false,
             BottomRowLayout::Merged
         ),
         Some(ResolvedHostAction::AgentCommand {
-            adapter: "herdr".into(),
+            adapter: "rex".into(),
             command: "dictation-reserved".into(),
         })
     );
     assert_eq!(
         resolve_host_action_with_layout(
             &store.draft.document,
-            Some(&herdr_pid),
+            Some(&rex_pid),
             "AG11",
             true,
             false,
             BottomRowLayout::Merged
         ),
         Some(ResolvedHostAction::AgentCommand {
-            adapter: "herdr".into(),
+            adapter: "rex".into(),
             command: "dictation-reserved".into(),
         })
     );
@@ -1551,7 +1554,11 @@ fn strict_bundle_id_and_shortcut_target_validation_reject_injection_and_malforme
         }
     }
 
-    for valid_bundle in ["com.example.my_app", "com.apple.Safari", "dev.herdr.app-1"] {
+    for valid_bundle in [
+        "com.example.my_app",
+        "com.apple.Safari",
+        "com.superlogical.rex-1",
+    ] {
         assert!(is_valid_bundle_id(valid_bundle), "{valid_bundle:?}");
         let (valid_open, resolved_open) = resolve_raw_payload(json!({
             "type": "open_app",

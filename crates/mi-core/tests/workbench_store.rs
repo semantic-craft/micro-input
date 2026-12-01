@@ -53,7 +53,7 @@ fn canonical_sidebar_profiles_preserve_strict_order_and_idempotent_ready_status(
         "Antigravity",
         "Codex",
         "Deepseek Harness",
-        "Herdr",
+        "Rex",
         "Cursor",
         "其他软件",
     ];
@@ -68,7 +68,7 @@ fn canonical_sidebar_profiles_preserve_strict_order_and_idempotent_ready_status(
         "Antigravity",
         mi_model::preset::LOCAL_CODEX_PROFILE_NAME,
         "DeepSeek Coder (DSH)",
-        "Herdr",
+        "Rex",
         "Cursor",
         "其他软件",
     ];
@@ -781,21 +781,21 @@ fn foreground_app_changes_never_switch_active_host_profile_or_write_disk() {
     let temp = TempDir::new().unwrap();
     let mut store = WorkbenchStore::open_isolated(temp.path()).unwrap();
 
-    let herdr_id = store
+    let rex_id = store
         .sidebar_rows()
         .iter()
-        .find(|row| row.canonical_agent == Some(CanonicalAgent::Herdr))
+        .find(|row| row.canonical_agent == Some(CanonicalAgent::Rex))
         .unwrap()
         .profile_id
         .clone();
     store
-        .dispatch_sidebar_action(SidebarAction::SelectProfile(herdr_id.clone()))
+        .dispatch_sidebar_action(SidebarAction::SelectProfile(rex_id.clone()))
         .unwrap();
     assert_eq!(
         store.projection().sidebar.selected_display_name.as_deref(),
-        Some("Herdr")
+        Some("Rex")
     );
-    assert_eq!(store.active_host_profile_id(), Some(herdr_id.clone()));
+    assert_eq!(store.active_host_profile_id(), Some(rex_id.clone()));
 
     let host_rev_before = store.projection().host_revision;
     let doc_rev_before = store.projection().document_revision;
@@ -812,9 +812,9 @@ fn foreground_app_changes_never_switch_active_host_profile_or_write_disk() {
         assert_eq!(store.projection().document_revision, doc_rev_before);
         assert_eq!(
             store.projection().sidebar.selected_display_name.as_deref(),
-            Some("Herdr")
+            Some("Rex")
         );
-        assert_eq!(store.active_host_profile_id(), Some(herdr_id.clone()));
+        assert_eq!(store.active_host_profile_id(), Some(rex_id.clone()));
     }
 }
 
@@ -3671,17 +3671,17 @@ fn open_isolated_migrates_persisted_v2_local_codex_and_lights_six_layer_session_
 }
 
 #[test]
-fn herdr_projects_navigation_and_reserved_controls() {
+fn rex_projects_navigation_and_reserved_controls() {
     let temp = tempfile::tempdir().unwrap();
     let mut store = WorkbenchStore::open_isolated(temp.path()).unwrap();
     let row = store
         .sidebar_rows()
         .iter()
-        .find(|row| row.canonical_agent == Some(CanonicalAgent::Herdr))
+        .find(|row| row.canonical_agent == Some(CanonicalAgent::Rex))
         .unwrap()
         .clone();
-    assert_eq!(row.display_name, "Herdr");
-    assert_eq!(row.badge_monogram, "HD");
+    assert_eq!(row.display_name, "Rex");
+    assert_eq!(row.badge_monogram, "RX");
     store
         .dispatch_sidebar_action(SidebarAction::SelectProfile(row.profile_id))
         .unwrap();

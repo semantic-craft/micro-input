@@ -593,7 +593,7 @@ impl WorkbenchStore {
                     match agent {
                         CanonicalAgent::Antigravity
                         | CanonicalAgent::DeepseekHarness
-                        | CanonicalAgent::Herdr
+                        | CanonicalAgent::Rex
                         | CanonicalAgent::Cursor => {
                             Some(NavigationPlace::app(agent.bundle_id().to_string()))
                         }

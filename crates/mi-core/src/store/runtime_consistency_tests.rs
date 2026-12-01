@@ -100,10 +100,10 @@ fn projector_reads_only_captured_facts_and_never_presents_or_normalizes() {
     assert_eq!(panels.calls.load(Ordering::SeqCst), panel_calls);
     assert_eq!(status.calls.load(Ordering::SeqCst), status_calls);
     assert_eq!(store.projection_generation(), generation);
-    let herdr = store
-        .find_canonical_profile_id(CanonicalAgent::Herdr)
+    let rex = store
+        .find_canonical_profile_id(CanonicalAgent::Rex)
         .unwrap();
-    store.browse_profile(&herdr).unwrap();
+    store.browse_profile(&rex).unwrap();
     assert_eq!(
         calls.load(Ordering::SeqCst),
         0,
@@ -477,7 +477,7 @@ fn native_codex_cheat_sheets_show_local_labels_and_preserve_empty_controls() {
         sheet.key_cells
     );
     let other = store
-        .find_canonical_profile_id(CanonicalAgent::Herdr)
+        .find_canonical_profile_id(CanonicalAgent::Rex)
         .unwrap();
     store.browse_profile(&other).unwrap();
     assert_eq!(
@@ -1102,7 +1102,7 @@ fn poll_at_detects_session_navigation_and_slot_table_mutations() {
 fn idle_poll_after_browse_profile_skips_commit() {
     let (_dir, mut store, now) = active_store();
     let other = store
-        .find_canonical_profile_id(CanonicalAgent::Herdr)
+        .find_canonical_profile_id(CanonicalAgent::Rex)
         .unwrap();
     store.browse_profile(&other).unwrap();
     let gen_after_browse = store.projection_generation();
@@ -1133,7 +1133,7 @@ fn idle_live_candidates_none_does_not_force_commit_local_update() {
 fn external_board_configuration_and_slot_role_override_mutations_are_detected_by_poll_at() {
     let (_dir, mut store, now) = active_store();
     let target = store
-        .find_canonical_profile_id(CanonicalAgent::Herdr)
+        .find_canonical_profile_id(CanonicalAgent::Rex)
         .unwrap();
     store
         .assign_board_layer(BoardLayer::ALL[3], Some(target))
@@ -1738,4 +1738,93 @@ fn radial_blocked_receipt_populates_status_menu_host_caution_notice() {
             .as_deref(),
         Some("苹果 Fn 听写键释放未确认，请点击「重试清理」")
     );
+}
+
+#[test]
+fn rex_error_codes_and_radial_notice_localize_bilingually_without_raw_token_leakage() {
+    use crate::i18n::{localize_managed_error_detail, tr};
+    use mi_model::ResolvedLocale;
+
+    assert_eq!(
+        localize_managed_error_detail(
+            "blocked:rex_remote_control_disabled",
+            ResolvedLocale::ZhHans
+        ),
+        "请在 Rex 的「设置 → General」中开启 Remote Control"
+    );
+    assert_eq!(
+        localize_managed_error_detail("blocked:rex_remote_control_disabled", ResolvedLocale::En),
+        "Turn on Remote Control in Rex Settings → General"
+    );
+    assert_eq!(
+        localize_managed_error_detail("blocked:rex_overlay_active", ResolvedLocale::ZhHans),
+        "请先关闭 Rex 的命令面板或弹窗"
+    );
+    assert_eq!(
+        localize_managed_error_detail("blocked:rex_overlay_active", ResolvedLocale::En),
+        "Close the active Rex palette or dialog first"
+    );
+    assert_eq!(
+        localize_managed_error_detail("blocked:rex_focus_ambiguous", ResolvedLocale::ZhHans),
+        "Rex 当前窗口或 Session 不明确，请切到目标窗口后再试"
+    );
+    assert_eq!(
+        localize_managed_error_detail("blocked:rex_focus_ambiguous", ResolvedLocale::En),
+        "Rex target window or session is ambiguous; focus the target window first"
+    );
+    assert_eq!(
+        tr("Rex 未确认正在工作的目标", ResolvedLocale::En),
+        "Rex has no confirmed working target"
+    );
+
+    let all_rex_codes = [
+        "blocked:rex_remote_control_disabled",
+        "blocked:rex_overlay_active",
+        "blocked:rex_focus_ambiguous",
+        "blocked:rex_read_unavailable",
+        "blocked:rex_connection_unavailable",
+        "blocked:rex_home_unavailable",
+        "blocked:rex_unexpected_peer",
+        "blocked:rex_client_unavailable",
+        "blocked:rex_action_unsupported",
+        "blocked:rex_command_unsupported",
+        "blocked:rex_target_unavailable",
+        "blocked:rex_session_unavailable",
+        "blocked:rex_block_unavailable",
+        "blocked:rex_protocol_unsupported",
+        "blocked:rex_target_conflict",
+        "blocked:rex_bad_request",
+        "blocked:rex_server_rejected",
+        "unconfirmed:rex_request_unconfirmed",
+        "blocked:rex_attention_empty",
+        "blocked:rex_input_unavailable",
+        "blocked:rex_draft_unsupported",
+        "blocked:rex_focus_changed",
+        "blocked:rex_block_changed",
+        "blocked:rex_permission_unavailable",
+        "unconfirmed:rex_focus_unconfirmed",
+        "unconfirmed:rex_stop_unconfirmed",
+    ];
+    for raw in all_rex_codes {
+        let zh = localize_managed_error_detail(raw, ResolvedLocale::ZhHans);
+        let en = localize_managed_error_detail(raw, ResolvedLocale::En);
+        assert!(!zh.is_empty() && !en.is_empty(), "{raw}");
+        assert!(
+            !zh.contains("blocked:") && !zh.contains("unconfirmed:") && !zh.contains("rex_"),
+            "{raw} -> {zh}"
+        );
+        assert!(
+            !en.contains("blocked:") && !en.contains("unconfirmed:") && !en.contains("rex_"),
+            "{raw} -> {en}"
+        );
+        assert_ne!(zh, en, "{raw}");
+        assert_ne!(
+            zh, "目标应用当前无法执行该操作",
+            "{raw} fell through to generic blocked fallback"
+        );
+        assert_ne!(
+            zh, "动作回读未确认，请检查目标应用状态",
+            "{raw} fell through to generic unconfirmed fallback"
+        );
+    }
 }

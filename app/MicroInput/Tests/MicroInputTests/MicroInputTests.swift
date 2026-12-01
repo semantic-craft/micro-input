@@ -949,23 +949,23 @@ final class MicroInputTests: XCTestCase {
             XCTAssertEqual(kind, .grokBot)
             XCTAssertFalse(kind.supportsLiveSessionSlots)
         }
-        XCTAssertEqual(AgentProfileKind.from(profileName: "Herdr"), .herdr)
-        XCTAssertEqual(DesktopAgent.named("Herdr")?.bundleID, "dev.herdr.app")
+        XCTAssertEqual(AgentProfileKind.from(profileName: "Rex"), .rex)
+        XCTAssertEqual(DesktopAgent.named("Rex")?.bundleID, "com.superlogical.rex")
         XCTAssertNil(DesktopAgent.named("Grok Bot"))
     }
 
     @MainActor
-    func testHerdrProfileProjectsNavigationAndReservedControls() throws {
-        let dir = try makeIsolatedTempDir("herdr-starter")
+    func testRexProfileProjectsNavigationAndReservedControls() throws {
+        let dir = try makeIsolatedTempDir("rex-starter")
         defer { try? FileManager.default.removeItem(at: dir) }
 
         let store = CoreStore(isolatedDirectory: dir.path)
-        let row = try XCTUnwrap(store.model.sidebarRows.first(where: { $0.displayName == "Herdr" }))
-        XCTAssertEqual(row.badgeMonogram, "HD")
+        let row = try XCTUnwrap(store.model.sidebarRows.first(where: { $0.displayName == "Rex" }))
+        XCTAssertEqual(row.badgeMonogram, "RX")
         store.dispatch("sidebar", ["SelectProfile": row.profileId])
 
         let byBinding = Dictionary(uniqueKeysWithValues: store.canvas.keycapCells.map { ($0.bindingId, $0) })
-        for binding in ["AG00", "AG01", "AG06", "AG09", "AG12"] {
+        for binding in ["AG00", "AG01", "AG02", "AG03", "AG04", "AG05", "AG06", "AG09", "AG12"] {
             XCTAssertEqual(byBinding[binding]?.isAvailable, true)
         }
         for binding in ["AG07", "AG08", "AG11"] {

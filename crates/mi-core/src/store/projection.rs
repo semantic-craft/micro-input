@@ -177,7 +177,7 @@ impl ProjectionInputs<'_> {
             CanonicalAgent::Antigravity => Some("antigravity".to_string()),
             CanonicalAgent::Codex => Some("codex".to_string()),
             CanonicalAgent::DeepseekHarness => Some("dsh-desktop".to_string()),
-            CanonicalAgent::Herdr => Some("herdr".to_string()),
+            CanonicalAgent::Rex => Some("rex".to_string()),
             CanonicalAgent::Cursor => Some("cursor".into()),
             CanonicalAgent::OtherApps => None,
         }
@@ -639,7 +639,7 @@ impl ProjectionInputs<'_> {
                 is_session_slot,
                 is_selected: self.selected_surface == surface,
                 is_available: action_obj.is_some_and(|action| {
-                    !mi_model::host_router::is_reserved_herdr_action(&action.payload)
+                    !mi_model::host_router::is_reserved_rex_action(&action.payload)
                 }) || is_protected,
                 per_key_led_hex,
             });
@@ -2150,9 +2150,9 @@ impl ProjectionInputs<'_> {
         }
     }
 
-    pub(super) fn is_herdr_starter_active(&self) -> bool {
+    pub(super) fn is_rex_starter_active(&self) -> bool {
         let doc = &self.document_store.host_store().draft.document;
-        mi_model::preset::herdr_starter_profile_id(doc)
+        mi_model::preset::rex_starter_profile_id(doc)
             .is_some_and(|id| self.resolved_active_profile_id().as_deref() == Some(id))
     }
 
@@ -2175,7 +2175,7 @@ impl ProjectionInputs<'_> {
             can_navigate_back: self.navigation_history.can_go_back(|_| true),
             can_navigate_forward: self.navigation_history.can_go_forward(|_| true),
         };
-        if self.is_herdr_starter_active() {
+        if self.is_rex_starter_active() {
             let ctx = RadialSlotResolutionContext {
                 can_navigate_back: true,
                 can_navigate_forward: true,

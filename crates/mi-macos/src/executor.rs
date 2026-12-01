@@ -863,12 +863,12 @@ pub trait HostOsDriver: Send + Sync {
     fn toggle_dictation(&self, _adapter: &str) -> Result<ObservedDictationState, String> {
         Err("blocked:dictation_toggle_unavailable".into())
     }
-    fn capture_herdr_stop_target(&self) -> Option<String> {
+    fn capture_rex_stop_target(&self) -> Option<String> {
         None
     }
 
-    fn herdr_action(&self, _command: &str, _admitted: &dyn Fn() -> bool) -> Result<(), String> {
-        Err("blocked:herdr_connection_unavailable".into())
+    fn rex_action(&self, _command: &str, _admitted: &dyn Fn() -> bool) -> Result<(), String> {
+        Err("blocked:rex_connection_unavailable".into())
     }
     fn cursor_action(&self, _command: &str, _admitted: &dyn Fn() -> bool) -> Result<(), String> {
         Err("blocked:cursor_controls_unavailable".into())
@@ -1925,7 +1925,7 @@ pub struct MacOsSystemDriver {
     #[cfg(target_os = "macos")]
     cursor_controls: Mutex<crate::native_ax::CursorControls>,
     #[cfg(target_os = "macos")]
-    herdr_controls: Mutex<crate::herdr::HerdrControls>,
+    rex_controls: Mutex<crate::rex::RexControls>,
     isolated: AtomicBool,
     model_picker_mouse_deltas: Arc<Mutex<Vec<(f64, f64)>>>,
     model_picker_mouse_tap: Mutex<Option<ModelPickerMouseTap>>,
@@ -1956,7 +1956,7 @@ impl Default for MacOsSystemDriver {
             #[cfg(target_os = "macos")]
             cursor_controls: Mutex::default(),
             #[cfg(target_os = "macos")]
-            herdr_controls: Mutex::default(),
+            rex_controls: Mutex::default(),
             isolated: AtomicBool::new(false),
             model_picker_mouse_deltas: Arc::new(Mutex::new(Vec::new())),
             model_picker_mouse_tap: Mutex::new(None),
@@ -1982,7 +1982,7 @@ impl MacOsSystemDriver {
             #[cfg(target_os = "macos")]
             cursor_controls: Mutex::default(),
             #[cfg(target_os = "macos")]
-            herdr_controls: Mutex::default(),
+            rex_controls: Mutex::default(),
             isolated: AtomicBool::new(true),
             model_picker_mouse_deltas: Arc::new(Mutex::new(Vec::new())),
             model_picker_mouse_tap: Mutex::new(None),
@@ -1999,7 +1999,7 @@ impl MacOsSystemDriver {
             #[cfg(target_os = "macos")]
             cursor_controls: Mutex::default(),
             #[cfg(target_os = "macos")]
-            herdr_controls: Mutex::default(),
+            rex_controls: Mutex::default(),
             isolated: AtomicBool::new(true),
             model_picker_mouse_deltas: Arc::new(Mutex::new(Vec::new())),
             model_picker_mouse_tap: Mutex::new(None),
@@ -2257,25 +2257,21 @@ impl HostOsDriver for MacOsSystemDriver {
         self.managed_controls.toggle_dictation(adapter)
     }
 
-    fn capture_herdr_stop_target(&self) -> Option<String> {
+    fn capture_rex_stop_target(&self) -> Option<String> {
         #[cfg(target_os = "macos")]
         if !self.is_isolated_environment() {
-            return crate::herdr::HerdrControls::stop_target();
+            return crate::rex::RexControls::stop_target();
         }
         None
     }
 
-    fn herdr_action(&self, command: &str, admitted: &dyn Fn() -> bool) -> Result<(), String> {
+    fn rex_action(&self, command: &str, admitted: &dyn Fn() -> bool) -> Result<(), String> {
         #[cfg(target_os = "macos")]
         if !self.is_isolated_environment() {
-            return self
-                .herdr_controls
-                .lock()
-                .unwrap()
-                .execute(command, admitted);
+            return self.rex_controls.lock().unwrap().execute(command, admitted);
         }
         let _ = (command, admitted);
-        Err("blocked:herdr_connection_unavailable".into())
+        Err("blocked:rex_connection_unavailable".into())
     }
 
     fn cursor_action(&self, command: &str, admitted: &dyn Fn() -> bool) -> Result<(), String> {
@@ -2307,7 +2303,7 @@ impl HostOsDriver for MacOsSystemDriver {
 
     fn stop_owned_dictations(&self) -> Result<(), String> {
         #[cfg(target_os = "macos")]
-        self.herdr_controls.lock().unwrap().forget_draft();
+        self.rex_controls.lock().unwrap().forget_draft();
         let cursor = self.stop_owned_cursor_dictation();
         self.managed_controls.stop_owned_dictations().and(cursor)
     }
@@ -3416,11 +3412,11 @@ pub(crate) fn describe_resolved_action(action: &ResolvedHostAction) -> ActionDes
             }
         }
         ResolvedHostAction::AgentCommand { adapter, command } => {
-            if adapter == "herdr" && command.starts_with("stop:") {
+            if adapter == "rex" && command.starts_with("stop:") {
                 return ActionDescriptor {
                     action_type: "agent_command".into(),
-                    target: "herdr".into(),
-                    detail: "herdr/stop".into(),
+                    target: "rex".into(),
+                    detail: "rex/stop".into(),
                     text_byte_len: None,
                 };
             }
@@ -3857,9 +3853,9 @@ impl<D: HostOsDriver> LiveHostActionExecutor<D> {
         effect(&self.driver)
     }
 
-    pub fn capture_herdr_stop_target(&self) -> Option<String> {
+    pub fn capture_rex_stop_target(&self) -> Option<String> {
         let _execution = self.execution_lock.try_lock().ok()?;
-        self.driver.capture_herdr_stop_target()
+        self.driver.capture_rex_stop_target()
     }
 
     pub fn execute_when(
@@ -4090,8 +4086,8 @@ impl<D: HostOsDriver> LiveHostActionExecutor<D> {
                 } else {
                     adapter.as_str()
                 };
-                if effective_adapter == "herdr" {
-                    return match self.driver.herdr_action(command, &admitted) {
+                if effective_adapter == "rex" {
+                    return match self.driver.rex_action(command, &admitted) {
                         Ok(()) => make_receipt("executed", desc.detail),
                         Err(error) if error.starts_with("unconfirmed:") => {
                             make_receipt("unconfirmed", error)

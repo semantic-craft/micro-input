@@ -5,13 +5,13 @@ pub mod codex_sessions;
 pub mod diagnostics;
 pub mod executor;
 pub(crate) mod grokbot_ax_labels;
-#[cfg(target_os = "macos")]
-mod herdr;
 pub mod instance_lock;
 pub mod managed_controls;
 pub mod native_ax;
 pub mod passive_panel;
 pub mod private_fs;
+#[cfg(target_os = "macos")]
+pub(crate) mod rex;
 #[cfg(feature = "qa-runner")]
 pub mod scenarios;
 pub mod session_navigation;

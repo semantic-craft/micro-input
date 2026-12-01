@@ -5,7 +5,7 @@
 ## 当前版本与架构基线
 
 - **最新发行标签**：[v0.12.6](releases/v0.12.6.md)（`CFBundleShortVersionString = 0.12.6`，build `23`；上一版见 [v0.12.5](releases/v0.12.5.md)）。
-- **主线演进（v0.12.6 基线）**：新增 Cursor Agents Window 预设和可显式应用的第 4 层板载路由（PR #191、#192）。Herdr 接替未定制的内置 Grok Bot 方案，经本机窗口与 Core 接口控制会话，支持四向摇杆和定向草稿提交。
+- **主线演进（v0.12.6 基线）**：新增 Cursor Agents Window 预设和可显式应用的第 4 层板载路由（PR #191、#192）。内置 `Rex` 方案接替未定制的 `Herdr` 与旧版 `Grok Bot` 默认方案，经本机 `rex.control.v1` Unix Socket WebSocket 与无障碍窗口守卫控制会话、待处理队列、终端滚动、四向摇杆和定向草稿提交。
 - **技术架构**：七个纯 Rust 内核 crate（`mi-proto`、`mi-transport`、`mi-model`、`mi-session`、`mi-bridge`、`mi-macos`、`mi-core`）+ `crates/mi-ffi` 9 函数 `extern "C"` 静态库 + 13 个原生 SwiftUI/AppKit 源文件（`app/MicroInput`），经 `CoreStore` `@Observable` + 12 个 `Equatable` 域切片驱动界面；静态与安全边界由 `scripts/check-boundaries.py` 强制执行 `R-C01` 至 `R-C16`。
 
 ## 已实现与已验证能力
@@ -24,7 +24,7 @@
 
 ### 2. 桌面应用控制、听写与工作台
 
-- **5+1 桌面方案**：内置 `Antigravity`、`Codex · Micro Input`、`DeepSeek Harness`、`Herdr`、`Cursor` 与通配通用方案「其他软件」（默认映射苹果 `Fn` 键）；采用「六层板载路由 + 菜单栏手动切换 + 锁定当前方案」，前台应用自动跟随已依据 `R-C11` 退役，旧版未改动历史预设在打开时自动退役迁移。
+- **5+1 桌面方案**：内置 `Antigravity`、`Codex · Micro Input`、`DeepSeek Harness`、`Rex`、`Cursor` 与通配通用方案「其他软件」（默认映射苹果 `Fn` 键）；采用「六层板载路由 + 菜单栏手动切换 + 锁定当前方案」，前台应用自动跟随已依据 `R-C11` 退役，旧版未改动历史预设在打开时自动退役迁移。
 - **旋钮模型选择器与轮盘菜单**：桌面 Agent 方案下左右旋钮直接原位展开并切换模型/推理力度，短按与长按统一触发会话搜索；软件模式下的「轮盘菜单」以回中离中机制驱动八向选择。
 - **可控听写与无障碍聚焦**：区分按住说话（`Antigravity`、`DSH`，120 秒上限与原窗口/控件锁）与点击听写（`Codex` 停录读回后提交。旧自定义 `Grok Bot` 映射仍支持停录转写提交和无障碍语音聊天）；通过批读属性与定向 `AXChildren` 校验将 Antigravity 聚焦延迟降低 39.7%（见 [架构决策](DECISIONS.md)）。
 - **本地文档、配置编辑与日常体验**：支持 `v2` 原子持久化、结构与动作差异审阅、整次撤销/重做、`1U+1U`/`2U` 底行合并（`WideKeyMerger`）、菜单栏 `⇧⌘M` 弹层、中英双语即时切换、`SMAppService` 开机静默驻留、Sparkle Ed25519 自动更新与 `mi draft` CLI 提案审阅。

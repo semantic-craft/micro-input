@@ -467,6 +467,18 @@ const ACTION_NAME_EN_TABLE: &[(&str, &str, &str, &str)] = &[
     ("会话前进", "Session history forward", "Forward", "Forward"),
     ("上一个 Space", "Previous Space", "Prev Space", "Prev Space"),
     ("下一个 Space", "Next Space", "Next Space", "Next Space"),
+    (
+        "上一个 Session",
+        "Previous Session",
+        "Prev Session",
+        "Prev Session",
+    ),
+    (
+        "下一个 Session",
+        "Next Session",
+        "Next Session",
+        "Next Session",
+    ),
     ("上一个 Tab", "Previous Tab", "Prev Tab", "Prev Tab"),
     ("下一个 Tab", "Next Tab", "Next Tab", "Next Tab"),
     (

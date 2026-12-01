@@ -695,8 +695,8 @@ impl WorkbenchStore {
     }
 
     pub fn find_canonical_profile_id(&self, agent: CanonicalAgent) -> Option<String> {
-        if agent == CanonicalAgent::Herdr {
-            return mi_model::preset::herdr_starter_profile_id(&self.document_store.draft.document)
+        if agent == CanonicalAgent::Rex {
+            return mi_model::preset::rex_starter_profile_id(&self.document_store.draft.document)
                 .map(str::to_owned);
         }
         self.document_store
@@ -726,8 +726,8 @@ impl WorkbenchStore {
     }
 
     pub(super) fn default_host_profile_id(&self, agent: CanonicalAgent) -> Option<String> {
-        if agent == CanonicalAgent::Herdr {
-            return mi_model::preset::herdr_starter_profile_id(
+        if agent == CanonicalAgent::Rex {
+            return mi_model::preset::rex_starter_profile_id(
                 &self.document_store.host_store().draft.document,
             )
             .map(str::to_owned);
@@ -1759,7 +1759,7 @@ impl WorkbenchStore {
             timestamp_ms: 0,
         };
         let previous_history = self.navigation_history.clone();
-        let active_herdr = self.projection_inputs().is_herdr_starter_active();
+        let active_rex = self.projection_inputs().is_rex_starter_active();
         let action = match intent {
             RadialIntent::CheatSheet => {
                 let sheet = self.build_cheat_sheet_projection();
@@ -1790,15 +1790,15 @@ impl WorkbenchStore {
                     if *submit { "submit-prompt" } else { "prompt" }
                 ),
             },
-            RadialIntent::Stop { .. } if active_herdr => {
-                let Some(target) = &session.herdr_stop_target else {
-                    let receipt = local_receipt("blocked", "herdr_terminal_unavailable");
+            RadialIntent::Stop { .. } if active_rex => {
+                let Some(target) = &session.rex_stop_target else {
+                    let receipt = local_receipt("blocked", "rex_block_unavailable");
                     self.update_host_caution_from_receipt(&receipt, self.update_now);
                     self.record_host_action_receipt(receipt.clone());
                     return receipt;
                 };
                 ResolvedHostAction::AgentCommand {
-                    adapter: "herdr".into(),
+                    adapter: "rex".into(),
                     command: format!("stop:{target}"),
                 }
             }
@@ -1816,9 +1816,9 @@ impl WorkbenchStore {
                     .into(),
                 }
             }
-            RadialIntent::NavigateBack | RadialIntent::NavigateForward if active_herdr => {
+            RadialIntent::NavigateBack | RadialIntent::NavigateForward if active_rex => {
                 ResolvedHostAction::AgentCommand {
-                    adapter: "herdr".into(),
+                    adapter: "rex".into(),
                     command: if matches!(intent, RadialIntent::NavigateBack) {
                         "history-back"
                     } else {
@@ -1962,9 +1962,9 @@ impl WorkbenchStore {
                 }
                 let mut slots = self.resolve_current_radial_slots();
                 let locale = self.projection_inputs().resolved_locale;
-                let herdr_executor = self
+                let rex_executor = self
                     .projection_inputs()
-                    .is_herdr_starter_active()
+                    .is_rex_starter_active()
                     .then(|| Arc::clone(&self.live_executor));
                 let anchor_frame = PassivePanelFrameSpec::for_radial(
                     self.last_cursor_position,
@@ -1972,13 +1972,13 @@ impl WorkbenchStore {
                 )
                 .frame;
                 let confirmed = self.radial_state.update(sample, now, || {
-                    let herdr_stop_target = herdr_executor.and_then(|executor| {
+                    let rex_stop_target = rex_executor.and_then(|executor| {
                         slots[6].intent.as_ref()?;
-                        let target = executor.capture_herdr_stop_target();
+                        let target = executor.capture_rex_stop_target();
                         if target.is_none() {
                             slots[6].intent = None;
                             slots[6].unavailable_reason =
-                                Some(crate::i18n::tr("Herdr 未确认正在工作的目标", locale).into());
+                                Some(crate::i18n::tr("Rex 未确认正在工作的目标", locale).into());
                         }
                         target
                     });
@@ -1988,7 +1988,7 @@ impl WorkbenchStore {
                         slots,
                         selected: None,
                         anchor_frame,
-                        herdr_stop_target,
+                        rex_stop_target,
                     })
                 });
                 if let Some((confirmed_session, intent)) = confirmed {

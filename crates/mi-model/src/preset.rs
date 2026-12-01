@@ -1529,7 +1529,7 @@ fn agent_starter_specs() -> (Vec<AgentProfileSpec>, Vec<AgentProfileSpec>) {
         replace_codex_top_six_with_session_keys(codex_assignments);
     }
 
-    specs.push(("Herdr", herdr_starter_assignments()));
+    specs.push(("Rex", rex_starter_assignments()));
     specs.push(("Cursor", cursor_assignments()));
     (specs, legacy_specs)
 }
@@ -2021,7 +2021,50 @@ fn grokbot_starter_assignments() -> Vec<AgentAssignment> {
     ]
 }
 
-fn herdr_starter_assignments() -> Vec<AgentAssignment> {
+fn rex_starter_assignments() -> Vec<AgentAssignment> {
+    [
+        (0, "rex-history-back", "会话后退", "history-back"),
+        (1, "rex-history-forward", "会话前进", "history-forward"),
+        (2, "rex-session-prev", "上一个 Session", "session-prev"),
+        (3, "rex-tab-prev", "上一个 Tab", "tab-prev"),
+        (4, "rex-tab-next", "下一个 Tab", "tab-next"),
+        (5, "rex-session-next", "下一个 Session", "session-next"),
+        (6, "rex-next-attention", "下一条待处理", "next-attention"),
+        (7, "rex-approve", "批准（预留）", "approve-reserved"),
+        (8, "rex-deny", "拒绝（预留）", "deny-reserved"),
+        (9, "rex-new-agent", "新建会话", "new-agent"),
+        (
+            11,
+            "rex-dictation",
+            "按住听写（预留）",
+            "dictation-reserved",
+        ),
+        (12, "rex-submit", "发送", "submit"),
+        (13, "rex-scroll-up", "向上滚动终端", "scroll-up"),
+        (14, "rex-scroll-down", "向下滚动终端", "scroll-down"),
+        (15, "rex-scroll-bottom", "跳到终端底部", "scroll-to-bottom"),
+        (16, "rex-stick-back", "会话后退", "history-back"),
+        (18, "rex-stick-forward", "会话前进", "history-forward"),
+        (19, "rex-stick-continue", "继续（草稿）", "prompt:Continue"),
+    ]
+    .into_iter()
+    .map(|(slot, id, label, command)| {
+        (
+            slot,
+            id,
+            label,
+            "Agent",
+            "Rex",
+            ActionKind::AgentCommand {
+                adapter: "rex".into(),
+                command: command.into(),
+            },
+        )
+    })
+    .collect()
+}
+
+fn retired_herdr_starter_assignments() -> Vec<AgentAssignment> {
     [
         (0, "herdr-history-back", "会话后退", "history-back"),
         (1, "herdr-history-forward", "会话前进", "history-forward"),
@@ -2074,42 +2117,63 @@ fn herdr_starter_assignments() -> Vec<AgentAssignment> {
     .collect()
 }
 
-pub fn herdr_starter_profile_id(doc: &LocalDocumentV2) -> Option<&str> {
+pub fn rex_starter_profile_id(doc: &LocalDocumentV2) -> Option<&str> {
     doc.editable.graph.profile_order.iter().find_map(|id| {
-        (doc.editable.graph.profiles[id].name == "Herdr"
+        (doc.editable.graph.profiles[id].name == "Rex"
             && doc.editable.source_refs.get(id).is_some_and(|source| {
-                source["kind"] == "starter-profile" && source["preset"] == "herdr"
+                source["kind"] == "starter-profile" && source["preset"] == "rex"
             }))
         .then_some(id.as_str())
     })
 }
 
-pub fn herdr_starter_needs_joystick_migration(doc: &LocalDocumentV2, profile_id: &str) -> bool {
-    if herdr_starter_profile_id(doc) != Some(profile_id)
-        || doc.editable.source_refs[profile_id]
-            .get("version")
-            .is_some()
-    {
-        return false;
+fn unmodified_herdr_starter_profile(doc: &LocalDocumentV2) -> Option<(&str, &str)> {
+    if rex_starter_profile_id(doc).is_some() {
+        return None;
     }
-    let [lid] = doc.editable.graph.profiles[profile_id]
-        .layer_order
-        .as_slice()
-    else {
-        return false;
-    };
-    let layer = &doc.editable.graph.layers[lid];
-    let old_assignments: Vec<_> = herdr_starter_assignments()
-        .into_iter()
+    let v2_assignments = retired_herdr_starter_assignments();
+    let v1_assignments: Vec<_> = v2_assignments
+        .iter()
         .filter(|(slot, ..)| *slot < 16)
+        .cloned()
         .collect();
-    layer.name == "基础层"
-        && layer_has_expected_starter_joystick("Herdr", layer)
-        && layer_matches_starter_assignments(doc, layer, &old_assignments)
+    doc.editable.graph.profile_order.iter().find_map(|id| {
+        let profile = doc.editable.graph.profiles.get(id)?;
+        let source = doc.editable.source_refs.get(id)?;
+        if profile.name != "Herdr"
+            || source["kind"] != "starter-profile"
+            || source["preset"] != "herdr"
+        {
+            return None;
+        }
+        let [layer_id] = profile.layer_order.as_slice() else {
+            return None;
+        };
+        let layer = doc.editable.graph.layers.get(layer_id)?;
+        if layer.name != "基础层"
+            || !layer.control_settings.as_ref().is_some_and(|settings| {
+                settings.joystick_mode == "logical_sectors"
+                    && settings.active_sectors == 4
+                    && settings.encoder_hold_action_id.is_none()
+            })
+            || !layer
+                .controls
+                .values()
+                .all(|control| control.original == json!("Empty"))
+        {
+            return None;
+        }
+        let matches_v2 = layer_matches_starter_assignments(doc, layer, &v2_assignments);
+        let matches_v1 = source
+            .get("version")
+            .is_none_or(|version| version == &json!(1))
+            && layer_matches_starter_assignments(doc, layer, &v1_assignments);
+        (matches_v2 || matches_v1).then_some((id.as_str(), layer_id.as_str()))
+    })
 }
 
 fn unmodified_grokbot_profile(doc: &LocalDocumentV2) -> Option<(&str, &str)> {
-    if herdr_starter_profile_id(doc).is_some() {
+    if rex_starter_profile_id(doc).is_some() {
         return None;
     }
     let assignments = grokbot_starter_assignments();
@@ -2671,41 +2735,30 @@ pub fn install_agent_starter_profiles(draft: &mut Draft) -> Result<Vec<String>, 
     for pid in retired_unmodified_starter_profile_ids(&work.document) {
         work.delete_profile(&pid)?;
     }
-    let migrated_herdr_id = unmodified_grokbot_profile(&work.document)
-        .map(|(profile, layer)| (profile.to_owned(), layer.to_owned()));
-    if let Some((profile, layer)) = &migrated_herdr_id {
+    let migrated_rex_id = if let Some((profile, layer)) =
+        unmodified_herdr_starter_profile(&work.document)
+            .map(|(profile, layer)| (profile.to_owned(), layer.to_owned()))
+    {
+        for (slot, ..) in retired_herdr_starter_assignments() {
+            work.unassign(&json!(profile), &json!(layer), slot)?;
+        }
+        work.rename_profile(&profile, "Rex")?;
+        Some((profile, layer))
+    } else if let Some((profile, layer)) = unmodified_grokbot_profile(&work.document)
+        .map(|(profile, layer)| (profile.to_owned(), layer.to_owned()))
+    {
         for (slot, ..) in grokbot_starter_assignments() {
             work.unassign(&json!(profile), &json!(layer), slot)?;
         }
-        work.rename_profile(profile, "Herdr")?;
-    }
+        work.rename_profile(&profile, "Rex")?;
+        Some((profile, layer))
+    } else {
+        None
+    };
     for (profile_name, assignments) in specs {
         let is_native_oai_profile = matches!(profile_name, "Codex");
-        let existing_id = if profile_name == "Herdr" {
-            if let Some(id) = herdr_starter_profile_id(&work.document).map(str::to_owned) {
-                if herdr_starter_needs_joystick_migration(&work.document, &id) {
-                    let lid = work.document.editable.graph.profiles[&id].layer_order[0].clone();
-                    for (slot, action_id, name, category, detail, kind) in
-                        assignments.into_iter().filter(|(slot, ..)| *slot >= 16)
-                    {
-                        work.assign(
-                            &json!(id),
-                            &json!(lid),
-                            slot,
-                            crate::draft::Action {
-                                id: action_id.into(),
-                                name: name.into(),
-                                category: category.into(),
-                                detail: detail.into(),
-                                payload: serde_json::to_value(kind).map_err(|e| e.to_string())?,
-                            },
-                        )?;
-                    }
-                    work.mutate(|doc| {
-                        doc.editable.source_refs.get_mut(&id).unwrap()["version"] = json!(2);
-                        Ok(())
-                    })?;
-                }
+        let existing_id = if profile_name == "Rex" {
+            if let Some(id) = rex_starter_profile_id(&work.document).map(str::to_owned) {
                 created_ids.push(id);
                 continue;
             }
@@ -3232,9 +3285,8 @@ pub fn install_agent_starter_profiles(draft: &mut Draft) -> Result<Vec<String>, 
                 Ok(())
             })?;
             pid
-        } else if let Some((profile, _)) = migrated_herdr_id
-            .as_ref()
-            .filter(|_| profile_name == "Herdr")
+        } else if let Some((profile, _)) =
+            migrated_rex_id.as_ref().filter(|_| profile_name == "Rex")
         {
             profile.clone()
         } else {
@@ -3292,10 +3344,10 @@ pub fn install_agent_starter_profiles(draft: &mut Draft) -> Result<Vec<String>, 
             },
         )?;
         work.mutate(|doc| {
-            if profile_name == "Herdr" {
+            if profile_name == "Rex" {
                 doc.editable.source_refs.insert(
                     pid.clone(),
-                    json!({"kind":"starter-profile", "preset":"herdr", "version":2}),
+                    json!({"kind":"starter-profile", "preset":"rex", "version":1}),
                 );
             }
             let p = doc
@@ -3445,7 +3497,7 @@ pub fn local_codex_profile_needs_starter_slot_migration(
 }
 
 fn starter_joystick_defaults(profile_name: &str) -> (&'static str, u32) {
-    if matches!(profile_name, "Antigravity" | "Cursor" | "Herdr") {
+    if matches!(profile_name, "Antigravity" | "Cursor" | "Rex") {
         ("logical_sectors", 4)
     } else {
         ("mouse", 0)
@@ -4319,25 +4371,25 @@ mod agent_migration_tests {
             }
         }
 
-        let herdr_pid = draft
+        let rex_pid = draft
             .document
             .editable
             .graph
             .profiles
             .iter()
-            .find(|(_, p)| p.name == "Herdr")
+            .find(|(_, p)| p.name == "Rex")
             .unwrap()
             .0
             .clone();
-        let herdr_lid = draft.document.editable.graph.profiles[&herdr_pid].layer_order[0].clone();
+        let rex_lid = draft.document.editable.graph.profiles[&rex_pid].layer_order[0].clone();
         let prompt_continue = crate::draft::actions()
             .into_iter()
             .find(|a| a.id == "prompt-continue")
             .unwrap();
         draft
-            .assign(&json!(herdr_pid), &json!(herdr_lid), 16, prompt_continue)
+            .assign(&json!(rex_pid), &json!(rex_lid), 16, prompt_continue)
             .unwrap();
-        let herdr_before = draft.document.editable.graph.layers[&herdr_lid].clone();
+        let rex_before = draft.document.editable.graph.layers[&rex_lid].clone();
 
         let upgraded_ids = install_agent_starter_profiles(&mut draft).unwrap();
         assert_eq!(
@@ -4374,26 +4426,226 @@ mod agent_migration_tests {
         }
 
         assert!(
-            draft.document.editable.graph.layers[&herdr_lid] == herdr_before,
-            "User-customized Herdr profile (with joystick prompt) must remain untouched"
+            draft.document.editable.graph.layers[&rex_lid] == rex_before,
+            "User-customized Rex profile (with joystick prompt) must remain untouched"
         );
     }
 
     #[test]
-    fn shipped_herdr_profile_routes_navigation_and_preserves_cursor() {
+    fn shipped_rex_profile_routes_navigation_and_preserves_cursor() {
         let mut draft = Draft::default();
         let ids = install_agent_starter_profiles(&mut draft).unwrap();
         let profiles = &draft.document.editable.graph.profiles;
-        let herdr = ids.iter().find(|id| profiles[*id].name == "Herdr").unwrap();
+        let rex = ids.iter().find(|id| profiles[*id].name == "Rex").unwrap();
+        assert_eq!(rex_starter_profile_id(&draft.document), Some(rex.as_str()));
+        assert_eq!(
+            draft.document.editable.source_refs.get(rex),
+            Some(&json!({"kind": "starter-profile", "preset": "rex", "version": 1}))
+        );
         assert!(ids.iter().all(|id| profiles[id].name != "Grok Bot"));
+        assert!(ids.iter().all(|id| profiles[id].name != "Herdr"));
         assert!(ids.iter().any(|id| profiles[id].name == "Cursor"));
         for (binding, command) in [
             ("AG00", "history-back"),
-            ("AG05", "space-next"),
+            ("AG01", "history-forward"),
+            ("AG02", "session-prev"),
+            ("AG03", "tab-prev"),
+            ("AG04", "tab-next"),
+            ("AG05", "session-next"),
             ("AG06", "next-attention"),
+            ("AG07", "approve-reserved"),
+            ("AG08", "deny-reserved"),
             ("AG09", "new-agent"),
+            ("AG11", "dictation-reserved"),
             ("AG12", "submit"),
+            ("AG13", "scroll-up"),
+            ("AG14", "scroll-down"),
             ("ENC_CLK", "scroll-to-bottom"),
+            ("AG15", "history-back"),
+            ("AG17", "history-forward"),
+            ("AG18", "prompt:Continue"),
+        ] {
+            assert_eq!(
+                crate::host_router::resolve_host_action(&draft.document, Some(rex), binding, true)
+                    .unwrap(),
+                crate::host_router::ResolvedHostAction::AgentCommand {
+                    adapter: "rex".into(),
+                    command: command.into(),
+                }
+            );
+        }
+        assert!(crate::host_router::resolve_host_action_with_layout(
+            &draft.document,
+            Some(rex),
+            "AG10",
+            true,
+            false,
+            crate::host_router::BottomRowLayout::Split
+        )
+        .is_none());
+    }
+
+    fn install_shipped_herdr_starter(draft: &mut Draft, version: Option<u32>) -> (String, String) {
+        let pid = draft.create_profile("Herdr").unwrap();
+        let lid = draft.document.editable.graph.profiles[&pid].layer_order[0].clone();
+        draft
+            .set_control_settings(
+                &pid,
+                &lid,
+                crate::control_settings::ControlSettings {
+                    joystick_mode: "logical_sectors".into(),
+                    active_sectors: 4,
+                    encoder_hold_action_id: None,
+                },
+            )
+            .unwrap();
+        let include_joystick = version == Some(2);
+        for (slot, id, name, category, detail, kind) in retired_herdr_starter_assignments() {
+            if !include_joystick && slot >= 16 {
+                continue;
+            }
+            draft
+                .assign(
+                    &json!(pid),
+                    &json!(lid),
+                    slot,
+                    crate::draft::Action {
+                        id: id.into(),
+                        name: name.into(),
+                        category: category.into(),
+                        detail: detail.into(),
+                        payload: serde_json::to_value(kind).unwrap(),
+                    },
+                )
+                .unwrap();
+        }
+        let source_ref = match version {
+            Some(v) => json!({"kind": "starter-profile", "preset": "herdr", "version": v}),
+            None => json!({"kind": "starter-profile", "preset": "herdr"}),
+        };
+        draft
+            .mutate(|doc| {
+                doc.editable.source_refs.insert(pid.clone(), source_ref);
+                Ok(())
+            })
+            .unwrap();
+        (pid, lid)
+    }
+
+    #[test]
+    fn unmodified_herdr_v2_migrates_in_place_to_rex_preserving_id_and_preferences() {
+        let dir = tempfile::tempdir().unwrap();
+        let doc_path = dir.path().join("workbench.json");
+        let mut store = crate::storage::DocumentStore::default();
+        store.open(doc_path.clone()).unwrap();
+        let mut herdr_pid = String::new();
+        let mut herdr_lid = String::new();
+        store
+            .update(|draft| {
+                let (pid, lid) = install_shipped_herdr_starter(draft, Some(2));
+                herdr_pid = pid;
+                herdr_lid = lid;
+                Ok(())
+            })
+            .unwrap();
+        store
+            .set_host_active_profile(Some(herdr_pid.clone()))
+            .unwrap();
+        store
+            .apply_routing_operation(crate::storage::routing::RoutingOperation::LockProfile {
+                profile_id: Some(herdr_pid.clone()),
+            })
+            .unwrap();
+
+        let mut ids = Vec::new();
+        store
+            .update(|draft| {
+                ids = install_agent_starter_profiles(draft)?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(ids.len(), 7);
+        assert_eq!(
+            rex_starter_profile_id(&store.draft.document),
+            Some(herdr_pid.as_str())
+        );
+        assert_eq!(
+            store.draft.document.editable.graph.profiles[&herdr_pid].name,
+            "Rex"
+        );
+        assert_eq!(
+            store.draft.document.editable.graph.profiles[&herdr_pid].layer_order,
+            vec![herdr_lid]
+        );
+        assert_eq!(
+            store.draft.document.editable.source_refs.get(&herdr_pid),
+            Some(&json!({"kind": "starter-profile", "preset": "rex", "version": 1}))
+        );
+        assert_eq!(store.host_active_profile_id(), Some(herdr_pid.clone()));
+        assert_eq!(store.locked_profile_id(), Some(herdr_pid.clone()));
+        assert_eq!(
+            crate::host_router::resolve_host_action(
+                &store.draft.document,
+                Some(&herdr_pid),
+                "AG02",
+                true
+            ),
+            Some(crate::host_router::ResolvedHostAction::AgentCommand {
+                adapter: "rex".into(),
+                command: "session-prev".into(),
+            })
+        );
+        assert_eq!(
+            crate::host_router::resolve_host_action(
+                &store.draft.document,
+                Some(&herdr_pid),
+                "AG18",
+                true
+            ),
+            Some(crate::host_router::ResolvedHostAction::AgentCommand {
+                adapter: "rex".into(),
+                command: "prompt:Continue".into(),
+            })
+        );
+
+        let before = serde_json::to_value(&store.draft.document.editable).unwrap();
+        let rev = store.draft.revision;
+        let ids_again = install_agent_starter_profiles(&mut store.draft).unwrap();
+        assert_eq!(ids_again, ids);
+        assert_eq!(store.draft.revision, rev);
+        assert_eq!(
+            serde_json::to_value(&store.draft.document.editable).unwrap(),
+            before
+        );
+    }
+
+    #[test]
+    fn unmodified_herdr_v1_migrates_in_place_to_rex_with_joystick_slots() {
+        let mut draft = Draft::default();
+        let (herdr_pid, herdr_lid) = install_shipped_herdr_starter(&mut draft, None);
+
+        let ids = install_agent_starter_profiles(&mut draft).unwrap();
+        assert_eq!(ids.len(), 7);
+        assert_eq!(
+            rex_starter_profile_id(&draft.document),
+            Some(herdr_pid.as_str())
+        );
+        assert_eq!(
+            draft.document.editable.graph.profiles[&herdr_pid].name,
+            "Rex"
+        );
+        assert_eq!(
+            draft.document.editable.graph.profiles[&herdr_pid].layer_order,
+            vec![herdr_lid]
+        );
+        assert_eq!(
+            draft.document.editable.source_refs.get(&herdr_pid),
+            Some(&json!({"kind": "starter-profile", "preset": "rex", "version": 1}))
+        );
+        for (binding, command) in [
+            ("AG00", "history-back"),
+            ("AG02", "session-prev"),
+            ("AG05", "session-next"),
             ("AG15", "history-back"),
             ("AG17", "history-forward"),
             ("AG18", "prompt:Continue"),
@@ -4401,63 +4653,65 @@ mod agent_migration_tests {
             assert_eq!(
                 crate::host_router::resolve_host_action(
                     &draft.document,
-                    Some(herdr),
+                    Some(&herdr_pid),
                     binding,
                     true
-                )
-                .unwrap(),
-                crate::host_router::ResolvedHostAction::AgentCommand {
-                    adapter: "herdr".into(),
+                ),
+                Some(crate::host_router::ResolvedHostAction::AgentCommand {
+                    adapter: "rex".into(),
                     command: command.into(),
-                }
+                })
             );
         }
     }
 
     #[test]
-    fn restores_herdr_joystick_bindings_only_for_the_unchanged_incomplete_starter() {
-        let mut draft = Draft::default();
-        install_agent_starter_profiles(&mut draft).unwrap();
-        let id = herdr_starter_profile_id(&draft.document)
-            .unwrap()
-            .to_owned();
-        let lid = draft.document.editable.graph.profiles[&id].layer_order[0].clone();
-        let complete = draft.document.clone();
-        for slot in [16, 18, 19] {
-            draft.unassign(&json!(id), &json!(lid), slot).unwrap();
-        }
-        assert!(!herdr_starter_needs_joystick_migration(
-            &draft.document,
-            &id
-        ));
-        draft
-            .document
-            .editable
-            .source_refs
-            .get_mut(&id)
-            .unwrap()
-            .as_object_mut()
-            .unwrap()
-            .remove("version");
-        assert!(herdr_starter_needs_joystick_migration(&draft.document, &id));
+    fn customized_herdr_starter_is_preserved_and_rex_is_installed_alongside() {
+        for remove_joystick_on_v2 in [false, true] {
+            let mut draft = Draft::default();
+            let (herdr_pid, herdr_lid) = install_shipped_herdr_starter(&mut draft, Some(2));
+            if remove_joystick_on_v2 {
+                for slot in [16, 18, 19] {
+                    draft
+                        .unassign(&json!(herdr_pid), &json!(herdr_lid), slot)
+                        .unwrap();
+                }
+            } else {
+                draft
+                    .assign(
+                        &json!(herdr_pid),
+                        &json!(herdr_lid),
+                        0,
+                        crate::draft::Action {
+                            id: "custom-herdr-slot0".into(),
+                            name: "自定义 Herdr 动作".into(),
+                            category: "文本".into(),
+                            detail: "保留".into(),
+                            payload: json!({"type": "text", "text": "keep-custom-herdr"}),
+                        },
+                    )
+                    .unwrap();
+            }
+            let herdr_layer_before = draft.document.editable.graph.layers[&herdr_lid].clone();
 
-        let incomplete = draft.document.clone();
-        draft.unassign(&json!(id), &json!(lid), 0).unwrap();
-        assert!(!herdr_starter_needs_joystick_migration(
-            &draft.document,
-            &id
-        ));
-        draft.document = incomplete;
-        install_agent_starter_profiles(&mut draft).unwrap();
-        assert_eq!(herdr_starter_profile_id(&draft.document), Some(id.as_str()));
-        assert!(!herdr_starter_needs_joystick_migration(
-            &draft.document,
-            &id
-        ));
-        for binding in ["AG00", "AG15", "AG17", "AG18"] {
-            let resolve =
-                |doc| crate::host_router::resolve_host_action(doc, Some(&id), binding, true);
-            assert_eq!(resolve(&draft.document), resolve(&complete));
+            let ids = install_agent_starter_profiles(&mut draft).unwrap();
+            let rex_pid = rex_starter_profile_id(&draft.document)
+                .expect("built-in Rex installed alongside customized Herdr")
+                .to_owned();
+            assert_ne!(rex_pid, herdr_pid);
+            assert!(ids.contains(&rex_pid));
+            assert_eq!(
+                draft.document.editable.graph.profiles[&herdr_pid].name,
+                "Herdr"
+            );
+            assert!(draft.document.editable.graph.layers[&herdr_lid] == herdr_layer_before);
+            let before_second = serde_json::to_value(&draft.document.editable).unwrap();
+            let ids_second = install_agent_starter_profiles(&mut draft).unwrap();
+            assert_eq!(ids_second, ids);
+            assert_eq!(
+                serde_json::to_value(&draft.document.editable).unwrap(),
+                before_second
+            );
         }
     }
 
@@ -4499,7 +4753,7 @@ mod agent_migration_tests {
     }
 
     #[test]
-    fn herdr_migrates_only_the_grokbot_default_in_place() {
+    fn rex_migrates_only_the_grokbot_default_in_place() {
         let mut draft = Draft::default();
         let (old_herdr, _) = install_canonical_legacy_herdr(&mut draft);
         let customized_herdr = draft.create_profile("Herdr").unwrap();
@@ -4546,7 +4800,8 @@ mod agent_migration_tests {
         let ids = install_agent_starter_profiles(&mut draft).unwrap();
         let doc = &draft.document;
         assert_eq!(ids.len(), 7);
-        assert_eq!(herdr_starter_profile_id(doc), Some(default_id.as_str()));
+        assert_eq!(rex_starter_profile_id(doc), Some(default_id.as_str()));
+        assert_eq!(doc.editable.graph.profiles[&default_id].name, "Rex");
         assert_eq!(
             doc.editable.graph.profiles[&default_id].layer_order,
             [layer_id]

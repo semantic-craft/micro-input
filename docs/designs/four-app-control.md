@@ -1,11 +1,11 @@
 # 桌面应用控制
 
-Micro Input 内置 Antigravity、Herdr、Codex、DeepSeek Harness、Cursor 五套应用适配。普通应用使用「其他软件」方案。选中画布上的键后可录制快捷键，默认的 Fn 语音键也可替换。需要固定某个应用时，可在动作中指定目标；宿主方案由手动选择、「锁定当前方案」或六层板载路由决定，不再跟随前台应用自动切换。
+Micro Input 内置 Antigravity、Rex、Codex、DeepSeek Harness、Cursor 五套应用适配。普通应用使用「其他软件」方案。选中画布上的键后可录制快捷键，默认的 Fn 语音键也可替换。需要固定某个应用时，可在动作中指定目标；宿主方案由手动选择、「锁定当前方案」或六层板载路由决定，不再跟随前台应用自动切换。
 
 | 方案 | 宿主入口 |
 | --- | --- |
 | Antigravity | 原生辅助功能动作与 Antigravity 状态桥。 |
-| Herdr | 通过本机 Herdr 桌面与 Core 接口切换 Space/Tab、跳转待处理 Agent 和滚动终端。审批和听写键位为预留。 |
+| Rex | 通过本机 `rex.control.v1` Unix Socket WebSocket 与无障碍窗口守卫切换 Session/Tab、跳转待处理终端、滚动终端与定向草稿提交。窗口级动作需在 Rex 设置中开启 Remote Control；审批和听写键位为预留。 |
 | Codex | Micro Input 独占 USB 厂商接口，二十个控制全部使用可编辑的 `Codex · Micro Input` 动作。原生设备文件只读保留，不代表原生键盘插件拥有执行权。 |
 | DeepSeek Harness | 桌面版辅助功能与受限的同 Host 会话桥。 |
 | Cursor | Agents Window 原生辅助功能和目标窗口快捷键，保留按住听写与单独发送。 |
