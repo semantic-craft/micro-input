@@ -171,6 +171,7 @@ impl DocumentStore {
                         "open-side-panel" => "打开右边栏",
                         "close-side-panel" => "关闭右边栏",
                         "archive-conversation" => "归档当前会话",
+                        "copy-conversation-id" => "复制当前会话 ID",
                         "prev-conversation" => "上一会话（侧栏轮转）",
                         "next-conversation" => "下一会话（侧栏轮转）",
                         "voice-reply" | "toggle-voice-reply" => "切换语音回复",
@@ -493,7 +494,7 @@ mod tests {
                     assert_eq!(by_id(&binding)["label"], format!("会话 {}", slot + 1));
                 }
                 assert_eq!(by_id("AG06")["label"], "Gemini Live 实时语音");
-                assert_eq!(by_id("AG07")["label"], "归档当前会话");
+                assert_eq!(by_id("AG07")["label"], "复制当前会话 ID");
                 assert_eq!(by_id("AG08")["label"], "打开内置浏览器");
                 assert_eq!(by_id("AG09")["label"], "打开 Side Question");
                 assert_eq!(by_id("AG10")["label"], "在项目中新建会话");

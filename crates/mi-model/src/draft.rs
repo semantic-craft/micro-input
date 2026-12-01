@@ -822,6 +822,7 @@ pub fn actions() -> Vec<Action> {
                 ("ag-open-side-panel", "Antigravity · 打开右边栏", "Agent", "展开 Antigravity 右侧边栏（若已展开则保持不变）", json!({"type":"agent_command","adapter":"antigravity","command":"open-side-panel"})),
                 ("ag-close-side-panel", "Antigravity · 关闭右边栏", "Agent", "收起 Antigravity 右侧边栏（若已收起则保持不变）", json!({"type":"agent_command","adapter":"antigravity","command":"close-side-panel"})),
                 ("ag-archive-conversation", "归档当前会话", "Agent", "归档 Antigravity 当前打开的会话", json!({"type":"agent_command","adapter":"antigravity","command":"archive-conversation"})),
+                ("ag-copy-conversation-id", "复制当前会话 ID", "Agent", "复制 Antigravity 当前打开会话的 ID 到剪贴板", json!({"type":"agent_command","adapter":"antigravity","command":"copy-conversation-id"})),
                 ("codex-scroll-up", "Codex · 向上滚动对话", "Agent", "向上滚动 Codex 当前对话内容（不抢占窗口焦点）", json!({"type":"agent_command","adapter":"codex","command":"scroll-up"})),
                 ("codex-scroll-down", "Codex · 向下滚动对话", "Agent", "向下滚动 Codex 当前对话内容（不抢占窗口焦点）", json!({"type":"agent_command","adapter":"codex","command":"scroll-down"})),
                 ("codex-scroll-to-bottom", "Codex · 跳到底部并聚焦输入", "Agent", "跳回 Codex 对话底部（存在 Scroll to bottom 按钮时优先点击，否则发送向下滚动）", json!({"type":"agent_command","adapter":"codex","command":"scroll-to-bottom"})),

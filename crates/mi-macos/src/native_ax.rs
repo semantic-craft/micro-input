@@ -61,6 +61,9 @@ impl ManagedAxProvider for NativeAxProvider {
     fn capture(&mut self, _: &str) -> Result<ManagedWindow, String> {
         Err(blocked("macos_required"))
     }
+    fn capture_window_identity(&mut self, _: &str) -> Result<ManagedWindowIdentity, String> {
+        Err(blocked("macos_required"))
+    }
     fn read(&mut self, _: &ManagedWindowIdentity) -> Result<ManagedWindow, String> {
         Err(blocked("macos_required"))
     }
@@ -104,6 +107,9 @@ impl ManagedAxProvider for NativeAxProvider {
         Err(blocked("macos_required"))
     }
     fn archive_conversation(&mut self, _: &ManagedWindowIdentity) -> Result<(), String> {
+        Err(blocked("macos_required"))
+    }
+    fn active_conversation_id(&mut self, _: &ManagedWindowIdentity) -> Result<String, String> {
         Err(blocked("macos_required"))
     }
 }
@@ -3764,11 +3770,10 @@ mod macos {
             Ok(self.next_scope_id)
         }
 
-        fn capture_window_with_scope_policy(
+        fn register_captured_window(
             &mut self,
             bundle_id: &str,
-            policy: ScopePolicy,
-        ) -> Result<ManagedWindow, String> {
+        ) -> Result<(ManagedWindowIdentity, Owned), String> {
             let captured = CapturedWindow::capture(bundle_id, bundle_id == "com.openai.codex")?;
             let pid = captured.pid;
             let window = captured.element.clone();
@@ -3792,12 +3797,23 @@ mod macos {
                 scope_id: 0,
                 title: captured.title.clone(),
             };
-            let previous_target = self.target.clone();
             self.target = Some(Target {
                 identity: identity.clone(),
                 window: captured,
                 scope: window.clone(),
             });
+            Ok((identity, window))
+        }
+
+        fn capture_window_with_scope_policy(
+            &mut self,
+            bundle_id: &str,
+            policy: ScopePolicy,
+        ) -> Result<ManagedWindow, String> {
+            let previous_target = self.target.clone();
+            let (identity, window) = self.register_captured_window(bundle_id)?;
+            let pid = identity.pid;
+            let window_id = identity.window_id;
             let snapshot = self.read(&identity)?;
             if policy == ScopePolicy::FullWindow {
                 return Ok(snapshot);
@@ -4093,6 +4109,13 @@ mod macos {
         }
         fn capture_full_window(&mut self, bundle_id: &str) -> Result<ManagedWindow, String> {
             self.capture_window_with_scope_policy(bundle_id, ScopePolicy::FullWindow)
+        }
+        fn capture_window_identity(
+            &mut self,
+            bundle_id: &str,
+        ) -> Result<ManagedWindowIdentity, String> {
+            self.register_captured_window(bundle_id)
+                .map(|(identity, _)| identity)
         }
         fn capture_for_scroll(&mut self, bundle_id: &str) -> Result<ManagedWindow, String> {
             self.capture_window_with_scope_policy(bundle_id, ScopePolicy::RequireFocusedPane)
@@ -4575,6 +4598,17 @@ mod macos {
                 *target_idx,
                 target_cid,
             )
+        }
+        fn active_conversation_id(
+            &mut self,
+            target: &ManagedWindowIdentity,
+        ) -> Result<String, String> {
+            let (_, window) = self.validate(target)?;
+            let deadline = Instant::now() + Duration::from_millis(500);
+            let observation =
+                observe_window_until(window, ObservationPurpose::SessionDocuments, deadline)?;
+            let (_, active_cid) = read_hub_active_cid(&observation);
+            active_cid.ok_or_else(|| blocked("no_active_conversation"))
         }
         fn send_window_key(
             &mut self,

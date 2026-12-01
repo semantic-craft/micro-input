@@ -187,7 +187,24 @@ impl SavedSixLayerState {
             }
             if host.adapter == "antigravity" && host.actions.len() > 7 {
                 let d7 = slot_action("logical-7");
-                if is_action_cmd(d7, "ag-archive-conversation", "archive-conversation") {
+                if is_action_cmd(d7, "ag-copy-conversation-id", "copy-conversation-id") {
+                    let baked_legacy_slot7 = matches!(
+                        host.actions[7].as_ref(),
+                        Some(ResolvedHostAction::AgentCommand { adapter, command })
+                            if adapter == "antigravity"
+                                && matches!(
+                                    command.as_str(),
+                                    "focus-input" | "archive-conversation"
+                                )
+                    );
+                    if baked_legacy_slot7 {
+                        host.actions[7] = Some(ResolvedHostAction::AgentCommand {
+                            adapter: "antigravity".into(),
+                            command: "copy-conversation-id".into(),
+                        });
+                        changed = true;
+                    }
+                } else if is_action_cmd(d7, "ag-archive-conversation", "archive-conversation") {
                     let baked_focus_input = matches!(
                         host.actions[7].as_ref(),
                         Some(ResolvedHostAction::AgentCommand { adapter, command })

@@ -86,6 +86,12 @@ pub trait ManagedAxProvider: Send {
     fn capture_full_window(&mut self, bundle_id: &str) -> Result<ManagedWindow, String> {
         self.capture(bundle_id)
     }
+    fn capture_window_identity(
+        &mut self,
+        bundle_id: &str,
+    ) -> Result<ManagedWindowIdentity, String> {
+        self.capture_full_window(bundle_id).map(|w| w.identity)
+    }
     fn capture_for_scroll(&mut self, bundle_id: &str) -> Result<ManagedWindow, String> {
         self.capture(bundle_id)
     }
@@ -145,6 +151,12 @@ pub trait ManagedAxProvider: Send {
     }
     fn archive_conversation(&mut self, _target: &ManagedWindowIdentity) -> Result<(), String> {
         Err(blocked("archive_control_unavailable"))
+    }
+    fn active_conversation_id(
+        &mut self,
+        _target: &ManagedWindowIdentity,
+    ) -> Result<String, String> {
+        Err(blocked("no_active_conversation"))
     }
 }
 
@@ -1504,6 +1516,24 @@ impl<P: ManagedAxProvider + 'static> ManagedAxControls<P> {
         let window = provider.capture_full_window("com.google.antigravity")?;
         validate_target(&window.identity, "com.google.antigravity")?;
         provider.archive_conversation(&window.identity)
+    }
+
+    pub fn active_conversation_id(&self, adapter: &str) -> Result<String, String> {
+        if adapter != "antigravity" {
+            return Err(blocked("unsupported_agent_adapter"));
+        }
+        let mut provider = self
+            .provider
+            .lock()
+            .map_err(|_| blocked("ax_lock_poisoned"))?;
+        let identity = provider.capture_window_identity("com.google.antigravity")?;
+        validate_target(&identity, "com.google.antigravity")?;
+        let cid = provider.active_conversation_id(&identity)?;
+        let trimmed = cid.trim();
+        if trimmed.is_empty() {
+            return Err(blocked("no_active_conversation"));
+        }
+        Ok(trimmed.to_string())
     }
 
     pub fn scroll(&self, request: &DialScrollRequest) -> Result<(), String> {

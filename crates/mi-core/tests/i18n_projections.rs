@@ -1193,3 +1193,80 @@ fn canonical_duplicate_and_macro_multi_modals_comparison_apply_and_v070_errors_l
         panic!("expected ReconnectComparison modal");
     }
 }
+
+#[test]
+fn antigravity_copy_conversation_id_and_archive_i18n_and_no_active_conversation_have_zero_cjk_in_en(
+) {
+    let temp = TempDir::new().unwrap();
+    let mut store = open_persisted_isolated_store(temp.path());
+    store
+        .dispatch_command(WorkbenchCommand::Header(HeaderAction::SetUiLanguage {
+            language: UiLanguagePreference::En,
+        }))
+        .unwrap();
+    let ag_id = store
+        .projection()
+        .sidebar
+        .rows
+        .iter()
+        .find(|r| r.display_name == "Antigravity")
+        .unwrap()
+        .profile_id
+        .clone();
+    store.select_and_activate_profile(&ag_id).unwrap();
+
+    let cell7 = store
+        .projection()
+        .canvas
+        .keycap_cells
+        .iter()
+        .find(|c| c.binding_id == "AG07")
+        .unwrap()
+        .clone();
+    assert_eq!(cell7.full_action_title, "Copy Conversation ID");
+    assert!(!contains_cjk(&cell7.full_action_title));
+    assert!(!contains_cjk(&cell7.concise_caption));
+
+    match &store.projection().inspector.body {
+        InspectorBodyProjection::Editable(body) => {
+            for (action_id, expected_name) in [
+                ("ag-copy-conversation-id", "Copy Conversation ID"),
+                ("ag-archive-conversation", "Archive Current Conversation"),
+            ] {
+                let row = body
+                    .filtered_actions
+                    .iter()
+                    .find(|r| r.action_id == action_id)
+                    .unwrap_or_else(|| panic!("missing catalog row {action_id}"));
+                assert_eq!(row.name, expected_name);
+                assert!(!contains_cjk(&row.name));
+                assert!(!contains_cjk(&row.category));
+                assert!(!contains_cjk(&row.detail));
+            }
+        }
+        InspectorBodyProjection::ProtectedLocked(_) => {
+            panic!("expected editable Antigravity layer")
+        }
+    }
+
+    assert_eq!(
+        mi_core::i18n::localize_managed_error_detail(
+            "blocked:no_active_conversation",
+            ResolvedLocale::ZhHans
+        ),
+        "当前未打开活跃会话"
+    );
+    assert_eq!(
+        mi_core::i18n::localize_managed_error_detail(
+            "blocked:no_active_conversation",
+            ResolvedLocale::En
+        ),
+        "No active conversation open"
+    );
+    assert!(!contains_cjk(
+        &mi_core::i18n::localize_managed_error_detail(
+            "blocked:no_active_conversation",
+            ResolvedLocale::En
+        )
+    ));
+}

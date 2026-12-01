@@ -3707,3 +3707,111 @@ fn rex_projects_navigation_and_reserved_controls() {
         );
     }
 }
+
+#[test]
+fn prepare_desktop_profiles_migrates_pre_v2_antigravity_slot7_and_preserves_post_v2_manual_archive()
+{
+    use mi_model::host_router::{resolve_host_action, ResolvedHostAction};
+    use serde_json::json;
+
+    let temp = TempDir::new().unwrap();
+    let mut store = WorkbenchStore::open_isolated(temp.path()).unwrap();
+    let ag_pid = store
+        .document_store
+        .draft
+        .document
+        .editable
+        .graph
+        .profiles
+        .iter()
+        .find(|(_, p)| p.name == "Antigravity")
+        .unwrap()
+        .0
+        .clone();
+    let ag_lid =
+        store.document_store.draft.document.editable.graph.profiles[&ag_pid].layer_order[0].clone();
+    let archive_action = mi_model::draft::actions()
+        .into_iter()
+        .find(|a| a.id == "ag-archive-conversation")
+        .unwrap();
+
+    store
+        .document_store
+        .update(|draft| {
+            draft.assign(&json!(ag_pid), &json!(ag_lid), 7, archive_action.clone())?;
+            draft.mutate(|doc| {
+                doc.editable.source_refs.remove(&ag_pid);
+                Ok(())
+            })
+        })
+        .unwrap();
+    assert!(!store.has_all_desktop_agent_presets());
+    std::fs::write(
+        temp.path().join("workbench.json"),
+        serde_json::to_vec(&store.document_store.draft.document).unwrap(),
+    )
+    .unwrap();
+    drop(store);
+
+    let mut migrated = WorkbenchStore::open_isolated(temp.path()).unwrap();
+    assert!(migrated.has_all_desktop_agent_presets());
+    assert_eq!(
+        resolve_host_action(
+            &migrated.document_store.draft.document,
+            Some(&ag_pid),
+            "AG07",
+            true
+        ),
+        Some(ResolvedHostAction::AgentCommand {
+            adapter: "antigravity".into(),
+            command: "copy-conversation-id".into(),
+        })
+    );
+    assert_eq!(
+        migrated
+            .document_store
+            .draft
+            .document
+            .editable
+            .source_refs
+            .get(&ag_pid),
+        Some(&json!({
+            "kind": "starter-profile",
+            "preset": "antigravity",
+            "version": mi_model::preset::ANTIGRAVITY_STARTER_VERSION_COPY_CID_SLOT7,
+        }))
+    );
+
+    migrated
+        .document_store
+        .update(|draft| draft.assign(&json!(ag_pid), &json!(ag_lid), 7, archive_action.clone()))
+        .unwrap();
+    assert!(migrated.has_all_desktop_agent_presets());
+    let rev_before = migrated.document_store.draft.revision;
+    migrated.prepare_desktop_profiles().unwrap();
+    assert_eq!(migrated.document_store.draft.revision, rev_before);
+    let saved_bytes = serde_json::to_vec(&migrated.document_store.draft.document).unwrap();
+    std::fs::write(temp.path().join("workbench.json"), &saved_bytes).unwrap();
+    drop(migrated);
+
+    let mut reopened = WorkbenchStore::open_isolated(temp.path()).unwrap();
+    assert!(reopened.has_all_desktop_agent_presets());
+    reopened.prepare_desktop_profiles().unwrap();
+    assert_eq!(reopened.document_store.draft.revision, rev_before);
+    assert_eq!(
+        std::fs::read(temp.path().join("workbench.json")).unwrap(),
+        saved_bytes
+    );
+    assert_eq!(
+        resolve_host_action(
+            &reopened.document_store.draft.document,
+            Some(&ag_pid),
+            "AG07",
+            true
+        ),
+        Some(ResolvedHostAction::AgentCommand {
+            adapter: "antigravity".into(),
+            command: "archive-conversation".into(),
+        })
+    );
+}

@@ -649,6 +649,9 @@ impl CodexKeycapId {
             if a.id.contains("submit") {
                 return Self::Play;
             }
+            if a.id.contains("copy-conversation-id") || cmd == Some("copy-conversation-id") {
+                return Self::Upload;
+            }
             if a.id.contains("stop")
                 || a.id.contains("archive")
                 || cmd == Some("archive-conversation")
