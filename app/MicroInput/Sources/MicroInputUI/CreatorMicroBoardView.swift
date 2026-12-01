@@ -106,7 +106,7 @@ struct CreatorMicroStageView: View {
                     )
                 } else {
                     SettingsCard {
-                        SettingsRow(store.tr("这一层尚未分配应用"), subtitle: store.tr("在应用方案中分配后，即可查看与编辑对应按键。"))
+                        SettingsRow(store.tr("此档位尚未分配应用"), subtitle: store.tr("在应用方案中分配后，即可查看与编辑对应按键。"))
                     }
                 }
             }
@@ -785,7 +785,7 @@ private struct StatusIndicatorClusterCellView: View {
         let matchesLayer = board.layers.contains { $0.layer == c.boardPreviewLayer && $0.profileId == c.selectedProfileId }
         let matchesUsb = c.boardPreviewLayer == nil && board.usbStartupProfileId == c.selectedProfileId
         let isBoardPreview = c.selectedProfileId != nil && (matchesLayer || matchesUsb)
-        let previewLabel = isBoardPreview ? c.boardPreviewLabel : store.tr("本机方案，没有选择物理层")
+        let previewLabel = isBoardPreview ? c.boardPreviewLabel : store.tr("本机方案，未对应键盘档位")
         let leds = isBoardPreview && c.touchLedStates.count == 3 ? c.touchLedStates : [false, false, false]
         VStack(spacing: 6) {
             HStack(spacing: 6) {
@@ -795,7 +795,7 @@ private struct StatusIndicatorClusterCellView: View {
                         .frame(width: 5.5, height: 5.5)
                 }
             }
-            Text(isBoardPreview ? (c.boardPreviewLayer.map { "L\($0)" } ?? "USB") : store.tr("本机"))
+            Text(isBoardPreview ? (c.boardPreviewLayer.map { L10n.layerNumber($0, store.locale) } ?? "USB") : store.tr("本机"))
                 .font(UITheme.monoBadge)
                 .foregroundStyle(UITheme.textPrimary)
             Text(isBoardPreview ? store.tr("预览") : store.tr("方案"))

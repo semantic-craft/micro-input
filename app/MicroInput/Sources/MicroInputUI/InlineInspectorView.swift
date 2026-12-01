@@ -362,7 +362,7 @@ struct CreatorMicroInlineInspectorView: View {
                         HStack(spacing: 8) {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(modeTitle).font(UITheme.bodyMedium).foregroundStyle(UITheme.textPrimary)
-                                Text(store.tr(hw.supported ? (isSynced ? "键盘当前层已同步此硬件模式" : "待写入当前键盘层固件") : "离线草稿已保存；接入 0.7.0+ 固件后可一键写入键盘"))
+                                Text(store.tr(hw.supported ? (isSynced ? "小键盘当前档位已同步此硬件模式" : "待写入小键盘当前档位固件") : "离线草稿已保存；接入 0.7.0+ 固件后可一键写入键盘"))
                                     .font(UITheme.micro)
                                     .foregroundStyle(UITheme.textSecondary)
                             }

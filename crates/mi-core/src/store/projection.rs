@@ -243,11 +243,8 @@ impl ProjectionInputs<'_> {
                     )
                 }
                 BoardLayerRoute::Native { .. } => Some(
-                    crate::i18n::tr(
-                        "保留 OAI 映射；USB 独占后由 Micro Input 当前方案控制",
-                        locale,
-                    )
-                    .to_string(),
+                    crate::i18n::tr("未接管时保留原厂按键；接管后按当前方案执行", locale)
+                        .to_string(),
                 ),
                 _ => None,
             };
@@ -668,12 +665,12 @@ impl ProjectionInputs<'_> {
         let board_preview_label = board_preview_layer
             .map(|layer| {
                 if locale == mi_model::ResolvedLocale::En {
-                    format!("Layer {} Preview", layer.number())
+                    format!("Slot {} Preview", layer.number())
                 } else {
-                    format!("第 {} 层预览", layer.number())
+                    format!("档位 {} 预览", layer.number())
                 }
             })
-            .unwrap_or_else(|| crate::i18n::tr("USB 启动方案预览", locale).to_string());
+            .unwrap_or_else(|| crate::i18n::tr("USB 默认方案预览", locale).to_string());
 
         CanvasProjection {
             profile_id: self.selected_profile_id.clone(),
@@ -1918,11 +1915,11 @@ impl ProjectionInputs<'_> {
                 }
             } else if self.device_connected {
                 OwnershipBannerState::Ready {
-                    summary: crate::i18n::tr("六层标准键输入已连接", locale).to_string(),
+                    summary: crate::i18n::tr("小键盘档位输入已连接", locale).to_string(),
                 }
             } else {
                 OwnershipBannerState::Caution {
-                    reason: crate::i18n::tr("六层输入尚未连接", locale).to_string(),
+                    reason: crate::i18n::tr("小键盘档位输入尚未连接", locale).to_string(),
                 }
             }
         } else if is_protected_active {
@@ -2270,7 +2267,7 @@ impl ProjectionInputs<'_> {
             return crate::i18n::tr("已暂停软件按键映射", locale).to_string();
         }
         let mode_zh = if self.six_layer_view.is_some() && !self.six_layer_user_pinned {
-            "六层板载路由"
+            "小键盘档位路由"
         } else {
             "手动选择方案"
         };
@@ -2302,23 +2299,23 @@ impl ProjectionInputs<'_> {
         result.restore_available =
             self.six_layer_state.installation.is_some() && !self.six_layer_busy;
         result.apply_block_reason = if self.six_layer_busy {
-            crate::i18n::tr("六层操作正在进行", locale).to_string()
+            crate::i18n::tr("档位同步正在进行", locale).to_string()
         } else if self
             .six_layer_state
             .installation
             .as_ref()
             .is_some_and(|installation| installation.status != InstallationStatus::Applied)
         {
-            crate::i18n::tr("六层恢复记录尚未处理，请先恢复原设备配置", locale).to_string()
+            crate::i18n::tr("档位恢复记录尚未处理，请先恢复原键盘配置", locale).to_string()
         } else if self
             .six_layer_state
             .installation
             .as_ref()
             .is_some_and(|installation| installation.plan.validate_current().is_err())
         {
-            crate::i18n::tr("旧六层安装已暂停，请先恢复原设备配置", locale).to_string()
+            crate::i18n::tr("旧版档位配置已暂停，请先恢复原键盘配置", locale).to_string()
         } else if self.isolated {
-            crate::i18n::tr("隔离工作台不能应用实体六层方案", locale).to_string()
+            crate::i18n::tr("隔离工作台不能写入实体小键盘档位", locale).to_string()
         } else {
             self.compiled_six_layer_plan()
                 .err()
@@ -2347,12 +2344,12 @@ impl ProjectionInputs<'_> {
                     };
                     if locale == mi_model::ResolvedLocale::En {
                         format!(
-                            "6-layer config verified · Last confirmed Layer {} · {tail}",
+                            "Slot config verified · Last confirmed Slot {} · {tail}",
                             running.observed_layer
                         )
                     } else {
                         format!(
-                            "六层配置已核验 · 最近确认第 {} 层 · {tail}",
+                            "档位配置已核验 · 最近确认档位 {} · {tail}",
                             running.observed_layer
                         )
                     }
@@ -2360,9 +2357,9 @@ impl ProjectionInputs<'_> {
         } else if let Some(installation) = &self.six_layer_state.installation {
             result.observed_layer = None;
             let status_zh = if installation.status == InstallationStatus::Applied {
-                "六层已保存，当前输入连接尚未确认"
+                "档位配置已保存，输入连接尚未确认"
             } else {
-                "六层恢复待处理，吞键规则保留"
+                "档位恢复待处理，吞键规则保留"
             };
             result.observed_status = crate::i18n::tr(status_zh, locale).to_string();
         }

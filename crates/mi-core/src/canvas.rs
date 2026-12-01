@@ -416,7 +416,7 @@ impl Default for CanvasProjection {
             underglow_hex: String::new(),
             board_preview_layer: None,
             touch_led_states: [true, false, false],
-            board_preview_label: "USB 启动方案预览".to_string(),
+            board_preview_label: "USB 默认方案预览".to_string(),
             protected_lock: None,
             can_edit_bindings: true,
             can_add_lighting: true,

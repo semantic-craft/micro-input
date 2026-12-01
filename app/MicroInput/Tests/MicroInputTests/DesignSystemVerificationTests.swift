@@ -1267,6 +1267,73 @@ final class DesignSystemVerificationTests: XCTestCase {
     }
 
     @MainActor
+    func testKeypadSlotCopyUnificationContract() throws {
+        XCTAssertEqual(L10n.layerNumber(1, .zhHans), "档位 1")
+        XCTAssertEqual(L10n.layerNumber(1, .en), "Slot 1")
+        XCTAssertEqual(L10n.layerNumber(6, .zhHans), "档位 6")
+        XCTAssertEqual(L10n.layerNumber(6, .en), "Slot 6")
+
+        let expectedCopy: [(String, String)] = [
+            ("小键盘档位", "Keypad Slots"),
+            ("切到此档位时由 Micro Input 接管", "Managed by Micro Input on this slot"),
+            ("USB 默认方案", "USB Default Profile"),
+            ("写入小键盘", "Write to Keypad"),
+            ("需保持 Karabiner 运行，托管档位才会生效。", "Keep Karabiner running so managed slots stay active."),
+            ("方案与档位选项", "Profile & Slot Options"),
+            ("在上方列表中一并显示原厂备份与自建方案", "Show factory backups and custom profiles in the list above"),
+            ("同步切换小键盘档位", "Sync Keypad Slot on Switch"),
+            ("在电脑切换或激活方案时，同步切换已连接小键盘的档位", "Switch the connected keypad's slot when changing or activating profiles"),
+            ("当前档位状态", "Active Slot Status"),
+            (
+                "档位 1 未接管时保留原厂按键，接管后按当前方案执行；档位 2 / 3 / 4 默认为 Antigravity / DeepSeek Harness / Cursor，档位 5 / 6 留空",
+                "Slot 1 keeps factory keys until Micro Input takes over; Slots 2/3/4 default to Antigravity / DeepSeek Harness / Cursor; Slots 5–6 stay unassigned"
+            ),
+            ("此档位尚未分配应用", "No Profile Assigned to This Slot"),
+            ("本机方案，未对应键盘档位", "Local profile; no keypad slot selected"),
+            ("小键盘当前档位已同步此硬件模式", "Synced to active keypad slot"),
+            ("待写入小键盘当前档位固件", "Pending write to active keypad slot"),
+            ("固定响应当前方案，屏蔽外部切档与干扰", "Stay on the current profile and ignore external slot switches"),
+        ]
+        for (zh, expectedEn) in expectedCopy {
+            XCTAssertEqual(L10n.tr(zh, .en), expectedEn)
+        }
+
+        XCTAssertEqual(L10n.tr("按键层", .en), "Layers")
+        XCTAssertEqual(L10n.tr("新建层", .en), "New Layer")
+        XCTAssertEqual(L10n.tr("按键层灯光", .en), "Layer Lighting")
+        XCTAssertEqual(L10n.tr("自定义层", .en), "Custom Layer")
+
+        let dir = try makeIsolatedTempDir("keypad-slot-copy")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = CoreStore(isolatedDirectory: dir.path)
+        defer { store.stopEventLoops() }
+
+        let minContentWidth: CGFloat = 535
+        for language in [UiLanguagePreference.zhHans, UiLanguagePreference.en] {
+            store.setUiLanguage(language)
+            let (panelWin, panelHost) = makeHostedWindow(
+                BoardLayersPanel(store: store, board: store.sidebar.boardLayers)
+                    .frame(width: minContentWidth),
+                width: minContentWidth
+            )
+            defer { panelWin.orderOut(nil) }
+            XCTAssertEqual(panelHost.bounds.width, minContentWidth, accuracy: 0.5)
+            XCTAssertLessThanOrEqual(panelHost.fittingSize.width, minContentWidth + 0.5)
+            XCTAssertGreaterThan(panelHost.fittingSize.height, 120)
+
+            let (overviewWin, overviewHost) = makeHostedWindow(
+                BoardLayerOverview(store: store, board: store.sidebar.boardLayers)
+                    .frame(width: minContentWidth),
+                width: minContentWidth
+            )
+            defer { overviewWin.orderOut(nil) }
+            XCTAssertEqual(overviewHost.bounds.width, minContentWidth, accuracy: 0.5)
+            XCTAssertLessThanOrEqual(overviewHost.fittingSize.width, minContentWidth + 0.5)
+            XCTAssertGreaterThan(overviewHost.fittingSize.height, 80)
+        }
+    }
+
+    @MainActor
     private func saveSnapshot<V: View>(
         _ view: V,
         width: CGFloat,
