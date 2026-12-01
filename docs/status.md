@@ -4,8 +4,8 @@
 
 ## 当前版本与架构基线
 
-- **最新发行标签**：[v0.12.6](releases/v0.12.6.md)（`CFBundleShortVersionString = 0.12.6`，build `23`；上一版见 [v0.12.5](releases/v0.12.5.md)）。
-- **主线演进（v0.12.6 基线）**：新增 Cursor Agents Window 预设和可显式应用的第 4 层板载路由（PR #191、#192）。内置 `Rex` 方案接替未定制的 `Herdr` 与旧版 `Grok Bot` 默认方案，经本机 `rex.control.v1` Unix Socket WebSocket 与无障碍窗口守卫控制会话、待处理队列、终端滚动、四向摇杆和定向草稿提交。
+- **最新发行标签**：[v0.12.7](releases/v0.12.7.md)（`CFBundleShortVersionString = 0.12.7`，build `24`；上一版见 [v0.12.6](releases/v0.12.6.md)）。
+- **主线演进（v0.12.7 基线）**：内置 `Rex` 方案接替未定制的 `Herdr` 与旧版 `Grok Bot` 默认方案（PR #194），Antigravity 新增一键复制当前会话 ID 并设为 `AG07` 默认动作（PR #195），全应用硬件切层界面文案统一为「小键盘档位 / 档位 1–6」（PR #196），并在 USB 实机验证官方预发布固件 `v0.7.0-rc.18` 升级与板载档位保留。
 - **技术架构**：七个纯 Rust 内核 crate（`mi-proto`、`mi-transport`、`mi-model`、`mi-session`、`mi-bridge`、`mi-macos`、`mi-core`）+ `crates/mi-ffi` 9 函数 `extern "C"` 静态库 + 13 个原生 SwiftUI/AppKit 源文件（`app/MicroInput`），经 `CoreStore` `@Observable` + 12 个 `Equatable` 域切片驱动界面；静态与安全边界由 `scripts/check-boundaries.py` 强制执行 `R-C01` 至 `R-C16`。
 
 ## 已实现与已验证能力
