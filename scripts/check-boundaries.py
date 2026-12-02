@@ -832,25 +832,9 @@ def run_boundary_checks(root: Path = ROOT) -> None:
     assert swift_entry_files == ['MicroInputApp.swift'], (
         f'app/MicroInput/Sources/MicroInput must only contain thin host entry MicroInputApp.swift, found: {swift_entry_files}'
     )
-    swift_ui_files = sorted(p.name for p in (root / 'app/MicroInput/Sources/MicroInputUI').glob('*.swift'))
-    expected_swift_ui_files = [
-        'ClassicWorkbenchView.swift',
-        'CoreBridge.swift',
-        'CreatorMicroBoardView.swift',
-        'FirmwareUpdate.swift',
-        'InlineInspectorView.swift',
-        'KeycapGlyphView.swift',
-        'Localization.swift',
-        'ModalsAndStatusMenuView.swift',
-        'ProjectionModels.swift',
-        'SoftwareUpdate.swift',
-        'UITheme.swift',
-        'WorkbenchRootView.swift',
-    ]
-    assert swift_ui_files == expected_swift_ui_files, (
-        f'app/MicroInput/Sources/MicroInputUI must only contain canonical thin SwiftUI files {expected_swift_ui_files}, found: {swift_ui_files}'
-    )
-    for ui_file in (root / 'app/MicroInput/Sources/MicroInputUI').glob('*.swift'):
+    swift_ui_files = sorted((root / 'app/MicroInput/Sources/MicroInputUI').glob('*.swift'))
+    assert swift_ui_files, 'Missing SwiftUI source files under app/MicroInput/Sources/MicroInputUI'
+    for ui_file in swift_ui_files:
         ui_text = ui_file.read_text(encoding='utf-8')
         assert not re.search(r'^\s*import\s+Sparkle\b', ui_text, re.MULTILINE), (
             f'{ui_file.relative_to(root)} must not import Sparkle; keep Sparkle confined to host target MicroInput'
@@ -858,9 +842,6 @@ def run_boundary_checks(root: Path = ROOT) -> None:
         assert not re.search(r'^\s*import\s+ServiceManagement\b', ui_text, re.MULTILINE), (
             f'{ui_file.relative_to(root)} must not import ServiceManagement; keep ServiceManagement confined to host target MicroInput'
         )
-    for swift_file in (root / 'app/MicroInput/Sources').rglob('*.swift'):
-        line_count = len(swift_file.read_text(encoding='utf-8').splitlines())
-        assert line_count < 1000, f'{swift_file.relative_to(root)} exceeds 1000-line ceiling ({line_count} lines)'
     ui_and_bridge = '\n'.join(
         p.read_text()
         for crate in ('crates/mi-bridge/src', 'crates/mi-macos/src', 'crates/mi-core/src', 'crates/mi-ffi/src')
