@@ -5701,4 +5701,40 @@ mod serialized_effect_tests {
             }
         );
     }
+
+    #[test]
+    fn dsh_desktop_shortcut_mappings_cover_all_native_commands() {
+        let cases: &[(&str, u16, &[&str])] = &[
+            ("new-chat", 0x2D, &["command"]),
+            ("new-or-stop", 0x2D, &["command"]),
+            ("search", 0x28, &["command"]),
+            ("focus-input", 0x28, &["command"]),
+            ("model", 0x2C, &["command"]),
+            ("effort", 0x2C, &["command"]),
+            ("model-picker-open", 0x2C, &["command"]),
+            ("project", 0x1F, &["command"]),
+            ("prev-project", 0x1F, &["command"]),
+            ("next-project", 0x1F, &["command"]),
+            ("terminal", 0x32, &["control"]),
+            ("browser", 0x11, &["command"]),
+            ("prev-conversation", 0x7E, &["option"]),
+            ("next-conversation", 0x7D, &["option"]),
+        ];
+        for adapter in ["dsh-desktop", "dsh", "deepseek"] {
+            for &(command, expected_code, expected_mods) in cases {
+                let expected = Some((
+                    expected_code,
+                    expected_mods
+                        .iter()
+                        .map(|m| (*m).to_string())
+                        .collect::<Vec<_>>(),
+                ));
+                assert_eq!(
+                    native_shortcut_for_agent_command(adapter, command),
+                    expected,
+                    "adapter={adapter}, command={command}"
+                );
+            }
+        }
+    }
 }

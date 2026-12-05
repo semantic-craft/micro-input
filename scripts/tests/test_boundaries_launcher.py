@@ -555,3 +555,411 @@ struct ReconnectComparisonSheet: View {}
         )
         self.assertEqual(len(dup_classic_violations), 1)
         self.assertIn("ClassicWorkbenchView.swift", dup_classic_violations[0])
+
+    def test_ffi_export_surface_allowlist_enforces_exact_nine_functions(self):
+        expected_fns = [
+            "mi_core_run_qa_from_env",
+            "mi_core_acquire_instance_lock",
+            "mi_core_release_instance_lock",
+            "mi_core_new",
+            "mi_core_free",
+            "mi_core_project_json",
+            "mi_core_dispatch_json",
+            "mi_core_poll_json",
+            "mi_core_string_free",
+        ]
+        exact_src = "\n".join(
+            f'#[no_mangle]\npub unsafe extern "C" fn {name}() {{ ffi_guard((), "{name}", || {{}}); }}'
+            for name in expected_fns
+        )
+        with_test_only = (
+            exact_src
+            + '\n#[cfg(test)]\nmod tests {\n    #[no_mangle]\n    pub extern "C" fn test_only_export() {}\n}\n'
+        )
+        self.assertEqual(
+            module.find_ffi_export_surface_violations(
+                {"crates/mi-ffi/src/lib.rs": with_test_only}
+            ),
+            [],
+        )
+
+        extra_violations = module.find_ffi_export_surface_violations(
+            {
+                "crates/mi-ffi/src/lib.rs": exact_src,
+                "crates/mi-ffi/src/extra.rs": '#[no_mangle]\npub extern "C" fn mi_core_extra() { ffi_guard((), "mi_core_extra", || {}); }',
+            }
+        )
+        self.assertEqual(len(extra_violations), 1)
+        self.assertIn("mi_core_extra", extra_violations[0])
+        self.assertIn("crates/mi-ffi/src/extra.rs", extra_violations[0])
+
+        missing_src = "\n".join(
+            f'#[no_mangle]\npub unsafe extern "C" fn {name}() {{ ffi_guard((), "{name}", || {{}}); }}'
+            for name in expected_fns
+            if name != "mi_core_poll_json"
+        )
+        missing_violations = module.find_ffi_export_surface_violations(
+            {"crates/mi-ffi/src/lib.rs": missing_src}
+        )
+        self.assertEqual(len(missing_violations), 1)
+        self.assertIn("mi_core_poll_json", missing_violations[0])
+
+        dup_violations = module.find_ffi_export_surface_violations(
+            {
+                "crates/mi-ffi/src/lib.rs": exact_src,
+                "crates/mi-ffi/src/dup.rs": '#[no_mangle]\npub extern "C" fn mi_core_free() { ffi_guard((), "mi_core_free", || {}); }',
+            }
+        )
+        self.assertEqual(len(dup_violations), 1)
+        self.assertIn("duplicate", dup_violations[0])
+        self.assertIn("mi_core_free", dup_violations[0])
+
+    def test_open_main_window_clears_first_responder_on_both_branches(self):
+        good_app = """
+        func openMainWindow() {
+            if let win = mainWindow {
+                win.makeKeyAndOrderFront(nil)
+                win.makeFirstResponder(nil)
+                return
+            }
+            let win = NSWindow()
+            win.makeKeyAndOrderFront(nil)
+            win.makeFirstResponder(nil)
+            self.mainWindow = win
+        }
+        """
+        self.assertEqual(module.find_open_main_window_focus_violations(good_app), [])
+
+        missing_reopen = """
+        func openMainWindow() {
+            if let win = mainWindow {
+                win.makeKeyAndOrderFront(nil)
+                return
+            }
+            let win = NSWindow()
+            win.makeKeyAndOrderFront(nil)
+            win.makeFirstResponder(nil)
+        }
+        """
+        reopen_violations = module.find_open_main_window_focus_violations(missing_reopen)
+        self.assertTrue(any("reopen" in v for v in reopen_violations))
+
+        missing_new = """
+        func openMainWindow() {
+            if let win = mainWindow {
+                win.makeFirstResponder(nil)
+                win.makeFirstResponder(nil)
+                return
+            }
+            let win = NSWindow()
+            win.makeKeyAndOrderFront(nil)
+        }
+        """
+        new_violations = module.find_open_main_window_focus_violations(missing_new)
+        self.assertTrue(any("new-window" in v for v in new_violations))
+
+        commented_out = """
+        func openMainWindow() {
+            if let win = mainWindow {
+                // win.makeFirstResponder(nil)
+                return
+            }
+            let win = NSWindow()
+            /* win.makeFirstResponder(nil) */
+        }
+        """
+        commented_violations = module.find_open_main_window_focus_violations(commented_out)
+        self.assertTrue(any("found 0" in v for v in commented_violations))
+
+        self.assertTrue(
+            module.find_open_main_window_focus_violations("final class AppDelegate {}")
+        )
+
+    def test_transport_dependency_isolation_rejects_higher_layer_crates(self):
+        clean_toml = """
+[package]
+name = "mi-transport"
+version = "0.1.0"
+
+[dependencies]
+# mi-model, mi-proto, mi-macos must not be added here
+serde = "1"
+hidapi = "2"
+"""
+        self.assertEqual(module.find_transport_dependency_violations(clean_toml), [])
+
+        dirty_toml = """
+[package]
+name = "mi-transport"
+version = "0.1.0"
+
+[dependencies]
+mi-model = { path = "../mi-model" }
+proto_alias = { package = "mi-proto", path = "../mi-proto" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+mi-macos = { path = "../mi-macos" }
+"""
+        violations = module.find_transport_dependency_violations(dirty_toml)
+        self.assertEqual(len(violations), 3)
+        for dep in ("mi-macos", "mi-model", "mi-proto"):
+            self.assertTrue(any(dep in v for v in violations))
+
+    def test_app_capability_boundary_rejects_forbidden_hardware_and_helper_tokens(self):
+        clean_swift = {
+            "app/MicroInput/Sources/MicroInput/MicroInputApp.swift": """
+import AppKit
+// CoreBluetooth and SMJobBless are not used in comments
+final class AppDelegate {}
+""",
+        }
+        clean_plist = "<plist><dict><key>CFBundleName</key><string>Micro Input</string></dict></plist>"
+        self.assertEqual(
+            module.find_app_capability_boundary_violations(clean_swift, clean_plist),
+            [],
+        )
+
+        dirty_swift = {
+            "app/MicroInput/Sources/MicroInput/MicroInputApp.swift": "\n".join(
+                [
+                    "import CoreBluetooth",
+                    'let a = "SMJobBless"',
+                    'let b = "espflash"',
+                    'let c = "serialport"',
+                    'let d = "IOSerial"',
+                ]
+            ),
+        }
+        dirty_plist = (
+            "<plist><dict>"
+            "<key>NSBluetoothAlwaysUsageDescription</key><string>nope</string>"
+            "</dict></plist>"
+        )
+        violations = module.find_app_capability_boundary_violations(
+            dirty_swift, dirty_plist
+        )
+        self.assertEqual(len(violations), 6)
+        for token in (
+            "CoreBluetooth",
+            "NSBluetoothAlwaysUsageDescription",
+            "SMJobBless",
+            "espflash",
+            "serialport",
+            "IOSerial",
+        ):
+            self.assertTrue(any(token in v for v in violations), token)
+
+    def test_forbidden_production_tokens_enforces_runtime_isolation_rules(self):
+        tcp_prod = 'fn start() { let _ = std::net::TcpListener::bind("127.0.0.1:19147"); }'
+        tcp_test_and_comment = """
+fn ok() {
+    // TcpListener::bind("127.0.0.1:19147")
+    let _ = "TcpListener::bind";
+}
+#[cfg(test)]
+mod tests {
+    fn t() { let _ = std::net::TcpListener::bind("127.0.0.1:0"); }
+}
+"""
+        self.assertTrue(
+            module.find_forbidden_production_tokens("crates/mi-core/src/store.rs", tcp_prod)
+        )
+        self.assertEqual(
+            module.find_forbidden_production_tokens(
+                "crates/mi-core/src/store.rs", tcp_test_and_comment
+            ),
+            [],
+        )
+
+        six_layer_cmd = """
+fn run() {
+    let _ = Command::new("/usr/bin/open");
+    let _ = std::process::Command::new("/bin/sh");
+}
+"""
+        self.assertEqual(
+            len(
+                module.find_forbidden_production_tokens(
+                    "crates/mi-core/src/six_layer_runtime.rs", six_layer_cmd
+                )
+            ),
+            2,
+        )
+        self.assertEqual(
+            len(
+                module.find_forbidden_production_tokens(
+                    "crates/mi-core/src/six_layer_runtime/lifecycle.rs", six_layer_cmd
+                )
+            ),
+            2,
+        )
+        self.assertEqual(
+            module.find_forbidden_production_tokens(
+                "crates/mi-core/src/six_layer_runtime/tests.rs", six_layer_cmd
+            ),
+            [],
+        )
+        self.assertEqual(
+            module.find_forbidden_production_tokens(
+                "crates/mi-macos/src/executor.rs", six_layer_cmd
+            ),
+            [],
+        )
+
+        managed_open_b = 'fn bad() { let args = ["-b", "com.example.app"]; }'
+        managed_safe = """
+fn good() {
+    // "-b" in comment is fine
+    let _ = "-bar";
+}
+#[cfg(test)]
+mod tests {
+    fn t() { let _ = "-b"; }
+}
+"""
+        self.assertEqual(
+            len(
+                module.find_forbidden_production_tokens(
+                    "crates/mi-macos/src/managed_controls.rs", managed_open_b
+                )
+            ),
+            1,
+        )
+        self.assertEqual(
+            module.find_forbidden_production_tokens(
+                "crates/mi-macos/src/managed_controls.rs", managed_safe
+            ),
+            [],
+        )
+        self.assertEqual(
+            module.find_forbidden_production_tokens(
+                "crates/mi-macos/src/executor.rs", managed_open_b
+            ),
+            [],
+        )
+
+        session_search = "fn bad() { let _ = crate::antigravity_ax_labels::SEARCH_CONVERSATIONS; }"
+        session_safe = """
+fn ok() {
+    // SEARCH_CONVERSATIONS
+    let _ = "SEARCH_CONVERSATIONS";
+}
+#[cfg(test)]
+mod tests {
+    fn t() { let _ = SEARCH_CONVERSATIONS; }
+}
+"""
+        self.assertEqual(
+            len(
+                module.find_forbidden_production_tokens(
+                    "crates/mi-macos/src/session_navigation.rs", session_search
+                )
+            ),
+            1,
+        )
+        self.assertEqual(
+            module.find_forbidden_production_tokens(
+                "crates/mi-macos/src/session_navigation.rs", session_safe
+            ),
+            [],
+        )
+        self.assertEqual(
+            module.find_forbidden_production_tokens(
+                "crates/mi-macos/src/antigravity_ax_labels.rs", session_search
+            ),
+            [],
+        )
+
+    def test_unregistered_bilingual_label_sets_guard(self):
+        good_src = """
+pub const SET_A: BilingualLabelSet = BilingualLabelSet { key: "a", en: &["A"], zh: &["甲"] };
+pub const SET_B: BilingualLabelSet = BilingualLabelSet { key: "b", en: &["B"], zh: &["乙"] };
+
+pub const ALL_BILINGUAL_LABEL_SETS: &[&BilingualLabelSet] = &[
+    &SET_A,
+    &SET_B,
+];
+
+#[cfg(test)]
+mod tests {
+    pub const TEST_ONLY: BilingualLabelSet = BilingualLabelSet { key: "t", en: &["T"], zh: &["测"] };
+}
+"""
+        self.assertEqual(module.find_unregistered_bilingual_label_sets(good_src), [])
+
+        missing_src = """
+pub const SET_A: BilingualLabelSet = BilingualLabelSet { key: "a", en: &["A"], zh: &["甲"] };
+pub const FORGOTTEN_SET: BilingualLabelSet = BilingualLabelSet { key: "f", en: &["F"], zh: &["遗"] };
+
+pub const ALL_BILINGUAL_LABEL_SETS: &[&BilingualLabelSet] = &[
+    &SET_A,
+];
+"""
+        violations = module.find_unregistered_bilingual_label_sets(missing_src)
+        self.assertEqual(len(violations), 1)
+        self.assertIn("FORGOTTEN_SET", violations[0])
+        self.assertIn("ALL_BILINGUAL_LABEL_SETS", violations[0])
+
+        no_registry_src = """
+pub const SET_A: BilingualLabelSet = BilingualLabelSet { key: "a", en: &["A"], zh: &["甲"] };
+"""
+        no_registry_violations = module.find_unregistered_bilingual_label_sets(no_registry_src)
+        self.assertEqual(len(no_registry_violations), 1)
+        self.assertIn("ALL_BILINGUAL_LABEL_SETS", no_registry_violations[0])
+
+    def test_untranslated_managed_error_codes_guard(self):
+        good_i18n = """
+pub const CORE_EN_TABLE: &[(&str, &str)] = &[
+    ("已就绪", "Ready"),
+    (
+        "目标窗口已变化",
+        "Target window changed",
+    ),
+];
+
+fn localize_managed_error_segment(segment: &str, locale: ResolvedLocale) -> String {
+    let known_zh = match segment {
+        "ready" => Some("已就绪"),
+        "changed_a" | "changed_b" => {
+            Some("目标窗口已变化")
+        }
+        _ => None,
+    };
+    known_zh.unwrap_or(segment).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    fn dummy() {
+        let _ = match "x" {
+            "x" => Some("测试专用未翻译文案"),
+            _ => None,
+        };
+    }
+}
+"""
+        self.assertEqual(module.find_untranslated_managed_error_codes(good_i18n), [])
+
+        missing_i18n = """
+pub const CORE_EN_TABLE: &[(&str, &str)] = &[
+    ("已就绪", "Ready"),
+    ("英文值不能当键", "Target window changed"),
+];
+
+fn localize_managed_error_segment(segment: &str, locale: ResolvedLocale) -> String {
+    let known_zh = match segment {
+        "ready" => Some("已就绪"),
+        "new_code" => Some("新增错误但漏翻英文"),
+        "multiline_code" => {
+            Some("Target window changed")
+        }
+        _ => None,
+    };
+    known_zh.unwrap_or(segment).to_string()
+}
+"""
+        violations = module.find_untranslated_managed_error_codes(missing_i18n)
+        self.assertEqual(len(violations), 2)
+        self.assertTrue(any("新增错误但漏翻英文" in v for v in violations))
+        self.assertTrue(any("Target window changed" in v for v in violations))
+        self.assertTrue(all("CORE_EN_TABLE" in v for v in violations))

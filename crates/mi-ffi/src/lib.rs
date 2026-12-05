@@ -569,4 +569,36 @@ mod tests {
         assert_eq!(dispatch_qa_from_scenario_env(Some("   ")), -1);
         assert_eq!(dispatch_qa_from_scenario_env(Some("host-execution")), 1);
     }
+
+    #[test]
+    fn ffi_poll_json_returns_null_when_no_hardware_events_changed() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let dir_cstr = CString::new(temp_dir.path().to_string_lossy().into_owned()).unwrap();
+
+        unsafe {
+            assert!(mi_core_poll_json(ptr::null_mut()).is_null());
+
+            let store = mi_core_new(dir_cstr.as_ptr());
+            assert!(!store.is_null());
+
+            let before_ptr = mi_core_project_json(store);
+            assert!(!before_ptr.is_null());
+            let before_json = CStr::from_ptr(before_ptr).to_string_lossy().into_owned();
+            mi_core_string_free(before_ptr);
+
+            let poll_ptr = mi_core_poll_json(store);
+            assert!(
+                poll_ptr.is_null(),
+                "idle mi_core_poll_json must return null without re-serializing projection"
+            );
+
+            let after_ptr = mi_core_project_json(store);
+            assert!(!after_ptr.is_null());
+            let after_json = CStr::from_ptr(after_ptr).to_string_lossy().into_owned();
+            mi_core_string_free(after_ptr);
+            assert_eq!(before_json, after_json);
+
+            mi_core_free(store);
+        }
+    }
 }

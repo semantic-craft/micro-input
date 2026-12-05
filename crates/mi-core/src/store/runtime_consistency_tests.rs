@@ -1828,3 +1828,26 @@ fn rex_error_codes_and_radial_notice_localize_bilingually_without_raw_token_leak
         );
     }
 }
+
+#[test]
+fn unknown_blocked_and_unconfirmed_codes_never_leak_raw_prefixes() {
+    use crate::i18n::localize_managed_error_detail;
+    use mi_model::ResolvedLocale;
+
+    for raw in [
+        "blocked:future_reason",
+        "unconfirmed:future_reason",
+        "blocked:future_reason; unconfirmed:future_reason",
+    ] {
+        for locale in [ResolvedLocale::ZhHans, ResolvedLocale::En] {
+            let localized = localize_managed_error_detail(raw, locale);
+            assert!(!localized.is_empty(), "raw={raw}, locale={locale:?}");
+            assert!(
+                !localized.contains("blocked:")
+                    && !localized.contains("unconfirmed:")
+                    && !localized.contains("future_reason"),
+                "raw={raw}, locale={locale:?} leaked raw token: {localized}"
+            );
+        }
+    }
+}

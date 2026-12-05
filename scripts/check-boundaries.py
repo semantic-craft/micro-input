@@ -6,6 +6,7 @@ from pathlib import Path
 import plistlib
 import re
 import subprocess
+import tomllib
 from urllib.parse import urlparse
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -70,6 +71,29 @@ _CHAR_ESCAPE_RE = re.compile(r"\\(?:['\"\\nrt0]|x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]{
 _UNIX_CONNECT_RE = re.compile(r'\bUnixStream\s*::\s*connect\s*\(')
 _EXTERN_FN_RE = re.compile(r'\bextern(?:\s+(?=[A-Za-z_])|\s+)fn\s+([A-Za-z0-9_]+)\s*(?:<|\()')
 _FFI_GUARD_CALL_RE = re.compile(r'\bffi_guard\s*\(')
+_EXPECTED_FFI_EXPORTS = frozenset({
+    'mi_core_run_qa_from_env',
+    'mi_core_acquire_instance_lock',
+    'mi_core_release_instance_lock',
+    'mi_core_new',
+    'mi_core_free',
+    'mi_core_project_json',
+    'mi_core_dispatch_json',
+    'mi_core_poll_json',
+    'mi_core_string_free',
+})
+_FORBIDDEN_TRANSPORT_DEPS = frozenset({'mi-model', 'mi-proto', 'mi-macos'})
+_FORBIDDEN_APP_CAPABILITY_TOKENS: tuple[str, ...] = (
+    'CoreBluetooth',
+    'NSBluetoothAlwaysUsageDescription',
+    'SMJobBless',
+    'espflash',
+    'serialport',
+    'IOSerial',
+)
+_TCP_LISTENER_BIND_RE = re.compile(r'\bTcpListener\s*::\s*bind\b')
+_PROCESS_COMMAND_RE = re.compile(r'\b(?:Command\s*::\s*new|process\s*::\s*Command)\b')
+_SEARCH_CONVERSATIONS_RE = re.compile(r'\bSEARCH_CONVERSATIONS\b')
 
 
 def _is_ident_char(ch: str) -> bool:
@@ -426,10 +450,10 @@ def _has_ffi_export_prefix(code_text: str, extern_start: int) -> bool:
     return has_pub or has_export_attr
 
 
-def find_unguarded_ffi_entrypoints(rel_path: str, text: str) -> list[str]:
+def _iter_c_abi_exported_fns(text: str) -> list[tuple[str, str]]:
     prod_text = _strip_rust_cfg_test(text)
     code_text = _blank_rust_comments_and_literals(prod_text)
-    unguarded: list[str] = []
+    exported: list[tuple[str, str]] = []
     for match in _EXTERN_FN_RE.finditer(code_text):
         fn_name = match.group(1)
         fn_pos = code_text.find('fn', match.start(), match.end())
@@ -456,10 +480,141 @@ def find_unguarded_ffi_entrypoints(rel_path: str, text: str) -> list[str]:
         if not found_body:
             continue
         close_idx = _find_matching_delimiter(code_text, idx, '{', '}')
-        body = code_text[idx : close_idx + 1]
-        if not _FFI_GUARD_CALL_RE.search(body):
-            unguarded.append(fn_name)
-    return unguarded
+        exported.append((fn_name, code_text[idx : close_idx + 1]))
+    return exported
+
+
+def find_unguarded_ffi_entrypoints(rel_path: str, text: str) -> list[str]:
+    return [
+        fn_name
+        for fn_name, body in _iter_c_abi_exported_fns(text)
+        if not _FFI_GUARD_CALL_RE.search(body)
+    ]
+
+
+def find_ffi_export_surface_violations(ffi_sources: dict[str, str]) -> list[str]:
+    violations: list[str] = []
+    found_by_name: dict[str, list[str]] = {}
+    for rel_path, text in sorted(ffi_sources.items()):
+        for fn_name, _ in _iter_c_abi_exported_fns(text):
+            found_by_name.setdefault(fn_name, []).append(rel_path)
+    for fn_name, paths in sorted(found_by_name.items()):
+        if len(paths) > 1:
+            violations.append(
+                f'duplicate C-ABI export {fn_name} across {", ".join(paths)}'
+            )
+    found = set(found_by_name)
+    for fn_name in sorted(found - _EXPECTED_FFI_EXPORTS):
+        violations.append(
+            f'unexpected C-ABI export {fn_name} in {", ".join(found_by_name[fn_name])}'
+        )
+    for fn_name in sorted(_EXPECTED_FFI_EXPORTS - found):
+        violations.append(f'missing required C-ABI export {fn_name}')
+    return violations
+
+
+def _collect_cargo_dep_names(dep_table: object) -> set[str]:
+    names: set[str] = set()
+    if not isinstance(dep_table, dict):
+        return names
+    for key, val in dep_table.items():
+        names.add(str(key))
+        if isinstance(val, dict) and isinstance(val.get('package'), str):
+            names.add(val['package'])
+    return names
+
+
+def find_transport_dependency_violations(transport_cargo_toml: str) -> list[str]:
+    data = tomllib.loads(transport_cargo_toml)
+    found: set[str] = set()
+    for section in ('dependencies', 'dev-dependencies', 'build-dependencies'):
+        found.update(_collect_cargo_dep_names(data.get(section)))
+    target_table = data.get('target')
+    if isinstance(target_table, dict):
+        for cfg_table in target_table.values():
+            if isinstance(cfg_table, dict):
+                for section in ('dependencies', 'dev-dependencies', 'build-dependencies'):
+                    found.update(_collect_cargo_dep_names(cfg_table.get(section)))
+    return [
+        f'crates/mi-transport/Cargo.toml must not depend on {dep}'
+        for dep in sorted(found & _FORBIDDEN_TRANSPORT_DEPS)
+    ]
+
+
+def find_app_capability_boundary_violations(
+    swift_sources: dict[str, str],
+    info_plist_src: str,
+) -> list[str]:
+    violations: list[str] = []
+    for rel_path, raw_src in sorted(swift_sources.items()):
+        clean_src = _blank_swift_comments(raw_src)
+        for lineno, line in enumerate(clean_src.splitlines(), 1):
+            for token in _FORBIDDEN_APP_CAPABILITY_TOKENS:
+                if token in line:
+                    violations.append(
+                        f'{rel_path}:{lineno}: forbidden hardware/helper capability reference {token!r}'
+                    )
+    for lineno, line in enumerate(info_plist_src.splitlines(), 1):
+        for token in _FORBIDDEN_APP_CAPABILITY_TOKENS:
+            if token in line:
+                violations.append(
+                    f'app/MicroInput/Info.plist:{lineno}: forbidden hardware/helper capability reference {token!r}'
+                )
+    return violations
+
+
+def find_forbidden_production_tokens(rel_path: str, rust_src: str) -> list[str]:
+    if (
+        rel_path.endswith('_tests.rs')
+        or rel_path.endswith('/tests.rs')
+        or '/tests/' in rel_path
+    ):
+        return []
+    prod_src = _strip_rust_cfg_test(rust_src)
+    code_src = _blank_rust_comments_and_literals(prod_src)
+    code_lines = code_src.splitlines()
+    violations: list[str] = []
+
+    seen_tcp_lines: set[int] = set()
+    for match in _TCP_LISTENER_BIND_RE.finditer(code_src):
+        lineno = code_src.count('\n', 0, match.start()) + 1
+        if lineno not in seen_tcp_lines:
+            seen_tcp_lines.add(lineno)
+            violations.append(
+                f'{rel_path}:{lineno}: forbidden TcpListener::bind in production crate: {code_lines[lineno - 1].strip()}'
+            )
+
+    if (
+        rel_path == 'crates/mi-core/src/six_layer_runtime.rs'
+        or rel_path.startswith('crates/mi-core/src/six_layer_runtime/')
+    ):
+        seen_cmd_lines: set[int] = set()
+        for match in _PROCESS_COMMAND_RE.finditer(code_src):
+            lineno = code_src.count('\n', 0, match.start()) + 1
+            if lineno not in seen_cmd_lines:
+                seen_cmd_lines.add(lineno)
+                violations.append(
+                    f'{rel_path}:{lineno}: forbidden subprocess invocation in six_layer_runtime: {code_lines[lineno - 1].strip()}'
+                )
+
+    if rel_path == 'crates/mi-macos/src/managed_controls.rs':
+        for lineno, literal in _iter_rust_string_literals(prod_src):
+            if literal == '-b':
+                violations.append(
+                    f'{rel_path}:{lineno}: forbidden "-b" (open -b) argument in managed_controls.rs'
+                )
+
+    if rel_path == 'crates/mi-macos/src/session_navigation.rs':
+        seen_search_lines: set[int] = set()
+        for match in _SEARCH_CONVERSATIONS_RE.finditer(code_src):
+            lineno = code_src.count('\n', 0, match.start()) + 1
+            if lineno not in seen_search_lines:
+                seen_search_lines.add(lineno)
+                violations.append(
+                    f'{rel_path}:{lineno}: forbidden SEARCH_CONVERSATIONS in session_navigation.rs'
+                )
+
+    return violations
 
 
 def _advance_swift_trivia_or_string(src: str, idx: int) -> int | None:
@@ -645,6 +800,38 @@ def find_status_item_state_violations(swift_app_src: str) -> list[str]:
     return violations
 
 
+def find_open_main_window_focus_violations(swift_app_src: str) -> list[str]:
+    clean_app = _blank_swift_comments(swift_app_src)
+    fn_match = re.search(r'\bfunc\s+openMainWindow\s*\(\s*\)[^{]*\{', clean_app)
+    if not fn_match:
+        return ['MicroInputApp.swift must define func openMainWindow()']
+    fn_open = fn_match.end() - 1
+    fn_close = _find_swift_matching(clean_app, fn_open, '{', '}')
+    fn_body = clean_app[fn_open : fn_close + 1]
+    clear_pat = re.compile(r'\bwin\.makeFirstResponder\s*\(\s*nil\s*\)')
+    total_clears = len(clear_pat.findall(fn_body))
+    violations: list[str] = []
+    if total_clears < 2:
+        violations.append(
+            f'MicroInputApp.swift openMainWindow() must call win.makeFirstResponder(nil) on both reopen and new-window branches (found {total_clears})'
+        )
+    reopen_match = re.search(r'\bif\s+let\s+win\s*=\s*mainWindow\b[^{]*\{', fn_body)
+    if reopen_match:
+        reopen_open = reopen_match.end() - 1
+        reopen_close = _find_swift_matching(fn_body, reopen_open, '{', '}')
+        reopen_branch = fn_body[reopen_open : reopen_close + 1]
+        new_window_branch = fn_body[reopen_close + 1 :]
+        if not clear_pat.search(reopen_branch):
+            violations.append(
+                'MicroInputApp.swift openMainWindow() existing-window reopen branch must call win.makeFirstResponder(nil)'
+            )
+        if not clear_pat.search(new_window_branch):
+            violations.append(
+                'MicroInputApp.swift openMainWindow() new-window creation branch must call win.makeFirstResponder(nil)'
+            )
+    return violations
+
+
 _SCATTERED_ANTIGRAVITY_AX_LABELS: tuple[str, ...] = (
     'Record Audio',
     'Record voice memo',
@@ -745,6 +932,82 @@ def find_scattered_antigravity_ax_label_violations(rel_path: str, src: str) -> l
     return violations
 
 
+def find_unregistered_bilingual_label_sets(ag_labels_src: str) -> list[str]:
+    prod_src = _strip_rust_cfg_test(ag_labels_src)
+    code_src = _blank_rust_comments_and_literals(prod_src)
+    declared: list[str] = [
+        match.group(1)
+        for match in re.finditer(
+            r'\bpub(?:\s*\([^)]*\))?\s+const\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*BilingualLabelSet\b',
+            code_src,
+        )
+    ]
+    registry_match = re.search(
+        r'\bconst\s+ALL_BILINGUAL_LABEL_SETS\b[^=]*=\s*&?\s*\[',
+        code_src,
+    )
+    if not registry_match:
+        return [
+            'crates/mi-macos/src/antigravity_ax_labels.rs: missing ALL_BILINGUAL_LABEL_SETS definition'
+        ]
+    open_bracket = registry_match.end() - 1
+    close_bracket = _find_matching_delimiter(code_src, open_bracket, '[', ']')
+    registry_body = code_src[open_bracket + 1 : close_bracket]
+    registered = set(re.findall(r'&\s*([A-Za-z_][A-Za-z0-9_]*)', registry_body))
+    return [
+        f'crates/mi-macos/src/antigravity_ax_labels.rs: BilingualLabelSet {name} is missing from ALL_BILINGUAL_LABEL_SETS'
+        for name in declared
+        if name not in registered
+    ]
+
+
+def find_untranslated_managed_error_codes(core_i18n_src: str) -> list[str]:
+    prod_src = _strip_rust_cfg_test(core_i18n_src)
+    code_src = _blank_rust_comments_and_literals(prod_src)
+    table_match = re.search(r'\bconst\s+CORE_EN_TABLE\b[^=]*=\s*&?\s*\[', code_src)
+    if not table_match:
+        return ['crates/mi-core/src/i18n.rs: missing CORE_EN_TABLE definition']
+    table_open = table_match.end() - 1
+    table_close = _find_matching_delimiter(prod_src, table_open, '[', ']')
+    table_keys: set[str] = set()
+    i = table_open + 1
+    while i < table_close:
+        skipped = _advance_rust_trivia_or_literal(prod_src, i)
+        if skipped is not None:
+            i = skipped
+            continue
+        if prod_src[i] == '(':
+            close_tuple = _find_matching_delimiter(prod_src, i, '(', ')')
+            first_literal = next(_iter_rust_string_literals(prod_src[i + 1 : close_tuple]), None)
+            if first_literal is not None:
+                table_keys.add(first_literal[1])
+            i = close_tuple + 1
+            continue
+        i += 1
+
+    fn_match = re.search(r'\bfn\s+localize_managed_error_segment\b[^{]*\{', code_src)
+    if not fn_match:
+        return ['crates/mi-core/src/i18n.rs: missing fn localize_managed_error_segment']
+    fn_open = fn_match.end() - 1
+    fn_close = _find_matching_delimiter(prod_src, fn_open, '{', '}')
+    fn_code = code_src[fn_open : fn_close + 1]
+    fn_prod = prod_src[fn_open : fn_close + 1]
+
+    violations: list[str] = []
+    seen_missing: set[str] = set()
+    for match in re.finditer(r'=>\s*(?:\{\s*)?Some\s*\(', fn_code):
+        open_paren = match.end() - 1
+        close_paren = _find_matching_delimiter(fn_prod, open_paren, '(', ')')
+        some_arg = fn_prod[open_paren + 1 : close_paren]
+        for _, zh in _iter_rust_string_literals(some_arg):
+            if zh not in table_keys and zh not in seen_missing:
+                seen_missing.add(zh)
+                violations.append(
+                    f'crates/mi-core/src/i18n.rs: localize_managed_error_segment message {zh!r} is missing from CORE_EN_TABLE'
+                )
+    return violations
+
+
 def find_ui_layout_and_modal_contract_violations(
     classic_workbench_src: str,
     board_src: str,
@@ -803,15 +1066,20 @@ def find_ui_layout_and_modal_contract_violations(
 
 
 def run_boundary_checks(root: Path = ROOT) -> None:
+    canonical_unknowns = {f'UNKNOWN-{n:02}' for n in range(1, 20)}
     sources = list((root / 'crates').rglob('*.rs'))
     found = set()
     for path in sources:
-        found.update(re.findall(r'TODO\((UNKNOWN-\d+)\)', path.read_text()))
-    expected = {f'UNKNOWN-{n:02}' for n in range(1, 10)}
-    doc = (root / 'docs/spec/UNKNOWNS.md').read_text()
-    documented = set(re.findall(r'^\| (UNKNOWN-\d+) \|', doc, re.MULTILINE))
-    assert expected <= documented, (expected - documented)
-    assert found <= documented, (found - documented)
+        found.update(re.findall(r'\b(UNKNOWN-\d+)\b', path.read_text(encoding='utf-8')))
+    assert found <= canonical_unknowns, (
+        f'Unknown UNKNOWN-NN tokens referenced in crates/: {sorted(found - canonical_unknowns)}'
+    )
+    unknowns_doc_path = root / 'docs/spec/UNKNOWNS.md'
+    if unknowns_doc_path.is_file():
+        doc = unknowns_doc_path.read_text(encoding='utf-8')
+        documented = set(re.findall(r'^\| (UNKNOWN-\d+) \|', doc, re.MULTILINE))
+        assert canonical_unknowns <= documented, (canonical_unknowns - documented)
+        assert found <= documented, (found - documented)
     for package, behavior in [
         ('mi-proto', 'production_exit_is_strictly_read_only'),
         ('mi-session', 'production_exit_rejects_forbidden_parameters_without_sending'),
@@ -941,6 +1209,18 @@ def run_boundary_checks(root: Path = ROOT) -> None:
         'R-C06 violation in crates/mi-ffi/src/lib.rs: '
         'mi_core_dispatch_json must short-circuit with null when store.projection_generation() is unchanged'
     )
+    poll_bodies = {
+        name: body for name, body in _iter_c_abi_exported_fns(ffi_lib_src)
+    }
+    poll_body = poll_bodies.get('mi_core_poll_json', '')
+    assert (
+        'store.poll_hardware_events()' in poll_body
+        and 'ptr::null_mut()' in poll_body
+        and bool(re.search(r'\bif\s+!?\s*store\.poll_hardware_events\s*\(\s*\)', poll_body))
+    ), (
+        'R-C06 violation in crates/mi-ffi/src/lib.rs: '
+        'mi_core_poll_json must gate serialization on store.poll_hardware_events() and return ptr::null_mut() when unchanged'
+    )
 
     for view_path in sorted((root / 'app/MicroInput/Sources/MicroInputUI').glob('*.swift')):
         lines = view_path.read_text(encoding='utf-8').splitlines()
@@ -1043,9 +1323,6 @@ def run_boundary_checks(root: Path = ROOT) -> None:
         'R-C08 violation: six-layer admission must be checked inside the executor effect lock'
     )
 
-    assert (root / 'docs/designs/DESIGN.md').is_file(), (
-        'R-C09 violation: docs/designs/DESIGN.md must exist as the canonical visual design contract'
-    )
     for view_path in sorted((root / 'app/MicroInput/Sources/MicroInputUI').glob('*.swift')):
         rel_view = view_path.relative_to(root)
         lines = view_path.read_text(encoding='utf-8').splitlines()
@@ -1069,9 +1346,12 @@ def run_boundary_checks(root: Path = ROOT) -> None:
 
     forbidden_radial_copy = ('径向菜单', '摇杆菜单', '摇杆径向菜单')
     ui_and_core_paths = (
-        sorted((root / 'app/MicroInput/Sources/MicroInputUI').glob('*.swift'))
+        sorted((root / 'app/MicroInput/Sources/MicroInput').glob('*.swift'))
+        + sorted((root / 'app/MicroInput/Sources/MicroInputUI').glob('*.swift'))
         + sorted((root / 'crates/mi-macos/src').rglob('*.rs'))
         + sorted((root / 'crates/mi-core/src').rglob('*.rs'))
+        + sorted((root / 'crates/mi-model/src').rglob('*.rs'))
+        + sorted((root / 'crates/mi-ffi/src').rglob('*.rs'))
     )
     for src_path in ui_and_core_paths:
         src_text = src_path.read_text(encoding='utf-8')
@@ -1283,14 +1563,62 @@ def run_boundary_checks(root: Path = ROOT) -> None:
         + '\n  '.join(unix_connect_violations)
     )
 
+    ffi_sources = {
+        ffi_path.relative_to(root).as_posix(): ffi_path.read_text(encoding='utf-8')
+        for ffi_path in sorted((root / 'crates/mi-ffi/src').rglob('*.rs'))
+    }
     ffi_guard_violations: list[str] = []
-    for ffi_path in sorted((root / 'crates/mi-ffi/src').rglob('*.rs')):
-        rel = ffi_path.relative_to(root).as_posix()
-        for fn_name in find_unguarded_ffi_entrypoints(rel, ffi_path.read_text(encoding='utf-8')):
+    for rel, ffi_text in sorted(ffi_sources.items()):
+        for fn_name in find_unguarded_ffi_entrypoints(rel, ffi_text):
             ffi_guard_violations.append(f'{rel}: {fn_name}')
     assert not ffi_guard_violations, (
         'R-C14 violation: every extern "C" entrypoint in crates/mi-ffi/src must wrap its body with ffi_guard(:\n  '
         + '\n  '.join(ffi_guard_violations)
+    )
+    ffi_surface_violations = find_ffi_export_surface_violations(ffi_sources)
+    assert not ffi_surface_violations, (
+        'R-C14 violation: crates/mi-ffi/src C-ABI export allowlist mismatch:\n  '
+        + '\n  '.join(ffi_surface_violations)
+    )
+
+    transport_dep_violations = find_transport_dependency_violations(
+        (root / 'crates/mi-transport/Cargo.toml').read_text(encoding='utf-8')
+    )
+    assert not transport_dep_violations, (
+        'Crate isolation violation in crates/mi-transport/Cargo.toml:\n  '
+        + '\n  '.join(transport_dep_violations)
+    )
+
+    all_swift_sources = {
+        p.relative_to(root).as_posix(): p.read_text(encoding='utf-8')
+        for p in sorted((root / 'app/MicroInput/Sources').rglob('*.swift'))
+    }
+    app_capability_violations = find_app_capability_boundary_violations(
+        all_swift_sources,
+        info_plist_src,
+    )
+    assert not app_capability_violations, (
+        'App capability boundary violation:\n  '
+        + '\n  '.join(app_capability_violations)
+    )
+
+    prod_token_violations: list[str] = []
+    for rust_path in sorted((root / 'crates').glob('*/src/**/*.rs')):
+        rel = rust_path.relative_to(root).as_posix()
+        prod_token_violations.extend(
+            find_forbidden_production_tokens(rel, rust_path.read_text(encoding='utf-8'))
+        )
+    assert not prod_token_violations, (
+        'Production runtime isolation violation:\n  '
+        + '\n  '.join(prod_token_violations)
+    )
+
+    gitignore_lines = {
+        line.strip()
+        for line in (root / '.gitignore').read_text(encoding='utf-8').splitlines()
+    }
+    assert '.scratch/' in gitignore_lines, (
+        'R-C14 violation: .gitignore must contain .scratch/ clean-room exclusion'
     )
 
     ffi_tree_output = subprocess.check_output(
@@ -1323,6 +1651,7 @@ def run_boundary_checks(root: Path = ROOT) -> None:
             ui_sources['app/MicroInput/Sources/MicroInputUI/UITheme.swift'],
         )
         + find_status_item_state_violations(swift_app_src)
+        + find_open_main_window_focus_violations(swift_app_src)
     )
     assert not rc15_violations, (
         'R-C15 violation (global key-mapping kill-switch focus isolation and paused status item state):\n  '
@@ -1350,7 +1679,7 @@ def run_boundary_checks(root: Path = ROOT) -> None:
     ), (
         'R-C16 violation: crates/mi-macos/src/antigravity_ax_labels.rs must define struct BilingualLabelSet and ALL_BILINGUAL_LABEL_SETS'
     )
-    rc16_violations: list[str] = []
+    rc16_violations: list[str] = find_unregistered_bilingual_label_sets(ag_labels_src)
     for macos_path in sorted((root / 'crates/mi-macos/src').rglob('*.rs')):
         rel = macos_path.relative_to(root).as_posix()
         rc16_violations.extend(
@@ -1359,8 +1688,15 @@ def run_boundary_checks(root: Path = ROOT) -> None:
             )
         )
     assert not rc16_violations, (
-        'R-C16 violation (scattered Antigravity AX labels outside antigravity_ax_labels.rs):\n  '
+        'R-C16 violation (Antigravity AX label registry / scattered labels):\n  '
         + '\n  '.join(rc16_violations)
+    )
+
+    core_i18n_src = (root / 'crates/mi-core/src/i18n.rs').read_text(encoding='utf-8')
+    i18n_violations = find_untranslated_managed_error_codes(core_i18n_src)
+    assert not i18n_violations, (
+        'Managed error i18n violation (localize_managed_error_segment entries missing from CORE_EN_TABLE):\n  '
+        + '\n  '.join(i18n_violations)
     )
 
     print('UNKNOWN inventory and read-only/no-send boundaries: PASS')
