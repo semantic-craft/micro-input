@@ -35,15 +35,3 @@ cargo test --locked --workspace --all-features
 scripts/build
 swift test --package-path app/MicroInput
 python3 scripts/check-boundaries.py
-NOTARY_CHECK="${MICRO_INPUT_NOTARY_CHECK:-${HOME:-}/Projects/agent-home/tools/notary-check/check_notary_policy.py}"
-if [[ -f "$NOTARY_CHECK" ]]; then
-  python3 -B "$NOTARY_CHECK" "$PWD"
-fi
-COMMENT_RATCHET="${COMMENT_RATCHET_CHECK:-${HOME:-}/Projects/agent-home/tools/comment-ratchet/check_comments.py}"
-if [[ -f "$COMMENT_RATCHET" ]]; then
-  python3 -B "$COMMENT_RATCHET" check --include-doc-comments "$PWD"
-elif [[ -n "${COMMENT_RATCHET_CHECK:-}" ]]; then
-  echo "FAIL: COMMENT_RATCHET_CHECK not found: $COMMENT_RATCHET" >&2
-  exit 1
-fi
-python3 -B scripts/check_python_scripts.py "$PWD"

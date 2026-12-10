@@ -28,7 +28,7 @@ jobs:
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Run scripts/check (Rust, Swift, formal BFS models, boundaries, comments, Python lint)
+      - name: Run scripts/check (Rust, Swift, boundaries, launcher tests)
         env:
           RUST_TEST_THREADS: "2"
         run: ./scripts/check
