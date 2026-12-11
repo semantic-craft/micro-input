@@ -158,3 +158,37 @@ mi-macos = { path = "../mi-macos" }
             ),
             [],
         )
+
+    def test_idle_polling_and_schema_regression_guards(self):
+        lsappinfo_bad = 'pub fn f() { let _ = Command::new("/usr/bin/lsappinfo").args(["info"]); }\n'
+        lsappinfo_hits = module.find_forbidden_lsappinfo_spawn("crates/mi-macos/src/executor.rs", lsappinfo_bad)
+        self.assertEqual(len(lsappinfo_hits), 1)
+        self.assertIn("NSRunningApplication", lsappinfo_hits[0])
+        self.assertEqual(
+            module.find_forbidden_lsappinfo_spawn("crates/mi-macos/src/executor.rs", "#[cfg(test)]\nmod t { " + lsappinfo_bad + " }"),
+            [],
+        )
+
+        rowid_bad = 'let sql = "SELECT thread_id FROM active_chat_turns GROUP BY thread_id ORDER BY MAX(rowid) DESC";\n'
+        rowid_hits = module.find_forbidden_active_chat_turns_rowid("crates/mi-macos/src/codex_sessions.rs", rowid_bad)
+        self.assertEqual(len(rowid_hits), 1)
+        self.assertIn("observed_at_ms", rowid_hits[0])
+        self.assertEqual(
+            module.find_forbidden_active_chat_turns_rowid(
+                "crates/mi-macos/src/codex_sessions.rs",
+                'let sql = "SELECT thread_id FROM active_chat_turns GROUP BY thread_id ORDER BY MAX(observed_at_ms) DESC";\n',
+            ),
+            [],
+        )
+
+        timer_bad = 'let timer = Timer(timeInterval: 0.12, repeats: true) { [weak self] _ in self?.pollHardware() }\n'
+        timer_hits = module.find_forbidden_repeating_subsecond_timer("app/MicroInput/Sources/MicroInputUI/CoreBridge.swift", timer_bad)
+        self.assertEqual(len(timer_hits), 1)
+        self.assertIn("mi_core_next_poll_interval_ms", timer_hits[0])
+        self.assertEqual(
+            module.find_forbidden_repeating_subsecond_timer(
+                "app/MicroInput/Sources/MicroInputUI/CoreBridge.swift",
+                'let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in self?.pollHardware() }\n',
+            ),
+            [],
+        )

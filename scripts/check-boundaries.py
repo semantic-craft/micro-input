@@ -67,6 +67,15 @@ _UNIX_CONNECT_RE = re.compile(r'\bUnixStream\s*::\s*connect\s*\(')
 _EXTERN_FN_RE = re.compile(r'\bextern(?:\s+(?=[A-Za-z_])|\s+)fn\s+([A-Za-z0-9_]+)\s*(?:<|\()')
 _FFI_GUARD_CALL_RE = re.compile(r'\bffi_guard\s*\(')
 _TCP_LISTENER_BIND_RE = re.compile(r'\bTcpListener\s*::\s*bind\b')
+_LSAPPINFO_SPAWN_RE = re.compile(r'\bCommand\s*::\s*new\s*\(\s*"[^"]*lsappinfo"')
+_ACTIVE_CHAT_TURNS_ROWID_RE = re.compile(
+    r'active_chat_turns[^;]{0,240}\browid\b|\browid\b[^;]{0,240}active_chat_turns',
+    re.IGNORECASE | re.DOTALL,
+)
+_SUBSECOND_REPEATING_TIMER_RE = re.compile(
+    r'\bTimer\s*(?:\(\s*timeInterval\s*:|\.scheduledTimer\s*\(\s*withTimeInterval\s*:)\s*'
+    r'(0?\.\d+)\s*,[^)\n]{0,120}\brepeats\s*:\s*true\b'
+)
 _EXPECTED_FFI_EXPORTS = frozenset({
     'mi_core_run_qa_from_env',
     'mi_core_acquire_instance_lock',
@@ -573,6 +582,47 @@ def find_forbidden_tcp_listener(rel_path: str, rust_src: str) -> list[str]:
     return violations
 
 
+def find_forbidden_lsappinfo_spawn(rel_path: str, rust_src: str) -> list[str]:
+    if rel_path.endswith('_tests.rs') or rel_path.endswith('/tests.rs') or '/tests/' in rel_path:
+        return []
+    prod_src = _strip_rust_cfg_test(rust_src)
+    violations: list[str] = []
+    for match in _LSAPPINFO_SPAWN_RE.finditer(prod_src):
+        lineno = prod_src.count('\n', 0, match.start()) + 1
+        violations.append(
+            f'{rel_path}:{lineno}: forbidden lsappinfo subprocess spawn; use mi_macos::is_bundle_running '
+            f'/ NSRunningApplication.runningApplicationsWithBundleIdentifier: instead'
+        )
+    return violations
+
+
+def find_forbidden_active_chat_turns_rowid(rel_path: str, rust_src: str) -> list[str]:
+    if rel_path.endswith('_tests.rs') or rel_path.endswith('/tests.rs') or '/tests/' in rel_path:
+        return []
+    prod_src = _strip_rust_cfg_test(rust_src)
+    violations: list[str] = []
+    for match in _ACTIVE_CHAT_TURNS_ROWID_RE.finditer(prod_src):
+        lineno = prod_src.count('\n', 0, match.start()) + 1
+        violations.append(
+            f'{rel_path}:{lineno}: active_chat_turns is a WITHOUT ROWID table; order by observed_at_ms instead of rowid'
+        )
+    return violations
+
+
+def find_forbidden_repeating_subsecond_timer(rel_path: str, swift_src: str) -> list[str]:
+    clean_src = _blank_swift_comments(swift_src)
+    violations: list[str] = []
+    for match in _SUBSECOND_REPEATING_TIMER_RE.finditer(clean_src):
+        interval = float(match.group(1))
+        if interval < 1.0:
+            lineno = clean_src.count('\n', 0, match.start()) + 1
+            violations.append(
+                f'{rel_path}:{lineno}: forbidden hardcoded sub-second repeating Timer ({interval}s); '
+                f'use mi_core_set_wake_callback + mi_core_next_poll_interval_ms adaptive scheduling instead'
+            )
+    return violations
+
+
 def run_boundary_checks(root: Path = ROOT) -> None:
     assert not (root / 'crates/mi-gpui').exists(), 'Retired crates/mi-gpui directory still exists'
     assert not (root / 'crates/mi-ffi/src/bin/uniffi-bindgen.rs').exists(), 'UniFFI bindgen is forbidden in mi-ffi'
@@ -621,16 +671,22 @@ def run_boundary_checks(root: Path = ROOT) -> None:
 
     unix_connect_violations: list[str] = []
     tcp_violations: list[str] = []
+    lsappinfo_violations: list[str] = []
+    rowid_violations: list[str] = []
     for rust_path in sorted((root / 'crates').glob('*/src/**/*.rs')):
         rel = rust_path.relative_to(root).as_posix()
         rust_text = rust_path.read_text(encoding='utf-8')
         unix_connect_violations.extend(find_forbidden_unix_connect(rel, rust_text))
         tcp_violations.extend(find_forbidden_tcp_listener(rel, rust_text))
+        lsappinfo_violations.extend(find_forbidden_lsappinfo_spawn(rel, rust_text))
+        rowid_violations.extend(find_forbidden_active_chat_turns_rowid(rel, rust_text))
     assert not unix_connect_violations, (
         'Non-test UnixStream::connect( is confined to crates/mi-ipc/src/lib.rs:\n  '
         + '\n  '.join(unix_connect_violations)
     )
     assert not tcp_violations, 'Production TcpListener::bind violation:\n  ' + '\n  '.join(tcp_violations)
+    assert not lsappinfo_violations, 'Production lsappinfo spawn violation:\n  ' + '\n  '.join(lsappinfo_violations)
+    assert not rowid_violations, 'WITHOUT ROWID SQL regression:\n  ' + '\n  '.join(rowid_violations)
 
     ffi_sources = {
         ffi_path.relative_to(root).as_posix(): ffi_path.read_text(encoding='utf-8')
@@ -668,6 +724,14 @@ def run_boundary_checks(root: Path = ROOT) -> None:
     )
     assert not app_capability_violations, (
         'App capability boundary violation:\n  ' + '\n  '.join(app_capability_violations)
+    )
+    timer_violations = [
+        v
+        for rel, swift_text in sorted(all_swift_sources.items())
+        for v in find_forbidden_repeating_subsecond_timer(rel, swift_text)
+    ]
+    assert not timer_violations, (
+        'Hardcoded sub-second repeating Swift Timer violation:\n  ' + '\n  '.join(timer_violations)
     )
 
     ffi_tree_output = subprocess.check_output(

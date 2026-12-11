@@ -153,16 +153,7 @@ pub fn is_bundle_running(bundle_id: &str) -> bool {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let Ok(output) = Command::new("/usr/bin/lsappinfo")
-            .args(["info", "-only", "pid", trimmed])
-            .output()
-        else {
-            return false;
-        };
-        if !output.status.success() {
-            return false;
-        }
-        parse_pid_from_lsappinfo_output(&String::from_utf8_lossy(&output.stdout)).is_some()
+        false
     }
 }
 
