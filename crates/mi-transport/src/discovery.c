@@ -1,14 +1,58 @@
 #include <IOKit/hid/IOHIDManager.h>
-#include <stdatomic.h>
+#include <pthread.h>
+#include <stdbool.h>
 #include <stdint.h>
+#include <stdlib.h>
 typedef void (*change_callback)(void *);
 typedef struct { change_callback notify; void *context; } watch_context;
+typedef struct {
+    pthread_mutex_t lock;
+    bool stop;
+    CFRunLoopRef run_loop;
+} mi_watch_state;
+
+mi_watch_state *mi_watch_state_new(void) {
+    mi_watch_state *state = (mi_watch_state *)calloc(1, sizeof(mi_watch_state));
+    if (!state) return NULL;
+    if (pthread_mutex_init(&state->lock, NULL) != 0) {
+        free(state);
+        return NULL;
+    }
+    return state;
+}
+
+void mi_watch_stop(mi_watch_state *state) {
+    if (!state) return;
+    pthread_mutex_lock(&state->lock);
+    state->stop = true;
+    CFRunLoopRef rl = state->run_loop;
+    if (rl) CFRetain(rl);
+    pthread_mutex_unlock(&state->lock);
+    if (rl) {
+        CFRunLoopStop(rl);
+        CFRelease(rl);
+    }
+}
+
+void mi_watch_state_free(mi_watch_state *state) {
+    if (!state) return;
+    pthread_mutex_lock(&state->lock);
+    CFRunLoopRef rl = state->run_loop;
+    state->run_loop = NULL;
+    pthread_mutex_unlock(&state->lock);
+    if (rl) CFRelease(rl);
+    pthread_mutex_destroy(&state->lock);
+    free(state);
+}
+
 static void changed(void *ctx, IOReturn result, void *sender, IOHIDDeviceRef device) {
     (void)result; (void)sender; (void)device;
     watch_context *watch = ctx;
     watch->notify(watch->context);
 }
-void mi_watch(const atomic_bool *stop, change_callback notify, void *context) {
+
+void mi_watch(mi_watch_state *state, change_callback notify, void *context) {
+    if (!state) return;
     watch_context watch = {notify, context};
     IOHIDManagerRef manager = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDOptionsTypeNone);
     if (!manager) return;
@@ -21,9 +65,26 @@ void mi_watch(const atomic_bool *stop, change_callback notify, void *context) {
     CFRelease(filter); CFRelease(number);
     IOHIDManagerRegisterDeviceMatchingCallback(manager, changed, &watch);
     IOHIDManagerRegisterDeviceRemovalCallback(manager, changed, &watch);
-    IOHIDManagerScheduleWithRunLoop(manager, CFRunLoopGetCurrent(), kCFRunLoopDefaultMode);
-    while (!atomic_load(stop)) CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.1, true);
-    IOHIDManagerUnscheduleFromRunLoop(manager, CFRunLoopGetCurrent(), kCFRunLoopDefaultMode);
+    CFRunLoopRef current = CFRunLoopGetCurrent();
+    IOHIDManagerScheduleWithRunLoop(manager, current, kCFRunLoopDefaultMode);
+    pthread_mutex_lock(&state->lock);
+    if (!state->stop) {
+        state->run_loop = (CFRunLoopRef)CFRetain(current);
+    }
+    bool should_run = !state->stop;
+    pthread_mutex_unlock(&state->lock);
+    while (should_run) {
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 60.0, true);
+        pthread_mutex_lock(&state->lock);
+        should_run = !state->stop;
+        pthread_mutex_unlock(&state->lock);
+    }
+    pthread_mutex_lock(&state->lock);
+    CFRunLoopRef rl = state->run_loop;
+    state->run_loop = NULL;
+    pthread_mutex_unlock(&state->lock);
+    if (rl) CFRelease(rl);
+    IOHIDManagerUnscheduleFromRunLoop(manager, current, kCFRunLoopDefaultMode);
     CFRelease(manager);
 }
 

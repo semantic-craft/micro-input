@@ -147,6 +147,13 @@ impl WorkbenchStore {
         true
     }
 
+    pub(crate) fn wake_live_session_poller(&self) {
+        let (lock, cvar) = &*self.live_session_source;
+        let mut guard = lock.lock().unwrap();
+        guard.generation = guard.generation.wrapping_add(1);
+        cvar.notify_all();
+    }
+
     pub fn start_antigravity_live_poller(&self) {
         if self.config.isolated {
             return;
@@ -158,48 +165,150 @@ impl WorkbenchStore {
             let mut seen_running_ids = BTreeSet::new();
             let mut completed_transition_watermarks = BTreeMap::new();
             let mut liveness = AntigravityLivenessTracker::new();
+            let mut ag_cache = AntigravityPollCache::default();
+            let mut codex_cache = mi_macos::CodexObservationCache::new();
+            let mut ag_emitter = LiveCatalogEmitter::default();
+            let mut codex_emitter = LiveCatalogEmitter::default();
             loop {
+                if tx.is_closed() {
+                    break;
+                }
                 let source_gen = {
                     let (lock, _) = &*live_source;
                     lock.lock().unwrap().generation
                 };
                 let epoch = epoch_source.load(Ordering::Acquire);
-                if let AntigravityPollUpdate::Replace(ag_catalog) =
-                    poll_antigravity_daemon_candidates_with_liveness(
-                        &mut seen_running_ids,
-                        &mut completed_transition_watermarks,
-                        &mut liveness,
-                    )
-                {
+                let ag_update = poll_antigravity_daemon_candidates_with_liveness_cached(
+                    &mut seen_running_ids,
+                    &mut completed_transition_watermarks,
+                    &mut liveness,
+                    &mut ag_cache,
+                );
+                let now = Instant::now();
+                let ag_frontmost = mi_macos::is_bundle_frontmost("com.google.antigravity");
+                let ag_active = match ag_update {
+                    AntigravityPollUpdate::Replace(ag_catalog) => {
+                        let active =
+                            catalog_has_active_candidates(ag_catalog.as_ref(), ag_frontmost);
+                        if ag_emitter.should_emit(ag_catalog.as_ref(), now)
+                            && tx
+                                .send(HardwareLoopEvent::LiveCandidatesUpdated {
+                                    epoch,
+                                    source: LiveSessionSource::Antigravity,
+                                    catalog: ag_catalog,
+                                })
+                                .is_err()
+                        {
+                            break;
+                        }
+                        active
+                    }
+                    AntigravityPollUpdate::KeepExisting => true,
+                };
+                let codex_frontmost = mi_macos::is_bundle_frontmost("com.openai.codex");
+                let codex_catalog =
+                    poll_codex_session_candidates_cached(&mut codex_cache, codex_frontmost);
+                let codex_active =
+                    catalog_has_active_candidates(codex_catalog.as_ref(), codex_frontmost);
+                let now = Instant::now();
+                if codex_emitter.should_emit(codex_catalog.as_ref(), now) {
                     if tx
                         .send(HardwareLoopEvent::LiveCandidatesUpdated {
                             epoch,
-                            source: LiveSessionSource::Antigravity,
-                            catalog: ag_catalog,
+                            source: LiveSessionSource::Codex,
+                            catalog: codex_catalog,
                         })
                         .is_err()
                     {
                         break;
                     }
                 }
-                let codex_catalog = poll_codex_session_candidates();
-                if tx
-                    .send(HardwareLoopEvent::LiveCandidatesUpdated {
-                        epoch,
-                        source: LiveSessionSource::Codex,
-                        catalog: codex_catalog,
-                    })
-                    .is_err()
-                {
+                if tx.is_closed() {
                     break;
                 }
+                let wait_duration = live_poller_wait_interval(
+                    ag_active || liveness.disconnect.is_some(),
+                    codex_active,
+                );
                 let (lock, cvar) = &*live_source;
                 let guard = lock.lock().unwrap();
-                if guard.generation == source_gen {
-                    let _ = cvar.wait_timeout(guard, Duration::from_millis(1500));
+                if guard.generation == source_gen && !tx.is_closed() {
+                    let _ = cvar.wait_timeout(guard, wait_duration);
                 }
             }
         });
+    }
+}
+
+const LIVE_POLLER_ACTIVE_INTERVAL: Duration = Duration::from_millis(1500);
+const LIVE_POLLER_IDLE_INTERVAL: Duration = Duration::from_millis(4000);
+const LIVE_CATALOG_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(4);
+
+pub(super) fn live_poller_wait_interval(ag_active: bool, codex_active: bool) -> Duration {
+    if ag_active || codex_active {
+        LIVE_POLLER_ACTIVE_INTERVAL
+    } else {
+        LIVE_POLLER_IDLE_INTERVAL
+    }
+}
+
+pub(super) fn catalog_has_active_candidates(
+    catalog: Option<&NavigationCatalog>,
+    app_is_frontmost: bool,
+) -> bool {
+    catalog.is_some_and(|cat| {
+        cat.candidates.iter().any(|cand| match cand.phase {
+            FourAppSessionKind::Working | FourAppSessionKind::NeedsAttention => true,
+            FourAppSessionKind::BlueDotCompleted | FourAppSessionKind::Error => app_is_frontmost,
+            FourAppSessionKind::Idle => false,
+        })
+    })
+}
+
+pub(super) fn catalog_semantically_eq(
+    left: Option<&NavigationCatalog>,
+    right: Option<&NavigationCatalog>,
+) -> bool {
+    match (left, right) {
+        (None, None) => true,
+        (Some(a), Some(b)) => {
+            a.instance == b.instance
+                && a.candidates == b.candidates
+                && a.project_ids == b.project_ids
+                && a.frontmost_acknowledged == b.frontmost_acknowledged
+        }
+        _ => false,
+    }
+}
+
+#[derive(Debug, Default)]
+pub(super) struct LiveCatalogEmitter {
+    has_emitted: bool,
+    last_catalog: Option<NavigationCatalog>,
+    last_emitted_at: Option<Instant>,
+}
+
+impl LiveCatalogEmitter {
+    pub(super) fn should_emit(
+        &mut self,
+        incoming: Option<&NavigationCatalog>,
+        now: Instant,
+    ) -> bool {
+        let changed =
+            !self.has_emitted || !catalog_semantically_eq(self.last_catalog.as_ref(), incoming);
+        let keepalive_due = !changed
+            && incoming.is_some()
+            && self.last_emitted_at.is_none_or(|prev| {
+                now.saturating_duration_since(prev) >= LIVE_CATALOG_KEEPALIVE_INTERVAL
+            });
+        if changed || keepalive_due {
+            self.has_emitted = true;
+            self.last_catalog = incoming.cloned();
+            self.last_emitted_at = Some(now);
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -242,11 +351,174 @@ impl CsrfToken {
     }
 }
 
+#[derive(Debug, Clone)]
 pub(super) struct ParsedAntigravityHub {
     pub(super) port: u16,
     pub(super) csrf: CsrfToken,
     pub(super) ui_port: u16,
     hub: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HubFileIdentity {
+    path: PathBuf,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct AntigravityPollCache {
+    cached_hub_dir_mtime: Option<std::time::SystemTime>,
+    cached_hub_identity: Option<HubFileIdentity>,
+    cached_hub: Option<ParsedAntigravityHub>,
+    last_instance: Option<AntigravityInstance>,
+    last_raw_body: Vec<u8>,
+    last_frontmost_cid: Option<String>,
+    last_classified: Option<ClassifiedAntigravityTrajectories>,
+}
+
+impl AntigravityPollCache {
+    fn freshest_hub_in(&mut self, daemon_dir: &Path) -> Option<ParsedAntigravityHub> {
+        let dir_mtime = fs::symlink_metadata(daemon_dir)
+            .ok()
+            .filter(|m| !m.file_type().is_symlink() && m.file_type().is_dir())
+            .and_then(|m| m.modified().ok());
+        if let (Some(cur_dir_mtime), Some(cached_dir_mtime), Some(ident), Some(parsed)) = (
+            dir_mtime,
+            self.cached_hub_dir_mtime,
+            self.cached_hub_identity.as_ref(),
+            self.cached_hub.as_ref(),
+        ) {
+            if cur_dir_mtime == cached_dir_mtime {
+                if let Ok(meta) = fs::symlink_metadata(&ident.path) {
+                    if !meta.file_type().is_symlink() && meta.file_type().is_file() {
+                        #[cfg(unix)]
+                        let same_inode = {
+                            use std::os::unix::fs::MetadataExt;
+                            meta.dev() == ident.dev && meta.ino() == ident.ino
+                        };
+                        #[cfg(not(unix))]
+                        let same_inode = true;
+                        if same_inode
+                            && meta.len() == ident.len
+                            && meta.modified().ok() == ident.modified
+                        {
+                            return Some(parsed.clone());
+                        }
+                    }
+                }
+            }
+        }
+        let verified_dir = mi_macos::verify_existing_private_dir(daemon_dir).ok()?;
+        let entries = fs::read_dir(&verified_dir).ok()?;
+        let mut hubs: Vec<(std::time::SystemTime, PathBuf, fs::Metadata)> = entries
+            .filter_map(|e| e.ok())
+            .filter_map(|e| {
+                let path = e.path();
+                let name = path.file_name()?.to_str()?;
+                if !name.starts_with("hub_") || !name.ends_with(".json") {
+                    return None;
+                }
+                let entry_meta = fs::symlink_metadata(&path).ok()?;
+                if entry_meta.file_type().is_symlink() || !entry_meta.file_type().is_file() {
+                    return None;
+                }
+                let modified = entry_meta.modified().ok()?;
+                Some((modified, path, entry_meta))
+            })
+            .collect();
+        hubs.sort_by_key(|a| std::cmp::Reverse(a.0));
+        for (_, path, meta) in hubs {
+            if let Some(parsed) = read_antigravity_hub_file(&path) {
+                #[cfg(unix)]
+                let (dev, ino) = {
+                    use std::os::unix::fs::MetadataExt;
+                    (meta.dev(), meta.ino())
+                };
+                self.cached_hub_dir_mtime = dir_mtime;
+                self.cached_hub_identity = Some(HubFileIdentity {
+                    path,
+                    #[cfg(unix)]
+                    dev,
+                    #[cfg(unix)]
+                    ino,
+                    len: meta.len(),
+                    modified: meta.modified().ok(),
+                });
+                self.cached_hub = Some(parsed.clone());
+                return Some(parsed);
+            }
+        }
+        self.cached_hub_dir_mtime = None;
+        self.cached_hub_identity = None;
+        self.cached_hub = None;
+        None
+    }
+
+    fn freshest_hub(&mut self) -> Option<(u16, CsrfToken, AntigravityInstance)> {
+        let home = env::var_os("HOME").map(PathBuf::from)?;
+        let daemon_dir = home.join(".gemini/antigravity/daemon");
+        let parsed = self.freshest_hub_in(&daemon_dir)?;
+        let pid = mi_macos::session_navigation::antigravity_process_id()?;
+        Some((
+            parsed.port,
+            parsed.csrf,
+            AntigravityInstance {
+                hub: parsed.hub,
+                pid,
+                ui_port: parsed.ui_port,
+            },
+        ))
+    }
+
+    fn verify_hub_unchanged(&mut self, expected: &AntigravityInstance) -> bool {
+        let Some(home) = env::var_os("HOME").map(PathBuf::from) else {
+            return false;
+        };
+        let daemon_dir = home.join(".gemini/antigravity/daemon");
+        let Some(parsed) = self.freshest_hub_in(&daemon_dir) else {
+            return false;
+        };
+        parsed.hub == expected.hub
+            && parsed.ui_port == expected.ui_port
+            && mi_macos::is_process_alive(expected.pid)
+    }
+
+    fn classify_or_reuse(
+        &mut self,
+        instance: &AntigravityInstance,
+        body_bytes: &[u8],
+        active_frontmost_cid: Option<&str>,
+        seen_running_ids: &mut BTreeSet<String>,
+        completed_transition_watermarks: &mut BTreeMap<String, String>,
+    ) -> Option<ClassifiedAntigravityTrajectories> {
+        if self.last_instance.as_ref() == Some(instance)
+            && self.last_raw_body.as_slice() == body_bytes
+            && self.last_frontmost_cid.as_deref() == active_frontmost_cid
+        {
+            if let Some(cached) = self.last_classified.as_ref() {
+                return Some(cached.clone());
+            }
+        }
+        let parsed: Value = serde_json::from_slice(body_bytes).ok()?;
+        let summaries = parsed.get("trajectorySummaries")?.as_object()?;
+        let classified = classify_antigravity_trajectory_summaries(
+            summaries,
+            active_frontmost_cid,
+            seen_running_ids,
+            completed_transition_watermarks,
+        );
+        self.last_instance = Some(instance.clone());
+        self.last_raw_body.clear();
+        self.last_raw_body.extend_from_slice(body_bytes);
+        self.last_frontmost_cid = active_frontmost_cid.map(str::to_owned);
+        self.last_classified = Some(classified.clone());
+        Some(classified)
+    }
 }
 
 fn read_antigravity_hub_file(path: &Path) -> Option<ParsedAntigravityHub> {
@@ -916,15 +1188,17 @@ pub(crate) fn apply_antigravity_liveness(
     });
 }
 
-pub(super) fn poll_antigravity_daemon_candidates_with_liveness(
+pub(super) fn poll_antigravity_daemon_candidates_with_liveness_cached(
     seen_running_ids: &mut BTreeSet<String>,
     completed_transition_watermarks: &mut BTreeMap<String, String>,
     tracker: &mut AntigravityLivenessTracker,
+    cache: &mut AntigravityPollCache,
 ) -> AntigravityPollUpdate {
-    let poll_result = poll_antigravity_daemon_candidates_with_frontmost(
+    let poll_result = poll_antigravity_daemon_candidates_with_frontmost_cached(
         seen_running_ids,
         completed_transition_watermarks,
         true,
+        Some(cache),
     );
     let now_instant = Instant::now();
     let now_ms = antigravity_log::system_now_ms();
@@ -953,10 +1227,27 @@ pub(crate) fn poll_antigravity_daemon_candidates_with_frontmost(
     completed_transition_watermarks: &mut BTreeMap<String, String>,
     suppress_frontmost: bool,
 ) -> Option<NavigationCatalog> {
+    poll_antigravity_daemon_candidates_with_frontmost_cached(
+        seen_running_ids,
+        completed_transition_watermarks,
+        suppress_frontmost,
+        None,
+    )
+}
+
+fn poll_antigravity_daemon_candidates_with_frontmost_cached(
+    seen_running_ids: &mut BTreeSet<String>,
+    completed_transition_watermarks: &mut BTreeMap<String, String>,
+    suppress_frontmost: bool,
+    mut cache: Option<&mut AntigravityPollCache>,
+) -> Option<NavigationCatalog> {
     use std::io::{Read, Write};
     use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 
-    let (port, csrf, instance) = find_freshest_antigravity_hub()?;
+    let (port, csrf, instance) = match cache.as_deref_mut() {
+        Some(c) => c.freshest_hub()?,
+        None => find_freshest_antigravity_hub()?,
+    };
     let body = b"{\"metadata\":{}}";
     let request = build_antigravity_trajectories_request(port, &csrf, body.len());
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
@@ -992,11 +1283,13 @@ pub(crate) fn poll_antigravity_daemon_candidates_with_frontmost(
         }
     }
     let body_bytes = parse_antigravity_http_200_body(&raw_resp)?;
-    if find_freshest_antigravity_hub()?.2 != instance {
+    let verified = match cache.as_deref_mut() {
+        Some(c) => c.verify_hub_unchanged(&instance),
+        None => find_freshest_antigravity_hub().is_some_and(|(_, _, cur)| cur == instance),
+    };
+    if !verified {
         return None;
     }
-    let parsed: Value = serde_json::from_slice(body_bytes).ok()?;
-    let summaries = parsed.get("trajectorySummaries")?.as_object()?;
     let active_frontmost_cid = suppress_frontmost
         .then(|| {
             mi_macos::session_navigation::frontmost_selected_antigravity_conversation(
@@ -1005,13 +1298,25 @@ pub(crate) fn poll_antigravity_daemon_candidates_with_frontmost(
             )
         })
         .flatten();
-    let (candidates, project_ids, frontmost_acknowledged) =
-        classify_antigravity_trajectory_summaries(
-            summaries,
+    let (candidates, project_ids, frontmost_acknowledged) = match cache {
+        Some(c) => c.classify_or_reuse(
+            &instance,
+            body_bytes,
             active_frontmost_cid.as_deref(),
             seen_running_ids,
             completed_transition_watermarks,
-        );
+        )?,
+        None => {
+            let parsed: Value = serde_json::from_slice(body_bytes).ok()?;
+            let summaries = parsed.get("trajectorySummaries")?.as_object()?;
+            classify_antigravity_trajectory_summaries(
+                summaries,
+                active_frontmost_cid.as_deref(),
+                seen_running_ids,
+                completed_transition_watermarks,
+            )
+        }
+    };
     Some(NavigationCatalog {
         instance: CatalogInstance::Antigravity(instance),
         observed_at: Instant::now(),
@@ -1109,17 +1414,23 @@ pub fn codex_observations_to_catalog_with_ack(
     }
 }
 
-pub(crate) fn poll_codex_session_candidates() -> Option<NavigationCatalog> {
+pub(crate) fn poll_codex_session_candidates_cached(
+    cache: &mut mi_macos::CodexObservationCache,
+    codex_is_frontmost: bool,
+) -> Option<NavigationCatalog> {
     let codex_home = mi_macos::default_codex_home()?;
-    let mut observations = mi_macos::observe_codex_threads(&codex_home, 64).ok()?;
-    let frontmost_acknowledged = if observations.iter().any(|obs| {
-        matches!(
-            obs.status,
-            mi_macos::CodexObservedStatus::Working
-                | mi_macos::CodexObservedStatus::Unread
-                | mi_macos::CodexObservedStatus::Error
-        )
-    }) {
+    let mut observations = cache.observe(&codex_home, 64).ok()?;
+    let has_working = observations
+        .iter()
+        .any(|obs| obs.status == mi_macos::CodexObservedStatus::Working);
+    let has_ackable = codex_is_frontmost
+        && observations.iter().any(|obs| {
+            matches!(
+                obs.status,
+                mi_macos::CodexObservedStatus::Unread | mi_macos::CodexObservedStatus::Error
+            )
+        });
+    let frontmost_acknowledged = if has_working || has_ackable {
         mi_macos::observe_codex_live_window_signals()
             .and_then(|signals| mi_macos::apply_codex_window_signals(&mut observations, &signals))
             .map(|(thread_id, host_id, workspace_path, watermark)| {
@@ -1724,5 +2035,110 @@ mod liveness_tests {
             by_title["Parent With Subagent"].status_detail.as_deref(),
             Some("子代理等待审批或用户输入")
         );
+    }
+
+    #[test]
+    fn live_catalog_emitter_deduplicates_unchanged_polls_and_emits_keepalive_before_ttl() {
+        let t0 = Instant::now();
+        let make_cat = |phase: FourAppSessionKind| NavigationCatalog {
+            instance: CatalogInstance::Antigravity(AntigravityInstance {
+                hub: "hub-1".into(),
+                pid: 42,
+                ui_port: 8443,
+            }),
+            observed_at: t0,
+            candidates: vec![make_ag_candidate("c1", phase, 10_000)],
+            project_ids: BTreeMap::new(),
+            frontmost_acknowledged: None,
+        };
+
+        let mut emitter = LiveCatalogEmitter::default();
+        assert!(emitter.should_emit(None, t0));
+        assert!(
+            !emitter.should_emit(None, t0 + Duration::from_secs(30)),
+            "repeated None catalogs must not re-emit keepalives"
+        );
+
+        let idle_cat = make_cat(FourAppSessionKind::Idle);
+        assert!(emitter.should_emit(Some(&idle_cat), t0 + Duration::from_secs(31)));
+        assert!(
+            !emitter.should_emit(Some(&idle_cat), t0 + Duration::from_secs(33)),
+            "unchanged catalog before keepalive threshold must be deduplicated"
+        );
+        assert!(
+            emitter.should_emit(
+                Some(&idle_cat),
+                t0 + Duration::from_secs(31) + LIVE_CATALOG_KEEPALIVE_INTERVAL
+            ),
+            "unchanged non-empty catalog must emit keepalive before CATALOG_TTL expires"
+        );
+
+        let working_cat = make_cat(FourAppSessionKind::Working);
+        assert!(
+            emitter.should_emit(
+                Some(&working_cat),
+                t0 + Duration::from_secs(31)
+                    + LIVE_CATALOG_KEEPALIVE_INTERVAL
+                    + Duration::from_millis(500)
+            ),
+            "phase transition must emit immediately without waiting for keepalive"
+        );
+
+        let unread_cat = make_cat(FourAppSessionKind::BlueDotCompleted);
+        assert!(
+            !catalog_has_active_candidates(Some(&unread_cat), false),
+            "background unread catalog must back off to idle polling interval"
+        );
+        assert!(
+            catalog_has_active_candidates(Some(&unread_cat), true),
+            "frontmost unread catalog must stay on fast polling interval for quick ack"
+        );
+        assert!(
+            catalog_has_active_candidates(Some(&working_cat), false),
+            "working catalog must stay on fast polling interval even in background"
+        );
+
+        assert_eq!(
+            live_poller_wait_interval(false, false),
+            LIVE_POLLER_IDLE_INTERVAL
+        );
+        assert_eq!(
+            live_poller_wait_interval(true, false),
+            LIVE_POLLER_ACTIVE_INTERVAL
+        );
+        assert_eq!(
+            live_poller_wait_interval(false, true),
+            LIVE_POLLER_ACTIVE_INTERVAL
+        );
+    }
+
+    #[test]
+    fn antigravity_poll_cache_reuses_classification_when_raw_body_and_frontmost_unchanged() {
+        let mut cache = AntigravityPollCache::default();
+        let instance = AntigravityInstance {
+            hub: "hub-1".into(),
+            pid: 99,
+            ui_port: 8443,
+        };
+        let payload = br#"{"trajectorySummaries":{"c1":{"summary":"Idle Conv","status":"CASCADE_RUN_STATUS_IDLE","lastModifiedTime":"2026-11-21T14:00:00Z","annotations":{"lastUserViewTime":"2026-11-21T14:05:00Z"},"workspaces":[{"workspaceFolderAbsoluteUri":"file:///ws/a"}]}}}"#;
+        let mut seen = BTreeSet::new();
+        let mut wms = BTreeMap::new();
+        let first = cache
+            .classify_or_reuse(&instance, payload, None, &mut seen, &mut wms)
+            .unwrap();
+        assert_eq!(first.0.len(), 1);
+        assert_eq!(first.0[0].phase, FourAppSessionKind::Idle);
+
+        let second = cache
+            .classify_or_reuse(&instance, payload, None, &mut seen, &mut wms)
+            .unwrap();
+        assert_eq!(second.0, first.0);
+
+        let changed_payload = br#"{"trajectorySummaries":{"c1":{"summary":"Working Conv","status":"CASCADE_RUN_STATUS_RUNNING","lastModifiedTime":"2026-11-21T14:06:00Z","workspaces":[{"workspaceFolderAbsoluteUri":"file:///ws/a"}]}}}"#;
+        let third = cache
+            .classify_or_reuse(&instance, changed_payload, None, &mut seen, &mut wms)
+            .unwrap();
+        assert_eq!(third.0.len(), 1);
+        assert_eq!(third.0[0].phase, FourAppSessionKind::Working);
     }
 }

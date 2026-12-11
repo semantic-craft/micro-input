@@ -2,7 +2,10 @@ use super::HardwareLoopEvent;
 use mi_session::InputEventKind;
 use std::{
     collections::VecDeque,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
 };
 use tokio::sync::Notify;
 
@@ -40,13 +43,59 @@ struct Pending {
     lighting_preview_ended: Option<HardwareLoopEvent>,
 }
 
+impl Pending {
+    fn has_any(&self) -> bool {
+        !self.input.is_empty()
+            || !self.cheat_sheet_notifications.is_empty()
+            || self.gap.is_some()
+            || self.disconnected.is_some()
+            || self.discovery.is_some()
+            || self.acceptance.is_some()
+            || self.antigravity_candidates.is_some()
+            || self.codex_candidates.is_some()
+            || self.v070_capability.is_some()
+            || self.v070_profile_layer.is_some()
+            || self.encoder_hold_timer.is_some()
+            || self.lighting_preview_started.is_some()
+            || self.lighting_preview_ended.is_some()
+    }
+}
+
+pub(crate) type WakeHook = Arc<dyn Fn() + Send + Sync>;
+
 #[derive(Clone, Default)]
 pub(crate) struct RuntimeInbox {
     pending: Arc<Mutex<Pending>>,
     ready: Arc<Notify>,
+    wake_hook: Arc<Mutex<Option<WakeHook>>>,
+    wake_signaled: Arc<AtomicBool>,
 }
 
 impl RuntimeInbox {
+    pub(crate) fn set_wake_callback(&self, hook: Option<WakeHook>) {
+        *self.wake_hook.lock().unwrap() = hook;
+    }
+
+    pub(crate) fn notify_wake(&self) {
+        if !self.wake_signaled.swap(true, Ordering::SeqCst) {
+            let hook = self.wake_hook.lock().unwrap().clone();
+            if let Some(cb) = hook {
+                cb();
+            }
+        }
+    }
+
+    pub(crate) fn reset_wake_signal(&self) {
+        self.wake_signaled.store(false, Ordering::SeqCst);
+    }
+
+    pub(crate) fn has_pending(&self) -> bool {
+        self.pending.lock().unwrap().has_any()
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.pending.lock().unwrap().closed
+    }
     pub(super) fn open_source(&self, session_id: u64) {
         let mut pending = self.pending.lock().unwrap();
         pending.session = Some(session_id);
@@ -90,6 +139,7 @@ impl RuntimeInbox {
             return Err(());
         }
         let mut discarded: Option<HardwareLoopEvent> = None;
+        let mut accepted = false;
         match event {
             HardwareLoopEvent::Input(mut input) => {
                 if pending.session != Some(input.session_id) || pending.source_closed {
@@ -109,6 +159,7 @@ impl RuntimeInbox {
                 } else {
                     pending.input.push_back(HardwareLoopEvent::Input(input));
                 }
+                accepted = true;
             }
             HardwareLoopEvent::Disconnected { session_id } => {
                 if pending.session != Some(session_id) {
@@ -118,16 +169,19 @@ impl RuntimeInbox {
                 pending.input.clear();
                 pending.encoder_hold_timer = None;
                 pending.disconnected = Some(HardwareLoopEvent::Disconnected { session_id });
+                accepted = true;
             }
             event @ HardwareLoopEvent::HardwareAutoAccepted { session_id, .. } => {
                 if pending.session == Some(session_id) {
                     pending.acceptance = Some(event);
+                    accepted = true;
                 }
             }
             event @ HardwareLoopEvent::DiscoveryChanged { epoch } => {
                 if !matches!(&pending.discovery, Some(HardwareLoopEvent::DiscoveryChanged { epoch: old }) if *old > epoch)
                 {
                     pending.discovery = Some(event);
+                    accepted = true;
                 }
             }
             event @ HardwareLoopEvent::LiveCandidatesUpdated { epoch, source, .. } => {
@@ -138,6 +192,7 @@ impl RuntimeInbox {
                 if !matches!(target, Some(HardwareLoopEvent::LiveCandidatesUpdated { epoch: old, .. }) if *old > epoch)
                 {
                     *target = Some(event);
+                    accepted = true;
                 }
             }
             event @ HardwareLoopEvent::V070CapabilityOutcome { seq, .. } => {
@@ -149,22 +204,26 @@ impl RuntimeInbox {
                 };
                 if replace {
                     pending.v070_capability = Some(event);
+                    accepted = true;
                 }
             }
             event @ HardwareLoopEvent::V070ProfileLayerChanged { .. } => {
                 pending.v070_profile_layer = Some(event);
+                accepted = true;
             }
             event @ HardwareLoopEvent::CheatSheetNotification { .. } => {
                 if pending.cheat_sheet_notifications.len() >= CHEAT_SHEET_NOTIF_CAPACITY {
                     pending.cheat_sheet_notifications.pop_front();
                 }
                 pending.cheat_sheet_notifications.push_back(event);
+                accepted = true;
             }
             event @ HardwareLoopEvent::EncoderHoldTimer { session_id, .. } => {
                 if (pending.session.is_none() || pending.session == Some(session_id))
                     && !pending.source_closed
                 {
                     pending.encoder_hold_timer = Some(event);
+                    accepted = true;
                 }
             }
             event @ HardwareLoopEvent::LightingPreviewStarted { generation, .. } => {
@@ -176,6 +235,7 @@ impl RuntimeInbox {
                     discarded = Some(event);
                 } else {
                     discarded = pending.lighting_preview_started.replace(event);
+                    accepted = true;
                 }
             }
             event @ HardwareLoopEvent::LightingPreviewEnded { generation } => {
@@ -184,6 +244,7 @@ impl RuntimeInbox {
                     Some(HardwareLoopEvent::LightingPreviewEnded { generation: old }) if *old > generation
                 ) {
                     pending.lighting_preview_ended = Some(event);
+                    accepted = true;
                 }
             }
         }
@@ -191,11 +252,15 @@ impl RuntimeInbox {
         if let Some(stale) = discarded {
             detach_if_preview_started(stale);
         }
-        self.ready.notify_one();
+        if accepted {
+            self.ready.notify_one();
+            self.notify_wake();
+        }
         Ok(())
     }
 
     pub(super) fn take_batch(&self) -> Vec<HardwareLoopEvent> {
+        self.wake_signaled.store(false, Ordering::SeqCst);
         let mut pending = self.pending.lock().unwrap();
         let mut batch = Vec::with_capacity(
             CONTROL_BATCH + INPUT_BATCH + pending.cheat_sheet_notifications.len(),

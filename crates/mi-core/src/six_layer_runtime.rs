@@ -25,7 +25,7 @@ pub(crate) use vendor_bridge::{VendorBridge, VendorBridgePreviewLease, WireSyncS
 use crate::karabiner::ConfigPatch;
 use crate::karabiner::Readiness;
 use crate::store::session_navigation::NavigationDispatch;
-use encoder_dispatch::execute_clicks_with_encoder_picker;
+use encoder_dispatch::execute_clicks_with_encoder_picker_wait;
 #[cfg(test)]
 use lifecycle::new_running;
 use mi_model::apply::AppliedSixLayerPlan;
@@ -38,7 +38,7 @@ use std::{
     path::Path,
     sync::{
         atomic::{AtomicBool, AtomicU8, Ordering},
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant, SystemTime},
@@ -62,6 +62,7 @@ pub struct RunningSixLayer {
     transport: Option<Arc<MacTransport>>,
     budget_registry: Arc<mi_transport::budget::DeviceBudgetRegistry>,
     stop: Arc<AtomicBool>,
+    stop_signal: Arc<(Mutex<bool>, Condvar)>,
     monitor: Option<JoinHandle<()>>,
     executor: Option<JoinHandle<Result<(), String>>>,
 }
@@ -415,11 +416,19 @@ impl RoutingContext {
 
 impl RunningSixLayer {
     pub fn foreground_changed(&self, bundle_id: Option<&str>) -> bool {
-        self.routing.lock().unwrap().update(bundle_id)
+        let changed = self.routing.lock().unwrap().update(bundle_id);
+        if changed {
+            self.receiver.wake_waiters();
+        }
+        changed
     }
 
     pub fn set_routing_context(&self, mode: SixLayerRoutingMode, bundle_id: Option<&str>) -> bool {
-        self.routing.lock().unwrap().set_routing(mode, bundle_id)
+        let changed = self.routing.lock().unwrap().set_routing(mode, bundle_id);
+        if changed {
+            self.receiver.wake_waiters();
+        }
+        changed
     }
 
     pub fn routing_mode(&self) -> SixLayerRoutingMode {
@@ -515,6 +524,9 @@ impl RunningSixLayer {
 
     pub fn set_execution_policy(&self, enabled: bool, commands: bool, now: Instant) {
         self.execution_policy.set(enabled, commands, now);
+        if !enabled {
+            self.receiver.wake_waiters();
+        }
     }
 
     pub(crate) fn admits_navigation(&self, admission: ExecutionAdmission) -> bool {
@@ -715,10 +727,16 @@ impl RunningSixLayer {
         let routing = Arc::clone(&self.routing);
         let navigation = self.navigation.clone();
         let transport = self.transport.clone();
+        let v070_inbox = Arc::clone(&self.vendor_bridge.v070_inbox);
         let (tx, rx) = std::sync::mpsc::sync_channel(32);
         self.receipts = Some(rx);
         self.executor = Some(thread::spawn(move || {
-            execute_clicks_with_encoder_picker(
+            let notify_wake = || {
+                if let Some(inbox) = v070_inbox.lock().unwrap().as_ref().cloned() {
+                    inbox.notify_wake();
+                }
+            };
+            execute_clicks_with_encoder_picker_wait(
                 &receiver,
                 &plan,
                 &stop,
@@ -728,7 +746,7 @@ impl RunningSixLayer {
                 &routing,
                 &tx,
                 navigation.as_ref(),
-                || receiver.next(),
+                |timeout| receiver.next_timeout(timeout),
                 || {
                     if transport
                         .as_ref()
@@ -765,13 +783,16 @@ impl RunningSixLayer {
                                         == Some(profile)))
                     })
                 },
+                notify_wake,
             );
             let cleanup = executor.finish_owned_cursor_dictation("", "AG11");
             if !cleanup.succeeded() {
                 let detail = cleanup.detail.clone();
                 let _ = tx.try_send(cleanup);
+                notify_wake();
                 return Err(detail);
             }
+            notify_wake();
             Ok(())
         }));
     }
@@ -779,6 +800,12 @@ impl RunningSixLayer {
     pub fn retire(&self) {
         self.receiver.invalidate("运行代次已结束");
         self.stop.store(true, Ordering::Release);
+        {
+            let (lock, cvar) = &*self.stop_signal;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        self.receiver.wake_waiters();
         self.vendor_bridge.retire();
     }
 
@@ -813,6 +840,8 @@ impl RunningSixLayer {
     pub fn start_monitor(&mut self) {
         let receiver = Arc::clone(&self.receiver);
         let stop = Arc::clone(&self.stop);
+        let stop_signal = Arc::clone(&self.stop_signal);
+        let v070_inbox = Arc::clone(&self.vendor_bridge.v070_inbox);
         let patch_path = self.installation.config.path.clone();
         let endpoint_marker = self.receiver.path().to_string_lossy().into_owned();
         let target = self.installation.target.clone();
@@ -822,11 +851,16 @@ impl RunningSixLayer {
             let mut monotonic = Instant::now();
             let mut last_patch_stamp: Option<(Option<SystemTime>, u64)> = None;
             while !stop.load(Ordering::Acquire) {
-                for _ in 0..10 {
-                    if stop.load(Ordering::Acquire) {
+                {
+                    let (lock, cvar) = &*stop_signal;
+                    let guard = lock.lock().unwrap();
+                    if *guard || stop.load(Ordering::Acquire) {
                         return;
                     }
-                    thread::sleep(Duration::from_millis(200));
+                    let (guard, _) = cvar.wait_timeout(guard, Duration::from_secs(5)).unwrap();
+                    if *guard || stop.load(Ordering::Acquire) {
+                        return;
+                    }
                 }
                 let now_wall = SystemTime::now();
                 let now_monotonic = Instant::now();
@@ -847,6 +881,9 @@ impl RunningSixLayer {
                         &mut last_patch_stamp,
                     )
                 }) {
+                    if let Some(inbox) = v070_inbox.lock().unwrap().as_ref().cloned() {
+                        inbox.notify_wake();
+                    }
                     return;
                 }
             }

@@ -202,6 +202,41 @@ pub trait HidTransport: Send + Sync {
     fn open(&self, id: &str) -> Result<Arc<dyn HidLink>, TransportError>;
 }
 #[cfg(target_os = "macos")]
+#[repr(C)]
+struct MiWatchState {
+    _private: [u8; 0],
+}
+
+#[cfg(target_os = "macos")]
+struct WatchHandle {
+    raw: *mut MiWatchState,
+}
+
+#[cfg(target_os = "macos")]
+unsafe impl Send for WatchHandle {}
+#[cfg(target_os = "macos")]
+unsafe impl Sync for WatchHandle {}
+
+#[cfg(target_os = "macos")]
+impl WatchHandle {
+    fn new() -> Option<Self> {
+        let raw = unsafe { mi_watch_state_new() };
+        (!raw.is_null()).then_some(Self { raw })
+    }
+
+    fn stop(&self) {
+        unsafe { mi_watch_stop(self.raw) };
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for WatchHandle {
+    fn drop(&mut self) {
+        unsafe { mi_watch_state_free(self.raw) };
+    }
+}
+
+#[cfg(target_os = "macos")]
 extern "C" {
     fn mi_enumerate(
         callback: extern "C" fn(
@@ -220,8 +255,11 @@ extern "C" {
         ),
         context: *mut std::ffi::c_void,
     ) -> i32;
+    fn mi_watch_state_new() -> *mut MiWatchState;
+    fn mi_watch_stop(state: *mut MiWatchState);
+    fn mi_watch_state_free(state: *mut MiWatchState);
     fn mi_watch(
-        stop: *const AtomicBool,
+        state: *mut MiWatchState,
         changed: extern "C" fn(*mut std::ffi::c_void),
         context: *mut std::ffi::c_void,
     );
@@ -304,10 +342,19 @@ impl Drop for VendorLease {
     }
 }
 
+#[cfg(target_os = "macos")]
+type WatcherEntry = (
+    Arc<AtomicBool>,
+    Arc<WatchHandle>,
+    std::thread::JoinHandle<()>,
+);
+#[cfg(not(target_os = "macos"))]
+type WatcherEntry = (Arc<AtomicBool>, std::thread::JoinHandle<()>);
+
 pub struct MacTransport {
     access: MacHidAccess,
     events: broadcast::Sender<()>,
-    watcher: Mutex<Option<(Arc<AtomicBool>, std::thread::JoinHandle<()>)>>,
+    watcher: Mutex<Option<WatcherEntry>>,
     #[cfg(target_os = "macos")]
     vendor_lease: Option<Arc<Mutex<VendorLease>>>,
 }
@@ -338,7 +385,7 @@ impl MacTransport {
                     .unwrap()
                     .owner
                     .as_ref()
-                    .is_some_and(|(_, owner)| owner.device.lock().unwrap().is_some())
+                    .is_some_and(|(_, owner)| owner.has_device())
             })
         }
         #[cfg(not(target_os = "macos"))]
@@ -365,8 +412,12 @@ impl MacTransport {
         }
         #[cfg(target_os = "macos")]
         {
+            let Some(watch_handle) = WatchHandle::new().map(Arc::new) else {
+                return;
+            };
             let stop = Arc::new(AtomicBool::new(false));
             let thread_stop = stop.clone();
+            let thread_watch = watch_handle.clone();
             let events = self.events.clone();
             let vendor_lease = self.vendor_lease.clone();
             let thread = std::thread::spawn(move || {
@@ -396,7 +447,7 @@ impl MacTransport {
                         });
                         unsafe {
                             mi_watch(
-                                Arc::as_ptr(&thread_stop),
+                                thread_watch.raw,
                                 vendor_discovery_changed,
                                 &changes as *const _ as *mut std::ffi::c_void,
                             );
@@ -406,18 +457,25 @@ impl MacTransport {
                 } else {
                     unsafe {
                         mi_watch(
-                            Arc::as_ptr(&thread_stop),
+                            thread_watch.raw,
                             discovery_changed,
                             &events as *const _ as *mut std::ffi::c_void,
                         );
                     }
                 }
             });
-            *watcher = Some((stop, thread));
+            *watcher = Some((stop, watch_handle, thread));
         }
     }
     fn stop_watching(&self) {
         let mut watcher = self.watcher.lock().unwrap();
+        #[cfg(target_os = "macos")]
+        if let Some((stop, watch_handle, thread)) = watcher.take() {
+            stop.store(true, Ordering::SeqCst);
+            watch_handle.stop();
+            let _ = thread.join();
+        }
+        #[cfg(not(target_os = "macos"))]
         if let Some((stop, thread)) = watcher.take() {
             stop.store(true, Ordering::SeqCst);
             let _ = thread.join();
@@ -691,13 +749,68 @@ impl HidDeviceIo for hidapi::HidDevice {
 }
 
 #[cfg(target_os = "macos")]
+const MAC_HID_ACTIVE_READ_TIMEOUT_MS: i32 = 20;
+#[cfg(target_os = "macos")]
+const MAC_HID_IDLE_READ_TIMEOUT_MS: i32 = 250;
+#[cfg(target_os = "macos")]
+const MAC_HID_FAST_WINDOW_MS: u64 = 2_000;
+
+#[cfg(target_os = "macos")]
+fn monotonic_millis() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64
+}
+
+#[cfg(target_os = "macos")]
 struct MacDeviceOwner {
     device: Mutex<Option<Box<dyn HidDeviceIo>>>,
+    has_device: AtomicBool,
+    writers_waiting: std::sync::atomic::AtomicUsize,
+    writer_gate: (Mutex<()>, std::sync::Condvar),
+    fast_until_ms: std::sync::atomic::AtomicU64,
     exclusive: bool,
 }
 
 #[cfg(target_os = "macos")]
+struct WriterPriorityGuard<'a> {
+    owner: &'a MacDeviceOwner,
+}
+
+#[cfg(target_os = "macos")]
+impl<'a> WriterPriorityGuard<'a> {
+    fn enter(owner: &'a MacDeviceOwner) -> Self {
+        owner.writers_waiting.fetch_add(1, Ordering::AcqRel);
+        Self { owner }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for WriterPriorityGuard<'_> {
+    fn drop(&mut self) {
+        let _gate = self.owner.writer_gate.0.lock().unwrap();
+        self.owner.writers_waiting.fetch_sub(1, Ordering::AcqRel);
+        self.owner.writer_gate.1.notify_all();
+    }
+}
+
+#[cfg(target_os = "macos")]
 impl MacDeviceOwner {
+    fn from_boxed(device: Box<dyn HidDeviceIo>, exclusive: bool) -> Self {
+        Self {
+            device: Mutex::new(Some(device)),
+            has_device: AtomicBool::new(true),
+            writers_waiting: std::sync::atomic::AtomicUsize::new(0),
+            writer_gate: (Mutex::new(()), std::sync::Condvar::new()),
+            fast_until_ms: std::sync::atomic::AtomicU64::new(
+                monotonic_millis().saturating_add(MAC_HID_FAST_WINDOW_MS),
+            ),
+            exclusive,
+        }
+    }
+
     fn open(id: &str, exclusive: bool) -> Result<Self, TransportError> {
         let path =
             std::ffi::CString::new(id).map_err(|e| TransportError::Unavailable(e.to_string()))?;
@@ -710,17 +823,46 @@ impl MacDeviceOwner {
                 "HID 打开方式与请求不一致".into(),
             ));
         }
-        Ok(Self {
-            device: Mutex::new(Some(Box::new(device))),
-            exclusive: opened_exclusive,
-        })
+        Ok(Self::from_boxed(Box::new(device), opened_exclusive))
+    }
+
+    fn has_device(&self) -> bool {
+        self.has_device.load(Ordering::Acquire)
+    }
+
+    fn note_activity(&self) {
+        self.fast_until_ms.store(
+            monotonic_millis().saturating_add(MAC_HID_FAST_WINDOW_MS),
+            Ordering::Release,
+        );
+    }
+
+    fn read_timeout_ms(&self) -> i32 {
+        if monotonic_millis() < self.fast_until_ms.load(Ordering::Acquire) {
+            MAC_HID_ACTIVE_READ_TIMEOUT_MS
+        } else {
+            MAC_HID_IDLE_READ_TIMEOUT_MS
+        }
+    }
+
+    fn wait_for_pending_writers(&self) {
+        if self.writers_waiting.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut gate = self.writer_gate.0.lock().unwrap();
+        while self.writers_waiting.load(Ordering::Acquire) > 0 {
+            gate = self.writer_gate.1.wait(gate).unwrap();
+        }
     }
 
     fn release(&self) {
+        let _priority = WriterPriorityGuard::enter(self);
+        self.has_device.store(false, Ordering::Release);
         self.device.lock().unwrap().take();
     }
 
     fn drain_queued_reports(&self) -> Result<(), TransportError> {
+        let _priority = WriterPriorityGuard::enter(self);
         let device = self.device.lock().unwrap();
         let device = device.as_ref().ok_or(TransportError::Disconnected)?;
         drain_queued_reports(|report| device.read_timeout(report, 0))
@@ -775,6 +917,8 @@ impl HidLink for MacLink {
         let closed = Arc::clone(&self.closed);
         let reports = reports.to_vec();
         tokio::task::spawn_blocking(move || {
+            owner.note_activity();
+            let _priority = WriterPriorityGuard::enter(&owner);
             let guard = owner.device.lock().unwrap();
             if closed.load(Ordering::Acquire) {
                 return Err(TransportError::Disconnected);
@@ -788,36 +932,46 @@ impl HidLink for MacLink {
                     ));
                 }
             }
+            owner.note_activity();
             Ok(())
         })
         .await
         .map_err(|e| TransportError::Unavailable(e.to_string()))?
     }
     async fn read(&self) -> Result<Vec<u8>, TransportError> {
-        loop {
-            let owner = Arc::clone(&self.owner);
-            let closed = Arc::clone(&self.closed);
-            let bytes = tokio::task::spawn_blocking(move || {
-                let guard = owner.device.lock().unwrap();
+        let owner = Arc::clone(&self.owner);
+        let closed = Arc::clone(&self.closed);
+        tokio::task::spawn_blocking(move || {
+            let mut b = [0; 256];
+            loop {
+                owner.wait_for_pending_writers();
                 if closed.load(Ordering::Acquire) {
                     return Err(TransportError::Disconnected);
                 }
-                let dev = guard.as_ref().ok_or(TransportError::Disconnected)?;
-                let mut b = [0; 256];
-                let n = dev.read_timeout(&mut b, 20)?;
-                Ok::<_, TransportError>(b[..n].to_vec())
-            })
-            .await
-            .map_err(|e| TransportError::Unavailable(e.to_string()))??;
-            if !bytes.is_empty() {
-                return Ok(bytes);
+                let timeout_ms = owner.read_timeout_ms();
+                let n = {
+                    let guard = owner.device.lock().unwrap();
+                    if closed.load(Ordering::Acquire) {
+                        return Err(TransportError::Disconnected);
+                    }
+                    let dev = guard.as_ref().ok_or(TransportError::Disconnected)?;
+                    dev.read_timeout(&mut b, timeout_ms)?
+                };
+                if n > 0 {
+                    owner.note_activity();
+                    return Ok(b[..n].to_vec());
+                }
             }
-        }
+        })
+        .await
+        .map_err(|e| TransportError::Unavailable(e.to_string()))?
     }
     fn close(&self) {
-        let mut device = self.owner.device.lock().unwrap();
         self.closed.store(true, Ordering::Release);
+        let _priority = WriterPriorityGuard::enter(&self.owner);
+        let mut device = self.owner.device.lock().unwrap();
         if !self.owner.exclusive {
+            self.owner.has_device.store(false, Ordering::Release);
             device.take();
         }
     }
@@ -1033,10 +1187,10 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     fn test_vendor_owner(device: Arc<QueuedHidDevice>) -> Arc<MacDeviceOwner> {
-        Arc::new(MacDeviceOwner {
-            device: Mutex::new(Some(Box::new(TestHidDevice(device)))),
-            exclusive: true,
-        })
+        Arc::new(MacDeviceOwner::from_boxed(
+            Box::new(TestHidDevice(device)),
+            true,
+        ))
     }
 
     #[cfg(target_os = "macos")]

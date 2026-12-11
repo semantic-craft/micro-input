@@ -1117,6 +1117,9 @@ mod macos {
         if port == 0 || pid <= 0 {
             return None;
         }
+        if crate::executor::frontmost_application_pid() != Some(pid) {
+            return None;
+        }
         if !unsafe { AXIsProcessTrusted() } {
             return None;
         }

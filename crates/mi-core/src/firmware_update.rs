@@ -79,6 +79,9 @@ impl FirmwareUpdater {
     pub fn reserved(&self) -> bool {
         self.projection.device_reserved
     }
+    pub fn is_active(&self) -> bool {
+        self.projection.busy || self.events.is_some()
+    }
     pub fn start(&mut self, phase: &str, message: &str) -> mpsc::Sender<UpdateEvent> {
         let (tx, rx) = mpsc::channel();
         self.events = Some(rx);

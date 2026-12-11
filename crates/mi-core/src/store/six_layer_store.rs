@@ -2,6 +2,79 @@ use super::*;
 use crate::six_layer_runtime::{self, InstallationStatus};
 use mi_model::apply::AppliedSixLayerPlan;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BackupFileStamp {
+    exists: bool,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+impl BackupFileStamp {
+    fn capture(path: &Path) -> Self {
+        let Ok(meta) = std::fs::metadata(path) else {
+            return Self {
+                exists: false,
+                #[cfg(unix)]
+                dev: 0,
+                #[cfg(unix)]
+                ino: 0,
+                len: 0,
+                modified: None,
+            };
+        };
+        if !meta.is_file() {
+            return Self {
+                exists: false,
+                #[cfg(unix)]
+                dev: 0,
+                #[cfg(unix)]
+                ino: 0,
+                len: 0,
+                modified: None,
+            };
+        }
+        #[cfg(unix)]
+        let (dev, ino) = {
+            use std::os::unix::fs::MetadataExt;
+            (meta.dev(), meta.ino())
+        };
+        Self {
+            exists: true,
+            #[cfg(unix)]
+            dev,
+            #[cfg(unix)]
+            ino,
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SixLayerHealthCacheKey {
+    backup_dir: PathBuf,
+    profile_index: u32,
+    firmware: String,
+    planned_stamp: BackupFileStamp,
+    smart_stamp: BackupFileStamp,
+}
+
+impl SixLayerHealthCacheKey {
+    fn capture(inst: &six_layer_runtime::Installation, firmware: &str) -> Self {
+        Self {
+            backup_dir: inst.backup.clone(),
+            profile_index: inst.profile_index,
+            firmware: firmware.to_owned(),
+            planned_stamp: BackupFileStamp::capture(&inst.backup.join("planned-keymap.json")),
+            smart_stamp: BackupFileStamp::capture(&inst.backup.join("smart_actions.json")),
+        }
+    }
+}
+
 pub(crate) fn six_layer_auto_resume_backoff(attempt: u8) -> Duration {
     match attempt {
         0 => Duration::from_secs(3),
@@ -329,6 +402,7 @@ impl WorkbenchStore {
         self.cancel_encoder_model_picker();
         self.end_lighting_preview_blocking(LightingPreviewStopReason::ExclusiveDeviceTransition);
         self.teardown_v070_session_sa_rgb();
+        self.last_validated_six_layer_health = None;
         if let Some(running) = self.six_layer_running.take() {
             if let Err(error) = running.shutdown(&self.tokio_runtime) {
                 self.six_layer_view = None;
@@ -399,6 +473,7 @@ impl WorkbenchStore {
         let dir = self.config.document_dir.clone();
         let saved = self.six_layer_state.clone();
         let runtime = Arc::clone(&self.tokio_runtime);
+        let wake_inbox = self.hardware_event_tx.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let result = if reconnecting {
@@ -418,6 +493,7 @@ impl WorkbenchStore {
                 ))
             };
             let _ = tx.send(result.map(Some));
+            wake_inbox.notify_wake();
         });
         self.six_layer_job = Some(rx);
         self.status_message = "正在准备六层输入并核验设备配置…".into();
@@ -446,6 +522,7 @@ impl WorkbenchStore {
         let dir = self.config.document_dir.clone();
         let saved = self.six_layer_state.clone();
         let runtime = Arc::clone(&self.tokio_runtime);
+        let wake_inbox = self.hardware_event_tx.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let result = runtime
@@ -457,6 +534,7 @@ impl WorkbenchStore {
                 ))
                 .map(|_| None);
             let _ = tx.send(result);
+            wake_inbox.notify_wake();
         });
         self.six_layer_job = Some(rx);
         self.status_message = "正在恢复原设备配置，确认后再撤销吞键规则…".into();
@@ -520,9 +598,9 @@ impl WorkbenchStore {
                             self.update_now,
                         );
                         running.navigation = Some(self.session_navigation.dispatch.clone());
+                        running.set_v070_inbox(self.hardware_event_tx.clone());
                         running.start_executor(Arc::clone(&self.live_executor));
                         running.start_monitor();
-                        running.set_v070_inbox(self.hardware_event_tx.clone());
                         if let Some(version) = running.observed_firmware_version() {
                             if mi_model::supports_v070_hardware_capabilities(&version) {
                                 let pl = running.observed_v070_profile_layer();
@@ -550,6 +628,7 @@ impl WorkbenchStore {
                             }
                         }
                         running.start_vendor_bridge(&self.tokio_runtime);
+                        self.last_validated_six_layer_health = None;
                         self.six_layer_running = Some(running);
                         self.six_layer_user_pinned = false;
                         self.sync_six_layer_routing_context();
@@ -598,11 +677,20 @@ impl WorkbenchStore {
         let mut v070_changed = false;
         if let Some(version) = v070_ver {
             if let Some(running) = self.six_layer_running.as_ref() {
-                if let Err(err) = Self::validate_six_layer_installation_health(
-                    &running.installation,
-                    Some(&version),
-                ) {
-                    running.receiver.invalidate(&err);
+                let cache_key = SixLayerHealthCacheKey::capture(&running.installation, &version);
+                if self.last_validated_six_layer_health.as_ref() != Some(&cache_key) {
+                    match Self::validate_six_layer_installation_health(
+                        &running.installation,
+                        Some(&version),
+                    ) {
+                        Ok(()) => {
+                            self.last_validated_six_layer_health = Some(cache_key);
+                        }
+                        Err(err) => {
+                            self.last_validated_six_layer_health = None;
+                            running.receiver.invalidate(&err);
+                        }
+                    }
                 }
             }
             if mi_model::supports_v070_hardware_capabilities(&version)

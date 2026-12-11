@@ -1757,6 +1757,31 @@ final class MicroInputTests: XCTestCase {
         XCTAssertNil(parsed3.sessionSlots[0].statusDetail)
         XCTAssertNotEqual(parsed2.sessionSlots[0], parsed3.sessionSlots[0])
     }
+
+    @MainActor
+    func testCoreStoreUsesSlowIdlePollIntervalAndSwitchesToFastOnActiveDeadline() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mi-adaptive-poll-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = CoreStore(isolatedDirectory: dir.path, pollInIsolation: true)
+        defer { store.stopEventLoops() }
+
+        XCTAssertEqual(
+            store.activePollIntervalMsForTest,
+            5_000,
+            "Idle isolated CoreStore must schedule slow 5s housekeeping timer"
+        )
+
+        store.dispatch("main_window_active_changed", ["active": false])
+        let agRow = try XCTUnwrap(store.sidebar.sidebarRows.first(where: { $0.rawName == "Antigravity" }))
+        store.dispatch("status_menu", ["SelectProfile": agRow.profileId])
+        XCTAssertEqual(
+            store.activePollIntervalMsForTest,
+            120,
+            "Expiring passive notice must switch CoreStore timer to fast 120ms cadence"
+        )
+    }
 }
 
 @MainActor

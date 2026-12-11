@@ -1851,3 +1851,105 @@ fn unknown_blocked_and_unconfirmed_codes_never_leak_raw_prefixes() {
         }
     }
 }
+
+#[test]
+fn hardware_event_triggers_coalesced_wake_callback_and_adaptive_poll_interval_tracks_deadlines() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (_dir, mut store, now) = active_store();
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_clone = Arc::clone(&wakes);
+    store.set_wake_callback(Some(Arc::new(move || {
+        wakes_clone.fetch_add(1, Ordering::AcqRel);
+    })));
+
+    assert_eq!(
+        store.next_poll_interval_ms_at(now),
+        5_000,
+        "idle store without short-lived deadlines must use slow 5s housekeeping interval"
+    );
+
+    let tx = store.hardware_event_tx.clone();
+    tx.send(HardwareLoopEvent::DiscoveryChanged { epoch: 1 })
+        .unwrap();
+    tx.send(HardwareLoopEvent::DiscoveryChanged { epoch: 2 })
+        .unwrap();
+    assert_eq!(
+        wakes.load(Ordering::Acquire),
+        1,
+        "burst hardware events must wake immediately and coalesce into a single wakeup until drained"
+    );
+    assert_eq!(
+        store.next_poll_interval_ms_at(now),
+        120,
+        "pending inbox events must keep poll interval fast"
+    );
+
+    let _ = store.poll_at(now);
+    assert_eq!(store.next_poll_interval_ms_at(now), 5_000);
+
+    tx.send(HardwareLoopEvent::DiscoveryChanged { epoch: 3 })
+        .unwrap();
+    assert_eq!(
+        wakes.load(Ordering::Acquire),
+        2,
+        "new event after poll_at must arm and trigger a fresh wakeup"
+    );
+    let _ = store.poll_at(now);
+
+    let press = InputEvent {
+        binding_id: Some("ENC_CLK".into()),
+        ..input(11, InputEventKind::Pressed)
+    };
+    assert!(store.consume_physical_input_event(press, now).is_none());
+    assert_eq!(
+        store.next_poll_interval_ms_at(now),
+        120,
+        "active encoder hold must report fast 120ms poll interval"
+    );
+
+    let _ = store.poll_at(now + crate::ENCODER_HOLD_THRESHOLD);
+    let release = InputEvent {
+        binding_id: Some("ENC_CLK".into()),
+        ..input(11, InputEventKind::Released)
+    };
+    let _ = store.consume_physical_input_event(release, now + Duration::from_millis(400));
+    assert_eq!(
+        store.next_poll_interval_ms_at(now + Duration::from_millis(400)),
+        120,
+        "active encoder model picker must report fast 120ms poll interval"
+    );
+
+    let _ = store.poll_at(
+        now + Duration::from_millis(400)
+            + crate::MODEL_PICKER_IDLE_TIMEOUT
+            + Duration::from_millis(1),
+    );
+    assert_eq!(
+        store.next_poll_interval_ms_at(
+            now + Duration::from_millis(400)
+                + crate::MODEL_PICKER_IDLE_TIMEOUT
+                + Duration::from_millis(1)
+        ),
+        5_000,
+        "expired encoder session must return to slow 5s idle interval"
+    );
+
+    let profile = store
+        .find_canonical_profile_id(CanonicalAgent::Antigravity)
+        .unwrap();
+    let t_notice = now + Duration::from_secs(30);
+    store
+        .select_and_activate_profile_at(&profile, t_notice, true)
+        .unwrap();
+    assert_eq!(
+        store.next_poll_interval_ms_at(t_notice),
+        120,
+        "expiring passive overlay notice must report fast 120ms interval"
+    );
+    let _ = store.poll_at(t_notice + crate::PASSIVE_NOTICE_DURATION);
+    assert_eq!(
+        store.next_poll_interval_ms_at(t_notice + crate::PASSIVE_NOTICE_DURATION),
+        5_000
+    );
+}

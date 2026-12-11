@@ -4,8 +4,63 @@ import MicroInputCoreFFI
 import Observation
 import SwiftUI
 
+private final class CoreWakeRelay: @unchecked Sendable {
+    private let lock = NSLock()
+    private var active = true
+    private var scheduled = false
+    weak var store: CoreStore?
+
+    init(store: CoreStore) {
+        self.store = store
+    }
+
+    func invalidate() {
+        lock.lock()
+        active = false
+        scheduled = false
+        lock.unlock()
+    }
+
+    func signalFromBackground() {
+        lock.lock()
+        guard active, !scheduled else {
+            lock.unlock()
+            return
+        }
+        scheduled = true
+        lock.unlock()
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+                self.drainOnMain()
+            }
+        }
+    }
+
+    @MainActor
+    private func drainOnMain() {
+        lock.lock()
+        let shouldPoll = active
+        scheduled = false
+        lock.unlock()
+        guard shouldPoll, let store else { return }
+        store.pollHardware()
+    }
+}
+
+private func miCoreWakeCallback(_ rawCtx: UnsafeMutableRawPointer?) {
+    guard let rawCtx else { return }
+    Unmanaged<CoreWakeRelay>.fromOpaque(rawCtx).takeUnretainedValue().signalFromBackground()
+}
+
+private func miCoreWakeRelease(_ rawCtx: UnsafeMutableRawPointer?) {
+    guard let rawCtx else { return }
+    Unmanaged<CoreWakeRelay>.fromOpaque(rawCtx).release()
+}
+
 private final class CoreTeardownBox: @unchecked Sendable {
     var timer: Timer?
+    var currentPollIntervalMs: UInt32 = 0
+    var wakeRelay: CoreWakeRelay?
     var observer: NSObjectProtocol?
     let center: NotificationCenter
     var handle: OpaquePointer?
@@ -15,8 +70,14 @@ private final class CoreTeardownBox: @unchecked Sendable {
     }
 
     func stopLoops() {
+        wakeRelay?.invalidate()
+        wakeRelay = nil
+        if let handle {
+            mi_core_set_wake_callback(handle, nil, nil, nil)
+        }
         timer?.invalidate()
         timer = nil
+        currentPollIntervalMs = 0
         if let observer {
             center.removeObserver(observer)
             self.observer = nil
@@ -100,16 +161,18 @@ public final class CoreStore {
         lifecycle.stopLoops()
     }
 
+    internal var activePollIntervalMsForTest: UInt32 {
+        lifecycle.currentPollIntervalMs
+    }
+
     private func startEventLoops(observeWorkspace: Bool) {
-        let timer = Timer(timeInterval: 0.12, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated {
-                guard let self, self.lifecycle.timer != nil else { return }
-                self.pollHardware()
-            }
+        if let h = lifecycle.handle {
+            let relay = CoreWakeRelay(store: self)
+            lifecycle.wakeRelay = relay
+            let raw = Unmanaged.passRetained(relay).toOpaque()
+            mi_core_set_wake_callback(h, miCoreWakeCallback, raw, miCoreWakeRelease)
         }
-        timer.tolerance = 0.03
-        RunLoop.main.add(timer, forMode: .common)
-        lifecycle.timer = timer
+        reschedulePollTimerIfNeeded()
 
         guard observeWorkspace else { return }
 
@@ -127,6 +190,26 @@ public final class CoreStore {
         observeForeground(NSWorkspace.shared.frontmostApplication?.bundleIdentifier)
     }
 
+    private func reschedulePollTimerIfNeeded() {
+        guard lifecycle.wakeRelay != nil, let h = lifecycle.handle else { return }
+        let requestedMs = max(UInt32(40), mi_core_next_poll_interval_ms(h))
+        if lifecycle.timer != nil && lifecycle.currentPollIntervalMs == requestedMs {
+            return
+        }
+        lifecycle.timer?.invalidate()
+        let interval = Double(requestedMs) / 1000.0
+        let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.lifecycle.timer != nil else { return }
+                self.pollHardware()
+            }
+        }
+        timer.tolerance = requestedMs >= 1000 ? min(1.0, interval * 0.2) : 0.03
+        RunLoop.main.add(timer, forMode: .common)
+        lifecycle.timer = timer
+        lifecycle.currentPollIntervalMs = requestedMs
+    }
+
     private func observeForeground(_ bundleId: String?) {
         guard bundleId != Bundle.main.bundleIdentifier else { return }
         guard bundleId != lastObservedBundleId else { return }
@@ -140,8 +223,11 @@ public final class CoreStore {
     }
 
     public func pollHardware() {
-        guard let h = lifecycle.handle, let cStr = mi_core_poll_json(h) else { return }
-        applyProjectionCStr(cStr)
+        guard let h = lifecycle.handle else { return }
+        if let cStr = mi_core_poll_json(h) {
+            applyProjectionCStr(cStr)
+        }
+        reschedulePollTimerIfNeeded()
     }
 
     public func dispatch(_ domain: String, _ action: Any) {
@@ -218,8 +304,10 @@ public final class CoreStore {
             guard let base = rawBuf.bindMemory(to: CChar.self).baseAddress else { return nil }
             return mi_core_dispatch_json(h, base)
         }
-        guard let cStr = updatedPtr else { return }
-        applyProjectionCStr(cStr)
+        if let cStr = updatedPtr {
+            applyProjectionCStr(cStr)
+        }
+        reschedulePollTimerIfNeeded()
     }
 
     private func applyProjectionCStr(_ rawPtr: UnsafeMutablePointer<CChar>) {

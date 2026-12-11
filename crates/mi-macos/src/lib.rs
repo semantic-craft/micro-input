@@ -22,16 +22,17 @@ pub use ax_dictation::DictationAdapter;
 pub use codex_sessions::{
     apply_codex_window_signals, build_codex_thread_deeplink, observe_codex_threads,
     read_codex_thread_fingerprint, verify_codex_window_readback, CodexLiveWindowSignals,
-    CodexObservedStatus, CodexThreadFingerprint, CodexThreadObservation, CodexWindowSnapshot,
+    CodexObservationCache, CodexObservedStatus, CodexThreadFingerprint, CodexThreadObservation,
+    CodexWindowSnapshot,
 };
 pub use diagnostics::{write_private_json, DiagnosticRedactor};
 pub use executor::{
-    is_antigravity_new_conversation_control, is_bundle_running, parse_pid_from_lsappinfo_output,
-    redact_home_path, select_antigravity_new_conversation_target, submit_modifiers_for_adapter,
-    AntigravityNewConversationTarget, AntigravitySidebarAxNode, ClipboardItemSnapshot,
-    ClipboardSnapshot, DialScrollRequest, HeldInputId, HostActionReceipt, HostOsDriver,
-    LiveHostActionExecutor, MacOsSystemDriver, MouseButtonKind, RecordedOsEvent, RecordingOsDriver,
-    SimulatedHostActionExecutor,
+    is_antigravity_new_conversation_control, is_bundle_frontmost, is_bundle_running,
+    parse_pid_from_lsappinfo_output, redact_home_path, select_antigravity_new_conversation_target,
+    submit_modifiers_for_adapter, AntigravityNewConversationTarget, AntigravitySidebarAxNode,
+    ClipboardItemSnapshot, ClipboardSnapshot, DialScrollRequest, HeldInputId, HostActionReceipt,
+    HostOsDriver, LiveHostActionExecutor, MacOsSystemDriver, MouseButtonKind, RecordedOsEvent,
+    RecordingOsDriver, SimulatedHostActionExecutor,
 };
 pub use instance_lock::DocumentInstanceLock;
 pub use managed_controls::{
@@ -74,6 +75,22 @@ pub fn regular_file_nofollow_open_flags() -> i32 {
 #[cfg(not(unix))]
 pub fn regular_file_nofollow_open_flags() -> i32 {
     0
+}
+
+#[cfg(unix)]
+pub fn is_process_alive(pid: i32) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    if unsafe { libc::kill(pid, 0) } == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(not(unix))]
+pub fn is_process_alive(pid: i32) -> bool {
+    pid > 0
 }
 
 fn is_leap_year(year: i32) -> bool {

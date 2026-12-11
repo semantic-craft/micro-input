@@ -796,6 +796,7 @@ impl WorkbenchStore {
             return;
         }
         let executor = Arc::clone(&self.live_executor);
+        let wake_inbox = self.hardware_event_tx.clone();
         std::thread::spawn(move || {
             let result = executor.with_serialized_host_effect(
                 || !cancelled.load(Ordering::Acquire),
@@ -811,6 +812,7 @@ impl WorkbenchStore {
                 },
             );
             let _ = tx.send(result);
+            wake_inbox.notify_wake();
         });
         self.status_message = "正在切换会话，等待目标回读…".into();
         if commit {

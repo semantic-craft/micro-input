@@ -76,6 +76,8 @@ _EXPECTED_FFI_EXPORTS = frozenset({
     'mi_core_project_json',
     'mi_core_dispatch_json',
     'mi_core_poll_json',
+    'mi_core_set_wake_callback',
+    'mi_core_next_poll_interval_ms',
     'mi_core_string_free',
 })
 _FORBIDDEN_TRANSPORT_DEPS = frozenset({'mi-model', 'mi-proto', 'mi-macos'})

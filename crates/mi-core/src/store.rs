@@ -518,6 +518,7 @@ pub struct WorkbenchStore {
     six_layer_next_auto_resume_at: Option<Instant>,
     six_layer_user_pinned: bool,
     last_synced_six_layer_revs: (u64, u64),
+    last_validated_six_layer_health: Option<six_layer_store::SixLayerHealthCacheKey>,
     v070_hardware: v070_hardware_store::V070HardwareController,
     sa_rgb_coordinator: crate::v070_session_sa_rgb::SaRgbRuntimeCoordinator,
     accessibility_trusted: bool,
@@ -721,6 +722,7 @@ impl WorkbenchStore {
             six_layer_next_auto_resume_at: None,
             six_layer_user_pinned: false,
             last_synced_six_layer_revs: (0, 0),
+            last_validated_six_layer_health: None,
             v070_hardware: v070_hardware_store::V070HardwareController::default(),
             sa_rgb_coordinator: crate::v070_session_sa_rgb::SaRgbRuntimeCoordinator::new(),
             accessibility_trusted: true,
@@ -966,11 +968,70 @@ impl WorkbenchStore {
         Ok(())
     }
 
+    pub fn set_wake_callback(&mut self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        self.hardware_event_tx.set_wake_callback(hook);
+    }
+
+    pub fn next_poll_interval_ms(&self) -> u32 {
+        self.next_poll_interval_ms_at(Instant::now())
+    }
+
+    pub fn next_poll_interval_ms_at(&self, now: Instant) -> u32 {
+        const FAST_POLL_MS: u32 = 120;
+        const ACCESSIBILITY_RETRY_POLL_MS: u32 = 1_000;
+        const IDLE_POLL_MS: u32 = 5_000;
+
+        if self.hardware_event_tx.has_pending()
+            || self.firmware_update.is_active()
+            || self.lifecycle_cleanup.is_some()
+            || self.system_lifecycle == SystemLifecycle::Waking
+            || self.six_layer_job.is_some()
+            || self.session_navigation.is_pending()
+            || self.encoder_model_picker.hold_state().is_some()
+            || self.encoder_model_picker.active_session().is_some()
+            || self.model_picker_mouse_capture_enabled
+            || !matches!(self.lighting_preview_state, LightingPreviewState::Idle)
+            || self.overlay_controller.has_expiring_notice()
+            || self
+                .host_caution
+                .as_ref()
+                .is_some_and(|c| !c.is_sticky_cleanup && c.expires_at.is_some())
+            || self
+                .six_layer_running
+                .as_ref()
+                .is_some_and(|running| running.vendor_bridge_needs_lighting_sync())
+        {
+            return FAST_POLL_MS;
+        }
+
+        if self.six_layer_running.is_none()
+            && !self.config.isolated
+            && self.config.auto_connect_usb
+            && self.system_lifecycle == SystemLifecycle::Awake
+            && !self.firmware_update.reserved()
+        {
+            if let Some(resume_at) = self.six_layer_next_auto_resume_at {
+                let remaining_ms = resume_at
+                    .saturating_duration_since(now)
+                    .as_millis()
+                    .min(u128::from(IDLE_POLL_MS)) as u32;
+                return remaining_ms.clamp(FAST_POLL_MS, ACCESSIBILITY_RETRY_POLL_MS);
+            }
+        }
+
+        if !self.accessibility_trusted && !self.config.isolated && self.config.auto_connect_usb {
+            return ACCESSIBILITY_RETRY_POLL_MS;
+        }
+
+        IDLE_POLL_MS
+    }
+
     pub fn poll_hardware_events(&mut self) -> bool {
         self.poll_at(Instant::now())
     }
 
     pub fn poll_at(&mut self, now: Instant) -> bool {
+        self.hardware_event_tx.reset_wake_signal();
         self.update_now = now;
         let before_gen = self.projection_generation;
         let mut dirty = self.firmware_update.poll();
@@ -2060,10 +2121,12 @@ impl WorkbenchStore {
         self.end_lighting_preview_blocking(LightingPreviewStopReason::SystemTerminate);
         self.teardown_v070_session_sa_rgb();
         self.hardware_event_tx.close();
+        self.wake_live_session_poller();
         if let Some(session) = &self.device_session {
             session.disconnect();
         }
         if let Some(running) = self.six_layer_running.take() {
+            self.last_validated_six_layer_health = None;
             if tokio::runtime::Handle::try_current().is_ok() {
                 let rt = Arc::clone(&self.tokio_runtime);
                 let _ = std::thread::spawn(move || running.shutdown(&rt)).join();
@@ -2079,6 +2142,7 @@ impl Drop for WorkbenchStore {
         self.detach_lighting_preview_on_drop();
         self.teardown_v070_session_sa_rgb();
         self.hardware_event_tx.close();
+        self.wake_live_session_poller();
         if let Some(session) = &self.device_session {
             session.disconnect();
         }

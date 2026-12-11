@@ -14,7 +14,9 @@ use sqlite_ro::{validate_codex_dir, SqliteDb};
 use std::collections::{BTreeMap, BTreeSet};
 #[cfg(test)]
 use std::ffi::{c_char, c_int, CStr, CString};
-use std::path::Path;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CodexObservedStatus {
@@ -430,7 +432,7 @@ pub fn observe_codex_threads(
     )?;
     let (child_thread_ids, parent_map) = dbs.load_parent_hierarchy()?;
     let active_turn_ids = dbs.codex.query_text_set(
-        "SELECT thread_id FROM active_chat_turns GROUP BY thread_id ORDER BY MAX(rowid) DESC LIMIT 256",
+        "SELECT thread_id FROM active_chat_turns GROUP BY thread_id ORDER BY MAX(observed_at_ms) DESC LIMIT 256",
     )?;
     let pending_automation_ids = dbs.codex.query_text_set(
         "SELECT thread_id FROM automation_runs WHERE status = 'PENDING_REVIEW' AND read_at IS NULL GROUP BY thread_id ORDER BY MAX(rowid) DESC LIMIT 256",
@@ -552,6 +554,232 @@ pub fn observe_codex_threads(
     sort_codex_observations(&mut observations);
     observations.truncate(limit);
     Ok(observations)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PathMetaStamp {
+    exists: bool,
+    is_symlink: bool,
+    is_file: bool,
+    is_dir: bool,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    uid: u32,
+    #[cfg(unix)]
+    mode: u32,
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    ctime: (i64, i64),
+    header_prefix: Option<Vec<u8>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CodexFilesStamp {
+    entries: Vec<PathMetaStamp>,
+}
+
+fn read_small_header_nofollow(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(crate::regular_file_nofollow_open_flags());
+    }
+    let file = options.open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let mut buf = Vec::with_capacity(max_bytes);
+    file.take(max_bytes as u64).read_to_end(&mut buf).ok()?;
+    Some(buf)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StampMode {
+    Directory,
+    MainDb,
+    WalFile,
+    ShmFile,
+}
+
+fn capture_path_stamp(path: &Path, mode: StampMode) -> PathMetaStamp {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return PathMetaStamp {
+            exists: false,
+            is_symlink: false,
+            is_file: false,
+            is_dir: false,
+            #[cfg(unix)]
+            dev: 0,
+            #[cfg(unix)]
+            ino: 0,
+            #[cfg(unix)]
+            uid: 0,
+            #[cfg(unix)]
+            mode: 0,
+            len: 0,
+            modified: None,
+            #[cfg(unix)]
+            ctime: (0, 0),
+            header_prefix: None,
+        };
+    };
+    let ft = meta.file_type();
+    let is_symlink = ft.is_symlink();
+    let is_file = ft.is_file();
+    let is_dir = ft.is_dir();
+    #[cfg(unix)]
+    let (dev, ino, uid, file_mode, raw_ctime) = {
+        use std::os::unix::fs::MetadataExt;
+        (
+            meta.dev(),
+            meta.ino(),
+            meta.uid(),
+            meta.mode(),
+            (meta.ctime(), meta.ctime_nsec()),
+        )
+    };
+    let header_bytes = match mode {
+        StampMode::Directory | StampMode::MainDb => 0,
+        StampMode::WalFile => 32,
+        StampMode::ShmFile => 48,
+    };
+    let header_prefix = if header_bytes > 0 && is_file && !is_symlink && meta.len() > 0 {
+        read_small_header_nofollow(path, header_bytes)
+    } else {
+        None
+    };
+    let include_len = !matches!(mode, StampMode::Directory);
+    let include_times = matches!(mode, StampMode::MainDb | StampMode::WalFile);
+    PathMetaStamp {
+        exists: true,
+        is_symlink,
+        is_file,
+        is_dir,
+        #[cfg(unix)]
+        dev,
+        #[cfg(unix)]
+        ino,
+        #[cfg(unix)]
+        uid,
+        #[cfg(unix)]
+        mode: file_mode,
+        len: if include_len { meta.len() } else { 0 },
+        modified: if include_times {
+            meta.modified().ok()
+        } else {
+            None
+        },
+        #[cfg(unix)]
+        ctime: if include_times { raw_ctime } else { (0, 0) },
+        header_prefix,
+    }
+}
+
+fn capture_codex_files_stamp(codex_home: &Path) -> CodexFilesStamp {
+    let sqlite_dir = codex_home.join("sqlite");
+    let paths: [(PathBuf, StampMode); 11] = [
+        (codex_home.to_path_buf(), StampMode::Directory),
+        (sqlite_dir.clone(), StampMode::Directory),
+        (sqlite_dir.join("codex.db"), StampMode::MainDb),
+        (sqlite_dir.join("codex.db-wal"), StampMode::WalFile),
+        (sqlite_dir.join("codex.db-shm"), StampMode::ShmFile),
+        (codex_home.join("state_5.sqlite"), StampMode::MainDb),
+        (codex_home.join("state_5.sqlite-wal"), StampMode::WalFile),
+        (codex_home.join("state_5.sqlite-shm"), StampMode::ShmFile),
+        (
+            codex_home.join("thread_history_1.sqlite"),
+            StampMode::MainDb,
+        ),
+        (
+            codex_home.join("thread_history_1.sqlite-wal"),
+            StampMode::WalFile,
+        ),
+        (
+            codex_home.join("thread_history_1.sqlite-shm"),
+            StampMode::ShmFile,
+        ),
+    ];
+    CodexFilesStamp {
+        entries: paths
+            .iter()
+            .map(|(path, mode)| capture_path_stamp(path, *mode))
+            .collect(),
+    }
+}
+
+fn is_transient_sqlite_error(err: &str) -> bool {
+    err.contains(":5:") || err.contains(":6:") || err.contains("database is locked")
+}
+
+#[derive(Debug, Clone)]
+struct CachedCodexObservations {
+    codex_home: PathBuf,
+    limit: usize,
+    stamp: CodexFilesStamp,
+    result: Result<Vec<CodexThreadObservation>, String>,
+}
+
+#[derive(Debug, Default)]
+pub struct CodexObservationCache {
+    cached: Option<CachedCodexObservations>,
+    cache_hits: u64,
+    db_reads: u64,
+}
+
+impl CodexObservationCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn observe(
+        &mut self,
+        codex_home: &Path,
+        limit: usize,
+    ) -> Result<Vec<CodexThreadObservation>, String> {
+        let stamp_before = capture_codex_files_stamp(codex_home);
+        if let Some(cached) = self.cached.as_ref() {
+            if cached.codex_home == codex_home
+                && cached.limit == limit
+                && cached.stamp == stamp_before
+            {
+                self.cache_hits = self.cache_hits.saturating_add(1);
+                return cached.result.clone();
+            }
+        }
+        self.db_reads = self.db_reads.saturating_add(1);
+        let result = observe_codex_threads(codex_home, limit);
+        let stamp_after = capture_codex_files_stamp(codex_home);
+        let cacheable = match &result {
+            Ok(_) => true,
+            Err(err) => !is_transient_sqlite_error(err),
+        };
+        if cacheable && stamp_before == stamp_after {
+            self.cached = Some(CachedCodexObservations {
+                codex_home: codex_home.to_path_buf(),
+                limit,
+                stamp: stamp_after,
+                result: result.clone(),
+            });
+        } else {
+            self.cached = None;
+        }
+        result
+    }
+
+    pub fn clear(&mut self) {
+        self.cached = None;
+    }
+
+    pub fn stats(&self) -> (u64, u64) {
+        (self.cache_hits, self.db_reads)
+    }
 }
 
 #[cfg(test)]

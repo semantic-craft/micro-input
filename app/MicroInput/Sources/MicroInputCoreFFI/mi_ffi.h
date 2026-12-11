@@ -22,6 +22,17 @@ char *mi_core_project_json(WorkbenchStore *ptr);
 char *mi_core_dispatch_json(WorkbenchStore *ptr, const char *cmd_utf8);
 char *mi_core_poll_json(WorkbenchStore *ptr);
 
+typedef void (*mi_core_wake_fn)(void *ctx);
+typedef void (*mi_core_wake_drop_fn)(void *ctx);
+
+void mi_core_set_wake_callback(
+    WorkbenchStore *ptr,
+    mi_core_wake_fn cb,
+    void *ctx,
+    mi_core_wake_drop_fn drop_ctx
+);
+uint32_t mi_core_next_poll_interval_ms(WorkbenchStore *ptr);
+
 void mi_core_string_free(char *s);
 
 #ifdef __cplusplus

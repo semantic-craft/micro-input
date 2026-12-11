@@ -147,16 +147,39 @@ pub fn is_bundle_running(bundle_id: &str) -> bool {
     if trimmed.is_empty() || trimmed == "*" {
         return false;
     }
-    let Ok(output) = Command::new("/usr/bin/lsappinfo")
-        .args(["info", "-only", "pid", trimmed])
-        .output()
-    else {
-        return false;
-    };
-    if !output.status.success() {
+    #[cfg(target_os = "macos")]
+    {
+        find_pid_for_bundle_id(trimmed).is_some()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let Ok(output) = Command::new("/usr/bin/lsappinfo")
+            .args(["info", "-only", "pid", trimmed])
+            .output()
+        else {
+            return false;
+        };
+        if !output.status.success() {
+            return false;
+        }
+        parse_pid_from_lsappinfo_output(&String::from_utf8_lossy(&output.stdout)).is_some()
+    }
+}
+
+pub fn is_bundle_frontmost(bundle_id: &str) -> bool {
+    let trimmed = bundle_id.trim();
+    if trimmed.is_empty() || trimmed == "*" {
         return false;
     }
-    parse_pid_from_lsappinfo_output(&String::from_utf8_lossy(&output.stdout)).is_some()
+    #[cfg(target_os = "macos")]
+    {
+        macos_pasteboard::frontmost_application_bundle_id()
+            .is_some_and(|front| front.eq_ignore_ascii_case(trimmed))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
 }
 
 pub fn submit_modifiers_for_adapter(adapter: &str) -> Vec<String> {
@@ -590,16 +613,16 @@ unsafe fn collect_antigravity_ax_nodes(
 
 #[cfg(target_os = "macos")]
 pub(crate) fn find_pid_for_bundle_id(bundle_id: &str) -> Option<i32> {
-    if let Ok(out) = Command::new("/usr/bin/lsappinfo")
-        .args(["info", "-only", "pid", "-app", bundle_id])
-        .output()
-    {
-        if out.status.success() {
-            let text = String::from_utf8_lossy(&out.stdout);
-            return parse_pid_from_lsappinfo_output(&text);
-        }
+    let trimmed = bundle_id.trim();
+    if trimmed.is_empty() || trimmed == "*" {
+        return None;
     }
-    None
+    macos_pasteboard::running_application_pid_for_bundle_id(trimmed)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn frontmost_application_pid() -> Option<i32> {
+    macos_pasteboard::frontmost_application_pid()
 }
 
 pub fn modifiers_to_cg_flags(modifiers: &[String]) -> u64 {
@@ -1392,6 +1415,125 @@ mod macos_pasteboard {
         let f: unsafe extern "C" fn(Id, Sel, *const u8, usize, usize) -> Id =
             unsafe { std::mem::transmute(objc_msgSend as *const ()) };
         unsafe { f(obj, s, p, n, enc) }
+    }
+
+    unsafe fn msg_0_i32(obj: Id, s: Sel) -> i32 {
+        let f: unsafe extern "C" fn(Id, Sel) -> i32 =
+            unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+        unsafe { f(obj, s) }
+    }
+
+    unsafe fn msg_0_bool(obj: Id, s: Sel) -> i8 {
+        let f: unsafe extern "C" fn(Id, Sel) -> i8 =
+            unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+        unsafe { f(obj, s) }
+    }
+
+    pub(crate) fn running_application_pid_for_bundle_id(bundle_id: &str) -> Option<i32> {
+        unsafe {
+            let _pool = AutoreleasePool::push();
+            let ns_string_cls = cls(b"NSString\0");
+            let ns_app_cls = cls(b"NSRunningApplication\0");
+            if ns_string_cls.is_null() || ns_app_cls.is_null() {
+                return None;
+            }
+            let alloc = msg_0(ns_string_cls, sel(b"alloc\0"));
+            if alloc.is_null() {
+                return None;
+            }
+            let ns_bundle = msg_3_ptr_usize_usize(
+                alloc,
+                sel(b"initWithBytes:length:encoding:\0"),
+                bundle_id.as_ptr(),
+                bundle_id.len(),
+                4,
+            );
+            if ns_bundle.is_null() {
+                return None;
+            }
+            let apps = msg_1_id(
+                ns_app_cls,
+                sel(b"runningApplicationsWithBundleIdentifier:\0"),
+                ns_bundle,
+            );
+            msg_0_void(ns_bundle, sel(b"release\0"));
+            if apps.is_null() {
+                return None;
+            }
+            let count = msg_0_usize(apps, sel(b"count\0"));
+            let obj_at_idx = sel(b"objectAtIndex:\0");
+            let process_id = sel(b"processIdentifier\0");
+            let is_active = sel(b"isActive\0");
+            let mut first_pid = None;
+            for idx in 0..count {
+                let app = msg_1_usize(apps, obj_at_idx, idx);
+                if app.is_null() {
+                    continue;
+                }
+                let pid = msg_0_i32(app, process_id);
+                if !crate::is_process_alive(pid) {
+                    continue;
+                }
+                if count == 1 {
+                    return Some(pid);
+                }
+                if msg_0_bool(app, is_active) != 0 {
+                    return Some(pid);
+                }
+                first_pid.get_or_insert(pid);
+            }
+            first_pid
+        }
+    }
+
+    pub(crate) fn frontmost_application_pid() -> Option<i32> {
+        unsafe {
+            let _pool = AutoreleasePool::push();
+            let ws_cls = cls(b"NSWorkspace\0");
+            if ws_cls.is_null() {
+                return None;
+            }
+            let ws = msg_0(ws_cls, sel(b"sharedWorkspace\0"));
+            if ws.is_null() {
+                return None;
+            }
+            let app = msg_0(ws, sel(b"frontmostApplication\0"));
+            if app.is_null() {
+                return None;
+            }
+            let pid = msg_0_i32(app, sel(b"processIdentifier\0"));
+            (pid > 0).then_some(pid)
+        }
+    }
+
+    pub(crate) fn frontmost_application_bundle_id() -> Option<String> {
+        unsafe {
+            let _pool = AutoreleasePool::push();
+            let ws_cls = cls(b"NSWorkspace\0");
+            if ws_cls.is_null() {
+                return None;
+            }
+            let ws = msg_0(ws_cls, sel(b"sharedWorkspace\0"));
+            if ws.is_null() {
+                return None;
+            }
+            let app = msg_0(ws, sel(b"frontmostApplication\0"));
+            if app.is_null() {
+                return None;
+            }
+            let ns_bundle = msg_0(app, sel(b"bundleIdentifier\0"));
+            if ns_bundle.is_null() {
+                return None;
+            }
+            let utf8_ptr = msg_0(ns_bundle, sel(b"UTF8String\0")) as *const std::ffi::c_char;
+            if utf8_ptr.is_null() {
+                return None;
+            }
+            std::ffi::CStr::from_ptr(utf8_ptr)
+                .to_str()
+                .ok()
+                .map(str::to_owned)
+        }
     }
 
     static PASTEBOARD_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -5736,5 +5878,33 @@ mod serialized_effect_tests {
                 );
             }
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn native_running_application_and_frontmost_queries_work_off_main_thread() {
+        let handle = std::thread::spawn(|| {
+            assert!(!is_bundle_running(""));
+            assert!(!is_bundle_running("*"));
+            assert!(!is_bundle_running(
+                "com.example.nonexistent.microinput.probe"
+            ));
+            assert_eq!(
+                find_pid_for_bundle_id("com.example.nonexistent.microinput.probe"),
+                None
+            );
+            assert!(!is_bundle_frontmost(""));
+            assert!(!is_bundle_frontmost("*"));
+            assert!(!is_bundle_frontmost(
+                "com.example.nonexistent.microinput.probe"
+            ));
+            let _ = frontmost_application_pid();
+            let finder_pid = find_pid_for_bundle_id("com.apple.finder");
+            if let Some(pid) = finder_pid {
+                assert!(pid > 0);
+                assert!(is_bundle_running("com.apple.finder"));
+            }
+        });
+        handle.join().unwrap();
     }
 }

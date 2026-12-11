@@ -251,7 +251,15 @@ impl WorkbenchStore {
 
     pub fn foreground_changed(&mut self, bundle_id: Option<&str>) -> bool {
         let changed = self.apply_foreground_changed_routing(bundle_id);
-        self.sync_live_session_source();
+        let source_changed = self.sync_live_session_source();
+        if !source_changed
+            && matches!(
+                bundle_id.map(str::trim),
+                Some("com.google.antigravity" | "com.openai.codex")
+            )
+        {
+            self.wake_live_session_poller();
+        }
         changed
     }
 

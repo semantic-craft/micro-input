@@ -4,9 +4,10 @@ use mi_core::qa_runner::{run_synthetic_scenario, QaLaunchEnv};
 use mi_core::{WorkbenchCommand, WorkbenchStore, WorkbenchStoreConfig};
 use mi_macos::DocumentInstanceLock;
 use std::{
-    ffi::{c_char, CStr, CString},
+    ffi::{c_char, c_void, CStr, CString},
     path::PathBuf,
     ptr,
+    sync::Arc,
 };
 
 fn ffi_safe_log(prefix: &str, detail: &str) {
@@ -261,6 +262,75 @@ pub unsafe extern "C" fn mi_core_poll_json(ptr: *mut WorkbenchStore) -> *mut c_c
         } else {
             ptr::null_mut()
         }
+    })
+}
+
+struct FfiWakeCallback {
+    cb: extern "C" fn(*mut c_void),
+    ctx: usize,
+    drop_ctx: Option<extern "C" fn(*mut c_void)>,
+}
+
+unsafe impl Send for FfiWakeCallback {}
+unsafe impl Sync for FfiWakeCallback {}
+
+impl Drop for FfiWakeCallback {
+    fn drop(&mut self) {
+        if let Some(drop_fn) = self.drop_ctx {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop_fn(self.ctx as *mut c_void);
+            }));
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn mi_core_set_wake_callback(
+    ptr: *mut WorkbenchStore,
+    cb: Option<extern "C" fn(*mut c_void)>,
+    ctx: *mut c_void,
+    drop_ctx: Option<extern "C" fn(*mut c_void)>,
+) {
+    ffi_guard((), "mi_core_set_wake_callback", || {
+        if ptr.is_null() {
+            if let Some(drop_fn) = drop_ctx {
+                drop_fn(ctx);
+            }
+            return;
+        }
+        // SAFETY: Caller guarantees `ptr` is live and exclusively accessed by this thread.
+        let store = &mut *ptr;
+        match cb {
+            Some(cb_fn) => {
+                let state = Arc::new(FfiWakeCallback {
+                    cb: cb_fn,
+                    ctx: ctx as usize,
+                    drop_ctx,
+                });
+                store.set_wake_callback(Some(Arc::new(move || {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        (state.cb)(state.ctx as *mut c_void);
+                    }));
+                })));
+            }
+            None => {
+                store.set_wake_callback(None);
+                if let Some(drop_fn) = drop_ctx {
+                    drop_fn(ctx);
+                }
+            }
+        }
+    });
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn mi_core_next_poll_interval_ms(ptr: *mut WorkbenchStore) -> u32 {
+    ffi_guard(5_000, "mi_core_next_poll_interval_ms", || {
+        if ptr.is_null() {
+            return 5_000;
+        }
+        // SAFETY: Caller guarantees `ptr` is live and not concurrently mutated.
+        (&*ptr).next_poll_interval_ms()
     })
 }
 
@@ -597,6 +667,63 @@ mod tests {
             let after_json = CStr::from_ptr(after_ptr).to_string_lossy().into_owned();
             mi_core_string_free(after_ptr);
             assert_eq!(before_json, after_json);
+
+            mi_core_free(store);
+        }
+    }
+
+    #[test]
+    fn ffi_next_poll_interval_and_wake_callback_lifecycle() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct WakeCtx {
+            wakes: Arc<AtomicUsize>,
+            drops: Arc<AtomicUsize>,
+        }
+        extern "C" fn on_wake(raw: *mut c_void) {
+            let ctx = unsafe { &*(raw as *const WakeCtx) };
+            ctx.wakes.fetch_add(1, Ordering::AcqRel);
+        }
+        extern "C" fn on_drop(raw: *mut c_void) {
+            let ctx = unsafe { Box::from_raw(raw as *mut WakeCtx) };
+            ctx.drops.fetch_add(1, Ordering::AcqRel);
+        }
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let dir_cstr = CString::new(temp_dir.path().to_string_lossy().into_owned()).unwrap();
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let drops = Arc::new(AtomicUsize::new(0));
+
+        unsafe {
+            assert_eq!(mi_core_next_poll_interval_ms(ptr::null_mut()), 5_000);
+            let null_ctx = Box::into_raw(Box::new(WakeCtx {
+                wakes: Arc::clone(&wakes),
+                drops: Arc::clone(&drops),
+            })) as *mut c_void;
+            mi_core_set_wake_callback(ptr::null_mut(), Some(on_wake), null_ctx, Some(on_drop));
+            assert_eq!(
+                drops.load(Ordering::Acquire),
+                1,
+                "null store must invoke drop_ctx immediately without leaking"
+            );
+
+            let store = mi_core_new(dir_cstr.as_ptr());
+            assert!(!store.is_null());
+            assert_eq!(mi_core_next_poll_interval_ms(store), 5_000);
+
+            let ctx = Box::into_raw(Box::new(WakeCtx {
+                wakes: Arc::clone(&wakes),
+                drops: Arc::clone(&drops),
+            })) as *mut c_void;
+            mi_core_set_wake_callback(store, Some(on_wake), ctx, Some(on_drop));
+            assert_eq!(drops.load(Ordering::Acquire), 1);
+
+            mi_core_set_wake_callback(store, None, ptr::null_mut(), None);
+            assert_eq!(
+                drops.load(Ordering::Acquire),
+                2,
+                "clearing wake callback must release the previous callback context"
+            );
 
             mi_core_free(store);
         }

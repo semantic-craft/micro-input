@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -86,6 +86,7 @@ pub struct UserCommandReceiver {
     generation: String,
     path: PathBuf,
     queue: Arc<Mutex<Queue>>,
+    wake: Arc<Condvar>,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
     arm_requests: std::sync::mpsc::Sender<std::sync::mpsc::SyncSender<Result<(), String>>>,
@@ -117,8 +118,9 @@ impl UserCommandReceiver {
             }
         };
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
-        socket.set_read_timeout(Some(Duration::from_millis(50)))?;
+        socket.set_read_timeout(Some(Duration::from_secs(5)))?;
         let queue = Arc::new(Mutex::new(Queue::default()));
+        let wake = Arc::new(Condvar::new());
         let stop = Arc::new(AtomicBool::new(false));
         let (started_tx, started_rx) = std::sync::mpsc::sync_channel(0);
         let (arm_requests, arm_rx) =
@@ -126,6 +128,7 @@ impl UserCommandReceiver {
         let worker = {
             let generation = generation.clone();
             let queue = Arc::clone(&queue);
+            let wake = Arc::clone(&wake);
             let stop = Arc::clone(&stop);
             thread::spawn(move || {
                 let _ = started_tx.send(());
@@ -159,7 +162,7 @@ impl UserCommandReceiver {
                             continue
                         }
                         Err(_) => {
-                            invalidate(&queue, "输入接收器已断开");
+                            invalidate(&queue, &wake, "输入接收器已断开");
                             break;
                         }
                     };
@@ -184,6 +187,7 @@ impl UserCommandReceiver {
                         pending.events.clear();
                         pending.armed = false;
                         pending.failure = Some("输入积压，已暂停；请重新连接".into());
+                        wake.notify_all();
                         continue;
                     }
                     pending.sequence += 1;
@@ -196,6 +200,7 @@ impl UserCommandReceiver {
                         received_sequence,
                         received_at: Instant::now(),
                     });
+                    wake.notify_one();
                 }
             })
         };
@@ -206,6 +211,7 @@ impl UserCommandReceiver {
             generation,
             path,
             queue,
+            wake,
             stop,
             worker: Some(worker),
             arm_requests,
@@ -228,7 +234,12 @@ impl UserCommandReceiver {
     }
 
     pub fn invalidate(&self, reason: &str) {
-        invalidate(&self.queue, reason);
+        invalidate(&self.queue, &self.wake, reason);
+    }
+
+    pub fn wake_waiters(&self) {
+        let _guard = self.queue.lock().unwrap();
+        self.wake.notify_all();
     }
 
     pub fn is_retired(&self) -> bool {
@@ -281,6 +292,7 @@ impl UserCommandReceiver {
             received_sequence,
             received_at: Instant::now(),
         });
+        self.wake.notify_one();
         true
     }
 
@@ -294,6 +306,22 @@ impl UserCommandReceiver {
 
     pub fn next(&self) -> Result<Option<Activation>, String> {
         let mut queue = self.queue.lock().unwrap();
+        Self::pop_next_locked(&mut queue)
+    }
+
+    pub fn next_timeout(&self, timeout: Duration) -> Result<Option<Activation>, String> {
+        let mut queue = self.queue.lock().unwrap();
+        if let Some(event) = Self::pop_next_locked(&mut queue)? {
+            return Ok(Some(event));
+        }
+        if timeout.is_zero() || self.stop.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let (mut queue, _) = self.wake.wait_timeout(queue, timeout).unwrap();
+        Self::pop_next_locked(&mut queue)
+    }
+
+    fn pop_next_locked(queue: &mut Queue) -> Result<Option<Activation>, String> {
         if let Some(error) = &queue.failure {
             return Err(error.clone());
         }
@@ -369,17 +397,19 @@ fn sweep_empty_socket_dirs_in(root: &Path, skip: Option<&Path>, min_age: Duratio
     }
 }
 
-fn invalidate(queue: &Mutex<Queue>, reason: &str) {
+fn invalidate(queue: &Mutex<Queue>, wake: &Condvar, reason: &str) {
     let mut queue = queue.lock().unwrap();
     queue.events.clear();
     queue.armed = false;
     queue.failure = Some(reason.into());
+    wake.notify_all();
 }
 
 impl Drop for UserCommandReceiver {
     fn drop(&mut self) {
         self.invalidate("接收器已关闭");
         self.stop.store(true, Ordering::Release);
+        let _ = UnixDatagram::unbound().and_then(|socket| socket.send_to(&[], &self.path));
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }

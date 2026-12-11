@@ -226,6 +226,10 @@ impl OverlayController {
         }
     }
 
+    pub fn has_expiring_notice(&self) -> bool {
+        matches!(self.visibility, HudVisibilityState::PassiveToast { .. })
+    }
+
     pub fn expire_notice_if_due(&mut self, now: Instant) -> bool {
         if let HudVisibilityState::PassiveToast { expires_at, .. } = self.visibility {
             if now >= expires_at {

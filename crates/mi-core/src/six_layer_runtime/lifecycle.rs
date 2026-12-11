@@ -348,6 +348,7 @@ pub(super) fn new_running(
         transport: None,
         budget_registry: Arc::new(DeviceBudgetRegistry::new()),
         stop: Arc::new(AtomicBool::new(false)),
+        stop_signal: Arc::new((Mutex::new(false), std::sync::Condvar::new())),
         monitor: None,
         executor: None,
     }

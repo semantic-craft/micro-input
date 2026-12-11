@@ -77,6 +77,7 @@ impl WorkbenchStore {
         if let Some(session) = &session {
             session.disconnect();
         }
+        self.last_validated_six_layer_health = None;
         let running = self.six_layer_running.take();
         if let Some(running) = &running {
             running.retire();
@@ -98,6 +99,7 @@ impl WorkbenchStore {
         let executor = Arc::clone(&self.live_executor);
         let isolated = self.config.isolated;
         let runtime = Arc::clone(&self.tokio_runtime);
+        let wake_inbox = self.hardware_event_tx.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut result = stop_result;
@@ -120,6 +122,7 @@ impl WorkbenchStore {
                 result = result.and(executor.stop_owned_actions());
             }
             let _ = tx.send(result);
+            wake_inbox.notify_wake();
         });
         self.lifecycle_cleanup = Some(rx);
         self.status_message = "系统睡眠 · 旧会话已失效，正在释放资源".into();

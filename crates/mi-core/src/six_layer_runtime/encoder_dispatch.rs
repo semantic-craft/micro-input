@@ -10,12 +10,13 @@ use mi_model::{
     host_router::ResolvedHostAction,
 };
 use mi_transport::UserCommandReceiver;
+#[cfg(test)]
+use std::thread;
 use std::{
     sync::{
         atomic::{AtomicBool, AtomicU8, Ordering},
         Mutex,
     },
-    thread,
     time::{Duration, Instant},
 };
 
@@ -280,6 +281,7 @@ struct CursorHold {
     admission: ExecutionAdmission,
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn execute_clicks_with_encoder_picker(
     receiver: &UserCommandReceiver,
@@ -292,6 +294,54 @@ pub(super) fn execute_clicks_with_encoder_picker(
     receipts: &std::sync::mpsc::SyncSender<mi_macos::HostActionReceipt>,
     navigation: Option<&NavigationDispatch>,
     mut next: impl FnMut() -> Result<Option<mi_transport::Activation>, String>,
+    check_connection: impl FnMut() -> Result<(), String>,
+    set_mouse_capture: impl FnMut(bool),
+    drain_mouse_deltas: impl FnMut() -> Vec<(f64, f64)>,
+    execute: impl FnMut(
+        &str,
+        &str,
+        &ResolvedHostAction,
+        ExecutionAdmission,
+    ) -> mi_macos::HostActionReceipt,
+) {
+    execute_clicks_with_encoder_picker_wait(
+        receiver,
+        plan,
+        stop,
+        policy,
+        observed,
+        first,
+        routing,
+        receipts,
+        navigation,
+        |timeout| match next() {
+            Ok(Some(event)) => Ok(Some(event)),
+            Ok(None) => {
+                thread::sleep(timeout.min(Duration::from_millis(5)));
+                Ok(None)
+            }
+            Err(err) => Err(err),
+        },
+        check_connection,
+        set_mouse_capture,
+        drain_mouse_deltas,
+        execute,
+        || {},
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn execute_clicks_with_encoder_picker_wait(
+    receiver: &UserCommandReceiver,
+    plan: &AppliedSixLayerPlan,
+    stop: &AtomicBool,
+    policy: &ExecutionPolicy,
+    observed: &AtomicU8,
+    first: &AtomicBool,
+    routing: &Mutex<RoutingContext>,
+    receipts: &std::sync::mpsc::SyncSender<mi_macos::HostActionReceipt>,
+    navigation: Option<&NavigationDispatch>,
+    mut next_timeout: impl FnMut(Duration) -> Result<Option<mi_transport::Activation>, String>,
     mut check_connection: impl FnMut() -> Result<(), String>,
     mut set_mouse_capture: impl FnMut(bool),
     mut drain_mouse_deltas: impl FnMut() -> Vec<(f64, f64)>,
@@ -301,6 +351,7 @@ pub(super) fn execute_clicks_with_encoder_picker(
         &ResolvedHostAction,
         ExecutionAdmission,
     ) -> mi_macos::HostActionReceipt,
+    wake: impl Fn(),
 ) {
     use crate::encoder_model_picker::{
         ConfirmExecutionDisposition, EncoderHoldTimerOutcome, EncoderModelPicker,
@@ -330,7 +381,12 @@ pub(super) fn execute_clicks_with_encoder_picker(
             }
         };
 
+    let mut needs_wake = false;
     while !stop.load(Ordering::Acquire) {
+        if needs_wake {
+            needs_wake = false;
+            wake();
+        }
         let loop_now = Instant::now();
         if cursor_hold.as_ref().is_some_and(|hold| {
             loop_now.saturating_duration_since(hold.started_at) >= Duration::from_secs(120)
@@ -349,8 +405,10 @@ pub(super) fn execute_clicks_with_encoder_picker(
             let receipt = execute(&hold.profile, hold.binding, &cursor_release, hold.admission);
             if receipts.try_send(receipt).is_err() {
                 receiver.invalidate("执行回执积压，输入已暂停");
+                wake();
                 return;
             }
+            needs_wake = true;
         }
         if !policy.state.lock().unwrap().enabled {
             if picker.hold_state().is_some()
@@ -444,8 +502,10 @@ pub(super) fn execute_clicks_with_encoder_picker(
                                 &mut set_mouse_capture,
                                 &mut execute,
                             ) {
+                                wake();
                                 return;
                             }
+                            needs_wake = true;
                         } else {
                             picker.cancel();
                             active_picker_context = None;
@@ -503,24 +563,40 @@ pub(super) fn execute_clicks_with_encoder_picker(
                                 &mut set_mouse_capture,
                             );
                             receiver.invalidate("执行回执积压，输入已暂停");
+                            wake();
                             return;
                         }
+                        needs_wake = true;
                     }
                 }
             }
         }
 
-        let event = match next() {
+        if needs_wake {
+            needs_wake = false;
+            wake();
+        }
+
+        let has_active_timers = cursor_hold.is_some()
+            || pending_hold.is_some()
+            || picker.hold_state().is_some()
+            || picker.active_session().is_some()
+            || mouse_capture_enabled;
+        let wait_timeout = if has_active_timers {
+            Duration::from_millis(5)
+        } else {
+            Duration::from_secs(5)
+        };
+        let event = match next_timeout(wait_timeout) {
             Ok(Some(event)) => event,
-            Ok(None) => {
-                thread::sleep(Duration::from_millis(5));
-                continue;
-            }
+            Ok(None) => continue,
             Err(_) => {
                 set_capture_state(false, &mut mouse_capture_enabled, &mut set_mouse_capture);
+                wake();
                 return;
             }
         };
+        needs_wake = true;
         let admission = policy.capture(event.received_at);
         if event.generation != receiver.generation() {
             continue;
@@ -1045,8 +1121,10 @@ pub(super) fn execute_clicks_with_encoder_picker(
         if receipts.try_send(receipt).is_err() {
             set_capture_state(false, &mut mouse_capture_enabled, &mut set_mouse_capture);
             receiver.invalidate("执行回执积压，输入已暂停");
+            wake();
             return;
         }
     }
     set_capture_state(false, &mut mouse_capture_enabled, &mut set_mouse_capture);
+    wake();
 }

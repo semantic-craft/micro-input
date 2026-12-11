@@ -83,7 +83,7 @@ pub(crate) mod test_support {
                     launch_id TEXT NOT NULL,
                     observed_at_ms INTEGER NOT NULL,
                     PRIMARY KEY (profile, account_id, user_id, thread_id)
-                );
+                ) WITHOUT ROWID;
                 CREATE TABLE automation_runs (
                     thread_id TEXT PRIMARY KEY,
                     automation_id TEXT NOT NULL,
@@ -1210,4 +1210,91 @@ fn multi_window_attention_scopes_by_project_and_child_threads_roll_up_to_root() 
             id if id == mid_child || id == leaf_work || id == child_err || id == cyc_a || id == cyc_b
         )
     }));
+}
+
+#[test]
+fn codex_observation_cache_skips_redundant_sqlite_reads_and_invalidates_on_wal_write() {
+    let dir = tempfile::TempDir::new().unwrap();
+    test_support::create_codex_fixture(dir.path());
+    let history_db = dir.path().join("thread_history_1.sqlite");
+    let c_path = CString::new(history_db.to_str().unwrap()).unwrap();
+    let mut raw_writer: *mut sqlite3 = std::ptr::null_mut();
+    let open_rc = unsafe {
+        sqlite3_open_v2(
+            c_path.as_ptr(),
+            &mut raw_writer,
+            0x0000_0002 | 0x0000_0004,
+            std::ptr::null(),
+        )
+    };
+    let writer = SqliteDb { ptr: raw_writer };
+    assert_eq!(open_rc, SQLITE_OK);
+    let run_writer = |sql: &str| {
+        let c_sql = CString::new(sql).unwrap();
+        let mut errmsg: *mut c_char = std::ptr::null_mut();
+        let rc = unsafe {
+            sqlite3_exec(
+                writer.ptr,
+                c_sql.as_ptr(),
+                None,
+                std::ptr::null_mut(),
+                &mut errmsg,
+            )
+        };
+        if !errmsg.is_null() {
+            unsafe { sqlite3_free(errmsg.cast()) };
+        }
+        assert_eq!(rc, SQLITE_OK);
+    };
+    run_writer("PRAGMA journal_mode=WAL;");
+    run_writer("PRAGMA wal_autocheckpoint=0;");
+    run_writer("SELECT COUNT(*) FROM thread_turns;");
+
+    let mut cache = CodexObservationCache::new();
+    let first = cache.observe(dir.path(), 64).unwrap();
+    assert_eq!(cache.stats(), (0, 1));
+    assert!(!first.is_empty());
+
+    let second = cache.observe(dir.path(), 64).unwrap();
+    assert_eq!(cache.stats(), (1, 1));
+    assert_eq!(second, first);
+
+    let third = cache.observe(dir.path(), 64).unwrap();
+    assert_eq!(cache.stats(), (2, 1));
+    assert_eq!(third, first);
+
+    run_writer(&format!(
+        "INSERT INTO thread_turns(thread_id, turn_id, status, rollout_ordinal) VALUES ('{}', 'turn-live-wal', 'inProgress', 99);",
+        test_support::UUID_F
+    ));
+    let updated = cache.observe(dir.path(), 64).unwrap();
+    assert_eq!(cache.stats(), (2, 2));
+    assert_eq!(
+        updated
+            .iter()
+            .find(|o| o.thread_id == test_support::UUID_F)
+            .unwrap()
+            .status,
+        CodexObservedStatus::Working
+    );
+
+    let cached_again = cache.observe(dir.path(), 64).unwrap();
+    assert_eq!(cache.stats(), (3, 2));
+    assert_eq!(cached_again, updated);
+
+    std::fs::write(dir.path().join("logs_2.sqlite-wal"), b"unrelated log bytes").unwrap();
+    let unaffected = cache.observe(dir.path(), 64).unwrap();
+    assert_eq!(cache.stats(), (4, 2));
+    assert_eq!(unaffected, updated);
+    drop(writer);
+
+    let empty_dir = tempfile::TempDir::new().unwrap();
+    let mut err_cache = CodexObservationCache::new();
+    assert!(err_cache.observe(empty_dir.path(), 64).is_err());
+    assert_eq!(err_cache.stats(), (0, 1));
+    assert!(err_cache.observe(empty_dir.path(), 64).is_err());
+    assert_eq!(err_cache.stats(), (1, 1));
+    test_support::create_codex_fixture(empty_dir.path());
+    assert!(err_cache.observe(empty_dir.path(), 64).is_ok());
+    assert_eq!(err_cache.stats(), (1, 2));
 }
