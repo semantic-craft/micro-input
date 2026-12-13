@@ -458,6 +458,68 @@ impl DocumentStore {
         self.preferences
             .set_v070_session_sa_rgb_sync_enabled(enabled)
     }
+    pub fn unified_profile_mode(&self) -> bool {
+        self.host_store().preferences.value.unified_profile_mode
+    }
+    pub fn set_unified_profile_mode(&mut self, enabled: bool) -> Result<bool, String> {
+        if let Some(host) = &mut self.host {
+            return host.set_unified_profile_mode(enabled);
+        }
+        if self.blocked {
+            return Err("本地文档未载入，单方案模式偏好未保存".into());
+        }
+        let changed = self.preferences.set_unified_profile_mode(enabled)?;
+        if changed {
+            self.host_state_revision += 1;
+        }
+        Ok(changed)
+    }
+    pub fn side_button_behavior(&self) -> &str {
+        match self
+            .host_store()
+            .preferences
+            .value
+            .side_button_behavior
+            .as_str()
+        {
+            SIDE_BUTTON_BEHAVIOR_IGNORE => SIDE_BUTTON_BEHAVIOR_IGNORE,
+            _ => SIDE_BUTTON_BEHAVIOR_CYCLE,
+        }
+    }
+    pub fn set_side_button_behavior(&mut self, behavior: &str) -> Result<bool, String> {
+        if let Some(host) = &mut self.host {
+            return host.set_side_button_behavior(behavior);
+        }
+        if self.blocked {
+            return Err("本地文档未载入，侧键行为偏好未保存".into());
+        }
+        let normalized = match behavior.trim() {
+            SIDE_BUTTON_BEHAVIOR_CYCLE => SIDE_BUTTON_BEHAVIOR_CYCLE,
+            SIDE_BUTTON_BEHAVIOR_IGNORE => SIDE_BUTTON_BEHAVIOR_IGNORE,
+            _ => return Err("不支持的侧键行为模式".into()),
+        };
+        let changed = self.preferences.set_side_button_behavior(normalized)?;
+        if changed {
+            self.host_state_revision += 1;
+        }
+        Ok(changed)
+    }
+    pub fn quick_switch_profile_ids(&self) -> &[String] {
+        &self.host_store().preferences.value.quick_switch_profile_ids
+    }
+    pub fn set_quick_switch_profile_ids(&mut self, ids: Vec<String>) -> Result<bool, String> {
+        if let Some(host) = &mut self.host {
+            return host.set_quick_switch_profile_ids(ids);
+        }
+        if self.blocked {
+            return Err("本地文档未载入，常用快切方案偏好未保存".into());
+        }
+        let changed = self.preferences.set_quick_switch_profile_ids(ids)?;
+        if changed {
+            self.host_state_revision += 1;
+        }
+        Ok(changed)
+    }
     pub fn ui_language(&self) -> crate::i18n::UiLanguagePreference {
         self.host_store().preferences.value.ui_language
     }
@@ -868,12 +930,19 @@ struct HostPreferencesV1 {
     #[serde(default)]
     active_hardware_slot: u8,
 }
+pub const SIDE_BUTTON_BEHAVIOR_CYCLE: &str = "cycle_quick_profiles";
+pub const SIDE_BUTTON_BEHAVIOR_IGNORE: &str = "ignore";
+
 const fn default_true() -> bool {
     true
 }
 
 const fn is_true(v: &bool) -> bool {
     *v
+}
+
+fn default_side_button_behavior() -> String {
+    SIDE_BUTTON_BEHAVIOR_CYCLE.to_string()
 }
 
 #[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -936,6 +1005,12 @@ struct HostPreferences {
     pub ui_language: crate::i18n::UiLanguagePreference,
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub silent_at_login: bool,
+    #[serde(default = "default_true")]
+    unified_profile_mode: bool,
+    #[serde(default = "default_side_button_behavior")]
+    side_button_behavior: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    quick_switch_profile_ids: Vec<String>,
 }
 impl Default for HostPreferences {
     fn default() -> Self {
@@ -960,6 +1035,9 @@ impl Default for HostPreferences {
             v070_session_sa_rgb_sync_enabled: false,
             ui_language: crate::i18n::UiLanguagePreference::System,
             silent_at_login: true,
+            unified_profile_mode: true,
+            side_button_behavior: default_side_button_behavior(),
+            quick_switch_profile_ids: Vec::new(),
         }
     }
 }
@@ -1043,6 +1121,9 @@ impl HostPreferencesStore {
                                 v070_session_sa_rgb_sync_enabled: false,
                                 ui_language: crate::i18n::UiLanguagePreference::System,
                                 silent_at_login: true,
+                                unified_profile_mode: true,
+                                side_button_behavior: default_side_button_behavior(),
+                                quick_switch_profile_ids: Vec::new(),
                             }
                         }
                         Some(2) => serde_json::from_slice(bytes)
@@ -1191,6 +1272,33 @@ impl HostPreferencesStore {
         self.save_with_sync(next, true)?;
         Ok(true)
     }
+    fn set_unified_profile_mode(&mut self, enabled: bool) -> Result<bool, String> {
+        if self.value.unified_profile_mode == enabled {
+            return Ok(false);
+        }
+        let mut next = self.value.clone();
+        next.unified_profile_mode = enabled;
+        self.save_with_sync(next, true)?;
+        Ok(true)
+    }
+    fn set_side_button_behavior(&mut self, behavior: &str) -> Result<bool, String> {
+        if self.value.side_button_behavior == behavior {
+            return Ok(false);
+        }
+        let mut next = self.value.clone();
+        next.side_button_behavior = behavior.to_string();
+        self.save_with_sync(next, true)?;
+        Ok(true)
+    }
+    fn set_quick_switch_profile_ids(&mut self, ids: Vec<String>) -> Result<bool, String> {
+        if self.value.quick_switch_profile_ids == ids {
+            return Ok(false);
+        }
+        let mut next = self.value.clone();
+        next.quick_switch_profile_ids = ids;
+        self.save_with_sync(next, true)?;
+        Ok(true)
+    }
     fn set_ui_language(
         &mut self,
         language: crate::i18n::UiLanguagePreference,
@@ -1296,6 +1404,45 @@ mod tests {
         assert_eq!(store.preferred_device_serial(), None);
         assert!(!store.v070_auto_layer_sync_enabled());
         assert!(!store.v070_session_sa_rgb_sync_enabled());
+        assert!(store.unified_profile_mode());
+        assert_eq!(store.side_button_behavior(), "cycle_quick_profiles");
+        assert!(store.quick_switch_profile_ids().is_empty());
+    }
+
+    #[test]
+    fn unified_profile_preferences_persist_and_validate_side_button_behavior() {
+        let dir = tempfile::tempdir().unwrap();
+        let doc_path = dir.path().join("workbench.json");
+        let prefs_path = dir.path().join("workbench.preferences.json");
+        fs::write(
+            &prefs_path,
+            r#"{"schema_version":2,"favorites":[],"usb_startup_profile_id":null,"board_layer_plan":null,"preview_selection":"UsbStartup","legacy_three_bindings":null}"#,
+        )
+        .unwrap();
+
+        let mut store = DocumentStore::default();
+        store.open(doc_path.clone()).unwrap();
+        assert!(store.unified_profile_mode());
+        assert_eq!(store.side_button_behavior(), "cycle_quick_profiles");
+        assert!(store.quick_switch_profile_ids().is_empty());
+
+        assert!(store.set_side_button_behavior("invalid").is_err());
+        assert!(store.set_unified_profile_mode(false).unwrap());
+        assert!(!store.set_unified_profile_mode(false).unwrap());
+        assert!(store.set_side_button_behavior("ignore").unwrap());
+        assert!(!store.set_side_button_behavior("ignore").unwrap());
+        assert!(store
+            .set_quick_switch_profile_ids(vec!["p1".into(), "p2".into()])
+            .unwrap());
+
+        let mut reopened = DocumentStore::default();
+        reopened.open(doc_path).unwrap();
+        assert!(!reopened.unified_profile_mode());
+        assert_eq!(reopened.side_button_behavior(), "ignore");
+        assert_eq!(
+            reopened.quick_switch_profile_ids(),
+            &["p1".to_string(), "p2".to_string()]
+        );
     }
 
     #[test]

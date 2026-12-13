@@ -551,6 +551,10 @@ fn native_codex_cheat_sheets_show_local_labels_and_preserve_empty_controls() {
 fn native_codex_all_controls_keep_existing_actions_in_locked_and_manual_routes() {
     for locked in [false, true] {
         let (_dir, mut store, now) = active_store();
+        store
+            .document_store
+            .set_unified_profile_mode(false)
+            .unwrap();
         store.bottom_row_layout = BottomRowLayout::Split;
         let native = store
             .find_canonical_profile_id(CanonicalAgent::Codex)

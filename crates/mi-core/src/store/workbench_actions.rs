@@ -210,6 +210,21 @@ impl WorkbenchStore {
         self.apply_routing_operation(RoutingOperation::Select {
             profile_id: profile_id.to_string(),
         })?;
+        if self.document_store.unified_profile_mode()
+            && !self.is_protected_oai_profile(profile_id)
+            && self.document_store.board_preview_selection() != BoardPreviewSelection::UsbStartup
+        {
+            let _ = self.document_store.save_board_configuration(
+                self.document_store
+                    .board_layer_plan()
+                    .cloned()
+                    .unwrap_or_default(),
+                BoardPreviewSelection::UsbStartup,
+                self.document_store
+                    .usb_startup_profile_id()
+                    .map(str::to_owned),
+            );
+        }
         self.cancel_encoder_model_picker();
         let context_changed = self.selected_profile_id.as_deref() != Some(profile_id)
             || self.selected_layer_id != first_layer_id;
@@ -246,6 +261,75 @@ impl WorkbenchStore {
             self.projection_generation = self.projection_generation.wrapping_add(1);
             self.last_committed_stamp = Some(self.current_runtime_stamp());
         }
+        Ok(())
+    }
+
+    pub(super) fn activate_profile_from_side_button(
+        &mut self,
+        profile_id: &str,
+    ) -> Result<(), WorkbenchError> {
+        let host_doc = &self.document_store.host_store().draft.document;
+        let profile = host_doc
+            .editable
+            .graph
+            .profiles
+            .get(profile_id)
+            .ok_or_else(|| WorkbenchError::Routing("Profile 不存在".to_string()))?;
+        let first_layer_id = profile.layer_order.first().cloned();
+        let is_non_canonical = CanonicalAgent::from_profile_name(&profile.name).is_none();
+
+        self.apply_routing_operation(RoutingOperation::Select {
+            profile_id: profile_id.to_string(),
+        })?;
+        if self.document_store.board_preview_selection() != BoardPreviewSelection::UsbStartup {
+            let _ = self.document_store.save_board_configuration(
+                self.document_store
+                    .board_layer_plan()
+                    .cloned()
+                    .unwrap_or_default(),
+                BoardPreviewSelection::UsbStartup,
+                self.document_store
+                    .usb_startup_profile_id()
+                    .map(str::to_owned),
+            );
+        }
+        self.cancel_encoder_model_picker();
+        self.v070_hardware.device_layer_override = None;
+        if !self.document_store.editing_device() {
+            if is_non_canonical {
+                self.show_other_profiles = true;
+            }
+            let context_changed = self.selected_profile_id.as_deref() != Some(profile_id)
+                || self.selected_layer_id != first_layer_id;
+            self.selected_profile_id = Some(profile_id.to_string());
+            self.selected_layer_id = first_layer_id;
+            self.normalize_surface_for_current_layer();
+            if context_changed {
+                self.sync_lighting_preview_after_document_change();
+            }
+        }
+        self.sync_six_layer_routing_context();
+        let _ = self.maybe_sync_v070_active_profile_layer();
+        self.sync_live_session_source();
+        self.refresh_four_app_lighting();
+        let canonical_name = self
+            .projection_inputs()
+            .active_profile_canonical_display_name();
+        self.status_message = format!("已切换方案 · {canonical_name}");
+        if !self.overlay_controller.is_cheat_sheet_visible() {
+            let profile_name = self.active_profile_display_name();
+            let mode_summary = self.routing_mode_summary_label();
+            let empty_sheet = CheatSheetProjection::default();
+            self.overlay_controller.request_profile_switch_notice(
+                profile_name,
+                mode_summary,
+                &empty_sheet,
+                &self.screen_geometry,
+                self.last_cursor_position,
+                self.update_now,
+            );
+        }
+        self.commit_runtime_update();
         Ok(())
     }
 
@@ -355,6 +439,131 @@ impl WorkbenchStore {
         self.commit_runtime_update();
     }
 
+    pub fn effective_quick_switch_profile_ids(&self) -> Vec<String> {
+        let doc = &self.document_store.host_store().draft.document;
+        let profiles = &doc.editable.graph.profiles;
+        let is_eligible = |pid: &str| {
+            profiles.get(pid).is_some_and(|p| {
+                !p.layer_order
+                    .iter()
+                    .any(|lid| doc.is_protected_oai_layer(lid))
+            })
+        };
+        let mut resolved = Vec::new();
+        for pid in self.document_store.quick_switch_profile_ids() {
+            if is_eligible(pid) && !resolved.contains(pid) {
+                resolved.push(pid.clone());
+            }
+        }
+        if !resolved.is_empty() {
+            return resolved;
+        }
+        if let Some(ag_id) = self.default_host_profile_id(CanonicalAgent::Antigravity) {
+            if is_eligible(&ag_id) {
+                resolved.push(ag_id);
+            }
+        }
+        if let Some(codex_id) = self.default_host_profile_id(CanonicalAgent::Codex) {
+            if is_eligible(&codex_id) && !resolved.contains(&codex_id) {
+                resolved.push(codex_id);
+            }
+        }
+        if resolved.is_empty() {
+            if let Some(fallback) = doc
+                .editable
+                .graph
+                .profile_order
+                .iter()
+                .find(|pid| is_eligible(pid))
+            {
+                resolved.push(fallback.clone());
+            }
+        }
+        resolved
+    }
+
+    pub fn set_unified_profile_mode(&mut self, enabled: bool) -> Result<(), WorkbenchError> {
+        self.document_store
+            .set_unified_profile_mode(enabled)
+            .map_err(WorkbenchError::Storage)?;
+        if enabled {
+            if self.document_store.board_preview_selection() != BoardPreviewSelection::UsbStartup {
+                let _ = self.document_store.save_board_configuration(
+                    self.document_store
+                        .board_layer_plan()
+                        .cloned()
+                        .unwrap_or_default(),
+                    BoardPreviewSelection::UsbStartup,
+                    self.document_store
+                        .usb_startup_profile_id()
+                        .map(str::to_owned),
+                );
+            }
+            self.sync_six_layer_routing_context();
+            self.sync_live_session_source();
+            self.refresh_four_app_lighting();
+            let _ = self.maybe_sync_v070_active_profile_layer();
+            self.status_message = "已启用单方案自动切层模式".to_string();
+        } else {
+            self.six_layer_user_pinned = false;
+            self.v070_hardware.pending_auto_layer_sync = None;
+            self.sync_six_layer_routing_context();
+            self.sync_live_session_source();
+            self.refresh_four_app_lighting();
+            self.status_message = "已切换至传统六层板载档位模式".to_string();
+        }
+        self.commit_runtime_update();
+        Ok(())
+    }
+
+    pub fn set_side_button_behavior(&mut self, behavior: &str) -> Result<(), WorkbenchError> {
+        self.document_store
+            .set_side_button_behavior(behavior)
+            .map_err(WorkbenchError::Routing)?;
+        self.status_message = if self.document_store.side_button_behavior()
+            == mi_model::storage::SIDE_BUTTON_BEHAVIOR_IGNORE
+        {
+            "侧键行为已设为忽略物理侧键".to_string()
+        } else {
+            "侧键行为已设为轮切常用方案".to_string()
+        };
+        self.commit_runtime_update();
+        Ok(())
+    }
+
+    pub fn toggle_quick_switch_profile(&mut self, profile_id: &str) -> Result<(), WorkbenchError> {
+        let doc = &self.document_store.host_store().draft.document;
+        let Some(profile) = doc.editable.graph.profiles.get(profile_id) else {
+            return Err(WorkbenchError::Routing("Profile 不存在".to_string()));
+        };
+        if profile
+            .layer_order
+            .iter()
+            .any(|lid| doc.is_protected_oai_layer(lid))
+        {
+            return Err(WorkbenchError::Routing(
+                "受保护原生方案不支持加入常用快切".to_string(),
+            ));
+        }
+        let mut list = self.effective_quick_switch_profile_ids();
+        if let Some(pos) = list.iter().position(|id| id == profile_id) {
+            if list.len() <= 1 {
+                self.status_message = "至少保留一个常用快切方案".to_string();
+                self.commit_runtime_update();
+                return Ok(());
+            }
+            list.remove(pos);
+        } else {
+            list.push(profile_id.to_string());
+        }
+        self.document_store
+            .set_quick_switch_profile_ids(list)
+            .map_err(WorkbenchError::Storage)?;
+        self.status_message = "已更新常用快切方案列表".to_string();
+        self.commit_runtime_update();
+        Ok(())
+    }
+
     pub fn undo_draft(&mut self, redo: bool) -> Result<(), WorkbenchError> {
         self.document_store
             .update(|draft| draft.undo(redo))
@@ -363,6 +572,7 @@ impl WorkbenchStore {
         self.normalize_surface_for_current_layer();
         self.sync_lighting_preview_after_document_change();
         self.sync_six_layer_routing_context();
+        let _ = self.maybe_sync_v070_active_profile_layer();
         self.sync_v070_session_sa_rgb();
         self.commit_runtime_update();
         Ok(())
@@ -692,6 +902,13 @@ impl WorkbenchStore {
             SidebarAction::SetShowOtherProfiles(show) => {
                 self.set_show_other_profiles(show);
                 Ok(())
+            }
+            SidebarAction::SetUnifiedProfileMode(enabled) => self.set_unified_profile_mode(enabled),
+            SidebarAction::SetSideButtonBehavior(behavior) => {
+                self.set_side_button_behavior(&behavior)
+            }
+            SidebarAction::ToggleQuickSwitchProfile(profile_id) => {
+                self.toggle_quick_switch_profile(&profile_id)
             }
             SidebarAction::Profile(cmd) => self.apply_profile_command(cmd),
             SidebarAction::Backup(cmd) => self.apply_backup_command(cmd).map(|_| ()),
@@ -1050,6 +1267,8 @@ impl WorkbenchStore {
                         Ok(())
                     })
                     .map_err(WorkbenchError::Storage)?;
+                self.sync_six_layer_routing_context();
+                let _ = self.maybe_sync_v070_active_profile_layer();
                 self.sync_v070_session_sa_rgb();
                 self.commit_runtime_update();
                 Ok(())
@@ -1303,6 +1522,8 @@ impl WorkbenchStore {
                 self.bottom_row_layout = BottomRowLayout::Split;
                 self.merge_wide_key.store(false, Ordering::SeqCst);
                 self.normalize_surface_for_current_layer();
+                self.sync_six_layer_routing_context();
+                let _ = self.maybe_sync_v070_active_profile_layer();
                 self.refresh_four_app_lighting();
                 self.commit_runtime_update();
                 Ok(())
@@ -1465,49 +1686,10 @@ impl WorkbenchStore {
             mode: self.build_six_layer_routing_mode(),
             bundle_id: self.foreground_bundle_id.clone(),
         };
-        let board_ctx = crate::six_layer_runtime::RoutingContext {
-            mode: self.build_board_layers_routing_mode(),
-            bundle_id: None,
-        };
-        let is_pinned_mode = matches!(
-            ctx.mode,
-            crate::six_layer_runtime::SixLayerRoutingMode::ManualPinned(_)
-                | crate::six_layer_runtime::SixLayerRoutingMode::Locked(_)
-        );
-        let board_slot_binds_session_open = |control_layer: u8, slot_idx: usize| -> bool {
-            if let Some((_, ResolvedHostAction::AgentCommand { command, .. })) =
-                board_ctx.resolve_control(plan, control_layer, slot_idx)
-            {
-                return command
-                    .strip_prefix("slot-open:")
-                    .and_then(|s| s.parse::<usize>().ok())
-                    .is_some_and(|idx| idx < SLOT_COUNT);
-            }
-            control_layer == 1
-                && slot_idx < SLOT_COUNT
-                && matches!(
-                    &board_ctx.mode,
-                    crate::six_layer_runtime::SixLayerRoutingMode::BoardLayers {
-                        layer_one: None,
-                        ..
-                    }
-                )
-                && matches!(
-                    plan.desired
-                        .route(mi_model::board_layers::BoardLayer::ALL[0]),
-                    mi_model::board_layers::BoardLayerRoute::Native {
-                        owner: mi_model::board_layers::NativeLayerOwner::Codex,
-                        ..
-                    }
-                )
-        };
         let ag_snapshots = self.slot_table.lighting_snapshots(acks);
         let codex_snapshots = self.codex_slot_table.lighting_snapshots(acks);
         let snapshots_for_layer = |control_layer: u8| {
             std::array::from_fn(|slot_idx| {
-                if is_pinned_mode && !board_slot_binds_session_open(control_layer, slot_idx) {
-                    return empty_snapshot();
-                }
                 let Some((profile_id, action)) = ctx.resolve_control(plan, control_layer, slot_idx)
                 else {
                     return empty_snapshot();

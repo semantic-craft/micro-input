@@ -3070,6 +3070,10 @@ mod tests {
             use std::os::unix::net::UnixDatagram;
 
             let (dir, mut store) = store();
+            store
+                .document_store
+                .set_unified_profile_mode(false)
+                .unwrap();
             let local_codex = store.local_codex_profile_id().unwrap();
             let ag_pid = store
                 .find_canonical_profile_id(CanonicalAgent::Antigravity)
@@ -3494,6 +3498,10 @@ mod tests {
             use std::os::unix::net::UnixDatagram;
 
             let (dir, mut store) = store();
+            store
+                .document_store
+                .set_unified_profile_mode(false)
+                .unwrap();
             let local_codex = store.local_codex_profile_id().unwrap();
             let ag_pid = store
                 .find_canonical_profile_id(CanonicalAgent::Antigravity)

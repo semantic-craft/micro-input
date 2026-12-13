@@ -1940,6 +1940,11 @@ impl WorkbenchStore {
             status_menu_open: self.status_menu_open,
             status_message: &self.status_message,
             ui_language: self.document_store.ui_language(),
+            unified_profile_mode: self.document_store.unified_profile_mode(),
+            side_button_behavior: self.document_store.side_button_behavior(),
+            quick_switch_profile_ids: self.effective_quick_switch_profile_ids(),
+            scroll_channel_available: self.v070_hardware.scroll_channel_available,
+            v070_layer_sync_in_flight: self.v070_hardware.has_layer_sync_in_flight(self.update_now),
             v070_auto_layer_sync_enabled: self.document_store.v070_auto_layer_sync_enabled(),
             v070_hardware_mouse_supported: self
                 .observed_firmware_version()
@@ -1987,6 +1992,7 @@ impl WorkbenchStore {
             }
             self.refresh_four_app_lighting();
         }
+        self.refresh_installed_board_layer_mode_cache();
         self.six_layer_view = self.six_layer_running.as_ref().map(|running| {
             let observed_layer = running.observed_layer.load(Ordering::Acquire);
             SixLayerView {

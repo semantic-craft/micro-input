@@ -54,10 +54,20 @@ pub const CORE_EN_TABLE: &[(&str, &str)] = &[
     ("未接管时保留原厂按键；接管后按当前方案执行", "Keeps factory keys until taken over; runs the active Micro Input profile once connected"),
     (" · 绑定缺失或属于原生应用，按键已暂停", " · Binding missing or native-owned; keys paused"),
     ("检测到原版 Input 正在后台运行，已由方案锁定隔离干扰", "Work Louder Input detected in background; interference isolated by profile lock"),
+    ("检测到原版 Input 正在后台运行，已由单方案模式隔离干扰", "Work Louder Input detected in background; interference isolated by unified profile mode"),
     ("检测到原版 Input 正在后台抢占层切换，建议开启「锁定当前方案」", "Work Louder Input is competing for layer switching; consider enabling Lock Profile"),
     ("已锁定 · 忽略前台切换与外部干扰", "Locked · Ignores app switches & external changes"),
     ("已暂停软件按键映射", "Software key mapping paused"),
     ("已启用软件按键映射", "Software key mapping enabled"),
+    ("按键映射已启用", "Key Mapping Active"),
+    ("已启用单方案自动切层模式", "Enabled unified single-profile mode"),
+    ("已切换至传统六层板载档位模式", "Switched to legacy 6-layer board slot mode"),
+    ("侧键行为已设为轮切常用方案", "Side button set to cycle quick-switch profiles"),
+    ("侧键行为已设为忽略物理侧键", "Side button set to ignore physical presses"),
+    ("至少保留一个常用快切方案", "Keep at least one quick-switch profile"),
+    ("已更新常用快切方案列表", "Updated quick-switch profile list"),
+    ("不支持的侧键行为模式", "Unsupported side-button behavior"),
+    ("受保护原生方案不支持加入常用快切", "Protected native profile cannot be added to quick switch"),
     ("小键盘档位路由", "Keypad Slot Routing"),
     ("手动选择方案", "Manual Profile"),
     ("手动选择方案 · 按键映射已启用", "Manual Profile · Key Mapping Active"),
@@ -951,6 +961,12 @@ pub fn relocalize_status_message(msg: &str, next_locale: ResolvedLocale) -> Stri
         ResolvedLocale::En => {
             if let Some(en) = en_lookup(msg) {
                 return en.to_string();
+            }
+            if let Some(rest) = msg.strip_prefix("已切换方案 · ") {
+                let name = en_lookup(rest).map(str::to_owned).unwrap_or_else(|| {
+                    mi_model::i18n::localize_profile_name(rest, ResolvedLocale::En)
+                });
+                return format!("Switched profile · {name}");
             }
             if let Some(rest) = msg
                 .strip_prefix("已锁定方案「")

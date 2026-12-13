@@ -3612,6 +3612,9 @@ fn open_isolated_migrates_persisted_v2_local_codex_and_lights_six_layer_session_
     drop(initial);
 
     let mut reopened = WorkbenchStore::open_isolated(temp.path()).unwrap();
+    reopened
+        .dispatch_sidebar_action(SidebarAction::SetUnifiedProfileMode(false))
+        .unwrap();
     assert!(reopened.has_all_desktop_agent_presets());
     for slot in 0..6u32 {
         assert_eq!(

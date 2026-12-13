@@ -168,6 +168,11 @@ pub(crate) struct RuntimeCommitStamp {
     lighting_modal_validation_error_hash: u64,
     board_config_hash: u64,
     slot_role_overrides_hash: u64,
+    unified_profile_mode: bool,
+    side_button_behavior_hash: u64,
+    quick_switch_profile_ids_hash: u64,
+    scroll_channel_available: bool,
+    v070_layer_sync_in_flight: bool,
 }
 
 impl WorkbenchStore {
@@ -442,6 +447,16 @@ impl WorkbenchStore {
         h.finish()
     }
 
+    fn quick_switch_profile_ids_hash(&self) -> u64 {
+        let mut h = Fnv1a::new();
+        let ids = self.effective_quick_switch_profile_ids();
+        h.write_u64(ids.len() as u64);
+        for id in &ids {
+            h.write_str(id);
+        }
+        h.finish()
+    }
+
     pub(crate) fn current_runtime_stamp(&self) -> RuntimeCommitStamp {
         RuntimeCommitStamp {
             draft_revision: self.document_store.draft.revision,
@@ -497,6 +512,11 @@ impl WorkbenchStore {
             lighting_modal_validation_error_hash: self.lighting_modal_validation_error_hash(),
             board_config_hash: self.board_config_hash(),
             slot_role_overrides_hash: self.slot_role_overrides_hash(),
+            unified_profile_mode: self.document_store.unified_profile_mode(),
+            side_button_behavior_hash: fnv1a_str(self.document_store.side_button_behavior()),
+            quick_switch_profile_ids_hash: self.quick_switch_profile_ids_hash(),
+            scroll_channel_available: self.v070_hardware.scroll_channel_available,
+            v070_layer_sync_in_flight: self.v070_hardware.has_layer_sync_in_flight(self.update_now),
         }
     }
 

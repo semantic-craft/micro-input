@@ -80,9 +80,19 @@ impl WorkbenchStore {
         if !wb_path.exists() {
             let prev_lang = self.document_store.ui_language();
             let prev_silent = self.document_store.silent_at_login();
+            let prev_unified = self.document_store.unified_profile_mode();
+            let prev_side_button = self.document_store.side_button_behavior().to_string();
+            let prev_quick_switch = self.document_store.quick_switch_profile_ids().to_vec();
             let _ = self.document_store.open(wb_path);
             let _ = self.document_store.set_ui_language(prev_lang);
             let _ = self.document_store.set_silent_at_login(prev_silent);
+            let _ = self.document_store.set_unified_profile_mode(prev_unified);
+            let _ = self
+                .document_store
+                .set_side_button_behavior(&prev_side_button);
+            let _ = self
+                .document_store
+                .set_quick_switch_profile_ids(prev_quick_switch);
         }
         if let Some(snap) = &self.document_store.draft.document.baseline {
             return Ok(snap.clone());

@@ -258,6 +258,18 @@ impl WorkbenchStore {
     }
 
     pub(crate) fn build_six_layer_routing_mode(&self) -> six_layer_runtime::SixLayerRoutingMode {
+        if self.document_store.unified_profile_mode() {
+            if let Some(active_id) = self
+                .document_store
+                .locked_profile_id()
+                .or_else(|| self.document_store.host_active_profile_id())
+                .or_else(|| self.find_canonical_profile_id(CanonicalAgent::Antigravity))
+            {
+                if let Some(plan) = self.compile_profile_twenty_slots(&active_id) {
+                    return six_layer_runtime::SixLayerRoutingMode::Locked(Box::new(plan));
+                }
+            }
+        }
         if let Some(locked_id) = self.document_store.locked_profile_id() {
             if let Some(plan) = self.compile_profile_twenty_slots(&locked_id) {
                 return six_layer_runtime::SixLayerRoutingMode::Locked(Box::new(plan));
@@ -852,6 +864,10 @@ mod tests {
     fn custom_codex_is_available_to_six_layer_board_layers() {
         let directory = tempfile::tempdir().unwrap();
         let mut store = WorkbenchStore::open_isolated(directory.path()).unwrap();
+        store
+            .document_store
+            .set_unified_profile_mode(false)
+            .unwrap();
         let selected_id = store
             .document_store
             .host_active_profile_id()
@@ -1091,6 +1107,10 @@ mod tests {
     fn six_layer_board_layer_keeps_physical_layer_across_foreground_changes() {
         let directory = tempfile::tempdir().unwrap();
         let mut store = WorkbenchStore::open_isolated(directory.path()).unwrap();
+        store
+            .document_store
+            .set_unified_profile_mode(false)
+            .unwrap();
         let (link, _writes) = mi_transport::MockLink::new();
         let session = {
             let _entered = store.tokio_runtime.enter();
@@ -1319,6 +1339,10 @@ mod tests {
     ) {
         let directory = tempfile::tempdir().unwrap();
         let mut store = WorkbenchStore::open_isolated(directory.path()).unwrap();
+        store
+            .document_store
+            .set_unified_profile_mode(false)
+            .unwrap();
         let (_link, session, rpc_rx) = spawn_thstatus_mock_session(&store.tokio_runtime);
         let mut running =
             six_layer_runtime::RunningSixLayer::isolated(session.clone(), directory.path());
@@ -1479,6 +1503,10 @@ mod tests {
     {
         let directory = tempfile::tempdir().unwrap();
         let mut store = WorkbenchStore::open_isolated(directory.path()).unwrap();
+        store
+            .document_store
+            .set_unified_profile_mode(false)
+            .unwrap();
         let closed_session = mock_session(&store.tokio_runtime);
         store.tokio_runtime.block_on(closed_session.shutdown());
         let mut running =
@@ -1983,6 +2011,10 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let mut store = WorkbenchStore::open_isolated(dir.path()).unwrap();
+        store
+            .document_store
+            .set_unified_profile_mode(false)
+            .unwrap();
         store.set_host_execution_enabled(true).unwrap();
         store.set_accessibility_trusted_for_test(Some(false));
         assert!(!store.projection.header.accessibility_trusted);
@@ -2605,6 +2637,10 @@ mod tests {
     fn six_layer_runtime_projections_use_keypad_slot_copy_in_zh_and_en() {
         let directory = tempfile::tempdir().unwrap();
         let mut store = WorkbenchStore::open_isolated(directory.path()).unwrap();
+        store
+            .document_store
+            .set_unified_profile_mode(false)
+            .unwrap();
         let closed_session = mock_session(&store.tokio_runtime);
         store.tokio_runtime.block_on(closed_session.shutdown());
         let mut running =
@@ -2788,6 +2824,10 @@ mod tests {
     fn unassigned_hardware_layer_surfaces_localized_caution_with_priority_and_clean_clearing() {
         let directory = tempfile::tempdir().unwrap();
         let mut store = WorkbenchStore::open_isolated(directory.path()).unwrap();
+        store
+            .document_store
+            .set_unified_profile_mode(false)
+            .unwrap();
         let session = mock_session(&store.tokio_runtime);
         let mut running =
             six_layer_runtime::RunningSixLayer::isolated(session.clone(), directory.path());

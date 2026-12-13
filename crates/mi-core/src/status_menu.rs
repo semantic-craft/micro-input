@@ -122,6 +122,8 @@ pub struct StatusMenuProjection {
     pub locked_profile_id: Option<String>,
     #[serde(default = "default_true")]
     pub accessibility_trusted: bool,
+    #[serde(default = "default_true")]
+    pub unified_profile_mode: bool,
     #[serde(default)]
     pub competing_host_notice: Option<String>,
     #[serde(default)]
@@ -154,10 +156,11 @@ impl Default for StatusMenuProjection {
             icon: StatusItemIconSpec::default(),
             active_profile_id: None,
             active_profile_name: "未选择方案".to_string(),
-            routing_mode_summary: "手动选择方案 · 按键映射已启用".to_string(),
+            routing_mode_summary: "按键映射已启用".to_string(),
             is_profile_locked: false,
             locked_profile_id: None,
             accessibility_trusted: true,
+            unified_profile_mode: true,
             competing_host_notice: None,
             host_caution_notice: None,
             can_retry_host_cleanup: false,

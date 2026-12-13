@@ -728,4 +728,79 @@ mod tests {
             mi_core_free(store);
         }
     }
+
+    #[test]
+    fn ffi_unified_single_profile_projection_and_sidebar_actions_roundtrip() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let dir_cstr = CString::new(temp_dir.path().to_string_lossy().into_owned()).unwrap();
+
+        unsafe {
+            let store = mi_core_new(dir_cstr.as_ptr());
+            assert!(!store.is_null());
+
+            let initial_ptr = mi_core_project_json(store);
+            assert!(!initial_ptr.is_null());
+            let initial_json: serde_json::Value =
+                serde_json::from_str(&CStr::from_ptr(initial_ptr).to_string_lossy()).unwrap();
+            mi_core_string_free(initial_ptr);
+
+            assert_eq!(initial_json["sidebar"]["unified_profile_mode"], true);
+            assert_eq!(
+                initial_json["sidebar"]["side_button_behavior"],
+                "cycle_quick_profiles"
+            );
+            assert_eq!(initial_json["sidebar"]["scroll_channel_available"], false);
+            assert_eq!(initial_json["status_menu"]["unified_profile_mode"], true);
+            assert!(!initial_json["sidebar"]["active_profile_display_name"]
+                .as_str()
+                .unwrap_or_default()
+                .is_empty());
+            let quick_ids = initial_json["sidebar"]["quick_switch_profile_ids"]
+                .as_array()
+                .expect("quick_switch_profile_ids array");
+            assert_eq!(quick_ids.len(), 2);
+
+            let cmd_behavior =
+                CString::new(r#"{"domain":"sidebar","action":{"SetSideButtonBehavior":"ignore"}}"#)
+                    .unwrap();
+            let after_behavior_ptr = mi_core_dispatch_json(store, cmd_behavior.as_ptr());
+            assert!(!after_behavior_ptr.is_null());
+            let after_behavior: serde_json::Value =
+                serde_json::from_str(&CStr::from_ptr(after_behavior_ptr).to_string_lossy())
+                    .unwrap();
+            mi_core_string_free(after_behavior_ptr);
+            assert_eq!(after_behavior["sidebar"]["side_button_behavior"], "ignore");
+
+            let first_quick_id = quick_ids[0].as_str().unwrap();
+            let cmd_toggle = CString::new(format!(
+                r#"{{"domain":"sidebar","action":{{"ToggleQuickSwitchProfile":"{first_quick_id}"}}}}"#
+            ))
+            .unwrap();
+            let after_toggle_ptr = mi_core_dispatch_json(store, cmd_toggle.as_ptr());
+            assert!(!after_toggle_ptr.is_null());
+            let after_toggle: serde_json::Value =
+                serde_json::from_str(&CStr::from_ptr(after_toggle_ptr).to_string_lossy()).unwrap();
+            mi_core_string_free(after_toggle_ptr);
+            assert_eq!(
+                after_toggle["sidebar"]["quick_switch_profile_ids"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                1
+            );
+
+            let cmd_legacy =
+                CString::new(r#"{"domain":"sidebar","action":{"SetUnifiedProfileMode":false}}"#)
+                    .unwrap();
+            let after_legacy_ptr = mi_core_dispatch_json(store, cmd_legacy.as_ptr());
+            assert!(!after_legacy_ptr.is_null());
+            let after_legacy: serde_json::Value =
+                serde_json::from_str(&CStr::from_ptr(after_legacy_ptr).to_string_lossy()).unwrap();
+            mi_core_string_free(after_legacy_ptr);
+            assert_eq!(after_legacy["sidebar"]["unified_profile_mode"], false);
+            assert_eq!(after_legacy["status_menu"]["unified_profile_mode"], false);
+
+            mi_core_free(store);
+        }
+    }
 }

@@ -74,6 +74,8 @@ impl WorkbenchStore {
                         )
                     })
                     .map_err(WorkbenchError::Storage)?;
+                self.sync_six_layer_routing_context();
+                let _ = self.maybe_sync_v070_active_profile_layer();
                 self.commit_runtime_update();
                 Ok(())
             }

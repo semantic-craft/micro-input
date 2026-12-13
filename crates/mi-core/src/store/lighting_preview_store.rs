@@ -1365,6 +1365,10 @@ mod tests {
     fn v070_auto_layer_sync_defers_during_preview_and_explicit_command_tears_down_preview() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = WorkbenchStore::open_isolated(dir.path()).unwrap();
+        store
+            .document_store
+            .set_unified_profile_mode(false)
+            .unwrap();
         let ag_id = store
             .find_canonical_profile_id(CanonicalAgent::Antigravity)
             .expect("Antigravity profile");

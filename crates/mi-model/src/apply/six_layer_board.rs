@@ -1152,17 +1152,12 @@ fn splice_raw_layer_joystick(raw_layer: &RawValue, replacement: &Value) -> Resul
     Ok(out)
 }
 
-pub fn extract_keymap_joystick_hardware_mode(
-    keymap_bytes: &[u8],
-    active_profile: Option<u8>,
-    active_layer: Option<u8>,
-) -> Option<String> {
-    let config = parse_device_files(keymap_bytes, None).ok()?;
-    let profiles = config.raw.get("profiles")?.as_array()?;
-    let profile_idx = if let Some(p) = active_profile {
+fn resolve_keymap_profile_index(raw: &Value, active_profile: Option<u8>) -> Option<usize> {
+    let profiles = raw.get("profiles")?.as_array()?;
+    let idx = if let Some(p) = active_profile {
         usize::from(p)
     } else {
-        let active_id = config.raw.get("activeProfileId")?;
+        let active_id = raw.get("activeProfileId")?;
         let matching: Vec<usize> = profiles
             .iter()
             .enumerate()
@@ -1174,7 +1169,66 @@ pub fn extract_keymap_joystick_hardware_mode(
             usize::try_from(active_id.as_u64()?).ok()?
         }
     };
-    let layers = profiles.get(profile_idx)?.get("layers")?.as_array()?;
+    (idx < profiles.len()).then_some(idx)
+}
+
+fn normalize_keymap_joystick_type(raw_type: &str) -> Option<String> {
+    match raw_type.trim().to_ascii_uppercase().as_str() {
+        "MOUSE" => Some("mouse".into()),
+        "SCROLL" => Some("scroll".into()),
+        "RADIAL" => Some("radial".into()),
+        "VENDOR" => Some("vendor".into()),
+        _ => None,
+    }
+}
+
+pub fn extract_keymap_layer_joystick_modes(
+    keymap_bytes: &[u8],
+    profile_index: Option<u8>,
+) -> [Option<String>; 6] {
+    let mut modes: [Option<String>; 6] = std::array::from_fn(|_| None);
+    let Ok(config) = parse_device_files(keymap_bytes, None) else {
+        return modes;
+    };
+    let Some(profile_idx) = resolve_keymap_profile_index(&config.raw, profile_index) else {
+        return modes;
+    };
+    let Some(layers) = config
+        .raw
+        .get("profiles")
+        .and_then(Value::as_array)
+        .and_then(|profiles| profiles.get(profile_idx))
+        .and_then(|profile| profile.get("layers"))
+        .and_then(Value::as_array)
+    else {
+        return modes;
+    };
+    for (idx, slot) in modes.iter_mut().enumerate() {
+        *slot = layers
+            .get(idx)
+            .and_then(|layer| layer.get("layout"))
+            .and_then(|layout| layout.get("joystick"))
+            .and_then(|joystick| joystick.get("type"))
+            .and_then(Value::as_str)
+            .and_then(normalize_keymap_joystick_type);
+    }
+    modes
+}
+
+pub fn extract_keymap_joystick_hardware_mode(
+    keymap_bytes: &[u8],
+    active_profile: Option<u8>,
+    active_layer: Option<u8>,
+) -> Option<String> {
+    let config = parse_device_files(keymap_bytes, None).ok()?;
+    let profile_idx = resolve_keymap_profile_index(&config.raw, active_profile)?;
+    let layers = config
+        .raw
+        .get("profiles")?
+        .as_array()?
+        .get(profile_idx)?
+        .get("layers")?
+        .as_array()?;
     let layer = match active_layer {
         Some(l) if l >= 1 => layers.get(usize::from(l - 1))?,
         _ => layers.first()?,
@@ -1184,13 +1238,7 @@ pub fn extract_keymap_joystick_hardware_mode(
         .get("joystick")?
         .get("type")?
         .as_str()?;
-    match raw_type.trim().to_ascii_uppercase().as_str() {
-        "MOUSE" => Some("mouse".into()),
-        "SCROLL" => Some("scroll".into()),
-        "RADIAL" => Some("radial".into()),
-        "VENDOR" => Some("vendor".into()),
-        _ => None,
-    }
+    normalize_keymap_joystick_type(raw_type)
 }
 
 fn grid_contains_any_token(grid: &Value, needles: &[&str]) -> bool {
@@ -1604,6 +1652,47 @@ mod unit_tests {
         assert_eq!(
             recognize_six_layer_profile(&upgraded_benign.keymap, None).unwrap(),
             Some(1)
+        );
+    }
+
+    #[test]
+    fn extract_keymap_layer_joystick_modes_reads_all_six_layers() {
+        let compiled = compile_six_layer_profile_for_firmware_layers(
+            SOURCE,
+            None,
+            Some("0.7.0-rc.16"),
+            [
+                Some("mouse"),
+                None,
+                Some("mouse"),
+                Some("scroll"),
+                None,
+                Some("mouse"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            extract_keymap_layer_joystick_modes(&compiled.keymap, Some(1)),
+            [
+                Some("mouse".into()),
+                Some("radial".into()),
+                Some("mouse".into()),
+                Some("scroll".into()),
+                Some("radial".into()),
+                Some("mouse".into()),
+            ]
+        );
+        assert_eq!(
+            extract_keymap_layer_joystick_modes(&compiled.keymap, None),
+            extract_keymap_layer_joystick_modes(&compiled.keymap, Some(1))
+        );
+        assert_eq!(
+            extract_keymap_layer_joystick_modes(SOURCE, Some(0)),
+            [Some("vendor".into()), None, None, None, None, None]
+        );
+        assert_eq!(
+            extract_keymap_layer_joystick_modes(b"not-json", None),
+            [None, None, None, None, None, None]
         );
     }
 }

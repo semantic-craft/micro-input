@@ -1315,6 +1315,15 @@ fn keypad_slot_copy_projections_pin_zh_and_en_while_preserving_software_layers()
     store.set_host_execution_enabled(true).unwrap();
     assert_eq!(
         store.projection().status_menu.routing_mode_summary,
+        "按键映射已启用"
+    );
+    store
+        .dispatch_command(WorkbenchCommand::Sidebar(
+            SidebarAction::SetUnifiedProfileMode(false),
+        ))
+        .unwrap();
+    assert_eq!(
+        store.projection().status_menu.routing_mode_summary,
         "手动选择方案 · 按键映射已启用"
     );
 

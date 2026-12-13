@@ -11,7 +11,8 @@ use tokio::sync::Notify;
 
 pub(super) const INPUT_CAPACITY: usize = 256;
 pub(super) const INPUT_BATCH: usize = 32;
-pub(super) const CONTROL_BATCH: usize = 11;
+pub(super) const CONTROL_BATCH: usize = 10;
+pub(super) const V070_PROFILE_LAYER_CAPACITY: usize = 16;
 pub(super) const CHEAT_SHEET_NOTIF_CAPACITY: usize = 16;
 
 fn detach_if_preview_started(event: HardwareLoopEvent) {
@@ -37,7 +38,7 @@ struct Pending {
     antigravity_candidates: Option<HardwareLoopEvent>,
     codex_candidates: Option<HardwareLoopEvent>,
     v070_capability: Option<HardwareLoopEvent>,
-    v070_profile_layer: Option<HardwareLoopEvent>,
+    v070_profile_layer: VecDeque<HardwareLoopEvent>,
     encoder_hold_timer: Option<HardwareLoopEvent>,
     lighting_preview_started: Option<HardwareLoopEvent>,
     lighting_preview_ended: Option<HardwareLoopEvent>,
@@ -54,7 +55,7 @@ impl Pending {
             || self.antigravity_candidates.is_some()
             || self.codex_candidates.is_some()
             || self.v070_capability.is_some()
-            || self.v070_profile_layer.is_some()
+            || !self.v070_profile_layer.is_empty()
             || self.encoder_hold_timer.is_some()
             || self.lighting_preview_started.is_some()
             || self.lighting_preview_ended.is_some()
@@ -105,7 +106,7 @@ impl RuntimeInbox {
         pending.disconnected = None;
         pending.acceptance = None;
         pending.v070_capability = None;
-        pending.v070_profile_layer = None;
+        pending.v070_profile_layer.clear();
         pending.encoder_hold_timer = None;
         pending.source_closed = false;
     }
@@ -208,7 +209,10 @@ impl RuntimeInbox {
                 }
             }
             event @ HardwareLoopEvent::V070ProfileLayerChanged { .. } => {
-                pending.v070_profile_layer = Some(event);
+                if pending.v070_profile_layer.len() >= V070_PROFILE_LAYER_CAPACITY {
+                    pending.v070_profile_layer.pop_front();
+                }
+                pending.v070_profile_layer.push_back(event);
                 accepted = true;
             }
             event @ HardwareLoopEvent::CheatSheetNotification { .. } => {
@@ -263,7 +267,10 @@ impl RuntimeInbox {
         self.wake_signaled.store(false, Ordering::SeqCst);
         let mut pending = self.pending.lock().unwrap();
         let mut batch = Vec::with_capacity(
-            CONTROL_BATCH + INPUT_BATCH + pending.cheat_sheet_notifications.len(),
+            CONTROL_BATCH
+                + INPUT_BATCH
+                + pending.v070_profile_layer.len()
+                + pending.cheat_sheet_notifications.len(),
         );
         for event in [
             pending.gap.take(),
@@ -273,7 +280,14 @@ impl RuntimeInbox {
             pending.antigravity_candidates.take(),
             pending.codex_candidates.take(),
             pending.v070_capability.take(),
-            pending.v070_profile_layer.take(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            batch.push(event);
+        }
+        batch.extend(pending.v070_profile_layer.drain(..));
+        for event in [
             pending.encoder_hold_timer.take(),
             pending.lighting_preview_ended.take(),
             pending.lighting_preview_started.take(),
@@ -307,7 +321,7 @@ impl RuntimeInbox {
                     .or_else(|| pending.antigravity_candidates.take())
                     .or_else(|| pending.codex_candidates.take())
                     .or_else(|| pending.v070_capability.take())
-                    .or_else(|| pending.v070_profile_layer.take())
+                    .or_else(|| pending.v070_profile_layer.pop_front())
                     .or_else(|| pending.encoder_hold_timer.take())
                     .or_else(|| pending.lighting_preview_ended.take())
                     .or_else(|| pending.lighting_preview_started.take())
@@ -666,5 +680,50 @@ mod tests {
             })
             .is_err());
         assert_eq!(d4.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn v070_profile_layer_events_preserve_fifo_order_and_bound_at_16() {
+        let inbox = RuntimeInbox::default();
+        inbox.open_source(1);
+
+        for layer in [2_u8, 3, 4] {
+            inbox
+                .send(HardwareLoopEvent::V070ProfileLayerChanged {
+                    session_id: 7,
+                    profile_index: 1,
+                    layer_index: layer,
+                })
+                .unwrap();
+        }
+        let batch = inbox.take_batch();
+        let layers: Vec<u8> = batch
+            .iter()
+            .map(|ev| match ev {
+                HardwareLoopEvent::V070ProfileLayerChanged { layer_index, .. } => *layer_index,
+                other => panic!("unexpected event: {other:?}"),
+            })
+            .collect();
+        assert_eq!(layers, vec![2, 3, 4]);
+
+        for idx in 1_u8..=20 {
+            inbox
+                .send(HardwareLoopEvent::V070ProfileLayerChanged {
+                    session_id: 7,
+                    profile_index: 1,
+                    layer_index: idx,
+                })
+                .unwrap();
+        }
+        let bounded = inbox.take_batch();
+        assert_eq!(bounded.len(), V070_PROFILE_LAYER_CAPACITY);
+        let bounded_layers: Vec<u8> = bounded
+            .iter()
+            .map(|ev| match ev {
+                HardwareLoopEvent::V070ProfileLayerChanged { layer_index, .. } => *layer_index,
+                other => panic!("unexpected event: {other:?}"),
+            })
+            .collect();
+        assert_eq!(bounded_layers, (5_u8..=20).collect::<Vec<_>>());
     }
 }

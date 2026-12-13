@@ -91,6 +91,11 @@ pub(super) struct ProjectionInputs<'a> {
     pub status_menu_open: bool,
     pub status_message: &'a String,
     pub ui_language: mi_model::UiLanguagePreference,
+    pub unified_profile_mode: bool,
+    pub side_button_behavior: &'a str,
+    pub quick_switch_profile_ids: Vec<String>,
+    pub scroll_channel_available: bool,
+    pub v070_layer_sync_in_flight: bool,
     pub v070_auto_layer_sync_enabled: bool,
     pub v070_hardware_mouse_supported: bool,
     pub v070_projection: &'a crate::v070_hardware::V070HardwareProjection,
@@ -1602,6 +1607,9 @@ impl ProjectionInputs<'_> {
         if !self.document_store.host_execution_enabled() {
             return None;
         }
+        if self.v070_layer_sync_in_flight {
+            return None;
+        }
         if self
             .six_layer_view
             .as_ref()
@@ -1620,7 +1628,8 @@ impl ProjectionInputs<'_> {
             return None;
         }
         let assigned_range = format_assigned_slot_range(plan);
-        let notice = match (self.resolved_locale, self.v070_auto_layer_sync_enabled) {
+        let auto_sync = self.unified_profile_mode || self.v070_auto_layer_sync_enabled;
+        let notice = match (self.resolved_locale, auto_sync) {
             (mi_model::ResolvedLocale::En, false) => format!(
                 "Keypad is on unassigned Slot {observed_layer} (no key output); switch to Slots {assigned_range} or enable Sync Keypad Slot on Switch"
             ),
@@ -1685,7 +1694,9 @@ impl ProjectionInputs<'_> {
         let locked_profile_id = self.document_store.locked_profile_id();
         let is_profile_locked = locked_profile_id.is_some();
         let competing_host_notice = self.competing_input_app_running.then(|| {
-            let zh = if is_profile_locked {
+            let zh = if self.unified_profile_mode {
+                "检测到原版 Input 正在后台运行，已由单方案模式隔离干扰"
+            } else if is_profile_locked {
                 "检测到原版 Input 正在后台运行，已由方案锁定隔离干扰"
             } else {
                 "检测到原版 Input 正在后台抢占层切换，建议开启「锁定当前方案」"
@@ -1697,6 +1708,7 @@ impl ProjectionInputs<'_> {
             active_profile_id: active_pid,
             active_profile_name: self.active_profile_display_name(),
             routing_mode_summary: self.routing_mode_summary_label(),
+            unified_profile_mode: self.unified_profile_mode,
             favorites_2x2,
             host_execution_enabled: self.document_store.host_execution_enabled(),
             is_profile_locked,
@@ -2080,6 +2092,11 @@ impl ProjectionInputs<'_> {
             footer_status_text: ownership_banner.text().to_string(),
             footer_limit_text: crate::i18n::tr("长按说话上限 120 秒，响应超时 8 秒", locale)
                 .to_string(),
+            unified_profile_mode: self.unified_profile_mode,
+            side_button_behavior: self.side_button_behavior.to_string(),
+            quick_switch_profile_ids: self.quick_switch_profile_ids.clone(),
+            active_profile_display_name: self.active_profile_display_name(),
+            scroll_channel_available: self.scroll_channel_available,
         };
 
         let canvas = self.build_canvas_projection(can_edit_draft);
@@ -2301,6 +2318,14 @@ impl ProjectionInputs<'_> {
 
     pub(super) fn routing_mode_summary_label(&self) -> String {
         let locale = self.resolved_locale;
+        if self.unified_profile_mode {
+            let zh = if self.document_store.host_execution_enabled() {
+                "按键映射已启用"
+            } else {
+                "已暂停软件按键映射"
+            };
+            return crate::i18n::tr(zh, locale).to_string();
+        }
         if self.document_store.locked_profile_id().is_some() {
             return crate::i18n::tr("已锁定 · 忽略前台切换与外部干扰", locale).to_string();
         }

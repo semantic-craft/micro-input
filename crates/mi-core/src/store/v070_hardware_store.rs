@@ -104,6 +104,47 @@ fn sync_six_layer_backup_after_joystick_write(
     Ok(())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PlannedKeymapModeCache {
+    pub path: std::path::PathBuf,
+    pub len: u64,
+    pub modified: Option<std::time::SystemTime>,
+    pub modes: [Option<String>; 6],
+}
+
+pub(crate) fn resolve_transport_layer_for_joystick_mode(
+    desired_mode: &str,
+    layer_modes: &[Option<String>; 6],
+    current_layer: Option<u8>,
+) -> Option<u8> {
+    let find_mode = |order: &[u8], expected: &str| -> Option<u8> {
+        order.iter().copied().find(|&layer| {
+            layer_modes
+                .get(usize::from(layer - 1))
+                .and_then(|m| m.as_deref())
+                == Some(expected)
+        })
+    };
+    match desired_mode.trim().to_ascii_lowercase().as_str() {
+        "logical_sectors" | "radial" | "sectors" => find_mode(&[2, 4, 3, 1], "radial"),
+        "mouse" => find_mode(&[3, 1, 2, 4], "mouse"),
+        "scroll" => find_mode(&[4, 3, 2, 1], "scroll"),
+        "source" => {
+            if matches!(current_layer, Some(5 | 6)) {
+                [2_u8, 3, 4, 1].into_iter().find(|&layer| {
+                    layer_modes
+                        .get(usize::from(layer - 1))
+                        .and_then(|m| m.as_ref())
+                        .is_some()
+                })
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub(crate) struct V070HardwareController {
     pub projection: V070HardwareProjection,
@@ -113,6 +154,8 @@ pub(crate) struct V070HardwareController {
     pub expected_layer_echo: Option<(u8, std::time::Instant)>,
     pub pending_auto_layer_sync: Option<u8>,
     pub device_layer_override: Option<u8>,
+    pub planned_mode_cache: Option<PlannedKeymapModeCache>,
+    pub scroll_channel_available: bool,
 }
 
 impl V070HardwareController {
@@ -137,6 +180,13 @@ impl V070HardwareController {
             }
         }
         false
+    }
+
+    pub fn has_layer_sync_in_flight(&self, now: std::time::Instant) -> bool {
+        self.pending_auto_layer_sync.is_some()
+            || self
+                .expected_layer_echo
+                .is_some_and(|(_, deadline)| now <= deadline)
     }
 
     pub fn on_disconnected(&mut self) {
@@ -663,7 +713,13 @@ impl WorkbenchStore {
             ) {
                 return DesiredTarget::UrgentClear(UrgentClearReason::ProtectedLayer);
             }
-            let board_source = if let Some(locked_id) = self.document_store.locked_profile_id() {
+            let board_source = if self.document_store.unified_profile_mode() {
+                self.document_store
+                    .locked_profile_id()
+                    .or_else(|| self.document_store.host_active_profile_id())
+                    .map(|pid| self.source_for_profile_id(&pid))
+                    .unwrap_or_else(|| source_for_board_route(route))
+            } else if let Some(locked_id) = self.document_store.locked_profile_id() {
                 self.source_for_profile_id(&locked_id)
             } else if self.six_layer_user_pinned {
                 self.document_store
@@ -842,10 +898,144 @@ impl WorkbenchStore {
         });
     }
 
-    pub(crate) fn resolve_safe_auto_sync_board_layer(&self) -> Option<u8> {
-        if !self.document_store.v070_auto_layer_sync_enabled() {
-            return None;
+    pub(crate) fn installed_board_layer_joystick_modes(&self) -> [Option<String>; 6] {
+        if let Some(session) = self.live_v070_session() {
+            let live_modes: [Option<String>; 6] = std::array::from_fn(|idx| {
+                session.cached_joystick_hardware_mode(
+                    self.v070_hardware.projection.active_profile,
+                    Some((idx + 1) as u8),
+                )
+            });
+            if live_modes.iter().any(Option::is_some) {
+                return live_modes;
+            }
         }
+        if let Some(inst) = self
+            .six_layer_running
+            .as_ref()
+            .map(|running| &running.installation)
+            .or(self.six_layer_state.installation.as_ref())
+        {
+            let planned_path = inst.backup.join("planned-keymap.json");
+            if let Ok(meta) = std::fs::metadata(&planned_path) {
+                if meta.is_file() {
+                    let len = meta.len();
+                    let modified = meta.modified().ok();
+                    if let Some(cache) = &self.v070_hardware.planned_mode_cache {
+                        if cache.path == planned_path
+                            && cache.len == len
+                            && cache.modified == modified
+                        {
+                            return cache.modes.clone();
+                        }
+                    }
+                    if let Ok(bytes) = std::fs::read(&planned_path) {
+                        let modes = mi_model::apply::extract_keymap_layer_joystick_modes(
+                            &bytes,
+                            u8::try_from(inst.profile_index).ok(),
+                        );
+                        if modes.iter().any(Option::is_some) {
+                            return modes;
+                        }
+                    }
+                }
+            }
+            let raw = inst.plan.board_layer_joystick_modes();
+            return std::array::from_fn(|idx| match raw[idx] {
+                Some(mode) => Some(mode.to_ascii_lowercase()),
+                None if idx == 0 => Some("vendor".to_string()),
+                None => Some("radial".to_string()),
+            });
+        }
+        if let Some(snapshot) = self.device_session.as_ref().and_then(|s| s.snapshot()) {
+            let modes = mi_model::apply::extract_keymap_layer_joystick_modes(
+                &snapshot.files.keymap.bytes,
+                self.v070_hardware.projection.active_profile,
+            );
+            if modes.iter().any(Option::is_some) {
+                return modes;
+            }
+        }
+        std::array::from_fn(|_| None)
+    }
+
+    pub(crate) fn refresh_installed_board_layer_mode_cache(&mut self) {
+        let mut modes = None;
+        if let Some(session) = self.live_v070_session() {
+            let live_modes: [Option<String>; 6] = std::array::from_fn(|idx| {
+                session.cached_joystick_hardware_mode(
+                    self.v070_hardware.projection.active_profile,
+                    Some((idx + 1) as u8),
+                )
+            });
+            if live_modes.iter().any(Option::is_some) {
+                modes = Some(live_modes);
+            }
+        }
+        if modes.is_none() {
+            if let Some(inst) = self
+                .six_layer_running
+                .as_ref()
+                .map(|running| &running.installation)
+                .or(self.six_layer_state.installation.as_ref())
+            {
+                let planned_path = inst.backup.join("planned-keymap.json");
+                if let Ok(meta) = std::fs::metadata(&planned_path) {
+                    if meta.is_file() {
+                        let len = meta.len();
+                        let modified = meta.modified().ok();
+                        let cache_hit = self
+                            .v070_hardware
+                            .planned_mode_cache
+                            .as_ref()
+                            .filter(|c| {
+                                c.path == planned_path && c.len == len && c.modified == modified
+                            })
+                            .map(|c| c.modes.clone());
+                        if let Some(cached) = cache_hit {
+                            modes = Some(cached);
+                        } else if let Ok(bytes) = std::fs::read(&planned_path) {
+                            let parsed = mi_model::apply::extract_keymap_layer_joystick_modes(
+                                &bytes,
+                                u8::try_from(inst.profile_index).ok(),
+                            );
+                            if parsed.iter().any(Option::is_some) {
+                                self.v070_hardware.planned_mode_cache =
+                                    Some(PlannedKeymapModeCache {
+                                        path: planned_path,
+                                        len,
+                                        modified,
+                                        modes: parsed.clone(),
+                                    });
+                                modes = Some(parsed);
+                            }
+                        }
+                    }
+                }
+                if modes.is_none() {
+                    let raw = inst.plan.board_layer_joystick_modes();
+                    modes = Some(std::array::from_fn(|idx| match raw[idx] {
+                        Some(mode) => Some(mode.to_ascii_lowercase()),
+                        None if idx == 0 => Some("vendor".to_string()),
+                        None => Some("radial".to_string()),
+                    }));
+                }
+            } else if let Some(snapshot) = self.device_session.as_ref().and_then(|s| s.snapshot()) {
+                let parsed = mi_model::apply::extract_keymap_layer_joystick_modes(
+                    &snapshot.files.keymap.bytes,
+                    self.v070_hardware.projection.active_profile,
+                );
+                if parsed.iter().any(Option::is_some) {
+                    modes = Some(parsed);
+                }
+            }
+        }
+        let resolved = modes.unwrap_or_else(|| std::array::from_fn(|_| None));
+        self.v070_hardware.scroll_channel_available =
+            resolve_transport_layer_for_joystick_mode("scroll", &resolved, None).is_some();
+    }
+
+    pub(crate) fn resolve_safe_auto_sync_board_layer(&self) -> Option<u8> {
         if self.system_lifecycle != SystemLifecycle::Awake
             || self.firmware_update.reserved()
             || self.six_layer_job.is_some()
@@ -860,6 +1050,40 @@ impl WorkbenchStore {
         if !self.document_store.host_execution_enabled() {
             return None;
         }
+        let doc = &self.document_store.host_store().draft.document;
+        if self.document_store.unified_profile_mode() {
+            let target_pid = self
+                .document_store
+                .locked_profile_id()
+                .or_else(|| self.document_store.host_active_profile_id())
+                .or_else(|| {
+                    self.find_canonical_profile_id(crate::sidebar::CanonicalAgent::Antigravity)
+                })?;
+            let profile = doc.editable.graph.profiles.get(&target_pid)?;
+            if profile
+                .layer_order
+                .iter()
+                .any(|lid| doc.is_protected_oai_layer(lid))
+            {
+                return None;
+            }
+            let desired_mode = profile
+                .layer_order
+                .first()
+                .and_then(|lid| doc.editable.graph.layers.get(lid))
+                .and_then(|layer| layer.control_settings.as_ref())
+                .map(|settings| settings.joystick_mode.as_str())
+                .unwrap_or("logical_sectors");
+            let layer_modes = self.installed_board_layer_joystick_modes();
+            return resolve_transport_layer_for_joystick_mode(
+                desired_mode,
+                &layer_modes,
+                self.v070_hardware.projection.active_layer,
+            );
+        }
+        if !self.document_store.v070_auto_layer_sync_enabled() {
+            return None;
+        }
         let target_pid = if let Some(locked_pid) = self.document_store.locked_profile_id() {
             locked_pid
         } else if self.six_layer_running.is_none() || self.six_layer_user_pinned {
@@ -867,7 +1091,6 @@ impl WorkbenchStore {
         } else {
             return None;
         };
-        let doc = &self.document_store.host_store().draft.document;
         let profile = doc.editable.graph.profiles.get(&target_pid)?;
         if profile
             .layer_order
@@ -906,6 +1129,10 @@ impl WorkbenchStore {
     }
 
     pub(crate) fn maybe_sync_v070_active_profile_layer(&mut self) -> bool {
+        self.maybe_sync_v070_active_profile_layer_inner(false)
+    }
+
+    fn maybe_sync_v070_active_profile_layer_inner(&mut self, force: bool) -> bool {
         if self.is_lighting_preview_busy() {
             return false;
         }
@@ -913,9 +1140,11 @@ impl WorkbenchStore {
             self.v070_hardware.pending_auto_layer_sync = None;
             return false;
         };
-        if self.v070_hardware.projection.active_layer == Some(layer)
-            && self.v070_hardware.pending_auto_layer_sync.is_none()
+        if !force
+            && !self.v070_hardware.projection.busy
+            && self.v070_hardware.projection.active_layer == Some(layer)
         {
+            self.v070_hardware.pending_auto_layer_sync = None;
             return false;
         }
         if self.v070_hardware.projection.busy {
@@ -923,8 +1152,6 @@ impl WorkbenchStore {
             return false;
         }
         self.v070_hardware.pending_auto_layer_sync = None;
-        self.v070_hardware.expected_layer_echo =
-            Some((layer, self.update_now + std::time::Duration::from_secs(2)));
         if self
             .dispatch_v070_hardware_action(V070HardwareAction::SelectLayer { layer })
             .is_err()
@@ -1036,6 +1263,17 @@ impl WorkbenchStore {
                             })
                             .map(|inst| inst.backup.clone())
                     });
+                let echo_target = match &command {
+                    ValidatedV070DeviceCommand::SelectLayer { layer } => {
+                        Some((*layer, std::time::Duration::from_secs(2)))
+                    }
+                    ValidatedV070DeviceCommand::ApplyJoystickHardwareMode { .. } => self
+                        .v070_hardware
+                        .projection
+                        .active_layer
+                        .map(|layer| (layer, std::time::Duration::from_secs(5))),
+                    _ => None,
+                };
                 match self.resolve_v070_command_target()? {
                     V070CommandTarget::SixLayerBridge(_) => {
                         let seq = self.v070_hardware.allocate_seq();
@@ -1052,6 +1290,10 @@ impl WorkbenchStore {
                         self.v070_hardware.projection.busy = true;
                         self.v070_hardware.in_flight_seq = Some(seq);
                         self.v070_hardware.projection.last_error = None;
+                        if let Some((layer, ttl)) = echo_target {
+                            self.v070_hardware.expected_layer_echo =
+                                Some((layer, self.update_now + ttl));
+                        }
                         Ok(())
                     }
                     V070CommandTarget::DirectSession(session) => {
@@ -1065,6 +1307,10 @@ impl WorkbenchStore {
                         self.v070_hardware.projection.busy = true;
                         self.v070_hardware.in_flight_seq = Some(seq);
                         self.v070_hardware.projection.last_error = None;
+                        if let Some((layer, ttl)) = echo_target {
+                            self.v070_hardware.expected_layer_echo =
+                                Some((layer, self.update_now + ttl));
+                        }
                         let inbox = self.hardware_event_tx.clone();
                         self.tokio_runtime.spawn(async move {
                             let result = execute_v070_command_on_session(&session, &cmd).await;
@@ -1133,7 +1379,14 @@ impl WorkbenchStore {
                 V070BridgeOutcome::ProfileLayer { layer_index, .. } => {
                     self.v070_hardware.device_layer_override = Some(*layer_index);
                 }
-                V070BridgeOutcome::JoystickHardwareModeUpdated { mode, .. } => {
+                V070BridgeOutcome::JoystickHardwareModeUpdated {
+                    mode, active_layer, ..
+                } => {
+                    if let Some(layer) = active_layer {
+                        self.v070_hardware.expected_layer_echo =
+                            Some((*layer, self.update_now + std::time::Duration::from_secs(2)));
+                    }
+                    self.v070_hardware.planned_mode_cache = None;
                     let plan_hw_mode = match mode.as_str() {
                         "mouse" => Some("MOUSE".to_string()),
                         "scroll" => Some("SCROLL".to_string()),
@@ -1166,6 +1419,7 @@ impl WorkbenchStore {
             }
         }
         let is_profile_layer = matches!(result, Ok(V070BridgeOutcome::ProfileLayer { .. }));
+        let is_snapshot = matches!(result, Ok(V070BridgeOutcome::Snapshot(_)));
         let succeeded = result.is_ok();
         self.v070_hardware.apply_outcome(seq, result);
         if is_profile_layer {
@@ -1181,7 +1435,9 @@ impl WorkbenchStore {
         if succeeded {
             if !self.v070_hardware.projection.busy {
                 let pending = self.v070_hardware.pending_auto_layer_sync.take();
-                if pending.is_some() || seq == 0 {
+                if pending.is_some() {
+                    let _ = self.maybe_sync_v070_active_profile_layer_inner(true);
+                } else if seq == 0 || is_snapshot {
                     let _ = self.maybe_sync_v070_active_profile_layer();
                 }
             }
@@ -1217,26 +1473,62 @@ impl WorkbenchStore {
                 self.v070_hardware.projection.active_joystick_mode = Some(cached_mode);
             }
         }
+        if is_expected_echo {
+            self.v070_hardware.projection.status_message =
+                format!("方案切层联动已切至 P{profile_index} · 第 {layer_index} 层（RAM 零擦写）");
+            self.sync_v070_session_sa_rgb();
+            self.commit_runtime_update();
+            return;
+        }
+        if self.document_store.unified_profile_mode() {
+            if !self.document_store.host_execution_enabled() {
+                self.sync_v070_session_sa_rgb();
+                self.commit_runtime_update();
+                return;
+            }
+            if self.document_store.side_button_behavior()
+                == mi_model::storage::SIDE_BUTTON_BEHAVIOR_CYCLE
+            {
+                let quick_ids = self.effective_quick_switch_profile_ids();
+                let current_pid = self
+                    .document_store
+                    .locked_profile_id()
+                    .or_else(|| self.document_store.host_active_profile_id());
+                let next_pid = if quick_ids.len() >= 2 {
+                    match current_pid
+                        .as_deref()
+                        .and_then(|cur| quick_ids.iter().position(|id| id == cur))
+                    {
+                        Some(idx) => Some(quick_ids[(idx + 1) % quick_ids.len()].clone()),
+                        None => quick_ids.first().cloned(),
+                    }
+                } else {
+                    quick_ids
+                        .first()
+                        .filter(|first| current_pid.as_deref() != Some(first.as_str()))
+                        .cloned()
+                };
+                if let Some(target_pid) = next_pid {
+                    let _ = self.activate_profile_from_side_button(&target_pid);
+                    return;
+                }
+            }
+            let _ = self.maybe_sync_v070_active_profile_layer();
+            self.sync_v070_session_sa_rgb();
+            self.commit_runtime_update();
+            return;
+        }
         let mut unpinned = false;
         let mut source_synced = false;
-        if !is_expected_echo
-            && self.document_store.locked_profile_id().is_none()
-            && self.six_layer_user_pinned
-        {
+        if self.document_store.locked_profile_id().is_none() && self.six_layer_user_pinned {
             self.six_layer_user_pinned = false;
             self.sync_six_layer_routing_context();
             source_synced = self.sync_live_session_source();
             unpinned = true;
         }
-        if is_expected_echo {
-            self.v070_hardware.projection.status_message =
-                format!("方案切层联动已切至 P{profile_index} · 第 {layer_index} 层（RAM 零擦写）");
-        }
         if unpinned {
             if !source_synced {
                 self.refresh_four_app_lighting();
-                self.commit_runtime_update();
-            } else if is_expected_echo {
                 self.commit_runtime_update();
             }
         } else {
@@ -2057,6 +2349,11 @@ mod tests {
             ))
             .unwrap();
         assert!(!reopened.projection().v070_hardware.auto_layer_sync_enabled);
+        reopened
+            .dispatch_command(WorkbenchCommand::Sidebar(
+                crate::sidebar::SidebarAction::SetUnifiedProfileMode(false),
+            ))
+            .unwrap();
 
         let sent_methods = Arc::new(Mutex::new(Vec::new()));
         let (session, link, mut responder) =
@@ -2904,6 +3201,643 @@ mod tests {
             running.shutdown(&store.tokio_runtime).unwrap();
         }
         responder.abort();
+    }
+
+    #[test]
+    fn resolve_transport_layer_for_joystick_mode_covers_all_modes_and_fallbacks() {
+        let standard: [Option<String>; 6] = [
+            Some("mouse".into()),
+            Some("radial".into()),
+            Some("mouse".into()),
+            Some("radial".into()),
+            Some("mouse".into()),
+            Some("mouse".into()),
+        ];
+        assert_eq!(
+            resolve_transport_layer_for_joystick_mode("logical_sectors", &standard, Some(1)),
+            Some(2)
+        );
+        assert_eq!(
+            resolve_transport_layer_for_joystick_mode("mouse", &standard, Some(2)),
+            Some(3)
+        );
+        assert_eq!(
+            resolve_transport_layer_for_joystick_mode("scroll", &standard, Some(2)),
+            None
+        );
+        assert_eq!(
+            resolve_transport_layer_for_joystick_mode("source", &standard, Some(2)),
+            None
+        );
+        assert_eq!(
+            resolve_transport_layer_for_joystick_mode("source", &standard, Some(5)),
+            Some(2)
+        );
+        assert_eq!(
+            resolve_transport_layer_for_joystick_mode("source", &standard, Some(6)),
+            Some(2)
+        );
+
+        let with_scroll: [Option<String>; 6] = [
+            Some("mouse".into()),
+            Some("radial".into()),
+            Some("mouse".into()),
+            Some("scroll".into()),
+            None,
+            None,
+        ];
+        assert_eq!(
+            resolve_transport_layer_for_joystick_mode("scroll", &with_scroll, Some(2)),
+            Some(4)
+        );
+
+        let fallback_only: [Option<String>; 6] = [
+            Some("mouse".into()),
+            Some("scroll".into()),
+            Some("radial".into()),
+            Some("radial".into()),
+            None,
+            None,
+        ];
+        assert_eq!(
+            resolve_transport_layer_for_joystick_mode("logical_sectors", &fallback_only, Some(1)),
+            Some(4)
+        );
+        assert_eq!(
+            resolve_transport_layer_for_joystick_mode("mouse", &fallback_only, Some(2)),
+            Some(1)
+        );
+        assert_eq!(
+            resolve_transport_layer_for_joystick_mode("scroll", &fallback_only, Some(1)),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn unified_mode_auto_sync_side_button_cycling_skip_if_equal_fifo_echo_busy_coalescing_and_ignore_restore(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = WorkbenchStore::open_isolated(dir.path()).unwrap();
+        store.set_host_execution_enabled(true).unwrap();
+
+        let ag_id = store
+            .find_canonical_profile_id(crate::CanonicalAgent::Antigravity)
+            .unwrap();
+        let local_codex_id = store.local_codex_profile_id().unwrap();
+        let native_codex_id = store
+            .find_canonical_profile_id(crate::CanonicalAgent::Codex)
+            .unwrap();
+        let dsh_id = store
+            .find_canonical_profile_id(crate::CanonicalAgent::DeepseekHarness)
+            .unwrap();
+
+        assert!(store.projection().sidebar.unified_profile_mode);
+        assert!(store.projection().status_menu.unified_profile_mode);
+        assert_eq!(
+            store.projection().sidebar.side_button_behavior,
+            "cycle_quick_profiles"
+        );
+        assert_eq!(
+            store.projection().sidebar.quick_switch_profile_ids,
+            vec![ag_id.clone(), local_codex_id.clone()]
+        );
+
+        let desired = mi_model::board_layers::BoardLayerPlan::recommended(
+            native_codex_id,
+            ag_id.clone(),
+            dsh_id,
+        );
+        let compiled = mi_model::apply::AppliedSixLayerPlan::compile(
+            &desired,
+            &store.document_store.draft.document,
+            mi_model::host_router::BottomRowLayout::Split,
+            true,
+        )
+        .unwrap();
+
+        let sent_methods = Arc::new(Mutex::new(Vec::new()));
+        let (session, link, responder) =
+            spawn_mock_v070_session(&store.tokio_runtime, "0.7.0-rc.16", sent_methods.clone());
+
+        let mut running = RunningSixLayer::isolated(session.clone(), dir.path());
+        running.installation.plan = compiled;
+        running.readiness.configuration_observed = true;
+        running.readiness.keyboard_grabbed = true;
+        running.set_v070_inbox(store.hardware_event_tx.clone());
+        running.attach_test_vendor_session(&store.tokio_runtime, session.clone());
+        store.six_layer_state.installation = Some(running.installation.clone());
+        store.six_layer_running = Some(running);
+
+        poll_until(&mut store, |s| {
+            s.projection().v070_hardware.synced
+                && !s.projection().v070_hardware.busy
+                && s.projection().v070_hardware.active_layer == Some(2)
+        });
+        assert!(
+            !sent_methods
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|m| m == "fs.writebin"),
+            "unified auto sync must be RAM-only with zero Flash writes"
+        );
+        assert!(
+            !store.projection().sidebar.scroll_channel_available,
+            "standard board without SCROLL layer must report scroll_channel_available=false"
+        );
+
+        let pl_set_count = || {
+            sent_methods
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|m| m.as_str() == "kb.pl.set")
+                .count()
+        };
+
+        let before_step = pl_set_count();
+        link.push_wire(json!({"m": "kb.pl", "p": {"p": 3, "l": 3}}));
+        poll_until(&mut store, |s| {
+            s.projection().sidebar.active_host_profile_id.as_deref()
+                == Some(local_codex_id.as_str())
+        });
+        assert_eq!(store.projection().v070_hardware.active_layer, Some(3));
+        assert_eq!(
+            pl_set_count(),
+            before_step,
+            "stepping L2->L3 when switching Antigravity->Codex must emit zero extra kb.pl.set"
+        );
+        assert_eq!(
+            store.projection().sidebar.active_profile_display_name,
+            "Codex"
+        );
+        assert_eq!(store.status_message, "已切换方案 · Codex");
+
+        let before_back = pl_set_count();
+        link.push_wire(json!({"m": "kb.pl", "p": {"p": 3, "l": 4}}));
+        poll_until(&mut store, |s| {
+            !s.projection().v070_hardware.busy
+                && s.projection().sidebar.active_host_profile_id.as_deref() == Some(ag_id.as_str())
+                && s.projection().v070_hardware.active_layer == Some(2)
+        });
+        assert_eq!(pl_set_count(), before_back + 1);
+
+        link.push_wire(json!({"m": "kb.pl", "p": {"p": 3, "l": 2}}));
+        std::thread::sleep(Duration::from_millis(30));
+        store.poll_hardware_events();
+        assert_eq!(
+            store.projection().sidebar.active_host_profile_id.as_deref(),
+            Some(ag_id.as_str()),
+            "matching kb.pl echo must not double-cycle profile"
+        );
+
+        let before_select = pl_set_count();
+        store
+            .dispatch_command(WorkbenchCommand::Sidebar(
+                crate::sidebar::SidebarAction::SelectProfile(local_codex_id.clone()),
+            ))
+            .unwrap();
+        assert!(store.v070_hardware.expected_layer_echo.is_some());
+        poll_until(&mut store, |s| {
+            !s.projection().v070_hardware.busy
+                && s.projection().v070_hardware.active_layer == Some(3)
+        });
+        assert_eq!(pl_set_count(), before_select + 1);
+
+        let tx = store.hardware_event_tx.clone();
+        tx.send(crate::store::HardwareLoopEvent::V070ProfileLayerChanged {
+            session_id: session.id,
+            profile_index: 3,
+            layer_index: 3,
+        })
+        .unwrap();
+        tx.send(crate::store::HardwareLoopEvent::V070ProfileLayerChanged {
+            session_id: session.id,
+            profile_index: 3,
+            layer_index: 4,
+        })
+        .unwrap();
+        store.poll_hardware_events();
+        poll_until(&mut store, |s| {
+            !s.projection().v070_hardware.busy
+                && s.projection().sidebar.active_host_profile_id.as_deref() == Some(ag_id.as_str())
+                && s.projection().v070_hardware.active_layer == Some(2)
+        });
+
+        store
+            .apply_profile_command(crate::ProfileCommand::Create {
+                name: "Custom 7th Mouse".into(),
+            })
+            .unwrap();
+        let custom_id = store
+            .document_store
+            .draft
+            .document
+            .editable
+            .graph
+            .profiles
+            .iter()
+            .find(|(_, p)| p.name == "Custom 7th Mouse")
+            .unwrap()
+            .0
+            .clone();
+        store
+            .dispatch_command(WorkbenchCommand::Sidebar(
+                crate::sidebar::SidebarAction::SelectProfile(custom_id.clone()),
+            ))
+            .unwrap();
+        store
+            .dispatch_command(WorkbenchCommand::Inspector(
+                crate::inspector::InspectorAction::SetJoystickMode(
+                    crate::inspector::JoystickControlMode::Mouse,
+                ),
+            ))
+            .unwrap();
+        poll_until(&mut store, |s| {
+            !s.projection().v070_hardware.busy
+                && s.projection().v070_hardware.active_layer == Some(3)
+        });
+        assert!(matches!(
+            store.build_six_layer_routing_mode(),
+            crate::six_layer_runtime::SixLayerRoutingMode::Locked(plan) if plan.profile_id == custom_id
+        ));
+
+        store
+            .dispatch_command(WorkbenchCommand::Sidebar(
+                crate::sidebar::SidebarAction::SelectProfile(ag_id.clone()),
+            ))
+            .unwrap();
+        poll_until(&mut store, |s| {
+            !s.projection().v070_hardware.busy
+                && s.projection().v070_hardware.active_layer == Some(2)
+        });
+
+        store.v070_hardware.projection.busy = true;
+        store.v070_hardware.in_flight_seq = Some(999);
+        tx.send(crate::store::HardwareLoopEvent::V070ProfileLayerChanged {
+            session_id: session.id,
+            profile_index: 3,
+            layer_index: 5,
+        })
+        .unwrap();
+        store.poll_hardware_events();
+        assert_eq!(store.v070_hardware.pending_auto_layer_sync, Some(3));
+        assert!(
+            store.projection().status_menu.host_caution_notice.is_none(),
+            "transient L5 caution HUD must be suppressed while pending auto layer sync is active"
+        );
+        store.handle_v070_capability_outcome(
+            session.id,
+            999,
+            Ok(V070BridgeOutcome::ProfileLayer {
+                profile_index: Some(3),
+                layer_index: 5,
+            }),
+        );
+        poll_until(&mut store, |s| {
+            !s.projection().v070_hardware.busy
+                && s.projection().v070_hardware.active_layer == Some(3)
+        });
+
+        store
+            .dispatch_command(WorkbenchCommand::Sidebar(
+                crate::sidebar::SidebarAction::SetSideButtonBehavior("ignore".into()),
+            ))
+            .unwrap();
+        assert_eq!(store.projection().sidebar.side_button_behavior, "ignore");
+        let active_before_ignore = store.projection().sidebar.active_host_profile_id.clone();
+        link.push_wire(json!({"m": "kb.pl", "p": {"p": 3, "l": 5}}));
+        poll_until(&mut store, |s| {
+            !s.projection().v070_hardware.busy
+                && s.projection().v070_hardware.active_layer == Some(3)
+        });
+        assert_eq!(
+            store.projection().sidebar.active_host_profile_id,
+            active_before_ignore,
+            "ignore mode must keep active software profile unchanged and restore RAM layer"
+        );
+        assert!(store.projection().status_menu.host_caution_notice.is_none());
+
+        store.v070_hardware.expected_layer_echo = None;
+        store.v070_hardware.pending_auto_layer_sync = None;
+        store.v070_hardware.projection.active_layer = Some(5);
+        store.commit_runtime_update();
+        assert!(
+            store.projection().status_menu.host_caution_notice.is_some(),
+            "caution HUD must surface if board stays stuck on L5 with no sync in flight"
+        );
+
+        assert!(
+            !sent_methods
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|m| m == "fs.writebin"),
+            "no Flash writes may occur during unified profile or side-button switching"
+        );
+
+        drop(link);
+        if let Some(running) = store.six_layer_running.take() {
+            running.shutdown(&store.tokio_runtime).unwrap();
+        }
+        responder.abort();
+    }
+
+    #[test]
+    fn unified_mode_set_joystick_mode_syncs_routing_ram_layer_and_scroll_availability() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = WorkbenchStore::open_isolated(dir.path()).unwrap();
+        store.set_host_execution_enabled(true).unwrap();
+
+        let ag_id = store
+            .find_canonical_profile_id(crate::CanonicalAgent::Antigravity)
+            .unwrap();
+        let native_codex_id = store
+            .find_canonical_profile_id(crate::CanonicalAgent::Codex)
+            .unwrap();
+        let dsh_id = store
+            .find_canonical_profile_id(crate::CanonicalAgent::DeepseekHarness)
+            .unwrap();
+
+        let desired = mi_model::board_layers::BoardLayerPlan::recommended(
+            native_codex_id,
+            ag_id.clone(),
+            dsh_id,
+        );
+        let compiled = mi_model::apply::AppliedSixLayerPlan::compile(
+            &desired,
+            &store.document_store.draft.document,
+            mi_model::host_router::BottomRowLayout::Split,
+            true,
+        )
+        .unwrap();
+
+        let sent_methods = Arc::new(Mutex::new(Vec::new()));
+        let (session, link, responder) =
+            spawn_mock_v070_session(&store.tokio_runtime, "0.7.0-rc.16", sent_methods.clone());
+
+        const SIX_SOURCE: &[u8] =
+            include_bytes!("../../../mi-model/fixtures/device/synthetic-six-layer-source.json");
+        const SMART: &[u8] =
+            include_bytes!("../../../mi-model/fixtures/device/synthetic-smart-actions-object.json");
+        let compiled_scroll = mi_model::apply::compile_six_layer_profile_for_firmware_layers(
+            SIX_SOURCE,
+            Some(SMART),
+            Some("0.7.0-rc.16"),
+            [
+                Some("MOUSE"),
+                None,
+                Some("MOUSE"),
+                Some("SCROLL"),
+                Some("MOUSE"),
+                Some("MOUSE"),
+            ],
+        )
+        .unwrap();
+
+        let backup_dir = dir.path().join("scroll-backup");
+        std::fs::create_dir_all(&backup_dir).unwrap();
+        std::fs::write(
+            backup_dir.join("planned-keymap.json"),
+            &compiled_scroll.keymap,
+        )
+        .unwrap();
+        std::fs::write(backup_dir.join("smart_actions.json"), SMART).unwrap();
+
+        let mut running = RunningSixLayer::isolated(session.clone(), dir.path());
+        running.installation.plan = compiled;
+        running.installation.backup = backup_dir;
+        running.installation.profile_index = compiled_scroll.profile_index;
+        running.readiness.configuration_observed = true;
+        running.readiness.keyboard_grabbed = true;
+        running.set_v070_inbox(store.hardware_event_tx.clone());
+        running.attach_test_vendor_session(&store.tokio_runtime, session.clone());
+        store.six_layer_state.installation = Some(running.installation.clone());
+        store.six_layer_running = Some(running);
+
+        poll_until(&mut store, |s| {
+            s.projection().v070_hardware.synced
+                && !s.projection().v070_hardware.busy
+                && s.projection().v070_hardware.active_layer == Some(2)
+        });
+        assert!(store.projection().sidebar.scroll_channel_available);
+
+        store
+            .dispatch_command(WorkbenchCommand::Inspector(
+                crate::inspector::InspectorAction::SetJoystickMode(
+                    crate::inspector::JoystickControlMode::Mouse,
+                ),
+            ))
+            .unwrap();
+        poll_until(&mut store, |s| {
+            !s.projection().v070_hardware.busy
+                && s.projection().v070_hardware.active_layer == Some(3)
+        });
+
+        store
+            .dispatch_command(WorkbenchCommand::Inspector(
+                crate::inspector::InspectorAction::SetJoystickMode(
+                    crate::inspector::JoystickControlMode::Scroll,
+                ),
+            ))
+            .unwrap();
+        poll_until(&mut store, |s| {
+            !s.projection().v070_hardware.busy
+                && s.projection().v070_hardware.active_layer == Some(4)
+        });
+
+        store
+            .dispatch_command(WorkbenchCommand::Inspector(
+                crate::inspector::InspectorAction::SetJoystickMode(
+                    crate::inspector::JoystickControlMode::LogicalSectors,
+                ),
+            ))
+            .unwrap();
+        poll_until(&mut store, |s| {
+            !s.projection().v070_hardware.busy
+                && s.projection().v070_hardware.active_layer == Some(2)
+        });
+
+        assert!(!sent_methods
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|m| m == "fs.writebin"));
+
+        drop(link);
+        if let Some(running) = store.six_layer_running.take() {
+            running.shutdown(&store.tokio_runtime).unwrap();
+        }
+        responder.abort();
+    }
+
+    #[test]
+    fn unified_mode_l3_top_row_session_leds_and_quick_switch_actions_and_bilingual_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = WorkbenchStore::open_isolated(dir.path()).unwrap();
+        store.set_host_execution_enabled(true).unwrap();
+
+        let ag_id = store
+            .find_canonical_profile_id(crate::CanonicalAgent::Antigravity)
+            .unwrap();
+        let local_codex_id = store.local_codex_profile_id().unwrap();
+        let native_codex_id = store
+            .find_canonical_profile_id(crate::CanonicalAgent::Codex)
+            .unwrap();
+        let rex_id = store
+            .find_canonical_profile_id(crate::CanonicalAgent::Rex)
+            .unwrap();
+        let dsh_id = store
+            .find_canonical_profile_id(crate::CanonicalAgent::DeepseekHarness)
+            .unwrap();
+
+        let desired = mi_model::board_layers::BoardLayerPlan::recommended(
+            native_codex_id.clone(),
+            ag_id.clone(),
+            dsh_id,
+        );
+        let compiled = mi_model::apply::AppliedSixLayerPlan::compile(
+            &desired,
+            &store.document_store.draft.document,
+            mi_model::host_router::BottomRowLayout::Split,
+            true,
+        )
+        .unwrap();
+
+        let session = {
+            let _entered = store.tokio_runtime.enter();
+            let (link, _) = mi_transport::MockLink::new();
+            DeviceSession::new(
+                link,
+                Box::new(mi_proto::NativeFramer::default()),
+                Arc::new(mi_session::ReadOnlySchema),
+                mi_session::SessionConfig::default(),
+            )
+        };
+        let mut running = RunningSixLayer::isolated(session.clone(), dir.path());
+        running.installation.plan = compiled;
+        running.readiness.configuration_observed = true;
+        running.readiness.keyboard_grabbed = true;
+        store.six_layer_state.installation = Some(running.installation.clone());
+        store.six_layer_running = Some(running);
+
+        store
+            .dispatch_command(WorkbenchCommand::Sidebar(
+                crate::sidebar::SidebarAction::SelectProfile(local_codex_id.clone()),
+            ))
+            .unwrap();
+        store.ingest_four_app_candidates(vec![crate::FourAppLiveCandidate {
+            place: mi_model::navigation_history::NavigationPlace::codex(
+                "thread-1",
+                "local",
+                "/ws/codex",
+            ),
+            title: "Codex Session".into(),
+            phase: crate::FourAppSessionKind::NeedsAttention,
+            watermark: "wm-1".into(),
+            last_modified_ms: 5_000,
+            last_user_view_ms: 1_000,
+            updated_at_ms: 5_000,
+            status_detail: None,
+        }]);
+        let acks = store.lighting_arbiter.acknowledged_watermarks.clone();
+        let (l1, l2, l3, preferred) = store.six_layer_slot_snapshots(&acks);
+        let entries = store
+            .lighting_arbiter
+            .six_layer_thstatus_entries_for_layers(&l1, &l2, &l3, preferred);
+        assert_eq!(entries[0].k, "AG00");
+        assert_eq!(entries[0].c, 0xFFAA00);
+        assert_eq!(entries[6].k, "AG06");
+        assert_eq!(entries[6].c, 0xFFAA00);
+        assert_eq!(entries[12].k, "AG12");
+        assert_eq!(
+            entries[12].c, 0xFFAA00,
+            "Layer 3 top-row LEDs (AG12..17) must light up for Codex in unified mode"
+        );
+
+        store
+            .dispatch_command(WorkbenchCommand::Sidebar(
+                crate::sidebar::SidebarAction::ToggleQuickSwitchProfile(rex_id.clone()),
+            ))
+            .unwrap();
+        assert_eq!(
+            store.projection().sidebar.quick_switch_profile_ids,
+            vec![ag_id.clone(), local_codex_id.clone(), rex_id.clone()]
+        );
+        store
+            .dispatch_command(WorkbenchCommand::Sidebar(
+                crate::sidebar::SidebarAction::ToggleQuickSwitchProfile(local_codex_id.clone()),
+            ))
+            .unwrap();
+        store
+            .dispatch_command(WorkbenchCommand::Sidebar(
+                crate::sidebar::SidebarAction::ToggleQuickSwitchProfile(rex_id.clone()),
+            ))
+            .unwrap();
+        assert_eq!(
+            store.projection().sidebar.quick_switch_profile_ids,
+            vec![ag_id.clone()]
+        );
+        store
+            .dispatch_command(WorkbenchCommand::Sidebar(
+                crate::sidebar::SidebarAction::ToggleQuickSwitchProfile(ag_id.clone()),
+            ))
+            .unwrap();
+        assert_eq!(
+            store.projection().sidebar.quick_switch_profile_ids,
+            vec![ag_id.clone()],
+            "toggling off the last quick-switch profile must keep at least 1 entry"
+        );
+
+        assert!(store
+            .dispatch_command(WorkbenchCommand::Sidebar(
+                crate::sidebar::SidebarAction::ToggleQuickSwitchProfile(native_codex_id),
+            ))
+            .is_err());
+        assert!(store
+            .dispatch_command(WorkbenchCommand::Sidebar(
+                crate::sidebar::SidebarAction::SetSideButtonBehavior("invalid_mode".into()),
+            ))
+            .is_err());
+
+        store.set_competing_input_app_running_for_test(true);
+        assert_eq!(
+            store.projection().status_menu.routing_mode_summary,
+            "按键映射已启用"
+        );
+        assert_eq!(
+            store
+                .projection()
+                .status_menu
+                .competing_host_notice
+                .as_deref(),
+            Some("检测到原版 Input 正在后台运行，已由单方案模式隔离干扰")
+        );
+
+        store
+            .dispatch_command(WorkbenchCommand::Header(
+                crate::HeaderAction::SetUiLanguage {
+                    language: mi_model::UiLanguagePreference::En,
+                },
+            ))
+            .unwrap();
+        assert_eq!(
+            store.projection().status_menu.routing_mode_summary,
+            "Key Mapping Active"
+        );
+        assert_eq!(
+            store
+                .projection()
+                .status_menu
+                .competing_host_notice
+                .as_deref(),
+            Some("Work Louder Input detected in background; interference isolated by unified profile mode")
+        );
+
+        if let Some(running) = store.six_layer_running.take() {
+            running.shutdown(&store.tokio_runtime).unwrap();
+        }
+        store.tokio_runtime.block_on(session.shutdown());
     }
 }
 

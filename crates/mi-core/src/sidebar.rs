@@ -216,6 +216,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_side_button_behavior() -> String {
+    mi_model::storage::SIDE_BUTTON_BEHAVIOR_CYCLE.to_string()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SidebarProjection {
     pub section_title: String,
@@ -230,6 +234,16 @@ pub struct SidebarProjection {
     pub locked_profile_id: Option<String>,
     #[serde(default = "default_true")]
     pub accessibility_trusted: bool,
+    #[serde(default = "default_true")]
+    pub unified_profile_mode: bool,
+    #[serde(default = "default_side_button_behavior")]
+    pub side_button_behavior: String,
+    #[serde(default)]
+    pub quick_switch_profile_ids: Vec<String>,
+    #[serde(default)]
+    pub active_profile_display_name: String,
+    #[serde(default)]
+    pub scroll_channel_available: bool,
     pub show_other_profiles: bool,
     pub can_edit_draft: bool,
     pub editing_device: bool,
@@ -254,6 +268,11 @@ impl Default for SidebarProjection {
             is_profile_locked: false,
             locked_profile_id: None,
             accessibility_trusted: true,
+            unified_profile_mode: true,
+            side_button_behavior: default_side_button_behavior(),
+            quick_switch_profile_ids: Vec::new(),
+            active_profile_display_name: String::new(),
+            scroll_channel_available: false,
             show_other_profiles: false,
             can_edit_draft: false,
             editing_device: false,
@@ -311,6 +330,9 @@ pub enum SidebarAction {
     ResetBoardLayerPlan,
     SetProfileLocked(bool),
     SetShowOtherProfiles(bool),
+    SetUnifiedProfileMode(bool),
+    SetSideButtonBehavior(String),
+    ToggleQuickSwitchProfile(String),
     Profile(ProfileCommand),
     Backup(BackupCommand),
 }
