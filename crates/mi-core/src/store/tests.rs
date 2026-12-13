@@ -256,6 +256,36 @@ mod store_unit_tests {
         assert_eq!(parsed.ui_port, 9443);
         assert_eq!(parsed.csrf.as_str(), "valid-token-123");
 
+        fs::write(
+            &hub_path,
+            r#"{"httpPort":61890,"csrfToken":"valid-token-http-only"}"#,
+        )
+        .unwrap();
+        fs::set_permissions(&hub_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let http_only =
+            find_freshest_antigravity_hub_in(dir.path()).expect("valid http-only 0o600 hub");
+        assert_eq!(http_only.port, 61890);
+        assert_eq!(http_only.ui_port, 0);
+
+        fs::write(
+            &hub_path,
+            r#"{"httpPort":61890,"httpsPort":99999,"csrfToken":"valid-token-bad-https"}"#,
+        )
+        .unwrap();
+        fs::set_permissions(&hub_path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(find_freshest_antigravity_hub_in(dir.path()).is_none());
+
+        assert_eq!(
+            AntigravityInstance {
+                hub: "h".into(),
+                pid: 1,
+                ui_port: 61889,
+                http_port: 61890,
+            }
+            .ui_ports(),
+            mi_macos::session_navigation::AntigravityUiPorts::new(61890, 61889)
+        );
+
         assert!(parse_antigravity_http_200_body(b"HTTP/1.1 2000 OK\r\n\r\n{}").is_none());
         assert!(parse_antigravity_http_200_body(b"HTTP/1.1 401 Unauthorized\r\n\r\n{}").is_none());
         assert_eq!(

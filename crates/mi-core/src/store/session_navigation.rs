@@ -10,6 +10,13 @@ pub struct AntigravityInstance {
     pub hub: String,
     pub pid: i32,
     pub ui_port: u16,
+    pub http_port: u16,
+}
+
+impl AntigravityInstance {
+    pub(crate) fn ui_ports(&self) -> mi_macos::session_navigation::AntigravityUiPorts {
+        mi_macos::session_navigation::AntigravityUiPorts::new(self.http_port, self.ui_port)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1048,9 +1055,9 @@ fn execute_navigation(
             };
             validate()?;
             driver.open_application("com.google.antigravity")?;
-            mi_macos::session_navigation::navigate_antigravity_session(
+            mi_macos::session_navigation::navigate_antigravity_session_for_ports(
                 instance.pid,
-                instance.ui_port,
+                instance.ui_ports(),
                 conversation_id,
                 workspace_path,
                 project_id,
@@ -1167,6 +1174,7 @@ mod tests {
                 hub: hub.into(),
                 pid: 1,
                 ui_port: 12,
+                http_port: 13,
             }),
             observed_at: Instant::now(),
             candidates,

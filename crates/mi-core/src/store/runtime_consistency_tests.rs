@@ -1066,6 +1066,7 @@ fn poll_at_detects_session_navigation_and_slot_table_mutations() {
             hub: "hub-poll".into(),
             pid: 1,
             ui_port: 12,
+            http_port: 13,
         }),
         observed_at: Instant::now(),
         candidates: vec![cand.clone()],

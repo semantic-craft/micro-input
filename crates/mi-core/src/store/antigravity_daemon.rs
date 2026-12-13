@@ -471,6 +471,7 @@ impl AntigravityPollCache {
                 hub: parsed.hub,
                 pid,
                 ui_port: parsed.ui_port,
+                http_port: parsed.port,
             },
         ))
     }
@@ -484,6 +485,7 @@ impl AntigravityPollCache {
             return false;
         };
         parsed.hub == expected.hub
+            && parsed.port == expected.http_port
             && parsed.ui_port == expected.ui_port
             && mi_macos::is_process_alive(expected.pid)
     }
@@ -562,7 +564,10 @@ fn read_antigravity_hub_file(path: &Path) -> Option<ParsedAntigravityHub> {
         .get("csrfToken")
         .and_then(Value::as_str)
         .and_then(CsrfToken::parse)?;
-    let ui_port = u16::try_from(val.get("httpsPort")?.as_u64()?).ok()?;
+    let ui_port = match val.get("httpsPort") {
+        None | Some(Value::Null) => 0,
+        Some(v) => u16::try_from(v.as_u64()?).ok()?,
+    };
     let mut hash = std::collections::hash_map::DefaultHasher::new();
     path.hash(&mut hash);
     raw.hash(&mut hash);
@@ -586,6 +591,7 @@ fn find_freshest_antigravity_hub() -> Option<(u16, CsrfToken, AntigravityInstanc
             hub: parsed.hub,
             pid,
             ui_port: parsed.ui_port,
+            http_port: parsed.port,
         },
     ))
 }
@@ -1070,6 +1076,7 @@ impl AntigravityLivenessTracker {
                 hub: "disconnected".to_string(),
                 pid,
                 ui_port: 0,
+                http_port: 0,
             }),
             observed_at: now_instant,
             candidates: vec![FourAppLiveCandidate {
@@ -1292,9 +1299,9 @@ fn poll_antigravity_daemon_candidates_with_frontmost_cached(
     }
     let active_frontmost_cid = suppress_frontmost
         .then(|| {
-            mi_macos::session_navigation::frontmost_selected_antigravity_conversation(
+            mi_macos::session_navigation::frontmost_selected_antigravity_conversation_for_ports(
                 instance.pid,
-                instance.ui_port,
+                instance.ui_ports(),
             )
         })
         .flatten();
@@ -1686,6 +1693,7 @@ mod liveness_tests {
                 hub: "hub-ok".into(),
                 pid: 4242,
                 ui_port: 8443,
+                http_port: 8080,
             }),
             observed_at: t0 + Duration::from_secs(20),
             candidates: Vec::new(),
@@ -1773,6 +1781,7 @@ mod liveness_tests {
                 hub: "disconnected".into(),
                 pid: 4242,
                 ui_port: 0,
+                http_port: 0,
             }),
             observed_at: Instant::now(),
             candidates: vec![FourAppLiveCandidate {
@@ -1847,6 +1856,7 @@ mod liveness_tests {
                 hub: "hub-1".into(),
                 pid: 100,
                 ui_port: 8443,
+                http_port: 8080,
             }),
             observed_at: Instant::now(),
             candidates: vec![FourAppLiveCandidate {
@@ -2045,6 +2055,7 @@ mod liveness_tests {
                 hub: "hub-1".into(),
                 pid: 42,
                 ui_port: 8443,
+                http_port: 8080,
             }),
             observed_at: t0,
             candidates: vec![make_ag_candidate("c1", phase, 10_000)],
@@ -2119,6 +2130,7 @@ mod liveness_tests {
             hub: "hub-1".into(),
             pid: 99,
             ui_port: 8443,
+            http_port: 8080,
         };
         let payload = br#"{"trajectorySummaries":{"c1":{"summary":"Idle Conv","status":"CASCADE_RUN_STATUS_IDLE","lastModifiedTime":"2026-11-21T14:00:00Z","annotations":{"lastUserViewTime":"2026-11-21T14:05:00Z"},"workspaces":[{"workspaceFolderAbsoluteUri":"file:///ws/a"}]}}}"#;
         let mut seen = BTreeSet::new();

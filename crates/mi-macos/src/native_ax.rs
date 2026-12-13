@@ -24,19 +24,8 @@ pub(crate) fn select_target_window_index(
 }
 
 pub(crate) fn extract_antigravity_conversation_id(url: &str) -> Option<&str> {
-    let trimmed = url.trim();
-    let rest = trimmed
-        .strip_prefix("https://")
-        .or_else(|| trimmed.strip_prefix("http://"))?;
-    let (host, path) = rest.split_once('/')?;
-    let port_str = host
-        .strip_prefix("127.0.0.1:")
-        .or_else(|| host.strip_prefix("localhost:"))?;
-    let port = port_str.parse::<u16>().ok()?;
-    if port == 0 {
-        return None;
-    }
-    let after_c = path.strip_prefix("c/")?;
+    let parsed = crate::session_navigation::parse_antigravity_loopback_url(url)?;
+    let after_c = parsed.path?.strip_prefix("c/")?;
     let cid = after_c.split(['?', '#', '/']).next()?;
     (!cid.is_empty()).then_some(cid)
 }
@@ -164,7 +153,9 @@ pub fn observe_codex_live_window_signals() -> Option<crate::codex_sessions::Code
 pub(crate) use macos::{activate_focused_codex_window, observe_pid_focused_window, CursorControls};
 #[cfg(target_os = "macos")]
 pub use macos::{
-    frontmost_selected_antigravity_conversation, observe_antigravity_sidebar_conversations,
+    frontmost_selected_antigravity_conversation,
+    frontmost_selected_antigravity_conversation_for_ports,
+    observe_antigravity_sidebar_conversations, observe_antigravity_sidebar_conversations_for_ports,
     observe_codex_live_window_signals, observe_codex_window_state, NativeAxProvider,
     NativeSessionNavigation,
 };
@@ -767,10 +758,7 @@ mod macos {
         let Some(raw_url) = url.map(str::trim).filter(|u| !u.is_empty()) else {
             return true;
         };
-        let is_loopback_https = raw_url
-            .strip_prefix("https://")
-            .is_some_and(|rest| rest.starts_with("127.0.0.1:") || rest.starts_with("localhost:"));
-        if !is_loopback_https {
+        if crate::session_navigation::parse_antigravity_loopback_url(raw_url).is_none() {
             return false;
         }
         match title.map(str::trim).filter(|t| !t.is_empty()) {
@@ -1041,8 +1029,7 @@ mod macos {
                     .transpose()?;
                 data.pressable = data.enabled
                     && data.url.as_deref().is_some_and(|url| {
-                        url.starts_with("https://127.0.0.1:")
-                            || extract_antigravity_conversation_id(url).is_some()
+                        crate::session_navigation::parse_antigravity_loopback_url(url).is_some()
                     })
                     && actions()?.iter().any(|action| action == "AXPress");
             }
@@ -1134,7 +1121,17 @@ mod macos {
     }
 
     pub fn frontmost_selected_antigravity_conversation(pid: i32, port: u16) -> Option<String> {
-        if port == 0 || pid <= 0 {
+        frontmost_selected_antigravity_conversation_for_ports(
+            pid,
+            crate::session_navigation::AntigravityUiPorts::single(port),
+        )
+    }
+
+    pub fn frontmost_selected_antigravity_conversation_for_ports(
+        pid: i32,
+        ports: crate::session_navigation::AntigravityUiPorts,
+    ) -> Option<String> {
+        if !ports.any_nonzero() || pid <= 0 {
             return None;
         }
         if crate::executor::frontmost_application_pid() != Some(pid) {
@@ -1188,7 +1185,7 @@ mod macos {
             window: 1,
             selected_urls: selected_web_area_urls(&observation),
         };
-        crate::session_navigation::selected_conversation(&nav_window, port).ok()
+        crate::session_navigation::selected_conversation_for_ports(&nav_window, ports).ok()
     }
 
     #[derive(Debug, Clone)]
@@ -1398,16 +1395,28 @@ mod macos {
     #[derive(Debug, Default)]
     pub struct NativeSessionNavigation {
         window: Option<CapturedWindow>,
-        port: u16,
+        ports: crate::session_navigation::AntigravityUiPorts,
         workspace_path: String,
         project_id: Option<String>,
     }
 
     impl NativeSessionNavigation {
         pub fn new(port: u16, workspace_path: impl Into<String>, project_id: Option<&str>) -> Self {
+            Self::new_for_ports(
+                crate::session_navigation::AntigravityUiPorts::single(port),
+                workspace_path,
+                project_id,
+            )
+        }
+
+        pub fn new_for_ports(
+            ports: crate::session_navigation::AntigravityUiPorts,
+            workspace_path: impl Into<String>,
+            project_id: Option<&str>,
+        ) -> Self {
             Self {
                 window: None,
-                port,
+                ports,
                 workspace_path: workspace_path.into(),
                 project_id: project_id
                     .map(str::trim)
@@ -1804,9 +1813,11 @@ mod macos {
 
     fn observe_sidebar_conversations(
         observation: &WindowObservation,
-        port: u16,
+        ports: crate::session_navigation::AntigravityUiPorts,
     ) -> Vec<crate::session_navigation::SidebarConversationObservation> {
-        use crate::session_navigation::{conversation_id_from_url, SidebarConversationObservation};
+        use crate::session_navigation::{
+            conversation_id_from_url_for_ports, SidebarConversationObservation,
+        };
         let mut rows = Vec::new();
         for (idx, node) in observation.nodes.iter().enumerate() {
             if node.data.role != "AXLink" {
@@ -1816,7 +1827,7 @@ mod macos {
                 .data
                 .url
                 .as_deref()
-                .and_then(|url| conversation_id_from_url(url, port))
+                .and_then(|url| conversation_id_from_url_for_ports(url, ports))
             else {
                 continue;
             };
@@ -1835,11 +1846,21 @@ mod macos {
         pid: i32,
         port: u16,
     ) -> Result<Vec<crate::session_navigation::SidebarConversationObservation>, String> {
-        let mut nav = NativeSessionNavigation::new(port, "", None);
+        observe_antigravity_sidebar_conversations_for_ports(
+            pid,
+            crate::session_navigation::AntigravityUiPorts::single(port),
+        )
+    }
+
+    pub fn observe_antigravity_sidebar_conversations_for_ports(
+        pid: i32,
+        ports: crate::session_navigation::AntigravityUiPorts,
+    ) -> Result<Vec<crate::session_navigation::SidebarConversationObservation>, String> {
+        let mut nav = NativeSessionNavigation::new_for_ports(ports, "", None);
         use crate::session_navigation::SessionNavigationProvider;
         nav.capture(pid)?;
         let observation = nav.observe_until(pid, Instant::now() + Duration::from_secs(2))?;
-        Ok(observe_sidebar_conversations(&observation, port))
+        Ok(observe_sidebar_conversations(&observation, ports))
     }
 
     #[derive(Clone, Debug, Default)]
@@ -2363,19 +2384,16 @@ mod macos {
 
     fn find_sidebar_conversation_link(
         observation: &WindowObservation,
-        port: u16,
+        ports: crate::session_navigation::AntigravityUiPorts,
         conversation: &str,
     ) -> Option<usize> {
         for (idx, node) in observation.nodes.iter().enumerate() {
             if node.data.role != "AXLink" || !node.data.enabled || !node.data.pressable {
                 continue;
             }
-            if node
-                .data
-                .url
-                .as_deref()
-                .and_then(|url| crate::session_navigation::conversation_id_from_url(url, port))
-                != Some(conversation)
+            if node.data.url.as_deref().and_then(|url| {
+                crate::session_navigation::conversation_id_from_url_for_ports(url, ports)
+            }) != Some(conversation)
             {
                 continue;
             }
@@ -2411,7 +2429,7 @@ mod macos {
     fn project_header_button_for_link(
         observation: &WindowObservation,
         link_idx: usize,
-        port: u16,
+        ports: crate::session_navigation::AntigravityUiPorts,
     ) -> Option<usize> {
         let nodes = &observation.nodes;
         if let Some(parent_idx) = nodes[link_idx].parent {
@@ -2440,7 +2458,9 @@ mod macos {
                     .data
                     .url
                     .as_deref()
-                    .and_then(|u| crate::session_navigation::conversation_id_from_url(u, port))
+                    .and_then(|u| {
+                        crate::session_navigation::conversation_id_from_url_for_ports(u, ports)
+                    })
                     .is_some()
             {
                 break;
@@ -2458,7 +2478,7 @@ mod macos {
 
     fn locate_target_project_header(
         observation: &WindowObservation,
-        port: u16,
+        ports: crate::session_navigation::AntigravityUiPorts,
         workspace_path: &str,
         project_id: Option<&str>,
         collapsed_fallback: bool,
@@ -2469,10 +2489,12 @@ mod macos {
             for (idx, node) in observation.nodes.iter().enumerate() {
                 if node.data.role == "AXLink"
                     && node.data.url.as_deref().is_some_and(|url| {
-                        crate::session_navigation::url_matches_project(url, port, pid_str)
+                        crate::session_navigation::url_matches_project_for_ports(
+                            url, ports, pid_str,
+                        )
                     })
                 {
-                    if let Some(btn_idx) = project_header_button_for_link(observation, idx, port) {
+                    if let Some(btn_idx) = project_header_button_for_link(observation, idx, ports) {
                         saw_project_header = true;
                         let expanded_ok = if collapsed_fallback {
                             observation.nodes[btn_idx].data.expanded == Some(false)
@@ -2535,7 +2557,7 @@ mod macos {
                             && (crate::antigravity_ax_labels::contains_new_conversation(
                                 &next.data.label,
                             ) || next.data.url.as_deref().is_some_and(|u| {
-                                crate::session_navigation::app_document_path(u, port)
+                                crate::session_navigation::app_document_path_for_ports(u, ports)
                                     .is_some_and(|p| p.contains("project="))
                             }))
                     })
@@ -2546,7 +2568,7 @@ mod macos {
 
     fn is_section_or_project_header_button(
         observation: &WindowObservation,
-        port: u16,
+        ports: crate::session_navigation::AntigravityUiPorts,
         idx: usize,
     ) -> bool {
         let node = &observation.nodes[idx];
@@ -2568,7 +2590,7 @@ mod macos {
             matches!(next.data.role.as_str(), "AXLink" | "AXButton")
                 && (crate::antigravity_ax_labels::contains_new_conversation(&next.data.label)
                     || next.data.url.as_deref().is_some_and(|u| {
-                        crate::session_navigation::app_document_path(u, port)
+                        crate::session_navigation::app_document_path_for_ports(u, ports)
                             .is_some_and(|p| p.contains("project="))
                     }))
         })
@@ -2576,18 +2598,18 @@ mod macos {
 
     fn find_project_see_all_button(
         observation: &WindowObservation,
-        port: u16,
+        ports: crate::session_navigation::AntigravityUiPorts,
         workspace_path: &str,
         project_id: Option<&str>,
     ) -> Option<usize> {
         if let Some(proj_btn_idx) =
-            locate_target_project_header(observation, port, workspace_path, project_id, false)
+            locate_target_project_header(observation, ports, workspace_path, project_id, false)
         {
             if observation.nodes[proj_btn_idx].data.expanded == Some(false) {
                 return None;
             }
             for idx in (proj_btn_idx + 1)..observation.nodes.len() {
-                if is_section_or_project_header_button(observation, port, idx) {
+                if is_section_or_project_header_button(observation, ports, idx) {
                     break;
                 }
                 let node = &observation.nodes[idx];
@@ -2604,7 +2626,7 @@ mod macos {
         let any_project_headers = (0..observation.nodes.len()).any(|idx| {
             let trimmed = observation.nodes[idx].data.label.trim();
             !crate::antigravity_ax_labels::is_sidebar_section_header(trimmed)
-                && is_section_or_project_header_button(observation, port, idx)
+                && is_section_or_project_header_button(observation, ports, idx)
         });
         if any_project_headers {
             return None;
@@ -2627,7 +2649,7 @@ mod macos {
     fn verify_sidebar_link_with(
         window: &Owned,
         link: &Owned,
-        port: u16,
+        ports: crate::session_navigation::AntigravityUiPorts,
         conversation: &str,
         deadline: Instant,
         mut read: impl FnMut(&Owned, &[&str], Instant) -> Result<Vec<Option<Owned>>, String>,
@@ -2657,10 +2679,9 @@ mod macos {
             .flatten()
             .map(lenient_url_attribute)
             .transpose()?;
-        if live_url
-            .as_deref()
-            .and_then(|url| crate::session_navigation::conversation_id_from_url(url, port))
-            != Some(conversation)
+        if live_url.as_deref().and_then(|url| {
+            crate::session_navigation::conversation_id_from_url_for_ports(url, ports)
+        }) != Some(conversation)
         {
             return Err(blocked("session_sidebar_link_url_changed"));
         }
@@ -2724,7 +2745,7 @@ mod macos {
             &mut self,
             observation: &WindowObservation,
             link_idx: usize,
-            port: u16,
+            ports: crate::session_navigation::AntigravityUiPorts,
             conversation: &str,
             validate_lease: &mut dyn FnMut() -> Result<(), String>,
             is_current: &dyn Fn() -> bool,
@@ -2749,7 +2770,7 @@ mod macos {
 
     fn poll_for_sidebar_link(
         backend: &mut impl SidebarSelectionBackend,
-        port: u16,
+        ports: crate::session_navigation::AntigravityUiPorts,
         conversation: &str,
         deadline: Instant,
         is_current: &dyn Fn() -> bool,
@@ -2766,7 +2787,7 @@ mod macos {
                 Ok(obs) => {
                     *latest = obs;
                     if let Some(link_idx) =
-                        find_sidebar_conversation_link(latest, port, conversation)
+                        find_sidebar_conversation_link(latest, ports, conversation)
                     {
                         return Ok(Some(link_idx));
                     }
@@ -2791,7 +2812,7 @@ mod macos {
     fn drive_sidebar_selection(
         backend: &mut impl SidebarSelectionBackend,
         target: &crate::session_navigation::SessionNavigationWindow,
-        port: u16,
+        ports: crate::session_navigation::AntigravityUiPorts,
         workspace_path: &str,
         project_id: Option<&str>,
         conversation: &str,
@@ -2802,18 +2823,18 @@ mod macos {
             &dyn Fn() -> bool,
         ) -> Result<(), String>,
     ) -> Result<(), String> {
-        if crate::session_navigation::selected_conversation(target, port).as_deref()
+        if crate::session_navigation::selected_conversation_for_ports(target, ports).as_deref()
             == Ok(conversation)
         {
             return before_already_selected(validate_lease, is_current);
         }
         validate_lease()?;
         let mut observation = backend.observe_until(Instant::now() + Duration::from_secs(2))?;
-        if let Some(link_idx) = find_sidebar_conversation_link(&observation, port, conversation) {
+        if let Some(link_idx) = find_sidebar_conversation_link(&observation, ports, conversation) {
             return backend.verify_and_press_link(
                 &observation,
                 link_idx,
-                port,
+                ports,
                 conversation,
                 validate_lease,
                 is_current,
@@ -2831,7 +2852,7 @@ mod macos {
             )?;
             if let Some(link_idx) = poll_for_sidebar_link(
                 backend,
-                port,
+                ports,
                 conversation,
                 Instant::now() + Duration::from_millis(400),
                 is_current,
@@ -2840,7 +2861,7 @@ mod macos {
                 return backend.verify_and_press_link(
                     &observation,
                     link_idx,
-                    port,
+                    ports,
                     conversation,
                     validate_lease,
                     is_current,
@@ -2849,7 +2870,7 @@ mod macos {
         }
 
         if let Some(proj_btn_idx) =
-            locate_target_project_header(&observation, port, workspace_path, project_id, true)
+            locate_target_project_header(&observation, ports, workspace_path, project_id, true)
         {
             if observation.nodes[proj_btn_idx].data.expanded == Some(false) {
                 backend.verify_and_press_button(
@@ -2861,7 +2882,7 @@ mod macos {
                 )?;
                 if let Some(link_idx) = poll_for_sidebar_link(
                     backend,
-                    port,
+                    ports,
                     conversation,
                     Instant::now() + Duration::from_millis(500),
                     is_current,
@@ -2870,7 +2891,7 @@ mod macos {
                     return backend.verify_and_press_link(
                         &observation,
                         link_idx,
-                        port,
+                        ports,
                         conversation,
                         validate_lease,
                         is_current,
@@ -2880,7 +2901,7 @@ mod macos {
         }
 
         if let Some(see_all_idx) =
-            find_project_see_all_button(&observation, port, workspace_path, project_id)
+            find_project_see_all_button(&observation, ports, workspace_path, project_id)
         {
             backend.verify_and_press_button(
                 &observation,
@@ -2891,7 +2912,7 @@ mod macos {
             )?;
             if let Some(link_idx) = poll_for_sidebar_link(
                 backend,
-                port,
+                ports,
                 conversation,
                 Instant::now() + Duration::from_millis(500),
                 is_current,
@@ -2900,7 +2921,7 @@ mod macos {
                 return backend.verify_and_press_link(
                     &observation,
                     link_idx,
-                    port,
+                    ports,
                     conversation,
                     validate_lease,
                     is_current,
@@ -2925,7 +2946,7 @@ mod macos {
             &mut self,
             observation: &WindowObservation,
             link_idx: usize,
-            port: u16,
+            ports: crate::session_navigation::AntigravityUiPorts,
             conversation: &str,
             validate_lease: &mut dyn FnMut() -> Result<(), String>,
             is_current: &dyn Fn() -> bool,
@@ -2942,7 +2963,7 @@ mod macos {
             verify_sidebar_link_with(
                 &window,
                 &link,
-                port,
+                ports,
                 conversation,
                 Instant::now() + Duration::from_millis(400),
                 |element, names, deadline| element.attributes(names, deadline),
@@ -3014,7 +3035,7 @@ mod macos {
             drive_sidebar_selection(
                 &mut backend,
                 target,
-                self.port,
+                self.ports,
                 &self.workspace_path,
                 self.project_id.as_deref(),
                 conversation,
@@ -5115,7 +5136,10 @@ mod macos {
                 ],
             };
             assert_eq!(
-                observe_sidebar_conversations(&grouped, 4321),
+                observe_sidebar_conversations(
+                    &grouped,
+                    crate::session_navigation::AntigravityUiPorts::single(4321),
+                ),
                 vec![
                     SidebarConversationObservation {
                         conversation_id: "uuid-running".into(),
@@ -5214,7 +5238,10 @@ mod macos {
                 ],
             };
             assert_eq!(
-                observe_sidebar_conversations(&flattened, 4321),
+                observe_sidebar_conversations(
+                    &flattened,
+                    crate::session_navigation::AntigravityUiPorts::single(4321),
+                ),
                 vec![
                     SidebarConversationObservation {
                         conversation_id: "flat-unread".into(),
@@ -5308,7 +5335,7 @@ mod macos {
                 let outcome = verify_sidebar_link_with(
                     &window,
                     &link,
-                    4321,
+                    crate::session_navigation::AntigravityUiPorts::single(4321),
                     "target-id",
                     Instant::now() + Duration::from_millis(400),
                     |_, names, _| {
@@ -5523,10 +5550,9 @@ mod macos {
                 crate::session_navigation::antigravity_process_id().expect("running Antigravity");
             let mut sessions = NativeSessionNavigation::default();
             let selected = sessions.capture(pid).unwrap();
-            assert!(selected
-                .selected_urls
-                .iter()
-                .any(|url| url.starts_with("https://127.0.0.1:")));
+            assert!(selected.selected_urls.iter().any(|url| {
+                crate::session_navigation::parse_antigravity_loopback_url(url).is_some()
+            }));
             let mut controls = NativeAxProvider::default();
             let snapshot = controls.capture("com.google.antigravity").unwrap();
             assert_eq!(snapshot.identity.pid, pid);
@@ -6272,7 +6298,7 @@ mod macos {
                 &mut self,
                 observation: &WindowObservation,
                 link_idx: usize,
-                port: u16,
+                ports: crate::session_navigation::AntigravityUiPorts,
                 conversation: &str,
                 validate_lease: &mut dyn FnMut() -> Result<(), String>,
                 is_current: &dyn Fn() -> bool,
@@ -6280,10 +6306,9 @@ mod macos {
                 validate_lease()?;
                 let n = &observation.nodes[link_idx];
                 assert_eq!(
-                    n.data
-                        .url
-                        .as_deref()
-                        .and_then(|u| crate::session_navigation::conversation_id_from_url(u, port)),
+                    n.data.url.as_deref().and_then(|u| {
+                        crate::session_navigation::conversation_id_from_url_for_ports(u, ports)
+                    }),
                     Some(conversation)
                 );
                 if !is_current() {
@@ -6333,7 +6358,7 @@ mod macos {
             drive_sidebar_selection(
                 &mut backend,
                 &already_open,
-                4321,
+                crate::session_navigation::AntigravityUiPorts::single(4321),
                 "/work/micro-input",
                 Some("proj-mi"),
                 "active-cid",
@@ -6481,7 +6506,7 @@ mod macos {
             drive_sidebar_selection(
                 &mut backend,
                 &other_open,
-                4321,
+                crate::session_navigation::AntigravityUiPorts::single(4321),
                 "/work/second/micro-input",
                 Some("proj-b"),
                 "wanted-uuid",
@@ -6568,7 +6593,7 @@ mod macos {
             drive_sidebar_selection(
                 &mut backend,
                 &other_open,
-                4321,
+                crate::session_navigation::AntigravityUiPorts::single(4321),
                 "/work/solo-repo",
                 None,
                 "solo-uuid",
@@ -6613,7 +6638,7 @@ mod macos {
             let err = drive_sidebar_selection(
                 &mut ambiguous_backend,
                 &other_open,
-                4321,
+                crate::session_navigation::AntigravityUiPorts::single(4321),
                 "/work/dup/micro-input",
                 None,
                 "missing-uuid",
@@ -6696,7 +6721,7 @@ mod macos {
             drive_sidebar_selection(
                 &mut backend,
                 &other_open,
-                4321,
+                crate::session_navigation::AntigravityUiPorts::single(4321),
                 "/work/micro-input",
                 Some("proj-1"),
                 "target-uuid",
@@ -6747,7 +6772,7 @@ mod macos {
             assert_eq!(
                 locate_target_project_header(
                     &already_expanded_project_obs,
-                    4321,
+                    crate::session_navigation::AntigravityUiPorts::single(4321),
                     "/work/micro-input",
                     Some("proj-1"),
                     true,
@@ -6757,7 +6782,7 @@ mod macos {
             assert_eq!(
                 locate_target_project_header(
                     &already_expanded_project_obs,
-                    4321,
+                    crate::session_navigation::AntigravityUiPorts::single(4321),
                     "/work/micro-input",
                     Some("proj-1"),
                     false,
@@ -6809,7 +6834,7 @@ mod macos {
             assert_eq!(
                 locate_target_project_header(
                     &duplicate_basename_obs,
-                    4321,
+                    crate::session_navigation::AntigravityUiPorts::single(4321),
                     "/work/agent-tasks",
                     None,
                     true,
@@ -6868,7 +6893,7 @@ mod macos {
             drive_sidebar_selection(
                 &mut backend,
                 &target,
-                4321,
+                crate::session_navigation::AntigravityUiPorts::single(4321),
                 "/work/agent-tasks",
                 None,
                 "target-1",
@@ -8892,7 +8917,10 @@ mod macos {
                 ],
             };
 
-            let rows = observe_sidebar_conversations(&sidebar, 4321);
+            let rows = observe_sidebar_conversations(
+                &sidebar,
+                crate::session_navigation::AntigravityUiPorts::single(4321),
+            );
             assert_eq!(rows.len(), 3);
             assert_eq!(rows[0].conversation_id, "uuid-zh-run");
             assert_eq!(
@@ -8912,7 +8940,12 @@ mod macos {
 
             assert_eq!(find_collapsed_toggle_sidebar_button(&sidebar), Some(1));
             assert_eq!(
-                find_project_see_all_button(&sidebar, 4321, "/tmp/micro-input", None),
+                find_project_see_all_button(
+                    &sidebar,
+                    crate::session_navigation::AntigravityUiPorts::single(4321),
+                    "/tmp/micro-input",
+                    None,
+                ),
                 Some(16)
             );
         }
@@ -8966,6 +8999,12 @@ mod macos {
             );
             assert_eq!(
                 extract_antigravity_conversation_id(
+                    "http://127.0.0.1:61890/c/conv-http-123?project=proj-a"
+                ),
+                Some("conv-http-123")
+            );
+            assert_eq!(
+                extract_antigravity_conversation_id(
                     "https://127.0.0.1:43210/c/conv-abc-123?project=foo#turn-1"
                 ),
                 Some("conv-abc-123")
@@ -8991,13 +9030,381 @@ mod macos {
                 None
             );
             assert_eq!(
+                extract_antigravity_conversation_id("http://127.0.0.1:0/c/conv-zero-port"),
+                None
+            );
+            assert_eq!(
+                extract_antigravity_conversation_id("http://127.0.0.1:+61890/c/conv-plus"),
+                None
+            );
+            assert_eq!(
+                extract_antigravity_conversation_id("http://127.0.0.1:061890/c/conv-leading-zero"),
+                None
+            );
+            assert_eq!(
+                extract_antigravity_conversation_id("http://example.com:61890/c/conv-remote"),
+                None
+            );
+            assert_eq!(
                 extract_antigravity_conversation_id("https://example.com:443/c/conv-remote"),
+                None
+            );
+            assert_eq!(
+                extract_antigravity_conversation_id("http://127.0.0.1.evil.com:61890/c/conv-spoof"),
+                None
+            );
+            assert_eq!(
+                extract_antigravity_conversation_id(
+                    "http://127.0.0.1:61890@evil.com/c/conv-userinfo"
+                ),
+                None
+            );
+            assert_eq!(
+                extract_antigravity_conversation_id("file:///c/conv-file"),
                 None
             );
             assert_eq!(
                 extract_antigravity_conversation_id("https://127.0.0.1:43210/settings"),
                 None
             );
+        }
+
+        #[test]
+        fn antigravity_http_loopback_hub_controls_sessions_and_security_rejections() {
+            for (url, title, expected) in [
+                (
+                    Some("http://127.0.0.1:61890/c/conv-1?project=proj-a"),
+                    Some("My Chat - Antigravity"),
+                    true,
+                ),
+                (
+                    Some("https://127.0.0.1:61889/c/conv-1"),
+                    Some("My Chat - Antigravity"),
+                    true,
+                ),
+                (Some("http://127.0.0.1:61890/"), Some("Jetski Web"), true),
+                (Some("http://localhost:61890/c/conv-1"), None, true),
+                (Some("https://localhost:61889/c/conv-1"), None, true),
+                (Some("http://localhost:3000/"), Some("Local Dev"), false),
+                (
+                    Some("https://127.0.0.1:8443/"),
+                    Some("User Local HTTPS App"),
+                    false,
+                ),
+                (
+                    Some("http://example.com/c/conv-1"),
+                    Some("My Chat - Antigravity"),
+                    false,
+                ),
+                (
+                    Some("https://evil.com/c/conv-1"),
+                    Some("My Chat - Antigravity"),
+                    false,
+                ),
+                (
+                    Some("http://127.0.0.1.evil.com:61890/c/conv-1"),
+                    Some("My Chat - Antigravity"),
+                    false,
+                ),
+                (
+                    Some("http://127.0.0.1:61890@evil.com/c/conv-1"),
+                    None,
+                    false,
+                ),
+                (Some("http://127.0.0.1:0/c/conv-1"), None, false),
+                (Some("http://127.0.0.1:+61890/c/conv-1"), None, false),
+                (
+                    Some("file:///c/conv-1"),
+                    Some("My Chat - Antigravity"),
+                    false,
+                ),
+                (Some("data:text/html,<!doctype html>"), None, false),
+            ] {
+                assert_eq!(
+                    is_antigravity_hub_web_area(url, title),
+                    expected,
+                    "url={url:?} title={title:?}"
+                );
+            }
+
+            let mut visited_forbidden = Vec::new();
+            let controls_obs = observe_tree_once(
+                Owned::text("window").unwrap(),
+                Instant::now() + Duration::from_secs(1),
+                |element| {
+                    let id = element.string().unwrap();
+                    if id.ends_with("-child") {
+                        visited_forbidden.push(id.clone());
+                    }
+                    read_observed_node(
+                        ObservationPurpose::AntigravityControls,
+                        |names| match (id.as_str(), names) {
+                            ("window", ["AXRole", "AXSubrole", "AXHidden", "AXChildren"]) => {
+                                Ok(vec![
+                                    Owned::text("AXWindow"),
+                                    None,
+                                    None,
+                                    ax_array(&[
+                                        "http-hub-wcv",
+                                        "http-spoof-wcv",
+                                        "http-userinfo-wcv",
+                                        "file-wcv",
+                                    ]),
+                                ])
+                            }
+                            (
+                                "http-spoof-wcv" | "http-userinfo-wcv" | "file-wcv",
+                                ["AXRole", "AXSubrole", "AXHidden", "AXChildren"],
+                            ) => Ok(vec![
+                                Owned::text("AXWebArea"),
+                                None,
+                                None,
+                                ax_array(&[&format!("{id}-child")]),
+                            ]),
+                            ("http-spoof-wcv", ["AXURL", "AXTitle"]) => Ok(vec![
+                                Owned::text("http://127.0.0.1.evil.com:61890/c/conv-1"),
+                                Owned::text("My Chat - Antigravity"),
+                            ]),
+                            ("http-userinfo-wcv", ["AXURL", "AXTitle"]) => Ok(vec![
+                                Owned::text("http://127.0.0.1:61890@evil.com/c/conv-1"),
+                                Owned::text("My Chat - Antigravity"),
+                            ]),
+                            ("file-wcv", ["AXURL", "AXTitle"]) => Ok(vec![
+                                Owned::text("file:///c/conv-1"),
+                                Owned::text("My Chat - Antigravity"),
+                            ]),
+                            ("http-hub-wcv", ["AXRole", "AXSubrole", "AXHidden", "AXChildren"]) => {
+                                Ok(vec![
+                                    Owned::text("AXWebArea"),
+                                    None,
+                                    None,
+                                    ax_array(&["http-voice-btn"]),
+                                ])
+                            }
+                            ("http-hub-wcv", ["AXURL", "AXTitle"]) => Ok(vec![
+                                Owned::text("http://127.0.0.1:61890/c/conv-http?project=proj-a"),
+                                Owned::text("My Chat - Antigravity"),
+                            ]),
+                            (
+                                "http-voice-btn",
+                                ["AXRole", "AXSubrole", "AXHidden", "AXChildren"],
+                            ) => Ok(vec![Owned::text("AXButton"), None, None, ax_array(&[])]),
+                            ("http-voice-btn", ["AXDescription", "AXTitle", "AXEnabled"]) => {
+                                Ok(vec![Owned::text("Record voice memo"), None, unsafe {
+                                    Some(Owned(CFRetain(kCFBooleanTrue)))
+                                }])
+                            }
+                            (other, batch) => panic!("unexpected AX read on {other}: {batch:?}"),
+                        },
+                        |_| Ok(true),
+                        || Ok(vec!["AXPress".to_string()]),
+                    )
+                },
+            )
+            .unwrap();
+            assert!(
+                visited_forbidden.is_empty(),
+                "visited: {visited_forbidden:?}"
+            );
+            assert_eq!(
+                read_hub_active_cid(&controls_obs).1.as_deref(),
+                Some("conv-http")
+            );
+            assert!(controls_obs
+                .nodes
+                .iter()
+                .any(|n| n.data.role == "AXButton" && n.data.label == "Record voice memo"));
+
+            let sessions_obs = observe_tree_once(
+                Owned::text("window").unwrap(),
+                Instant::now() + Duration::from_secs(1),
+                |element| {
+                    let id = element.string().unwrap();
+                    read_observed_node(
+                        ObservationPurpose::Sessions,
+                        |names| match (id.as_str(), names) {
+                            ("window", ["AXRole", "AXSubrole", "AXHidden", "AXChildren"]) => {
+                                Ok(vec![
+                                    Owned::text("AXWindow"),
+                                    None,
+                                    None,
+                                    ax_array(&["http-hub-wcv", "evil-wcv"]),
+                                ])
+                            }
+                            ("http-hub-wcv", ["AXRole", "AXSubrole", "AXHidden", "AXChildren"]) => {
+                                Ok(vec![
+                                    Owned::text("AXWebArea"),
+                                    None,
+                                    None,
+                                    ax_array(&[
+                                        "http-proj-link",
+                                        "http-conv-link",
+                                        "http-evil-link",
+                                        "http-userinfo-link",
+                                    ]),
+                                ])
+                            }
+                            ("http-hub-wcv", ["AXURL"]) => {
+                                Ok(vec![Owned::text("http://127.0.0.1:61890/c/conv-active")])
+                            }
+                            ("evil-wcv", ["AXRole", "AXSubrole", "AXHidden", "AXChildren"]) => {
+                                Ok(vec![
+                                    Owned::text("AXWebArea"),
+                                    None,
+                                    None,
+                                    ax_array(&["evil-wcv-never-visited"]),
+                                ])
+                            }
+                            ("evil-wcv", ["AXURL"]) => {
+                                Ok(vec![Owned::text("http://example.com/c/spoof")])
+                            }
+                            (
+                                "http-proj-link" | "http-conv-link" | "http-evil-link"
+                                | "http-userinfo-link",
+                                ["AXRole", "AXSubrole", "AXHidden", "AXChildren"],
+                            ) => Ok(vec![Owned::text("AXLink"), None, None, ax_array(&[])]),
+                            (
+                                "http-proj-link",
+                                ["AXDescription", "AXTitle", "AXEnabled", "AXURL"],
+                            ) => Ok(vec![
+                                Owned::text("New Conversation"),
+                                None,
+                                unsafe { Some(Owned(CFRetain(kCFBooleanTrue))) },
+                                Owned::text("http://127.0.0.1:61890/?project=proj-a"),
+                            ]),
+                            (
+                                "http-conv-link",
+                                ["AXDescription", "AXTitle", "AXEnabled", "AXURL"],
+                            ) => Ok(vec![
+                                Owned::text("HTTP Chat"),
+                                None,
+                                unsafe { Some(Owned(CFRetain(kCFBooleanTrue))) },
+                                Owned::text("http://127.0.0.1:61890/c/conv-2"),
+                            ]),
+                            (
+                                "http-evil-link",
+                                ["AXDescription", "AXTitle", "AXEnabled", "AXURL"],
+                            ) => Ok(vec![
+                                Owned::text("Evil"),
+                                None,
+                                unsafe { Some(Owned(CFRetain(kCFBooleanTrue))) },
+                                Owned::text("http://127.0.0.1.evil.com:61890/c/conv-3"),
+                            ]),
+                            (
+                                "http-userinfo-link",
+                                ["AXDescription", "AXTitle", "AXEnabled", "AXURL"],
+                            ) => Ok(vec![
+                                Owned::text("Userinfo"),
+                                None,
+                                unsafe { Some(Owned(CFRetain(kCFBooleanTrue))) },
+                                Owned::text("http://127.0.0.1:61890@evil.com/c/conv-4"),
+                            ]),
+                            (other, batch) => panic!("unexpected AX read on {other}: {batch:?}"),
+                        },
+                        |_| panic!("Sessions never queries settable"),
+                        || Ok(vec!["AXPress".to_string()]),
+                    )
+                },
+            )
+            .unwrap();
+            let pressable_by_label = |label: &str| {
+                sessions_obs
+                    .nodes
+                    .iter()
+                    .find(|n| n.data.label == label)
+                    .map(|n| n.data.pressable)
+            };
+            assert_eq!(pressable_by_label("New Conversation"), Some(true));
+            assert_eq!(pressable_by_label("HTTP Chat"), Some(true));
+            assert_eq!(pressable_by_label("Evil"), Some(false));
+            assert_eq!(pressable_by_label("Userinfo"), Some(false));
+
+            let dual_ports = crate::session_navigation::AntigravityUiPorts::new(61890, 61889);
+            let http_sidebar = WindowObservation {
+                nodes: vec![
+                    node("win", "AXWindow", "", None, None, None, false),
+                    node("row-http", "AXGroup", "", Some(0), None, None, false),
+                    node(
+                        "link-http",
+                        "AXLink",
+                        "HTTP Chat",
+                        Some(1),
+                        Some("http://127.0.0.1:61890/c/uuid-http"),
+                        None,
+                        true,
+                    ),
+                    node(
+                        "arch-http",
+                        "AXButton",
+                        "Archive conversation",
+                        Some(1),
+                        None,
+                        None,
+                        true,
+                    ),
+                    node("row-https", "AXGroup", "", Some(0), None, None, false),
+                    node(
+                        "link-https",
+                        "AXLink",
+                        "HTTPS Chat",
+                        Some(4),
+                        Some("https://127.0.0.1:61889/c/uuid-https"),
+                        None,
+                        true,
+                    ),
+                    node(
+                        "arch-https",
+                        "AXButton",
+                        "Archive conversation",
+                        Some(4),
+                        None,
+                        None,
+                        true,
+                    ),
+                    node("row-cross", "AXGroup", "", Some(0), None, None, false),
+                    node(
+                        "link-cross",
+                        "AXLink",
+                        "Cross Scheme",
+                        Some(7),
+                        Some("http://127.0.0.1:61889/c/uuid-cross"),
+                        None,
+                        true,
+                    ),
+                    node(
+                        "arch-cross",
+                        "AXButton",
+                        "Archive conversation",
+                        Some(7),
+                        None,
+                        None,
+                        true,
+                    ),
+                ],
+            };
+            let rows = observe_sidebar_conversations(&http_sidebar, dual_ports);
+            let ids: Vec<&str> = rows.iter().map(|r| r.conversation_id.as_str()).collect();
+            assert_eq!(ids, vec!["uuid-http", "uuid-https"]);
+
+            let mut backend = MockSidebarBackend::new(vec![http_sidebar]);
+            let target = crate::session_navigation::SessionNavigationWindow {
+                pid: 42,
+                window: 1,
+                selected_urls: vec!["http://127.0.0.1:61890/c/other".into()],
+            };
+            drive_sidebar_selection(
+                &mut backend,
+                &target,
+                dual_ports,
+                "/work/micro-input",
+                None,
+                "uuid-http",
+                &mut || Ok(()),
+                &|| true,
+                |_, _| unreachable!(),
+            )
+            .unwrap();
+            assert_eq!(backend.pressed_links, vec!["link-http".to_string()]);
         }
 
         #[test]
@@ -9297,6 +9704,14 @@ pub struct NativeSessionNavigation;
 #[cfg(not(target_os = "macos"))]
 impl NativeSessionNavigation {
     pub fn new(_port: u16, _workspace_path: impl Into<String>, _project_id: Option<&str>) -> Self {
+        Self
+    }
+
+    pub fn new_for_ports(
+        _ports: crate::session_navigation::AntigravityUiPorts,
+        _workspace_path: impl Into<String>,
+        _project_id: Option<&str>,
+    ) -> Self {
         Self
     }
 }

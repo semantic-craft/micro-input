@@ -35,19 +35,110 @@ pub trait SessionNavigationProvider {
     ) -> Result<(), String>;
 }
 
-pub(crate) fn app_document_path(url: &str, expected_port: u16) -> Option<&str> {
-    let rest = url.strip_prefix("https://")?;
-    let (host, path) = rest.split_once('/')?;
-    let port = host.strip_prefix("127.0.0.1:")?.parse::<u16>().ok()?;
-    (port != 0 && port == expected_port).then_some(path)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LoopbackHttpScheme {
+    Http,
+    Https,
 }
 
-pub(crate) fn conversation_id_from_url(url: &str, expected_port: u16) -> Option<&str> {
-    let path = app_document_path(url, expected_port)?;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ParsedLoopbackHttpUrl<'a> {
+    pub(crate) scheme: LoopbackHttpScheme,
+    pub(crate) port: u16,
+    pub(crate) path: Option<&'a str>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AntigravityUiPorts {
+    pub http_port: u16,
+    pub https_port: u16,
+}
+
+impl AntigravityUiPorts {
+    pub const fn single(port: u16) -> Self {
+        Self {
+            http_port: port,
+            https_port: port,
+        }
+    }
+
+    pub const fn new(http_port: u16, https_port: u16) -> Self {
+        Self {
+            http_port,
+            https_port,
+        }
+    }
+
+    pub(crate) const fn any_nonzero(self) -> bool {
+        self.http_port != 0 || self.https_port != 0
+    }
+
+    pub(crate) const fn matches(self, scheme: LoopbackHttpScheme, port: u16) -> bool {
+        if port == 0 {
+            return false;
+        }
+        match scheme {
+            LoopbackHttpScheme::Http => self.http_port == port,
+            LoopbackHttpScheme::Https => self.https_port == port,
+        }
+    }
+}
+
+pub(crate) fn parse_antigravity_loopback_url(url: &str) -> Option<ParsedLoopbackHttpUrl<'_>> {
+    let trimmed = url.trim();
+    let (scheme, rest) = if let Some(rest) = trimmed.strip_prefix("https://") {
+        (LoopbackHttpScheme::Https, rest)
+    } else {
+        (LoopbackHttpScheme::Http, trimmed.strip_prefix("http://")?)
+    };
+    let (authority, path) = match rest.find(['/', '?', '#']) {
+        Some(idx) if rest.as_bytes()[idx] == b'/' => (&rest[..idx], Some(&rest[idx + 1..])),
+        Some(idx) => (&rest[..idx], None),
+        None => (rest, None),
+    };
+    let port_str = authority
+        .strip_prefix("127.0.0.1:")
+        .or_else(|| authority.strip_prefix("localhost:"))?;
+    if port_str.is_empty()
+        || port_str.starts_with('0')
+        || !port_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let port = port_str.parse::<u16>().ok()?;
+    Some(ParsedLoopbackHttpUrl { scheme, port, path })
+}
+
+pub(crate) fn app_document_path_for_ports(
+    url: &str,
+    expected_ports: AntigravityUiPorts,
+) -> Option<&str> {
+    let parsed = parse_antigravity_loopback_url(url)?;
+    let path = parsed.path?;
+    expected_ports
+        .matches(parsed.scheme, parsed.port)
+        .then_some(path)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn app_document_path(url: &str, expected_port: u16) -> Option<&str> {
+    app_document_path_for_ports(url, AntigravityUiPorts::single(expected_port))
+}
+
+pub(crate) fn conversation_id_from_url_for_ports(
+    url: &str,
+    expected_ports: AntigravityUiPorts,
+) -> Option<&str> {
+    let path = app_document_path_for_ports(url, expected_ports)?;
     path.split(['?', '#'])
         .next()
         .and_then(|path| path.strip_prefix("c/"))
         .filter(|id| !id.is_empty() && !id.contains('/'))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn conversation_id_from_url(url: &str, expected_port: u16) -> Option<&str> {
+    conversation_id_from_url_for_ports(url, AntigravityUiPorts::single(expected_port))
 }
 
 fn percent_decode(raw: &str) -> Option<String> {
@@ -70,15 +161,15 @@ fn percent_decode(raw: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-pub(crate) fn url_matches_project(
+pub(crate) fn url_matches_project_for_ports(
     url: &str,
-    expected_port: u16,
+    expected_ports: AntigravityUiPorts,
     expected_project_id: &str,
 ) -> bool {
     if expected_project_id.is_empty() {
         return false;
     }
-    let Some(path_and_query) = app_document_path(url, expected_port) else {
+    let Some(path_and_query) = app_document_path_for_ports(url, expected_ports) else {
         return false;
     };
     let before_fragment = path_and_query.split('#').next().unwrap_or_default();
@@ -95,14 +186,27 @@ pub(crate) fn url_matches_project(
     })
 }
 
-pub(crate) fn selected_conversation(
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn url_matches_project(
+    url: &str,
+    expected_port: u16,
+    expected_project_id: &str,
+) -> bool {
+    url_matches_project_for_ports(
+        url,
+        AntigravityUiPorts::single(expected_port),
+        expected_project_id,
+    )
+}
+
+pub(crate) fn selected_conversation_for_ports(
     window: &SessionNavigationWindow,
-    port: u16,
+    ports: AntigravityUiPorts,
 ) -> Result<String, String> {
     let documents: Vec<_> = window
         .selected_urls
         .iter()
-        .filter_map(|url| app_document_path(url, port))
+        .filter_map(|url| app_document_path_for_ports(url, ports))
         .collect();
     if documents.len() != 1 {
         return Err("unconfirmed:session_document_ambiguous".into());
@@ -116,10 +220,18 @@ pub(crate) fn selected_conversation(
     Ok(id.to_string())
 }
 
-pub fn navigate_session(
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn selected_conversation(
+    window: &SessionNavigationWindow,
+    port: u16,
+) -> Result<String, String> {
+    selected_conversation_for_ports(window, AntigravityUiPorts::single(port))
+}
+
+pub fn navigate_session_for_ports(
     provider: &mut impl SessionNavigationProvider,
     pid: i32,
-    port: u16,
+    ports: AntigravityUiPorts,
     conversation: &str,
     mut validate_lease: impl FnMut() -> Result<(), String>,
     is_current: impl Fn() -> bool,
@@ -138,14 +250,15 @@ pub fn navigate_session(
         if readback.pid != window.pid || readback.window != window.window {
             return Err("unconfirmed:session_window_changed".into());
         }
-        if selected_conversation(&readback, port).as_deref() == Ok(conversation) {
+        if selected_conversation_for_ports(&readback, ports).as_deref() == Ok(conversation) {
             validate_lease()?;
             let final_readback = provider
                 .read(&window)
                 .map_err(|error| format!("unconfirmed:session_final_readback:{error}"))?;
             if final_readback.pid != pid
                 || final_readback.window != window.window
-                || selected_conversation(&final_readback, port).as_deref() != Ok(conversation)
+                || selected_conversation_for_ports(&final_readback, ports).as_deref()
+                    != Ok(conversation)
             {
                 return Err("unconfirmed:session_selection_changed_during_validation".into());
             }
@@ -161,6 +274,24 @@ pub fn navigate_session(
     }
 }
 
+pub fn navigate_session(
+    provider: &mut impl SessionNavigationProvider,
+    pid: i32,
+    port: u16,
+    conversation: &str,
+    validate_lease: impl FnMut() -> Result<(), String>,
+    is_current: impl Fn() -> bool,
+) -> Result<(), String> {
+    navigate_session_for_ports(
+        provider,
+        pid,
+        AntigravityUiPorts::single(port),
+        conversation,
+        validate_lease,
+        is_current,
+    )
+}
+
 pub fn antigravity_process_id() -> Option<i32> {
     #[cfg(target_os = "macos")]
     {
@@ -172,15 +303,37 @@ pub fn antigravity_process_id() -> Option<i32> {
     }
 }
 
-pub fn frontmost_selected_antigravity_conversation(pid: i32, port: u16) -> Option<String> {
+pub fn frontmost_selected_antigravity_conversation_for_ports(
+    pid: i32,
+    ports: AntigravityUiPorts,
+) -> Option<String> {
     #[cfg(target_os = "macos")]
     {
-        crate::native_ax::frontmost_selected_antigravity_conversation(pid, port)
+        crate::native_ax::frontmost_selected_antigravity_conversation_for_ports(pid, ports)
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (pid, port);
+        let _ = (pid, ports);
         None
+    }
+}
+
+pub fn frontmost_selected_antigravity_conversation(pid: i32, port: u16) -> Option<String> {
+    frontmost_selected_antigravity_conversation_for_ports(pid, AntigravityUiPorts::single(port))
+}
+
+pub fn observe_antigravity_sidebar_conversations_for_ports(
+    pid: i32,
+    ports: AntigravityUiPorts,
+) -> Result<Vec<SidebarConversationObservation>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        crate::native_ax::observe_antigravity_sidebar_conversations_for_ports(pid, ports)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (pid, ports);
+        Err("blocked:macos_required".into())
     }
 }
 
@@ -188,15 +341,30 @@ pub fn observe_antigravity_sidebar_conversations(
     pid: i32,
     port: u16,
 ) -> Result<Vec<SidebarConversationObservation>, String> {
-    #[cfg(target_os = "macos")]
-    {
-        crate::native_ax::observe_antigravity_sidebar_conversations(pid, port)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (pid, port);
-        Err("blocked:macos_required".into())
-    }
+    observe_antigravity_sidebar_conversations_for_ports(pid, AntigravityUiPorts::single(port))
+}
+
+pub fn navigate_antigravity_session_for_ports(
+    pid: i32,
+    ports: AntigravityUiPorts,
+    conversation: &str,
+    workspace_path: &str,
+    project_id: Option<&str>,
+    validate_lease: impl FnMut() -> Result<(), String>,
+    is_current: impl Fn() -> bool,
+) -> Result<(), String> {
+    navigate_session_for_ports(
+        &mut crate::native_ax::NativeSessionNavigation::new_for_ports(
+            ports,
+            workspace_path,
+            project_id,
+        ),
+        pid,
+        ports,
+        conversation,
+        validate_lease,
+        is_current,
+    )
 }
 
 pub fn navigate_antigravity_session(
@@ -208,11 +376,12 @@ pub fn navigate_antigravity_session(
     validate_lease: impl FnMut() -> Result<(), String>,
     is_current: impl Fn() -> bool,
 ) -> Result<(), String> {
-    navigate_session(
-        &mut crate::native_ax::NativeSessionNavigation::new(port, workspace_path, project_id),
+    navigate_antigravity_session_for_ports(
         pid,
-        port,
+        AntigravityUiPorts::single(port),
         conversation,
+        workspace_path,
+        project_id,
         validate_lease,
         is_current,
     )
@@ -538,6 +707,114 @@ mod tests {
         let mut p = fake();
         p.readback.selected_urls = vec!["https://127.0.0.1:45/c/a?project=workspace".into()];
         assert_eq!(selected_conversation(&p.readback, 45).as_deref(), Ok("a"));
+    }
+
+    #[test]
+    fn loopback_http_and_https_urls_parse_strictly_and_reject_non_loopback() {
+        for (url, expected_path, expected_cid, expected_proj) in [
+            (
+                "http://127.0.0.1:61890/c/conv-http?project=proj-a#turn-1",
+                "c/conv-http?project=proj-a#turn-1",
+                Some("conv-http"),
+                true,
+            ),
+            (
+                "https://127.0.0.1:61890/c/conv-https?project=proj-a",
+                "c/conv-https?project=proj-a",
+                Some("conv-https"),
+                true,
+            ),
+            (
+                "http://localhost:61890/c/conv-local?project=proj-a",
+                "c/conv-local?project=proj-a",
+                Some("conv-local"),
+                true,
+            ),
+            (
+                "https://localhost:61890/?project=proj-a",
+                "?project=proj-a",
+                None,
+                true,
+            ),
+        ] {
+            assert_eq!(app_document_path(url, 61890), Some(expected_path), "{url}");
+            assert_eq!(conversation_id_from_url(url, 61890), expected_cid, "{url}");
+            assert_eq!(
+                url_matches_project(url, 61890, "proj-a"),
+                expected_proj,
+                "{url}"
+            );
+        }
+
+        for rejected in [
+            "http://example.com/c/a?project=proj-a",
+            "https://evil.com/c/a?project=proj-a",
+            "http://127.0.0.1.evil.com:61890/c/a?project=proj-a",
+            "https://localhost.evil.com:61890/c/a?project=proj-a",
+            "http://127.0.0.1:61890@evil.com/c/a?project=proj-a",
+            "http://user@127.0.0.1:61890/c/a?project=proj-a",
+            "http://127.0.0.1:+61890/c/a?project=proj-a",
+            "http://127.0.0.1:061890/c/a?project=proj-a",
+            "http://127.0.0.1:0/c/a?project=proj-a",
+            "http://127.0.0.1:70000/c/a?project=proj-a",
+            "http://127.0.0.1/c/a?project=proj-a",
+            "http://127.0.0.1:9999/c/a?project=proj-a",
+            "file:///c/a?project=proj-a",
+            "data:text/html,http://127.0.0.1:61890/c/a",
+            "ws://127.0.0.1:61890/c/a",
+            "javascript://127.0.0.1:61890/c/a",
+        ] {
+            assert_eq!(app_document_path(rejected, 61890), None, "{rejected}");
+            assert_eq!(
+                conversation_id_from_url(rejected, 61890),
+                None,
+                "{rejected}"
+            );
+            assert!(
+                !url_matches_project(rejected, 61890, "proj-a"),
+                "{rejected}"
+            );
+        }
+
+        let dual = AntigravityUiPorts::new(61890, 61889);
+        assert_eq!(
+            conversation_id_from_url_for_ports("http://127.0.0.1:61890/c/http-cid", dual),
+            Some("http-cid")
+        );
+        assert_eq!(
+            conversation_id_from_url_for_ports("https://127.0.0.1:61889/c/https-cid", dual),
+            Some("https-cid")
+        );
+        assert_eq!(
+            conversation_id_from_url_for_ports("http://127.0.0.1:61889/c/cross-scheme", dual),
+            None
+        );
+        assert_eq!(
+            conversation_id_from_url_for_ports("https://127.0.0.1:61890/c/cross-scheme", dual),
+            None
+        );
+
+        let http_only = AntigravityUiPorts::new(61890, 0);
+        assert_eq!(
+            conversation_id_from_url_for_ports("http://127.0.0.1:61890/c/http-only", http_only),
+            Some("http-only")
+        );
+        assert_eq!(
+            conversation_id_from_url_for_ports("https://127.0.0.1:61890/c/http-only", http_only),
+            None
+        );
+        assert_eq!(
+            conversation_id_from_url_for_ports("https://127.0.0.1:0/c/zero", http_only),
+            None
+        );
+
+        let mut p = fake();
+        p.readback.selected_urls = vec![
+            "data:text/html,background".into(),
+            "http://127.0.0.1:61890/c/target?project=proj-a".into(),
+        ];
+        navigate_session_for_ports(&mut p, 12, dual, "target", || Ok(()), || true).unwrap();
+        assert_eq!(p.presses, 1);
     }
 
     #[test]
