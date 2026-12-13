@@ -853,7 +853,7 @@ public struct DesktopAgent: Identifiable, Sendable {
 
     public static func displayName(_ name: String, locale: ResolvedLocale = .zhHans) -> String {
         switch name {
-        case "DeepSeek Coder (DSH)", "DSH", "DeepSeek Harness":
+        case "DeepSeek Coder (DSH)", "DSH", "DeepSeek Harness", "Deepseek Harness":
             return "DeepSeek Harness"
         case "其他软件", "Other Apps":
             return locale == .en ? "Other Apps" : "其他软件"
@@ -871,6 +871,9 @@ public struct DesktopAgent: Identifiable, Sendable {
     public static func named(_ name: String) -> DesktopAgent? {
         if name == "Other Apps" || name == "其他软件" {
             return all.first { $0.isGeneralFallback }
+        }
+        if name == "Codex · Micro Input" || name == "Codex · 原生" || name == "Codex · Native" {
+            return all.first { $0.name == "Codex" }
         }
         return all.first { $0.name == name || displayName($0.name) == displayName(name) }
     }

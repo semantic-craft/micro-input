@@ -431,6 +431,7 @@ final class MicroInputTests: XCTestCase {
         let dir = try makeIsolatedTempDir("board-layers")
         defer { try? FileManager.default.removeItem(at: dir) }
         let store = CoreStore(isolatedDirectory: dir.path)
+        store.setUnifiedProfileMode(false)
         let active = store.sidebar.activeHostProfileId
         XCTAssertEqual(store.sidebar.boardLayers.layers.count, 6)
         XCTAssertEqual(store.sidebar.boardLayers.layers.map(\.displayName), ["Codex", "Antigravity", "DeepSeek Coder (DSH)", "Cursor", "未分配", "未分配"])
@@ -875,6 +876,7 @@ final class MicroInputTests: XCTestCase {
         let dir = try makeIsolatedTempDir("profile-lock-slices")
         defer { try? FileManager.default.removeItem(at: dir) }
         let store = CoreStore(isolatedDirectory: dir.path)
+        store.setUnifiedProfileMode(false)
 
         XCTAssertFalse(store.sidebar.isProfileLocked)
         XCTAssertNil(store.sidebar.lockedProfileId)
@@ -1781,6 +1783,163 @@ final class MicroInputTests: XCTestCase {
             120,
             "Expiring passive notice must switch CoreStore timer to fast 120ms cadence"
         )
+    }
+
+    func testUnifiedProfileDtoDecodingAndLegacyFallbackDefaults() {
+        let legacyParsed = CoreStore.parseProjection([
+            "sidebar": [
+                "selected_display_name": "Antigravity",
+            ],
+            "status_menu": [
+                "active_profile_name": "Antigravity",
+            ],
+        ])
+        let legacySidebar = SidebarSliceModel(from: legacyParsed)
+        let legacyStatusMenu = StatusMenuSliceModel(from: legacyParsed)
+        XCTAssertTrue(legacySidebar.unifiedProfileMode)
+        XCTAssertEqual(legacySidebar.sideButtonBehavior, "cycle_quick_profiles")
+        XCTAssertEqual(legacySidebar.quickSwitchProfileIds, [])
+        XCTAssertEqual(legacySidebar.activeProfileDisplayName, "")
+        XCTAssertFalse(legacySidebar.scrollChannelAvailable)
+        XCTAssertTrue(legacyStatusMenu.unifiedProfileMode)
+        XCTAssertEqual(legacySidebar.effectiveActiveProfileDisplayName, "Antigravity")
+
+        let explicitParsed = CoreStore.parseProjection([
+            "sidebar": [
+                "unified_profile_mode": false,
+                "side_button_behavior": "ignore",
+                "quick_switch_profile_ids": ["p-ag", "p-codex"],
+                "active_profile_display_name": "Codex",
+                "scroll_channel_available": true,
+            ],
+            "status_menu": [
+                "active_profile_name": "Codex",
+                "unified_profile_mode": false,
+            ],
+        ])
+        let explicitSidebar = SidebarSliceModel(from: explicitParsed)
+        let explicitStatusMenu = StatusMenuSliceModel(from: explicitParsed)
+        XCTAssertFalse(explicitSidebar.unifiedProfileMode)
+        XCTAssertEqual(explicitSidebar.sideButtonBehavior, "ignore")
+        XCTAssertEqual(explicitSidebar.quickSwitchProfileIds, ["p-ag", "p-codex"])
+        XCTAssertEqual(explicitSidebar.activeProfileDisplayName, "Codex")
+        XCTAssertTrue(explicitSidebar.scrollChannelAvailable)
+        XCTAssertFalse(explicitStatusMenu.unifiedProfileMode)
+        XCTAssertEqual(explicitSidebar.effectiveActiveProfileDisplayName, "Codex")
+
+        let statusOnlyFallback = CoreStore.parseProjection([
+            "status_menu": [
+                "active_profile_name": "Antigravity",
+            ],
+        ])
+        XCTAssertTrue(StatusMenuSliceModel(from: statusOnlyFallback).unifiedProfileMode)
+
+        let statusOnlyFalse = CoreStore.parseProjection([
+            "status_menu": [
+                "active_profile_name": "Antigravity",
+                "unified_profile_mode": false,
+            ],
+        ])
+        XCTAssertFalse(StatusMenuSliceModel(from: statusOnlyFalse).unifiedProfileMode)
+        XCTAssertTrue(SidebarSliceModel(from: statusOnlyFalse).unifiedProfileMode)
+    }
+
+    func testQuickSwitchStripOrderingPreservesOrderDeduplicatesAndAppendsActiveProfile() {
+        let rows: [SidebarRowModel] = [
+            SidebarRowModel(profileId: "p-ag", rawName: "Antigravity", displayName: "Antigravity", badgeMonogram: "AG"),
+            SidebarRowModel(profileId: "p-cx", rawName: "Codex", displayName: "Codex", badgeMonogram: "CX"),
+            SidebarRowModel(profileId: "p-cu", rawName: "Cursor", displayName: "Cursor", badgeMonogram: "CU"),
+            SidebarRowModel(profileId: "p-rx", rawName: "Rex", displayName: "Rex", badgeMonogram: "RX"),
+        ]
+
+        let insideQuickList = SidebarSliceModel.orderedQuickSwitchItems(
+            rows: rows,
+            quickSwitchProfileIds: ["p-cx", "p-ag", "p-cx", "p-missing"],
+            activeProfileId: "p-ag",
+            selectedProfileId: "p-ag"
+        )
+        XCTAssertEqual(insideQuickList.map(\.profileId), ["p-cx", "p-ag"])
+        XCTAssertEqual(insideQuickList.map(\.isQuickSwitchMember), [true, true])
+        XCTAssertEqual(insideQuickList.map(\.isActive), [false, true])
+        XCTAssertEqual(insideQuickList.map(\.isSelected), [false, true])
+
+        let outsideActive = SidebarSliceModel.orderedQuickSwitchItems(
+            rows: rows,
+            quickSwitchProfileIds: ["p-ag", "p-cx"],
+            activeProfileId: "p-cu",
+            selectedProfileId: "p-cu"
+        )
+        XCTAssertEqual(outsideActive.map(\.profileId), ["p-ag", "p-cx", "p-cu"])
+        XCTAssertEqual(outsideActive.map(\.isQuickSwitchMember), [true, true, false])
+        XCTAssertEqual(outsideActive.map(\.isActive), [false, false, true])
+
+        let distinctActiveAndSelected = SidebarSliceModel.orderedQuickSwitchItems(
+            rows: rows,
+            quickSwitchProfileIds: ["p-ag", "p-cx"],
+            activeProfileId: "p-cu",
+            selectedProfileId: "p-rx"
+        )
+        XCTAssertEqual(distinctActiveAndSelected.map(\.profileId), ["p-ag", "p-cx", "p-cu", "p-rx"])
+        XCTAssertEqual(distinctActiveAndSelected.map(\.isActive), [false, false, true, false])
+        XCTAssertEqual(distinctActiveAndSelected.map(\.isSelected), [false, false, false, true])
+
+        let emptyQuickListFallback = SidebarSliceModel.orderedQuickSwitchItems(
+            rows: rows,
+            quickSwitchProfileIds: [],
+            activeProfileId: "p-ag",
+            selectedProfileId: "p-ag"
+        )
+        XCTAssertEqual(emptyQuickListFallback.map(\.profileId), ["p-ag"])
+        XCTAssertEqual(emptyQuickListFallback.map(\.isQuickSwitchMember), [false])
+    }
+
+    func testUnifiedVsLegacyPresentationFlagsAndSubtitles() {
+        var unifiedSidebar = SidebarSliceModel()
+        unifiedSidebar.unifiedProfileMode = true
+        unifiedSidebar.activeProfileDisplayName = "Antigravity"
+        unifiedSidebar.boardLayers.observedStatus = "档位配置已核验 · 最近确认档位 1"
+        XCTAssertFalse(unifiedSidebar.showsLegacyBoardLayerControls)
+        XCTAssertFalse(unifiedSidebar.showsProfileLockControls)
+        XCTAssertFalse(unifiedSidebar.showsInlineJoystickFlashSyncControls)
+        XCTAssertEqual(
+            unifiedSidebar.stageStatusSubtitle(deviceConnected: true, locale: .zhHans),
+            "小键盘已连接 · Antigravity"
+        )
+        XCTAssertEqual(
+            unifiedSidebar.stageStatusSubtitle(deviceConnected: true, locale: .en),
+            "Keypad Connected · Antigravity"
+        )
+        XCTAssertEqual(
+            unifiedSidebar.stageStatusSubtitle(deviceConnected: false, locale: .zhHans),
+            "未连接小键盘 · 离线草稿模式"
+        )
+
+        var legacySidebar = unifiedSidebar
+        legacySidebar.unifiedProfileMode = false
+        XCTAssertTrue(legacySidebar.showsLegacyBoardLayerControls)
+        XCTAssertTrue(legacySidebar.showsProfileLockControls)
+        XCTAssertTrue(legacySidebar.showsInlineJoystickFlashSyncControls)
+        XCTAssertEqual(
+            legacySidebar.stageStatusSubtitle(deviceConnected: true, locale: .zhHans),
+            "档位配置已核验 · 最近确认档位 1"
+        )
+
+        var unifiedMenu = StatusMenuSliceModel()
+        unifiedMenu.unifiedProfileMode = true
+        unifiedMenu.isProfileLocked = true
+        unifiedMenu.hostExecutionEnabled = true
+        unifiedMenu.routingModeSummary = "已锁定 · 按键映射已启用"
+        XCTAssertFalse(unifiedMenu.showsLockControls)
+        XCTAssertEqual(unifiedMenu.displaySubtitle(locale: .zhHans), "按键映射已启用")
+        unifiedMenu.hostExecutionEnabled = false
+        XCTAssertEqual(unifiedMenu.displaySubtitle(locale: .zhHans), "已暂停软件按键映射")
+
+        var legacyMenu = unifiedMenu
+        legacyMenu.unifiedProfileMode = false
+        XCTAssertTrue(legacyMenu.showsLockControls)
+        XCTAssertEqual(legacyMenu.displaySubtitle(locale: .zhHans), "已锁定 · 已暂停软件按键映射")
+        legacyMenu.hostExecutionEnabled = true
+        XCTAssertEqual(legacyMenu.displaySubtitle(locale: .zhHans), "已锁定 · 按键映射已启用")
     }
 }
 

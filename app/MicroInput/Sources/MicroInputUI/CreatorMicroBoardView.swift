@@ -7,27 +7,37 @@ struct CreatorMicroStageView: View {
     var onOpenMacroLibrary: () -> Void
     var onPromptNewLayer: () -> Void
     var onPromptRenameLayer: () -> Void
+    var onOpenAdvancedHardwareSettings: (() -> Void)? = nil
 
     var body: some View {
         let s = store.sidebar
         let h = store.header
         let locale = store.locale
         let agentKind = AgentProfileKind.from(profileName: s.selectedRawName)
+        let activeTitle = DesktopAgent.displayName(s.effectiveActiveProfileDisplayName, locale: locale)
         ScrollView {
             VStack(alignment: .leading, spacing: 24) {
                 VStack(alignment: .leading, spacing: 6) {
                     Text(store.tr("当前控制"))
                         .font(UITheme.caption)
                         .foregroundStyle(UITheme.textSecondary)
-                    Text(h.hostExecutionEnabled ? DesktopAgent.displayName(s.activeHostProfileName, locale: locale) : store.tr("已暂停软件按键映射"))
+                    Text(h.hostExecutionEnabled ? activeTitle : store.tr("已暂停软件按键映射"))
                         .font(UITheme.title)
                         .foregroundStyle(UITheme.textPrimary)
-                    Text(s.boardLayers.observedStatus)
+                    Text(s.stageStatusSubtitle(deviceConnected: h.deviceConnected, locale: locale))
                         .font(UITheme.caption)
                         .foregroundStyle(UITheme.textSecondary)
                 }
                 Rectangle().fill(UITheme.rowDivider).frame(height: 1)
-                BoardLayerOverview(store: store, board: s.boardLayers)
+                if s.unifiedProfileMode {
+                    QuickSwitchProfileStripView(
+                        store: store,
+                        items: s.quickSwitchStripItems(),
+                        sideButtonCycles: s.sideButtonBehavior == "cycle_quick_profiles"
+                    )
+                } else {
+                    BoardLayerOverview(store: store, board: s.boardLayers)
+                }
                 if h.bannerKind != "Ready" { healthWarningBanner(h: h) }
                 if s.selectedProfileId != nil {
                     HStack(alignment: .center, spacing: 10) {
@@ -66,7 +76,7 @@ struct CreatorMicroStageView: View {
                             }
                             .surfaceButton(.primary)
                         }
-                        if s.selectedProfileId != nil {
+                        if s.showsProfileLockControls, s.selectedProfileId != nil {
                             let isLockedToSelected = s.isProfileLocked && s.lockedProfileId == s.selectedProfileId
                             Button(isLockedToSelected ? store.tr("已锁定（点击解锁）") : store.tr("锁定此方案")) {
                                 store.dispatch("sidebar", ["SetProfileLocked": !isLockedToSelected])
@@ -96,7 +106,8 @@ struct CreatorMicroStageView: View {
                         store: store,
                         agentKind: agentKind,
                         onOpenFullActionLibrary: onOpenFullActionLibrary,
-                        onOpenMacroLibrary: onOpenMacroLibrary
+                        onOpenMacroLibrary: onOpenMacroLibrary,
+                        onOpenAdvancedHardwareSettings: onOpenAdvancedHardwareSettings
                     )
                     .frame(minHeight: 400, idealHeight: 540, maxHeight: 540)
                     .background(UITheme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
@@ -104,6 +115,13 @@ struct CreatorMicroStageView: View {
                         RoundedRectangle(cornerRadius: 16, style: .continuous)
                             .stroke(UITheme.hairlineBorder, lineWidth: 1)
                     )
+                } else if s.unifiedProfileMode {
+                    SettingsCard {
+                        SettingsRow(
+                            store.tr("尚未选择应用方案"),
+                            subtitle: store.tr("在应用方案中选择或新建方案后，即可查看与编辑对应按键。")
+                        )
+                    }
                 } else {
                     SettingsCard {
                         SettingsRow(store.tr("此档位尚未分配应用"), subtitle: store.tr("在应用方案中分配后，即可查看与编辑对应按键。"))
@@ -158,6 +176,92 @@ struct CreatorMicroStageView: View {
             RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .stroke(UITheme.hairlineBorder, lineWidth: 1)
         )
+    }
+}
+
+struct QuickSwitchProfileStripView: View {
+    let store: CoreStore
+    let items: [QuickSwitchStripItem]
+    let sideButtonCycles: Bool
+
+    var body: some View {
+        let locale = store.locale
+        if !items.isEmpty {
+            VStack(alignment: .leading, spacing: 10) {
+                SettingsSectionHeader(store.tr("快速切换")) {
+                    if sideButtonCycles {
+                        Text(store.tr("支持侧键轮切"))
+                            .font(UITheme.micro)
+                            .foregroundStyle(UITheme.textMuted)
+                    }
+                }
+                ViewThatFits(in: .horizontal) {
+                    pillRow(locale: locale)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        pillRow(locale: locale)
+                            .padding(.vertical, 2)
+                    }
+                }
+            }
+            .accessibilityIdentifier("quick-switch-profile-strip")
+        }
+    }
+
+    private func pillRow(locale: ResolvedLocale) -> some View {
+        HStack(spacing: 8) {
+            ForEach(items) { item in
+                QuickSwitchProfilePillButton(item: item, locale: locale) {
+                    store.dispatch("sidebar", ["SelectProfile": item.profileId])
+                }
+            }
+        }
+    }
+}
+
+private struct QuickSwitchProfilePillButton: View {
+    let item: QuickSwitchStripItem
+    let locale: ResolvedLocale
+    let onSelect: () -> Void
+    @State private var isHovered = false
+
+    var body: some View {
+        let highlighted = item.isActive || item.isSelected
+        Button(action: onSelect) {
+            HStack(spacing: 8) {
+                AgentBadge(name: item.rawName, size: 18)
+                Text(DesktopAgent.displayName(item.displayName, locale: locale))
+                    .font(.system(size: 13, weight: highlighted ? .semibold : .medium))
+                    .foregroundStyle(UITheme.textPrimary)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                if item.isActive {
+                    Circle()
+                        .fill(UITheme.statusSuccess)
+                        .frame(width: 6, height: 6)
+                }
+            }
+            .padding(.horizontal, 13)
+            .padding(.vertical, 8)
+            .background(
+                Capsule().fill(
+                    highlighted
+                        ? UITheme.surface
+                        : (isHovered ? UITheme.controlHoverFill : UITheme.subtleSurface)
+                )
+            )
+            .overlay(
+                Capsule().strokeBorder(
+                    highlighted ? UITheme.textPrimary : UITheme.hairlineBorder,
+                    lineWidth: highlighted ? 1.5 : 1
+                )
+            )
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .focusEffectDisabled()
+        .onHover { isHovered = $0 }
+        .accessibilityIdentifier("quick-switch-profile-\(item.profileId)")
+        .accessibilityAddTraits(highlighted ? .isSelected : [])
     }
 }
 
@@ -781,32 +885,65 @@ private struct StatusIndicatorClusterCellView: View {
     var cellSize: CGFloat = 68
 
     var body: some View {
-        let board = store.sidebar.boardLayers
-        let matchesLayer = board.layers.contains { $0.layer == c.boardPreviewLayer && $0.profileId == c.selectedProfileId }
-        let matchesUsb = c.boardPreviewLayer == nil && board.usbStartupProfileId == c.selectedProfileId
-        let isBoardPreview = c.selectedProfileId != nil && (matchesLayer || matchesUsb)
-        let previewLabel = isBoardPreview ? c.boardPreviewLabel : store.tr("本机方案，未对应键盘档位")
-        let leds = isBoardPreview && c.touchLedStates.count == 3 ? c.touchLedStates : [false, false, false]
-        VStack(spacing: 6) {
-            HStack(spacing: 6) {
-                ForEach(0..<3, id: \.self) { index in
-                    Circle()
-                        .fill(leds[index] ? UITheme.textPrimary : UITheme.strongBorder)
-                        .frame(width: 5.5, height: 5.5)
+        if store.sidebar.unifiedProfileMode {
+            let profileLabel = DesktopAgent.displayName(store.sidebar.effectiveActiveProfileDisplayName, locale: store.locale)
+            let connectionLabel = c.deviceConnected ? store.tr("已连接") : store.tr("未连接")
+            let summary = "\(profileLabel) · \(connectionLabel)"
+            VStack(spacing: 5) {
+                HStack(spacing: 5) {
+                    ForEach(0..<3, id: \.self) { _ in
+                        Circle()
+                            .fill(c.deviceConnected ? UITheme.statusSuccess : UITheme.strongBorder)
+                            .frame(width: 5, height: 5)
+                    }
                 }
+                Text(profileLabel)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(UITheme.textPrimary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.72)
+                    .padding(.horizontal, 4)
+                Text(connectionLabel)
+                    .font(UITheme.micro)
+                    .foregroundStyle(c.deviceConnected ? UITheme.textSecondary : UITheme.textMuted)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
             }
-            Text(isBoardPreview ? (c.boardPreviewLayer.map { L10n.layerNumber($0, store.locale) } ?? "USB") : store.tr("本机"))
-                .font(UITheme.monoBadge)
-                .foregroundStyle(UITheme.textPrimary)
-            Text(isBoardPreview ? store.tr("预览") : store.tr("方案"))
-                .font(UITheme.micro)
-                .foregroundStyle(UITheme.textMuted)
+            .frame(width: cellSize, height: cellSize)
+            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(UITheme.subtleSurface))
+            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(UITheme.hairlineBorder, lineWidth: 1))
+            .help(summary)
+            .accessibilityLabel(summary)
+            .accessibilityIdentifier("status-indicator-cluster")
+        } else {
+            let board = store.sidebar.boardLayers
+            let matchesLayer = board.layers.contains { $0.layer == c.boardPreviewLayer && $0.profileId == c.selectedProfileId }
+            let matchesUsb = c.boardPreviewLayer == nil && board.usbStartupProfileId == c.selectedProfileId
+            let isBoardPreview = c.selectedProfileId != nil && (matchesLayer || matchesUsb)
+            let previewLabel = isBoardPreview ? c.boardPreviewLabel : store.tr("本机方案，未对应键盘档位")
+            let leds = isBoardPreview && c.touchLedStates.count == 3 ? c.touchLedStates : [false, false, false]
+            VStack(spacing: 6) {
+                HStack(spacing: 6) {
+                    ForEach(0..<3, id: \.self) { index in
+                        Circle()
+                            .fill(leds[index] ? UITheme.textPrimary : UITheme.strongBorder)
+                            .frame(width: 5.5, height: 5.5)
+                    }
+                }
+                Text(isBoardPreview ? (c.boardPreviewLayer.map { L10n.layerNumber($0, store.locale) } ?? "USB") : store.tr("本机"))
+                    .font(UITheme.monoBadge)
+                    .foregroundStyle(UITheme.textPrimary)
+                Text(isBoardPreview ? store.tr("预览") : store.tr("方案"))
+                    .font(UITheme.micro)
+                    .foregroundStyle(UITheme.textMuted)
+            }
+            .frame(width: cellSize, height: cellSize)
+            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(UITheme.subtleSurface))
+            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(UITheme.hairlineBorder, lineWidth: 1))
+            .help(previewLabel)
+            .accessibilityLabel(previewLabel)
+            .accessibilityIdentifier("status-indicator-cluster")
         }
-        .frame(width: cellSize, height: cellSize)
-        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(UITheme.subtleSurface))
-        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(UITheme.hairlineBorder, lineWidth: 1))
-        .help(previewLabel)
-        .accessibilityLabel(previewLabel)
     }
 }
 

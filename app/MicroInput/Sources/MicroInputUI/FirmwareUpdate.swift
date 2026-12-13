@@ -543,6 +543,7 @@ private struct V070Badge: View {
 public struct V070HardwareSettingsSection: View {
     let model: V070HardwareSliceModel
     let locale: ResolvedLocale
+    let showJoystickFirmwareModeRow: Bool
     let dispatch: (Any) -> Void
 
     @State private var deviceNameDraft: String
@@ -556,18 +557,17 @@ public struct V070HardwareSettingsSection: View {
     private static let mousePresets: [(id: String, title: String)] = [
         ("slow", "慢速"), ("standard", "标准"), ("fast", "快速"), ("precise", "精准"),
     ]
-    private static let joystickModes: [(id: String, title: String)] = [
-        ("mouse", "硬件 MOUSE"), ("scroll", "硬件 SCROLL"), ("logical_sectors", "宿主扇区"),
-    ]
     private static let baseSleepMinutes = [1, 5, 10, 15, 30, 60, 120, 240, 480, 1440]
 
     public init(
         model: V070HardwareSliceModel,
         locale: ResolvedLocale = .zhHans,
+        showJoystickFirmwareModeRow: Bool = true,
         dispatch: @escaping (Any) -> Void
     ) {
         self.model = model
         self.locale = locale
+        self.showJoystickFirmwareModeRow = showJoystickFirmwareModeRow
         self.dispatch = dispatch
         _deviceNameDraft = State(initialValue: model.deviceName.name)
         _deadzoneDraft = State(initialValue: model.mouse.deadzone)
@@ -657,21 +657,13 @@ public struct V070HardwareSettingsSection: View {
                 .font(UITheme.caption)
                 .foregroundStyle(UITheme.textSecondary)
             SettingsCard {
-                SettingsRow(
-                    tr("摇杆固件模式"),
-                    subtitle: locale == .en
-                        ? "Active firmware mode: \(joystickModeDisplayName(model.activeJoystickMode))"
-                        : "当前键盘固件：\(joystickModeDisplayName(model.activeJoystickMode))",
-                    showsDivider: true
-                ) {
-                    HStack(spacing: 6) {
-                        ForEach(Self.joystickModes, id: \.id) { item in
-                            Button(tr(item.title)) { dispatch(V070HardwareCommand.applyJoystickHardwareMode(item.id)) }
-                                .surfaceButton(model.activeJoystickMode == item.id ? .primary : .secondary)
-                                .disabled(model.busy)
-                                .accessibilityIdentifier("v070-joystick-mode-\(item.id)")
-                        }
-                    }
+                if showJoystickFirmwareModeRow {
+                    V070JoystickFirmwareModeRow(
+                        model: model,
+                        locale: locale,
+                        showsDivider: true,
+                        dispatch: dispatch
+                    )
                 }
                 SettingsRow(
                     tr("速度预设"),
@@ -935,6 +927,22 @@ public struct V070HardwareSettingsSection: View {
         default: return tr("自定义")
         }
     }
+}
+
+struct V070JoystickFirmwareModeRow: View {
+    let model: V070HardwareSliceModel
+    let locale: ResolvedLocale
+    var showsDivider: Bool = false
+    var insetHorizontally: Bool = true
+    let dispatch: (Any) -> Void
+
+    private static let joystickModes: [(id: String, title: String)] = [
+        ("mouse", "硬件 MOUSE"),
+        ("scroll", "硬件 SCROLL"),
+        ("logical_sectors", "宿主扇区"),
+    ]
+
+    private func tr(_ zh: String) -> String { L10n.tr(zh, locale) }
 
     private func joystickModeDisplayName(_ raw: String?) -> String {
         switch raw {
@@ -943,6 +951,92 @@ public struct V070HardwareSettingsSection: View {
         case "logical_sectors": return tr("宿主逻辑扇区")
         default: return tr("待同步")
         }
+    }
+
+    var body: some View {
+        let subtitle = locale == .en
+            ? "Active firmware mode: \(joystickModeDisplayName(model.activeJoystickMode))"
+            : "当前键盘固件：\(joystickModeDisplayName(model.activeJoystickMode))"
+        if insetHorizontally {
+            SettingsRow(tr("摇杆固件模式"), subtitle: subtitle, showsDivider: showsDivider) {
+                modeButtons
+            }
+        } else {
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(alignment: .center, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(tr("摇杆固件模式"))
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(UITheme.textPrimary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Text(subtitle)
+                            .font(.system(size: 13, weight: .regular))
+                            .foregroundStyle(UITheme.textSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 12)
+                    modeButtons
+                }
+                .padding(.vertical, 12)
+                if showsDivider {
+                    Rectangle().fill(UITheme.rowDivider).frame(height: 1)
+                }
+            }
+        }
+    }
+
+    private var modeButtons: some View {
+        HStack(spacing: 6) {
+            ForEach(Self.joystickModes, id: \.id) { item in
+                Button(tr(item.title)) { dispatch(V070HardwareCommand.applyJoystickHardwareMode(item.id)) }
+                    .surfaceButton(model.activeJoystickMode == item.id ? .primary : .secondary)
+                    .disabled(!model.supported || model.busy)
+                    .accessibilityIdentifier("v070-joystick-mode-\(item.id)")
+            }
+        }
+    }
+}
+
+struct InspectorJoystickDeadzoneRow: View {
+    let store: CoreStore
+    let hw: V070HardwareSliceModel
+    @State private var deadzoneDraft: Double
+
+    init(store: CoreStore, hw: V070HardwareSliceModel) {
+        self.store = store
+        self.hw = hw
+        _deadzoneDraft = State(initialValue: hw.mouse.deadzone)
+    }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Text(store.tr("摇杆死区")).font(UITheme.micro).foregroundStyle(UITheme.textSecondary)
+            Spacer(minLength: 4)
+            NeutralTrackSlider(
+                value: Binding(
+                    get: { deadzoneDraft },
+                    set: { deadzoneDraft = (($0 * 100.0).rounded() / 100.0) }
+                ),
+                in: 0.02...0.45,
+                trackWidth: 112,
+                showsPercentage: false
+            )
+            .disabled(hw.busy)
+            .accessibilityIdentifier("inspector-deadzone-slider")
+            Text(String(format: "%.2f", deadzoneDraft))
+                .font(UITheme.monoBadge)
+                .foregroundStyle(UITheme.textSecondary)
+                .frame(minWidth: 32, alignment: .trailing)
+            if abs(deadzoneDraft - hw.mouse.deadzone) > 0.001 {
+                Button(store.tr("保存死区")) {
+                    store.dispatchV070Hardware(V070HardwareCommand.applyJoystickDeadzone(deadzoneDraft))
+                }
+                .surfaceButton(.secondary)
+                .disabled(hw.busy || !V070MouseDraft.isValidDeadzone(deadzoneDraft))
+                .accessibilityIdentifier("inspector-deadzone-save")
+            }
+        }
+        .onChange(of: hw.mouse.deadzone) { _, next in deadzoneDraft = next }
     }
 }
 

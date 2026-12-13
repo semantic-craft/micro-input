@@ -259,6 +259,18 @@ public final class CoreStore {
         dispatchCommand("v070_hardware", SetSessionSaRgbSyncCommand(SetSessionSaRgbSync: EnabledPayload(enabled: enabled)))
     }
 
+    public func setUnifiedProfileMode(_ enabled: Bool) {
+        dispatch("sidebar", ["SetUnifiedProfileMode": enabled])
+    }
+
+    public func setSideButtonBehavior(_ behavior: String) {
+        dispatch("sidebar", ["SetSideButtonBehavior": behavior])
+    }
+
+    public func toggleQuickSwitchProfile(_ profileId: String) {
+        dispatch("sidebar", ["ToggleQuickSwitchProfile": profileId])
+    }
+
     public func tr(_ zh: String) -> String {
         L10n.tr(zh, locale)
     }
@@ -560,6 +572,9 @@ private struct SidebarDTO: Decodable {
         let usbPreviewSelected, canApply, configurationObserved, keyboardGrabbed, firstEventVerified, runtimeReady, restoreAvailable: Bool?
     }
     let selectedProfileId, selectedDisplayName, activeHostProfileId, lockedProfileId: String?
+    let sideButtonBehavior, activeProfileDisplayName: String?
+    let quickSwitchProfileIds: [String]?
+    let unifiedProfileMode, scrollChannelAvailable: Bool?
     let isProfileLocked, accessibilityTrusted, showOtherProfiles, editingDevice, canMoveUp, canMoveDown, canDelete: Bool?
     let rows: [RowDTO]?
     let boardLayers: BoardLayersDTO?
@@ -568,6 +583,11 @@ private struct SidebarDTO: Decodable {
         m.selectedProfileId = selectedProfileId
         m.selectedDisplayName = selectedDisplayName ?? "未选择方案"
         m.activeHostProfileId = activeHostProfileId
+        m.unifiedProfileMode = unifiedProfileMode ?? true
+        m.sideButtonBehavior = sideButtonBehavior ?? "cycle_quick_profiles"
+        m.quickSwitchProfileIds = quickSwitchProfileIds ?? []
+        m.activeProfileDisplayName = activeProfileDisplayName ?? ""
+        m.scrollChannelAvailable = scrollChannelAvailable ?? false
         m.isProfileLocked = isProfileLocked ?? false
         m.lockedProfileId = lockedProfileId
         if !hasHeader, let trusted = accessibilityTrusted { m.accessibilityTrusted = trusted }
@@ -824,13 +844,14 @@ private struct StatusMenuDTO: Decodable {
     struct PendingImportDTO: Decodable { let name, scope: String?; let containsCompleteArchive: Bool?; let profileCount, layerCount, actionCount: Int? }
     struct FavoriteDTO: Decodable { let slot: Int?; let profileId, title: String?; let isActive: Bool? }
     let activeProfileName, routingModeSummary, lockedProfileId, competingHostNotice, hostCautionNotice, radialConfirmMode, presetError, preferredDeviceSerial: String?
-    let isProfileLocked, accessibilityTrusted, canRetryHostCleanup, radialMenuEnabled, lightingEnabled, cheatSheetVisible: Bool?
+    let unifiedProfileMode, isProfileLocked, accessibilityTrusted, canRetryHostCleanup, radialMenuEnabled, lightingEnabled, cheatSheetVisible: Bool?
     let cheatSheetPreview: CheatSheetDTO?; let pendingImport: PendingImportDTO?
     let powerStatus: PowerStatusDTO?; let candidateDevices: [CandidateDeviceDTO]?; let favorites2X2: [FavoriteDTO]?
 
     func apply(to m: inout ProjectionModel, hasHeader: Bool) {
         m.activeProfileName = activeProfileName ?? "未选择方案"
         m.routingModeSummary = routingModeSummary ?? "手动选择方案 · 按键映射已启用"
+        if let unifiedProfileMode { m.statusMenuUnifiedProfileMode = unifiedProfileMode }
         m.isProfileLocked = isProfileLocked ?? m.isProfileLocked
         m.lockedProfileId = lockedProfileId ?? m.lockedProfileId
         if !hasHeader, let trusted = accessibilityTrusted { m.accessibilityTrusted = trusted }

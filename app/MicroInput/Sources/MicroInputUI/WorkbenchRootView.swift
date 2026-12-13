@@ -65,6 +65,7 @@ public struct WorkbenchRootView: View {
 @Observable
 public final class WorkbenchNavigationModel {
     public var destination: WorkbenchDestination
+    public var expandAdvancedHardwareLayersOnDevice: Bool = false
 
     public init(destination: WorkbenchDestination = .keyboard) {
         self.destination = destination
@@ -73,6 +74,13 @@ public final class WorkbenchNavigationModel {
     public func openGeneral() {
         if destination != .general {
             destination = .general
+        }
+    }
+
+    public func openAdvancedHardwareSettings() {
+        expandAdvancedHardwareLayersOnDevice = true
+        if destination != .device {
+            destination = .device
         }
     }
 }
@@ -278,11 +286,24 @@ struct CheatSheetOverlayView: View {
 
             VStack(alignment: .leading, spacing: 16) {
                 HStack(alignment: .center, spacing: 12) {
+                    let subtitle: String = {
+                        if store.sidebar.unifiedProfileMode {
+                            if !store.header.hostExecutionEnabled {
+                                return store.tr("已暂停软件按键映射")
+                            }
+                            let cleaned = sheet.routingSummary
+                                .replacingOccurrences(of: "已锁定 · ", with: "")
+                                .replacingOccurrences(of: "Locked · ", with: "")
+                                .trimmingCharacters(in: .whitespacesAndNewlines)
+                            return cleaned.isEmpty ? store.tr("按键映射已启用") : cleaned
+                        }
+                        return sheet.routingSummary
+                    }()
                     VStack(alignment: .leading, spacing: 3) {
                         Text("\(DesktopAgent.displayName(sheet.profileName, locale: locale)) · \(store.tr("按键速查"))")
                             .font(.system(size: 18, weight: .semibold))
                             .foregroundStyle(UITheme.textPrimary)
-                        Text(sheet.routingSummary)
+                        Text(subtitle)
                             .font(UITheme.caption)
                             .foregroundStyle(UITheme.textSecondary)
                     }

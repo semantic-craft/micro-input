@@ -54,6 +54,9 @@ public struct ClassicWorkbenchView: View {
                             onPromptRenameLayer: {
                                 renameLayerDraftName = store.sidebar.inspectorLayerName
                                 showRenameLayerDialog = true
+                            },
+                            onOpenAdvancedHardwareSettings: {
+                                navigation.openAdvancedHardwareSettings()
                             }
                         )
                     } else if destination == .profiles {
@@ -77,6 +80,7 @@ public struct ClassicWorkbenchView: View {
                     } else {
                         WorkbenchSettingsPage(
                             store: store,
+                            navigation: navigation,
                             updater: updater,
                             launchAtLogin: launchAtLogin,
                             destination: destination,
@@ -315,54 +319,86 @@ private struct WorkbenchSidebarView: View {
                 SettingsCard {
                     VStack(alignment: .leading, spacing: 4) {
                         ForEach(s.sidebarRows) { row in
-                            SidebarProfileRowButton(store: store, row: row, locale: locale, onBrowse: onBrowseProfile)
-                                .equatable()
+                            SidebarProfileRowButton(
+                                store: store,
+                                row: row,
+                                locale: locale,
+                                unifiedProfileMode: s.unifiedProfileMode,
+                                isQuickSwitchMember: s.quickSwitchProfileIds.contains(row.profileId),
+                                onBrowse: onBrowseProfile
+                            )
+                            .equatable()
                         }
                     }
                     .padding(8)
                 }
             }
 
-            if !s.boardLayers.layers.isEmpty {
-                BoardLayersPanel(store: store, board: s.boardLayers)
-            }
+            if s.unifiedProfileMode {
+                QuickSwitchSideButtonSettingsCard(store: store, sidebar: s)
 
-            let showHardwareLayerSync = store.v070Hardware.supported || store.v070Hardware.autoLayerSyncEnabled
-            VStack(alignment: .leading, spacing: 10) {
-                SettingsSectionHeader(store.tr("方案与档位选项"))
-                SettingsCard {
-                    SettingsRow(
-                        store.tr("显示其他自定义方案"),
-                        subtitle: store.tr("在上方列表中一并显示原厂备份与自建方案"),
-                        showsDivider: showHardwareLayerSync
-                    ) {
-                        Toggle(
-                            "",
-                            isOn: Binding(
-                                get: { s.showOtherProfiles },
-                                set: { store.dispatch("sidebar", ["SetShowOtherProfiles": $0]) }
-                            )
-                        )
-                        .labelsHidden()
-                        .toggleStyle(NeutralSwitchToggleStyle())
-                    }
-                    if showHardwareLayerSync {
+                VStack(alignment: .leading, spacing: 10) {
+                    SettingsSectionHeader(store.tr("方案选项"))
+                    SettingsCard {
                         SettingsRow(
-                            store.tr("同步切换小键盘档位"),
-                            subtitle: store.tr("在电脑切换或激活方案时，同步切换已连接小键盘的档位"),
+                            store.tr("显示其他自定义方案"),
+                            subtitle: store.tr("在上方列表中一并显示原厂备份与自建方案"),
                             showsDivider: false
                         ) {
                             Toggle(
                                 "",
                                 isOn: Binding(
-                                    get: { store.v070Hardware.autoLayerSyncEnabled },
-                                    set: { store.setV070AutoLayerSync($0) }
+                                    get: { s.showOtherProfiles },
+                                    set: { store.dispatch("sidebar", ["SetShowOtherProfiles": $0]) }
                                 )
                             )
                             .labelsHidden()
                             .toggleStyle(NeutralSwitchToggleStyle())
-                            .disabled(store.v070Hardware.busy)
-                            .accessibilityIdentifier("v070-auto-layer-sync")
+                        }
+                    }
+                }
+            } else {
+                if !s.boardLayers.layers.isEmpty {
+                    BoardLayersPanel(store: store, board: s.boardLayers)
+                }
+
+                let showHardwareLayerSync = store.v070Hardware.supported || store.v070Hardware.autoLayerSyncEnabled
+                VStack(alignment: .leading, spacing: 10) {
+                    SettingsSectionHeader(store.tr("方案与档位选项"))
+                    SettingsCard {
+                        SettingsRow(
+                            store.tr("显示其他自定义方案"),
+                            subtitle: store.tr("在上方列表中一并显示原厂备份与自建方案"),
+                            showsDivider: showHardwareLayerSync
+                        ) {
+                            Toggle(
+                                "",
+                                isOn: Binding(
+                                    get: { s.showOtherProfiles },
+                                    set: { store.dispatch("sidebar", ["SetShowOtherProfiles": $0]) }
+                                )
+                            )
+                            .labelsHidden()
+                            .toggleStyle(NeutralSwitchToggleStyle())
+                        }
+                        if showHardwareLayerSync {
+                            SettingsRow(
+                                store.tr("同步切换小键盘档位"),
+                                subtitle: store.tr("在电脑切换或激活方案时，同步切换已连接小键盘的档位"),
+                                showsDivider: false
+                            ) {
+                                Toggle(
+                                    "",
+                                    isOn: Binding(
+                                        get: { store.v070Hardware.autoLayerSyncEnabled },
+                                        set: { store.setV070AutoLayerSync($0) }
+                                    )
+                                )
+                                .labelsHidden()
+                                .toggleStyle(NeutralSwitchToggleStyle())
+                                .disabled(store.v070Hardware.busy)
+                                .accessibilityIdentifier("v070-auto-layer-sync")
+                            }
                         }
                     }
                 }
@@ -412,57 +448,198 @@ private struct WorkbenchFooterBarView: View {
     }
 }
 
+private struct QuickSwitchSideButtonSettingsCard: View {
+    let store: CoreStore
+    let sidebar: SidebarSliceModel
+
+    private var behaviorOptions: [SelectOption<String>] {
+        [
+            .init(
+                value: "cycle_quick_profiles",
+                title: store.tr("按侧键轮切常用方案"),
+                subtitle: store.tr("按下物理侧键，在下方已勾选的常用方案间循环切换")
+            ),
+            .init(
+                value: "ignore",
+                title: store.tr("忽略物理侧键"),
+                subtitle: store.tr("按下物理侧键时保持当前方案不变")
+            ),
+        ]
+    }
+
+    var body: some View {
+        let locale = store.locale
+        let editableRows = sidebar.sidebarRows.filter { !$0.isProtectedOai }
+        let rowsById = Dictionary(editableRows.map { ($0.profileId, $0) }, uniquingKeysWith: { first, _ in first })
+        let orderedNames = sidebar.quickSwitchProfileIds.compactMap { id -> String? in
+            rowsById[id].map { DesktopAgent.displayName($0.displayName, locale: locale) }
+        }
+        let cycleSubtitle: String = {
+            if orderedNames.isEmpty {
+                return store.tr("勾选后将显示在主页快速切换栏中，并参与物理侧键轮切")
+            }
+            let joined = orderedNames.joined(separator: " → ")
+            return locale == .en ? "Cycle order: \(joined)" : "当前轮切顺序：\(joined)"
+        }()
+
+        VStack(alignment: .leading, spacing: 10) {
+            SettingsSectionHeader(store.tr("常用方案与侧键切换"))
+            SettingsCard {
+                SettingsRow(
+                    store.tr("物理侧键行为"),
+                    subtitle: sidebar.sideButtonBehavior == "ignore"
+                        ? store.tr("按下物理侧键时保持当前方案不变")
+                        : store.tr("按下物理侧键时，在下方常用方案之间依次轮切"),
+                    showsDivider: !editableRows.isEmpty
+                ) {
+                    SelectDropdown(
+                        options: behaviorOptions,
+                        selection: Binding(
+                            get: { sidebar.sideButtonBehavior == "ignore" ? "ignore" : "cycle_quick_profiles" },
+                            set: { store.setSideButtonBehavior($0) }
+                        ),
+                        minTriggerWidth: 168
+                    )
+                    .accessibilityIdentifier("side-button-behavior-picker")
+                }
+
+                if !editableRows.isEmpty {
+                    VStack(alignment: .leading, spacing: 12) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(store.tr("参与侧键轮切的常用方案"))
+                                .font(.system(size: 14, weight: .medium))
+                                .foregroundStyle(UITheme.textPrimary)
+                            Text(cycleSubtitle)
+                                .font(.system(size: 13, weight: .regular))
+                                .foregroundStyle(UITheme.textSecondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 205), spacing: 8)], spacing: 8) {
+                            ForEach(editableRows) { row in
+                                let isMember = sidebar.quickSwitchProfileIds.contains(row.profileId)
+                                Button {
+                                    store.toggleQuickSwitchProfile(row.profileId)
+                                } label: {
+                                    HStack(spacing: 7) {
+                                        AgentBadge(name: row.rawName, size: 16)
+                                        Text(DesktopAgent.displayName(row.displayName, locale: locale))
+                                            .font(.system(size: 13, weight: isMember ? .semibold : .regular))
+                                            .foregroundStyle(UITheme.textPrimary)
+                                            .lineLimit(1)
+                                        Spacer(minLength: 4)
+                                        Image(systemName: isMember ? "checkmark.circle.fill" : "circle")
+                                            .font(.system(size: 13, weight: .medium))
+                                            .foregroundStyle(isMember ? UITheme.textPrimary : UITheme.textMuted)
+                                    }
+                                    .padding(.horizontal, 11)
+                                    .padding(.vertical, 8)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                            .fill(isMember ? UITheme.subtleSurface : UITheme.surface)
+                                    )
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                            .stroke(isMember ? UITheme.textPrimary : UITheme.hairlineBorder, lineWidth: isMember ? 1.5 : 1)
+                                    )
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .focusEffectDisabled()
+                                .accessibilityIdentifier("quick-switch-member-\(row.profileId)")
+                                .accessibilityAddTraits(isMember ? .isSelected : [])
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 14)
+                }
+            }
+        }
+        .accessibilityIdentifier("quick-switch-side-button-card")
+    }
+}
+
 private struct SidebarProfileRowButton: View, Equatable {
     let store: CoreStore
     let row: SidebarRowModel
     let locale: ResolvedLocale
+    let unifiedProfileMode: Bool
+    let isQuickSwitchMember: Bool
     var onBrowse: () -> Void
 
     nonisolated static func == (lhs: SidebarProfileRowButton, rhs: SidebarProfileRowButton) -> Bool {
-        lhs.row == rhs.row && lhs.locale == rhs.locale
+        lhs.row == rhs.row
+            && lhs.locale == rhs.locale
+            && lhs.unifiedProfileMode == rhs.unifiedProfileMode
+            && lhs.isQuickSwitchMember == rhs.isQuickSwitchMember
     }
 
     var body: some View {
-        Button {
-            store.dispatch("sidebar", ["BrowseProfile": row.profileId])
-            onBrowse()
-        } label: {
-            HStack(spacing: 10) {
-                AgentBadge(name: row.rawName, size: 22)
-                Text(row.displayName)
-                    .font(row.isSelected ? UITheme.bodySemibold : UITheme.body)
-                    .foregroundStyle(UITheme.textPrimary)
-                    .fixedSize(horizontal: false, vertical: true)
-                Spacer(minLength: 4)
-                if row.isActiveHost {
-                    HStack(spacing: 5) {
-                        Circle()
-                            .fill(UITheme.statusSuccess)
-                            .frame(width: 6, height: 6)
-                        Text(L10n.tr("使用中", locale))
-                            .font(UITheme.micro)
-                            .foregroundStyle(UITheme.textPrimary)
-                    }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(Capsule().fill(UITheme.subtleSurface))
-                    .overlay(Capsule().stroke(UITheme.hairlineBorder, lineWidth: 1))
+        HStack(spacing: 6) {
+            Button {
+                if unifiedProfileMode {
+                    store.dispatch("sidebar", ["SelectProfile": row.profileId])
+                } else {
+                    store.dispatch("sidebar", ["BrowseProfile": row.profileId])
                 }
+                onBrowse()
+            } label: {
+                HStack(spacing: 10) {
+                    AgentBadge(name: row.rawName, size: 22)
+                    Text(DesktopAgent.displayName(row.displayName, locale: locale))
+                        .font(row.isSelected ? UITheme.bodySemibold : UITheme.body)
+                        .foregroundStyle(UITheme.textPrimary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 4)
+                    if row.isActiveHost {
+                        HStack(spacing: 5) {
+                            Circle()
+                                .fill(UITheme.statusSuccess)
+                                .frame(width: 6, height: 6)
+                            Text(L10n.tr("使用中", locale))
+                                .font(UITheme.micro)
+                                .foregroundStyle(UITheme.textPrimary)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Capsule().fill(UITheme.subtleSurface))
+                        .overlay(Capsule().stroke(UITheme.hairlineBorder, lineWidth: 1))
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .contentShape(Rectangle())
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 9)
-            .background(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(row.isSelected ? UITheme.subtleSurface : Color.clear)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .stroke(row.isSelected ? UITheme.strongBorder : Color.clear, lineWidth: 1)
-            )
-            .contentShape(Rectangle())
+            .buttonStyle(.plain)
+            .focusEffectDisabled()
+
+            if unifiedProfileMode && !row.isProtectedOai {
+                Button {
+                    store.toggleQuickSwitchProfile(row.profileId)
+                } label: {
+                    Image(systemName: isQuickSwitchMember ? "star.fill" : "star")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(isQuickSwitchMember ? UITheme.textPrimary : UITheme.textMuted)
+                        .frame(width: 28, height: 28)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .focusEffectDisabled()
+                .padding(.trailing, 6)
+                .help(L10n.tr(isQuickSwitchMember ? "移出常用轮切方案" : "加入常用轮切方案", locale))
+                .accessibilityLabel(L10n.tr(isQuickSwitchMember ? "移出常用轮切方案" : "加入常用轮切方案", locale))
+                .accessibilityIdentifier("profile-row-quick-switch-\(row.profileId)")
+            }
         }
-        .buttonStyle(.plain)
-        .focusEffectDisabled()
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(row.isSelected ? UITheme.subtleSurface : Color.clear)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(row.isSelected ? UITheme.strongBorder : Color.clear, lineWidth: 1)
+        )
     }
 }
 
@@ -702,10 +879,31 @@ private struct WorkbenchNavigationView: View {
 
 private struct WorkbenchSettingsPage: View {
     let store: CoreStore
+    @Bindable var navigation: WorkbenchNavigationModel
     let updater: SoftwareUpdateController
     let launchAtLogin: LaunchAtLoginController
     let destination: WorkbenchDestination
     var onSelectDestination: (WorkbenchDestination) -> Void = { _ in }
+    @State private var showAdvancedHardwareLayers: Bool
+
+    init(
+        store: CoreStore,
+        navigation: WorkbenchNavigationModel,
+        updater: SoftwareUpdateController,
+        launchAtLogin: LaunchAtLoginController,
+        destination: WorkbenchDestination,
+        onSelectDestination: @escaping (WorkbenchDestination) -> Void = { _ in }
+    ) {
+        self.store = store
+        self.navigation = navigation
+        self.updater = updater
+        self.launchAtLogin = launchAtLogin
+        self.destination = destination
+        self.onSelectDestination = onSelectDestination
+        _showAdvancedHardwareLayers = State(
+            initialValue: navigation.expandAdvancedHardwareLayersOnDevice || !store.sidebar.unifiedProfileMode
+        )
+    }
 
     var body: some View {
         let locale = store.locale
@@ -742,13 +940,19 @@ private struct WorkbenchSettingsPage: View {
                     VStack(alignment: .leading, spacing: 10) {
                         SettingsSectionHeader(store.tr("连接"))
                         SettingsCard {
-                            SettingsRow(store.tr("当前设备状态"), subtitle: store.header.deviceSummary, showsDivider: true) {
+                            SettingsRow(
+                                store.tr("当前设备状态"),
+                                subtitle: store.header.deviceSummary,
+                                showsDivider: !store.sidebar.unifiedProfileMode
+                            ) {
                                 Button(store.tr("查找键盘")) {
                                     store.dispatch("header", "ConnectKeyboard")
                                 }
                                 .surfaceButton(.primary)
                             }
-                            SettingsRow(store.tr("当前档位状态"), subtitle: store.sidebar.boardLayers.observedStatus)
+                            if !store.sidebar.unifiedProfileMode {
+                                SettingsRow(store.tr("当前档位状态"), subtitle: store.sidebar.boardLayers.observedStatus)
+                            }
                         }
                     }
                     VStack(alignment: .leading, spacing: 10) {
@@ -770,7 +974,11 @@ private struct WorkbenchSettingsPage: View {
                             }
                         }
                     }
-                    V070HardwareSettingsSection(model: store.v070Hardware, locale: locale) {
+                    V070HardwareSettingsSection(
+                        model: store.v070Hardware,
+                        locale: locale,
+                        showJoystickFirmwareModeRow: !store.sidebar.unifiedProfileMode
+                    ) {
                         store.dispatchV070Hardware($0)
                     }
                     FirmwareUpdateSettingsSection(
@@ -778,6 +986,87 @@ private struct WorkbenchSettingsPage: View {
                         locale: locale,
                         onConnectKeyboard: { store.dispatch("header", "ConnectKeyboard") }
                     ) { store.dispatch("firmware", $0) }
+                    SettingsCard {
+                        DisclosureGroup(store.tr("硬件与脱机层（高级）"), isExpanded: $showAdvancedHardwareLayers) {
+                            VStack(alignment: .leading, spacing: 0) {
+                                Rectangle().fill(UITheme.rowDivider).frame(height: 1).padding(.top, 10)
+
+                                HStack(alignment: .center, spacing: 16) {
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(store.tr("使用传统六层板载档位模式"))
+                                            .font(.system(size: 14, weight: .medium))
+                                            .foregroundStyle(UITheme.textPrimary)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                        Text(store.tr("关闭时自动按当前方案同步硬件（推荐）；开启后恢复传统 1–6 档位物理路由与锁定控制。"))
+                                            .font(.system(size: 13, weight: .regular))
+                                            .foregroundStyle(UITheme.textSecondary)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    }
+                                    Spacer(minLength: 16)
+                                    Toggle(
+                                        "",
+                                        isOn: Binding(
+                                            get: { !store.sidebar.unifiedProfileMode },
+                                            set: { store.setUnifiedProfileMode(!$0) }
+                                        )
+                                    )
+                                    .labelsHidden()
+                                    .toggleStyle(NeutralSwitchToggleStyle())
+                                    .accessibilityIdentifier("advanced-legacy-board-layers-toggle")
+                                }
+                                .padding(.vertical, 12)
+
+                                Rectangle().fill(UITheme.rowDivider).frame(height: 1)
+
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(store.tr("当前硬件层状态"))
+                                        .font(.system(size: 14, weight: .medium))
+                                        .foregroundStyle(UITheme.textPrimary)
+                                    Text(store.sidebar.boardLayers.observedStatus)
+                                        .font(.system(size: 13, weight: .regular))
+                                        .foregroundStyle(UITheme.textSecondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                .padding(.vertical, 12)
+
+                                if store.sidebar.unifiedProfileMode && store.v070Hardware.supported {
+                                    Rectangle().fill(UITheme.rowDivider).frame(height: 1)
+                                    V070JoystickFirmwareModeRow(
+                                        model: store.v070Hardware,
+                                        locale: locale,
+                                        showsDivider: false,
+                                        insetHorizontally: false
+                                    ) {
+                                        store.dispatchV070Hardware($0)
+                                    }
+                                }
+
+                                if !store.sidebar.boardLayers.layers.isEmpty {
+                                    Rectangle().fill(UITheme.rowDivider).frame(height: 1)
+                                    BoardLayersPanel(store: store, board: store.sidebar.boardLayers)
+                                        .padding(.top, 14)
+                                }
+                            }
+                        }
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(UITheme.textPrimary)
+                        .tint(UITheme.textPrimary)
+                        .padding(.horizontal, 20)
+                        .padding(.vertical, 14)
+                        .accessibilityIdentifier("device-advanced-hardware-layers-disclosure")
+                    }
+                    .onAppear {
+                        if navigation.expandAdvancedHardwareLayersOnDevice {
+                            showAdvancedHardwareLayers = true
+                            navigation.expandAdvancedHardwareLayersOnDevice = false
+                        }
+                    }
+                    .onChange(of: navigation.expandAdvancedHardwareLayersOnDevice) { _, shouldExpand in
+                        if shouldExpand {
+                            showAdvancedHardwareLayers = true
+                            navigation.expandAdvancedHardwareLayersOnDevice = false
+                        }
+                    }
                     VStack(alignment: .leading, spacing: 10) {
                         SettingsSectionHeader(store.tr("诊断与支持"))
                         SettingsCard {

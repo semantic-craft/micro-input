@@ -12,6 +12,56 @@ public struct SidebarRowModel: Identifiable, Equatable, Sendable {
     public let isProtectedOai: Bool
     public let appInstalled: Bool
     public let isManualFallback: Bool
+
+    public init(
+        profileId: String,
+        rawName: String,
+        displayName: String,
+        badgeMonogram: String,
+        canonicalAgent: String? = nil,
+        isSelected: Bool = false,
+        isActiveHost: Bool = false,
+        isProtectedOai: Bool = false,
+        appInstalled: Bool = true,
+        isManualFallback: Bool = false
+    ) {
+        self.profileId = profileId
+        self.rawName = rawName
+        self.displayName = displayName
+        self.badgeMonogram = badgeMonogram
+        self.canonicalAgent = canonicalAgent
+        self.isSelected = isSelected
+        self.isActiveHost = isActiveHost
+        self.isProtectedOai = isProtectedOai
+        self.appInstalled = appInstalled
+        self.isManualFallback = isManualFallback
+    }
+}
+
+public struct QuickSwitchStripItem: Identifiable, Equatable, Sendable {
+    public var id: String { profileId }
+    public let profileId: String
+    public let rawName: String
+    public let displayName: String
+    public let isActive: Bool
+    public let isSelected: Bool
+    public let isQuickSwitchMember: Bool
+
+    public init(
+        profileId: String,
+        rawName: String,
+        displayName: String,
+        isActive: Bool,
+        isSelected: Bool,
+        isQuickSwitchMember: Bool
+    ) {
+        self.profileId = profileId
+        self.rawName = rawName
+        self.displayName = displayName
+        self.isActive = isActive
+        self.isSelected = isSelected
+        self.isQuickSwitchMember = isQuickSwitchMember
+    }
 }
 
 public struct BoardProfileChoiceModel: Identifiable, Equatable {
@@ -601,6 +651,11 @@ public struct SidebarSliceModel: Equatable {
     public var selectedDisplayName: String = "未选择方案"
     public var activeHostProfileId: String? = nil
     public var activeHostProfileName: String = "Antigravity"
+    public var unifiedProfileMode: Bool = true
+    public var sideButtonBehavior: String = "cycle_quick_profiles"
+    public var quickSwitchProfileIds: [String] = []
+    public var activeProfileDisplayName: String = ""
+    public var scrollChannelAvailable: Bool = false
     public var isProfileLocked: Bool = false
     public var lockedProfileId: String? = nil
     public var accessibilityTrusted: Bool = true
@@ -623,6 +678,11 @@ public struct SidebarSliceModel: Equatable {
         self.selectedDisplayName = m.selectedDisplayName
         self.activeHostProfileId = m.activeHostProfileId
         self.activeHostProfileName = m.activeProfileName
+        self.unifiedProfileMode = m.unifiedProfileMode
+        self.sideButtonBehavior = m.sideButtonBehavior
+        self.quickSwitchProfileIds = m.quickSwitchProfileIds
+        self.activeProfileDisplayName = m.activeProfileDisplayName
+        self.scrollChannelAvailable = m.scrollChannelAvailable
         self.isProfileLocked = m.isProfileLocked
         self.lockedProfileId = m.lockedProfileId
         self.accessibilityTrusted = m.accessibilityTrusted
@@ -640,6 +700,82 @@ public struct SidebarSliceModel: Equatable {
 
     public var selectedRawName: String {
         sidebarRows.first(where: { $0.isSelected })?.rawName ?? selectedDisplayName
+    }
+
+    public var effectiveActiveProfileDisplayName: String {
+        activeProfileDisplayName.isEmpty ? activeHostProfileName : activeProfileDisplayName
+    }
+
+    public var showsLegacyBoardLayerControls: Bool {
+        !unifiedProfileMode
+    }
+
+    public var showsProfileLockControls: Bool {
+        !unifiedProfileMode
+    }
+
+    public var showsInlineJoystickFlashSyncControls: Bool {
+        !unifiedProfileMode
+    }
+
+    public func stageStatusSubtitle(deviceConnected: Bool, locale: ResolvedLocale) -> String {
+        guard unifiedProfileMode else {
+            return boardLayers.observedStatus
+        }
+        if deviceConnected {
+            let activeName = DesktopAgent.displayName(effectiveActiveProfileDisplayName, locale: locale)
+            return "\(L10n.tr("小键盘已连接", locale)) · \(activeName)"
+        }
+        return "\(L10n.tr("未连接小键盘", locale)) · \(L10n.tr("离线草稿模式", locale))"
+    }
+
+    public func quickSwitchStripItems() -> [QuickSwitchStripItem] {
+        Self.orderedQuickSwitchItems(
+            rows: sidebarRows,
+            quickSwitchProfileIds: quickSwitchProfileIds,
+            activeProfileId: activeHostProfileId,
+            selectedProfileId: selectedProfileId
+        )
+    }
+
+    public static func orderedQuickSwitchItems(
+        rows: [SidebarRowModel],
+        quickSwitchProfileIds: [String],
+        activeProfileId: String?,
+        selectedProfileId: String? = nil
+    ) -> [QuickSwitchStripItem] {
+        let rowsById = Dictionary(rows.map { ($0.profileId, $0) }, uniquingKeysWith: { first, _ in first })
+        var seen = Set<String>()
+        var items: [QuickSwitchStripItem] = []
+
+        func makeItem(_ row: SidebarRowModel, isMember: Bool) -> QuickSwitchStripItem {
+            let isActive = activeProfileId != nil
+                ? (row.profileId == activeProfileId)
+                : row.isActiveHost
+            let isSelected = selectedProfileId != nil
+                ? (row.profileId == selectedProfileId)
+                : row.isSelected
+            return QuickSwitchStripItem(
+                profileId: row.profileId,
+                rawName: row.rawName,
+                displayName: row.displayName,
+                isActive: isActive,
+                isSelected: isSelected,
+                isQuickSwitchMember: isMember
+            )
+        }
+
+        for id in quickSwitchProfileIds {
+            guard seen.insert(id).inserted, let row = rowsById[id] else { continue }
+            items.append(makeItem(row, isMember: true))
+        }
+
+        for extraId in [activeProfileId, selectedProfileId].compactMap({ $0 }) {
+            guard seen.insert(extraId).inserted, let row = rowsById[extraId] else { continue }
+            items.append(makeItem(row, isMember: false))
+        }
+
+        return items
     }
 }
 
@@ -770,6 +906,7 @@ public struct InspectorSliceModel: Equatable {
 public struct StatusMenuSliceModel: Equatable {
     public var activeProfileName: String = "Antigravity"
     public var routingModeSummary: String = "手动选择方案 · 按键映射已启用"
+    public var unifiedProfileMode: Bool = true
     public var favorites2x2: [FavoriteSlotModel] = []
     public var hostExecutionEnabled: Bool = false
     public var isProfileLocked: Bool = false
@@ -794,6 +931,7 @@ public struct StatusMenuSliceModel: Equatable {
     public init(from m: ProjectionModel) {
         self.activeProfileName = m.activeProfileName
         self.routingModeSummary = m.routingModeSummary
+        self.unifiedProfileMode = m.statusMenuUnifiedProfileMode ?? m.unifiedProfileMode
         self.favorites2x2 = m.favorites2x2
         self.hostExecutionEnabled = m.hostExecutionEnabled
         self.isProfileLocked = m.isProfileLocked
@@ -813,6 +951,24 @@ public struct StatusMenuSliceModel: Equatable {
         self.preferredDeviceSerial = m.preferredDeviceSerial
         self.pendingImport = m.pendingImport
         self.presetError = m.presetError
+    }
+
+    public var showsLockControls: Bool {
+        !unifiedProfileMode
+    }
+
+    public func displaySubtitle(locale: ResolvedLocale) -> String {
+        if !hostExecutionEnabled {
+            return L10n.tr((!unifiedProfileMode && isProfileLocked) ? "已锁定 · 已暂停软件按键映射" : "已暂停软件按键映射", locale)
+        }
+        if unifiedProfileMode {
+            let cleaned = routingModeSummary
+                .replacingOccurrences(of: "已锁定 · ", with: "")
+                .replacingOccurrences(of: "Locked · ", with: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return cleaned.isEmpty ? L10n.tr("按键映射已启用", locale) : cleaned
+        }
+        return routingModeSummary
     }
 }
 
@@ -861,6 +1017,12 @@ public struct ProjectionModel: Equatable {
     public var selectedProfileId: String? = nil
     public var selectedDisplayName: String = "未选择方案"
     public var activeHostProfileId: String? = nil
+    public var unifiedProfileMode: Bool = true
+    public var sideButtonBehavior: String = "cycle_quick_profiles"
+    public var quickSwitchProfileIds: [String] = []
+    public var activeProfileDisplayName: String = ""
+    public var scrollChannelAvailable: Bool = false
+    public var statusMenuUnifiedProfileMode: Bool? = nil
     public var isProfileLocked: Bool = false
     public var lockedProfileId: String? = nil
     public var competingHostNotice: String? = nil

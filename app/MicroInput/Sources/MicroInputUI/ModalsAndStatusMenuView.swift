@@ -34,16 +34,16 @@ public struct StatusMenuPopoverView: View {
             HStack(alignment: .center, spacing: 12) {
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
-                        Text(sm.activeProfileName)
+                        Text(DesktopAgent.displayName(sm.activeProfileName, locale: locale))
                             .font(.system(size: 15, weight: .semibold))
                             .foregroundStyle(UITheme.textPrimary)
-                        if sm.isProfileLocked {
+                        if sm.showsLockControls && sm.isProfileLocked {
                             Image(systemName: "lock.fill")
                                 .font(.system(size: 12, weight: .semibold))
                                 .foregroundStyle(UITheme.textPrimary)
                         }
                     }
-                    Text(sm.hostExecutionEnabled ? sm.routingModeSummary : store.tr(sm.isProfileLocked ? "已锁定 · 已暂停软件按键映射" : "已暂停软件按键映射"))
+                    Text(sm.displaySubtitle(locale: locale))
                         .font(.system(size: 12.5, weight: .regular))
                         .foregroundStyle(UITheme.textSecondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -108,24 +108,40 @@ public struct StatusMenuPopoverView: View {
 
             Rectangle().fill(UITheme.rowDivider).frame(height: 1)
 
-            VStack(alignment: .leading, spacing: 2) {
+            if sm.showsLockControls {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 8) {
+                        Text(store.tr("锁定当前方案"))
+                            .font(UITheme.captionMedium)
+                            .foregroundStyle(UITheme.textPrimary)
+                        Spacer()
+                        Toggle("", isOn: Binding(
+                            get: { sm.isProfileLocked },
+                            set: { store.dispatch("status_menu", ["SetProfileLocked": $0]) }
+                        ))
+                        .labelsHidden()
+                        .toggleStyle(NeutralSwitchToggleStyle())
+                    }
+                    if let notice = sm.competingHostNotice {
+                        Text(notice).font(UITheme.micro).foregroundStyle(UITheme.textSecondary)
+                    } else if sm.isProfileLocked {
+                        Text(store.tr("固定响应当前方案，屏蔽外部切档与干扰")).font(UITheme.micro).foregroundStyle(UITheme.textSecondary)
+                    }
+                }
+            } else if let notice = sm.competingHostNotice {
                 HStack(spacing: 8) {
-                    Text(store.tr("锁定当前方案"))
-                        .font(UITheme.captionMedium)
+                    Image(systemName: "exclamationmark.triangle")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(UITheme.statusWarningText)
+                    Text(notice)
+                        .font(UITheme.micro)
                         .foregroundStyle(UITheme.textPrimary)
-                    Spacer()
-                    Toggle("", isOn: Binding(
-                        get: { sm.isProfileLocked },
-                        set: { store.dispatch("status_menu", ["SetProfileLocked": $0]) }
-                    ))
-                    .labelsHidden()
-                    .toggleStyle(NeutralSwitchToggleStyle())
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                if let notice = sm.competingHostNotice {
-                    Text(notice).font(UITheme.micro).foregroundStyle(UITheme.textSecondary)
-                } else if sm.isProfileLocked {
-                    Text(store.tr("固定响应当前方案，屏蔽外部切档与干扰")).font(UITheme.micro).foregroundStyle(UITheme.textSecondary)
-                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(UITheme.subtleSurface))
+                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(UITheme.hairlineBorder, lineWidth: 1))
             }
 
             VStack(alignment: .leading, spacing: 6) {

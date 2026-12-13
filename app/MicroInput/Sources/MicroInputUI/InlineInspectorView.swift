@@ -5,6 +5,7 @@ struct CreatorMicroInlineInspectorView: View {
     let agentKind: AgentProfileKind
     var onOpenFullActionLibrary: () -> Void
     var onOpenMacroLibrary: () -> Void
+    var onOpenAdvancedHardwareSettings: (() -> Void)? = nil
 
     var body: some View {
         let insp = store.inspector
@@ -319,6 +320,8 @@ struct CreatorMicroInlineInspectorView: View {
             let mouseSupported = insp.editableInspector?.v070HardwareMouseSupported ?? true
             let isUnsupportedHardwareMode = !mouseSupported && (currentMode == "mouse" || currentMode == "scroll")
             let hw = store.v070Hardware
+            let unified = store.sidebar.unifiedProfileMode
+            let showScrollUnavailableNotice = unified && currentMode == "scroll" && !store.sidebar.scrollChannelAvailable
 
             VStack(alignment: .leading, spacing: 8) {
                 Text(store.tr("摇杆驱动模式"))
@@ -331,17 +334,64 @@ struct CreatorMicroInlineInspectorView: View {
                         set: { store.dispatch("inspector", ["SetJoystickMode": $0]) }
                     )
                 ) {
-                    Text(store.tr("宿主逻辑扇区")).tag("logical_sectors")
-                    Text(store.tr("硬件 MOUSE")).tag("mouse")
-                    Text(store.tr("硬件 SCROLL")).tag("scroll")
-                    Text(store.tr("保留来源")).tag("source")
+                    if unified {
+                        Text(store.tr("四向快捷动作")).tag("logical_sectors")
+                        Text(store.tr("硬件鼠标指针")).tag("mouse")
+                        Text(store.tr("硬件滚轮")).tag("scroll")
+                        Text(store.tr("保留来源")).tag("source")
+                    } else {
+                        Text(store.tr("宿主逻辑扇区")).tag("logical_sectors")
+                        Text(store.tr("硬件 MOUSE")).tag("mouse")
+                        Text(store.tr("硬件 SCROLL")).tag("scroll")
+                        Text(store.tr("保留来源")).tag("source")
+                    }
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
                 .disabled(!isEditable)
                 .accessibilityIdentifier("inspector-joystick-mode-picker")
 
-                if !modeSummary.isEmpty {
+                if unified {
+                    if isUnsupportedHardwareMode {
+                        Text(store.tr("当前设备固件暂不支持硬件指针或滚轮，请先升级固件或改用四向快捷动作。"))
+                            .font(UITheme.micro)
+                            .foregroundStyle(UITheme.textPrimary)
+                            .padding(8)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(UITheme.cautionSoft))
+                            .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityIdentifier("inspector-joystick-mode-summary")
+                    } else if showScrollUnavailableNotice {
+                        HStack(alignment: .center, spacing: 10) {
+                            Image(systemName: "info.circle")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(UITheme.textSecondary)
+                            Text(store.tr("硬件滚轮需先在「设备与连接 → 硬件与脱机层（高级）」中一次性更新板载摇杆配置，之后即可自动切换。"))
+                                .font(UITheme.micro)
+                                .foregroundStyle(UITheme.textPrimary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            if let onOpenAdvancedHardwareSettings {
+                                Spacer(minLength: 4)
+                                Button(store.tr("前往高级设置")) {
+                                    onOpenAdvancedHardwareSettings()
+                                }
+                                .surfaceButton(.secondary)
+                                .accessibilityIdentifier("inspector-joystick-open-advanced-hardware")
+                            }
+                        }
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(UITheme.cautionSoft))
+                        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(UITheme.hairlineBorder, lineWidth: 1))
+                        .accessibilityIdentifier("inspector-joystick-scroll-setup-notice")
+                    } else {
+                        Text(store.tr("切换方案时自动同步，无需写入固件"))
+                            .font(UITheme.micro)
+                            .foregroundStyle(UITheme.textSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityIdentifier("inspector-joystick-unified-sync-caption")
+                    }
+                } else if !modeSummary.isEmpty {
                     Text(modeSummary)
                         .font(UITheme.micro)
                         .foregroundStyle(isUnsupportedHardwareMode ? UITheme.textPrimary : UITheme.textSecondary)
@@ -356,52 +406,88 @@ struct CreatorMicroInlineInspectorView: View {
                 }
 
                 if currentMode == "mouse" || currentMode == "scroll" {
-                    let isSynced = hw.activeJoystickMode == currentMode
-                    let modeTitle = store.tr(currentMode == "mouse" ? "0.7.0 硬件鼠标指针" : "0.7.0 硬件模拟滚轮")
-                    VStack(alignment: .leading, spacing: 10) {
-                        HStack(spacing: 8) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(modeTitle).font(UITheme.bodyMedium).foregroundStyle(UITheme.textPrimary)
-                                Text(store.tr(hw.supported ? (isSynced ? "小键盘当前档位已同步此硬件模式" : "待写入小键盘当前档位固件") : "离线草稿已保存；接入 0.7.0+ 固件后可一键写入键盘"))
+                    if unified {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text(store.tr(currentMode == "mouse" ? "硬件鼠标指针" : "硬件滚轮"))
+                                .font(UITheme.bodyMedium)
+                                .foregroundStyle(UITheme.textPrimary)
+
+                            if hw.supported {
+                                HStack(spacing: 6) {
+                                    Text(store.tr("速度档位")).font(UITheme.micro).foregroundStyle(UITheme.textSecondary)
+                                    Spacer(minLength: 4)
+                                    ForEach([("slow", "慢速"), ("standard", "标准"), ("fast", "快速"), ("precise", "精准")], id: \.0) { presetId, title in
+                                        Button(store.tr(title)) {
+                                            store.dispatchV070Hardware(V070HardwareCommand.applyMousePreset(presetId))
+                                        }
+                                        .surfaceButton(hw.mouse.preset == presetId ? .primary : .secondary)
+                                        .disabled(hw.busy)
+                                        .accessibilityIdentifier("inspector-mouse-preset-\(presetId)")
+                                    }
+                                }
+                                InspectorJoystickStickSpeedRow(store: store, hw: hw)
+                                InspectorJoystickDeadzoneRow(store: store, hw: hw)
+                            } else {
+                                Text(store.tr("连接小键盘后可在此调整指针速度与摇杆死区。"))
                                     .font(UITheme.micro)
                                     .foregroundStyle(UITheme.textSecondary)
+                                    .fixedSize(horizontal: false, vertical: true)
                             }
-                            Spacer(minLength: 6)
-                            Button(store.tr(isSynced ? "重新写入固件" : "写入键盘固件")) {
-                                store.dispatchV070Hardware(V070HardwareCommand.applyJoystickHardwareMode(currentMode))
-                            }
-                            .surfaceButton(isSynced ? .secondary : .primary)
-                            .disabled(!hw.supported || hw.busy)
-                            .accessibilityIdentifier("inspector-joystick-sync-hardware")
                         }
-
-                        if hw.supported {
-                            HStack(spacing: 6) {
-                                Text(store.tr("速度档位")).font(UITheme.micro).foregroundStyle(UITheme.textSecondary)
-                                Spacer(minLength: 4)
-                                ForEach([("slow", "慢速"), ("standard", "标准"), ("fast", "快速"), ("precise", "精准")], id: \.0) { presetId, title in
-                                    Button(store.tr(title)) {
-                                        store.dispatchV070Hardware(V070HardwareCommand.applyMousePreset(presetId))
-                                    }
-                                    .surfaceButton(hw.mouse.preset == presetId ? .primary : .secondary)
-                                    .disabled(hw.busy)
-                                    .accessibilityIdentifier("inspector-mouse-preset-\(presetId)")
+                        .padding(12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(UITheme.subtleSurface))
+                        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(UITheme.hairlineBorder, lineWidth: 1))
+                        .accessibilityIdentifier("inspector-joystick-v070-card")
+                    } else {
+                        let isSynced = hw.activeJoystickMode == currentMode
+                        let modeTitle = store.tr(currentMode == "mouse" ? "0.7.0 硬件鼠标指针" : "0.7.0 硬件模拟滚轮")
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack(spacing: 8) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(modeTitle).font(UITheme.bodyMedium).foregroundStyle(UITheme.textPrimary)
+                                    Text(store.tr(hw.supported ? (isSynced ? "小键盘当前档位已同步此硬件模式" : "待写入小键盘当前档位固件") : "离线草稿已保存；接入 0.7.0+ 固件后可一键写入键盘"))
+                                        .font(UITheme.micro)
+                                        .foregroundStyle(UITheme.textSecondary)
                                 }
+                                Spacer(minLength: 6)
+                                Button(store.tr(isSynced ? "重新写入固件" : "写入键盘固件")) {
+                                    store.dispatchV070Hardware(V070HardwareCommand.applyJoystickHardwareMode(currentMode))
+                                }
+                                .surfaceButton(isSynced ? .secondary : .primary)
+                                .disabled(!hw.supported || hw.busy)
+                                .accessibilityIdentifier("inspector-joystick-sync-hardware")
                             }
-                            InspectorJoystickStickSpeedRow(store: store, hw: hw)
-                        }
 
-                        Text(store.tr("摇杆全层固定为纯硬件高速鼠标指针，任何时候推动摇杆均直接高速移动光标，不拦截或抢占方向。"))
-                            .font(UITheme.micro)
-                            .foregroundStyle(UITheme.textSecondary)
-                            .fixedSize(horizontal: false, vertical: true)
+                            if hw.supported {
+                                HStack(spacing: 6) {
+                                    Text(store.tr("速度档位")).font(UITheme.micro).foregroundStyle(UITheme.textSecondary)
+                                    Spacer(minLength: 4)
+                                    ForEach([("slow", "慢速"), ("standard", "标准"), ("fast", "快速"), ("precise", "精准")], id: \.0) { presetId, title in
+                                        Button(store.tr(title)) {
+                                            store.dispatchV070Hardware(V070HardwareCommand.applyMousePreset(presetId))
+                                        }
+                                        .surfaceButton(hw.mouse.preset == presetId ? .primary : .secondary)
+                                        .disabled(hw.busy)
+                                        .accessibilityIdentifier("inspector-mouse-preset-\(presetId)")
+                                    }
+                                }
+                                InspectorJoystickStickSpeedRow(store: store, hw: hw)
+                                InspectorJoystickDeadzoneRow(store: store, hw: hw)
+                            }
+
+                            Text(store.tr("摇杆全层固定为纯硬件高速鼠标指针，任何时候推动摇杆均直接高速移动光标，不拦截或抢占方向。"))
+                                .font(UITheme.micro)
+                                .foregroundStyle(UITheme.textSecondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(12)
+                        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(UITheme.subtleSurface))
+                        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(UITheme.hairlineBorder, lineWidth: 1))
+                        .accessibilityIdentifier("inspector-joystick-v070-card")
                     }
-                    .padding(12)
-                    .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(UITheme.subtleSurface))
-                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(UITheme.hairlineBorder, lineWidth: 1))
-                    .accessibilityIdentifier("inspector-joystick-v070-card")
                 } else if currentMode == "logical_sectors" {
-                    if hw.activeJoystickMode == "mouse" || hw.activeJoystickMode == "scroll" {
+                    if !unified, hw.activeJoystickMode == "mouse" || hw.activeJoystickMode == "scroll" {
                         let hwTag = hw.activeJoystickMode == "mouse" ? "MOUSE" : "SCROLL"
                         HStack(spacing: 8) {
                             Text(locale == .en ? "Keypad firmware is still in hardware \(hwTag) mode" : "当前键盘固件仍处于硬件 \(hwTag) 模式")
@@ -437,6 +523,11 @@ struct CreatorMicroInlineInspectorView: View {
                     }
                     .pickerStyle(.segmented)
                     .labelsHidden()
+
+                    if hw.supported {
+                        InspectorJoystickDeadzoneRow(store: store, hw: hw)
+                            .padding(.top, 2)
+                    }
 
                     HStack(spacing: 8) {
                         if agentKind == .antigravity {

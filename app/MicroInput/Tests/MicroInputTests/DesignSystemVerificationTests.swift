@@ -1334,6 +1334,171 @@ final class DesignSystemVerificationTests: XCTestCase {
     }
 
     @MainActor
+    func testUnifiedAndLegacyWorkbenchViewsFitWithoutOverflowInBothLocales() throws {
+        let dir = try makeIsolatedTempDir("unified-ui-layout")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = CoreStore(isolatedDirectory: dir.path)
+        defer { store.stopEventLoops() }
+
+        let updater = SoftwareUpdateController(
+            bundlePath: "/Applications/Micro Input.app",
+            environment: ["MI_DISABLE_UPDATER": "1"]
+        )
+        let agId = try XCTUnwrap(store.sidebar.sidebarRows.first(where: { $0.rawName == "Antigravity" })?.profileId)
+        let codexId = try XCTUnwrap(store.sidebar.sidebarRows.first(where: { $0.displayName == "Codex" })?.profileId)
+
+        let outputDir: URL? = ProcessInfo.processInfo.environment["MI_LAYOUT_OUTPUT"]
+            .flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0, isDirectory: true) }
+        if let outputDir {
+            try FileManager.default.createDirectory(at: outputDir, withIntermediateDirectories: true)
+        }
+
+        for unifiedMode in [true, false] {
+            var projection = store.model
+            projection.unifiedProfileMode = unifiedMode
+            projection.statusMenuUnifiedProfileMode = unifiedMode
+            projection.quickSwitchProfileIds = [agId, codexId]
+            projection.activeProfileDisplayName = "Antigravity"
+            projection.sideButtonBehavior = "cycle_quick_profiles"
+            projection.scrollChannelAvailable = false
+            projection.deviceConnected = true
+            projection.hostExecutionEnabled = true
+            projection.v070Hardware.supported = true
+            projection.v070Hardware.synced = true
+            store.commitDomainSlices(from: projection)
+
+            for locale in [UiLanguagePreference.zhHans, UiLanguagePreference.en] {
+                store.setUiLanguage(locale)
+                var updated = store.model
+                updated.unifiedProfileMode = unifiedMode
+                updated.statusMenuUnifiedProfileMode = unifiedMode
+                updated.quickSwitchProfileIds = [agId, codexId]
+                updated.activeProfileDisplayName = "Antigravity"
+                updated.scrollChannelAvailable = false
+                updated.deviceConnected = true
+                updated.hostExecutionEnabled = true
+                updated.v070Hardware.supported = true
+                updated.v070Hardware.synced = true
+                store.commitDomainSlices(from: updated)
+
+                for destination in [WorkbenchDestination.keyboard, .profiles, .device] {
+                    let nav = WorkbenchNavigationModel(destination: destination)
+                    if destination == .device && unifiedMode {
+                        nav.expandAdvancedHardwareLayersOnDevice = true
+                    }
+                    for (width, height) in [(CGFloat(820), CGFloat(640)), (CGFloat(1180), CGFloat(740))] {
+                        let (win, host) = makeHostedWindow(
+                            ClassicWorkbenchView(store: store, navigation: nav, updater: updater)
+                                .frame(width: width, height: height),
+                            width: width,
+                            fixedHeight: height
+                        )
+                        defer { win.orderOut(nil) }
+                        XCTAssertLessThanOrEqual(
+                            host.fittingSize.width,
+                            width + 0.5,
+                            "unified=\(unifiedMode) locale=\(locale) dest=\(destination) overflowed width \(width)"
+                        )
+                    }
+                }
+
+                let (popWin, popHost) = makeHostedWindow(
+                    StatusMenuPopoverView(store: store, updater: updater, onOpenMainWindow: {}),
+                    width: 348
+                )
+                defer { popWin.orderOut(nil) }
+                XCTAssertEqual(popHost.fittingSize.width, 348, accuracy: 1.0)
+                XCTAssertLessThan(popHost.fittingSize.height, 760)
+                XCTAssertFalse(hasScrollView(in: popHost))
+
+                if unifiedMode, locale == .zhHans, let outputDir {
+                    try saveSnapshot(
+                        ClassicWorkbenchView(
+                            store: store,
+                            navigation: WorkbenchNavigationModel(destination: .keyboard),
+                            updater: updater
+                        ),
+                        width: 1180,
+                        fixedHeight: 740,
+                        to: outputDir.appendingPathComponent("unified-keyboard.png")
+                    )
+                    try saveSnapshot(
+                        ClassicWorkbenchView(
+                            store: store,
+                            navigation: WorkbenchNavigationModel(destination: .profiles),
+                            updater: updater
+                        ),
+                        width: 1180,
+                        fixedHeight: 740,
+                        to: outputDir.appendingPathComponent("unified-profiles.png")
+                    )
+                    let deviceNav = WorkbenchNavigationModel(destination: .device)
+                    try saveSnapshot(
+                        ClassicWorkbenchView(
+                            store: store,
+                            navigation: deviceNav,
+                            updater: updater
+                        ),
+                        width: 1180,
+                        fixedHeight: 740,
+                        to: outputDir.appendingPathComponent("unified-device-collapsed.png")
+                    )
+                    try saveSnapshot(
+                        StatusMenuPopoverView(store: store, updater: updater, onOpenMainWindow: {}),
+                        width: 348,
+                        to: outputDir.appendingPathComponent("unified-popover.png")
+                    )
+
+                    store.dispatch("canvas", ["SelectSurface": "Joystick"])
+                    store.dispatch("inspector", ["SetJoystickMode": "mouse"])
+                    var mouseProj = store.model
+                    mouseProj.unifiedProfileMode = true
+                    mouseProj.v070Hardware.supported = true
+                    mouseProj.v070Hardware.synced = true
+                    store.commitDomainSlices(from: mouseProj)
+                    try saveSnapshot(
+                        CreatorMicroInlineInspectorView(
+                            store: store,
+                            agentKind: .antigravity,
+                            onOpenFullActionLibrary: {},
+                            onOpenMacroLibrary: {},
+                            onOpenAdvancedHardwareSettings: {}
+                        )
+                        .frame(width: 680, height: 420)
+                        .background(UITheme.surface),
+                        width: 680,
+                        fixedHeight: 420,
+                        to: outputDir.appendingPathComponent("unified-inspector-joystick-mouse.png")
+                    )
+
+                    store.dispatch("inspector", ["SetJoystickMode": "scroll"])
+                    var scrollProj = store.model
+                    scrollProj.unifiedProfileMode = true
+                    scrollProj.scrollChannelAvailable = false
+                    scrollProj.v070Hardware.supported = true
+                    scrollProj.v070Hardware.synced = true
+                    store.commitDomainSlices(from: scrollProj)
+                    try saveSnapshot(
+                        CreatorMicroInlineInspectorView(
+                            store: store,
+                            agentKind: .antigravity,
+                            onOpenFullActionLibrary: {},
+                            onOpenMacroLibrary: {},
+                            onOpenAdvancedHardwareSettings: {}
+                        )
+                        .frame(width: 680, height: 440)
+                        .background(UITheme.surface),
+                        width: 680,
+                        fixedHeight: 440,
+                        to: outputDir.appendingPathComponent("unified-inspector-joystick-scroll.png")
+                    )
+                    store.dispatch("inspector", ["SetJoystickMode": "logical_sectors"])
+                }
+            }
+        }
+    }
+
+    @MainActor
     private func saveSnapshot<V: View>(
         _ view: V,
         width: CGFloat,
