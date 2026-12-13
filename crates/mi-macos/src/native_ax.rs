@@ -3,6 +3,26 @@ use crate::managed_controls::{
     blocked, ManagedAxProvider, ManagedWindow, ManagedWindowIdentity, SidebarStepDirection,
 };
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn select_target_window_index(
+    visible_count: usize,
+    focused_index: Option<usize>,
+    main_index: Option<usize>,
+    prefer_focused: bool,
+) -> Option<usize> {
+    if visible_count == 0 {
+        return None;
+    }
+    if prefer_focused {
+        focused_index
+            .filter(|&index| index < visible_count)
+            .or_else(|| main_index.filter(|&index| index < visible_count))
+            .or_else(|| (visible_count == 1).then_some(0))
+    } else {
+        (visible_count == 1).then_some(0)
+    }
+}
+
 pub(crate) fn extract_antigravity_conversation_id(url: &str) -> Option<&str> {
     let trimmed = url.trim();
     let rest = trimmed
@@ -153,7 +173,7 @@ pub use macos::{
 mod macos {
     mod cursor_controls;
     use super::*;
-    use crate::managed_controls::ManagedControl;
+    use crate::managed_controls::{ManagedControl, WindowActivationPolicy};
     pub(crate) use cursor_controls::CursorControls;
     use std::ffi::c_void;
     use std::time::{Duration, Instant};
@@ -1202,7 +1222,7 @@ mod macos {
             }
             enable_application_accessibility(&application)?;
             let mut attrs = application
-                .attributes(&["AXWindows", "AXFocusedWindow"], deadline)?
+                .attributes(&["AXWindows", "AXFocusedWindow", "AXMainWindow"], deadline)?
                 .into_iter();
             let windows = attrs
                 .next()
@@ -1210,6 +1230,7 @@ mod macos {
                 .ok_or_else(|| blocked("target_window_missing"))?
                 .array()?;
             let focused = attrs.next().flatten();
+            let main_window = attrs.next().flatten();
             let mut visible = Vec::new();
             for element in windows {
                 let mut attrs = element
@@ -1223,18 +1244,23 @@ mod macos {
                     visible.push((element, title));
                 }
             }
-            let selected = if prefer_focused {
-                focused.as_ref().and_then(|focused| {
-                    visible
-                        .iter()
-                        .position(|(window, _)| unsafe { CFEqual(window.0, focused.0) } != 0)
-                })
-            } else {
-                None
-            };
-            let index = selected
-                .or_else(|| (visible.len() == 1).then_some(0))
-                .ok_or_else(|| blocked("ambiguous_or_missing_target_window"))?;
+            let focused_index = focused.as_ref().and_then(|focused| {
+                visible
+                    .iter()
+                    .position(|(window, _)| unsafe { CFEqual(window.0, focused.0) } != 0)
+            });
+            let main_index = main_window.as_ref().and_then(|main_window| {
+                visible
+                    .iter()
+                    .position(|(window, _)| unsafe { CFEqual(window.0, main_window.0) } != 0)
+            });
+            let index = select_target_window_index(
+                visible.len(),
+                focused_index,
+                main_index,
+                prefer_focused,
+            )
+            .ok_or_else(|| blocked("ambiguous_or_missing_target_window"))?;
             let (element, title) = visible.swap_remove(index);
             let window = Self {
                 bundle_id: bundle.into(),
@@ -3751,7 +3777,60 @@ mod macos {
         FullWindow,
     }
 
+    fn activate_window_with<T>(
+        mut validate_container: impl FnMut() -> Result<T, String>,
+        mut is_focused: impl FnMut(&T) -> Result<bool, String>,
+        request_activation: impl FnOnce(&T) -> Result<(), String>,
+        timeout: Duration,
+        poll_interval: Duration,
+    ) -> Result<T, String> {
+        let container = validate_container()?;
+        if is_focused(&container)? {
+            return Ok(container);
+        }
+        request_activation(&container)?;
+        let deadline = Instant::now() + timeout;
+        loop {
+            let container = validate_container()?;
+            if is_focused(&container)? {
+                return Ok(container);
+            }
+            if Instant::now() >= deadline {
+                return Err(blocked("target_window_not_focused"));
+            }
+            std::thread::sleep(poll_interval);
+        }
+    }
+
     impl NativeAxProvider {
+        fn activate_window_inner(&self, target: &ManagedWindowIdentity) -> Result<String, String> {
+            let (_, _, live_title) = activate_window_with(
+                || self.validate_with_mode(target, TargetValidationMode::ContainerOnly),
+                |(application, window, _)| {
+                    let mut attrs = application
+                        .attributes(
+                            &["AXFrontmost", "AXFocusedWindow"],
+                            Instant::now() + Duration::from_millis(200),
+                        )?
+                        .into_iter();
+                    let frontmost = bool_attribute(attrs.next().flatten())? == Some(true);
+                    let focused = attrs.next().flatten();
+                    Ok(frontmost
+                        && focused
+                            .as_ref()
+                            .is_some_and(|focused| unsafe { CFEqual(focused.0, window.0) != 0 }))
+                },
+                |(application, window, _)| {
+                    application.set("AXFrontmost", unsafe { kCFBooleanTrue })?;
+                    let _ = window.action("AXRaise");
+                    Ok(())
+                },
+                Duration::from_millis(350),
+                Duration::from_millis(15),
+            )?;
+            Ok(live_title)
+        }
+
         fn scope_identity(
             &mut self,
             pid: i32,
@@ -3776,8 +3855,9 @@ mod macos {
         fn register_captured_window(
             &mut self,
             bundle_id: &str,
+            activation: WindowActivationPolicy,
         ) -> Result<(ManagedWindowIdentity, Owned), String> {
-            let captured = CapturedWindow::capture(bundle_id, bundle_id == "com.openai.codex")?;
+            let captured = CapturedWindow::capture(bundle_id, true)?;
             let pid = captured.pid;
             let window = captured.element.clone();
             self.elements.clear();
@@ -3793,7 +3873,7 @@ mod macos {
                     .push((bundle_id.to_owned(), window.clone(), self.next_window_id));
                 self.next_window_id
             };
-            let identity = ManagedWindowIdentity {
+            let mut identity = ManagedWindowIdentity {
                 bundle_id: bundle_id.to_owned(),
                 pid,
                 window_id,
@@ -3805,6 +3885,16 @@ mod macos {
                 window: captured,
                 scope: window.clone(),
             });
+            if activation == WindowActivationPolicy::InteractiveBringToFront {
+                let live_title = self.activate_window_inner(&identity)?;
+                if live_title != identity.title {
+                    identity.title = live_title.clone();
+                    if let Some(target) = self.target.as_mut() {
+                        target.identity.title = live_title.clone();
+                        target.window.title = live_title;
+                    }
+                }
+            }
             Ok((identity, window))
         }
 
@@ -3812,9 +3902,10 @@ mod macos {
             &mut self,
             bundle_id: &str,
             policy: ScopePolicy,
+            activation: WindowActivationPolicy,
         ) -> Result<ManagedWindow, String> {
             let previous_target = self.target.clone();
-            let (identity, window) = self.register_captured_window(bundle_id)?;
+            let (identity, window) = self.register_captured_window(bundle_id, activation)?;
             let pid = identity.pid;
             let window_id = identity.window_id;
             let snapshot = self.read(&identity)?;
@@ -4094,12 +4185,7 @@ mod macos {
                 .retain(|target| target.identity != *identity);
         }
         fn activate_window(&mut self, target: &ManagedWindowIdentity) -> Result<(), String> {
-            let (application, window) = self.validate(target)?;
-            if application.bool_attr("AXFrontmost")? != Some(true) {
-                application.set("AXFrontmost", unsafe { kCFBooleanTrue })?;
-            }
-            let _ = window.action("AXRaise");
-            Ok(())
+            self.activate_window_inner(target).map(|_| ())
         }
 
         fn process_has_exited(&self, pid: i32) -> bool {
@@ -4108,23 +4194,72 @@ mod macos {
                 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
         }
         fn capture(&mut self, bundle_id: &str) -> Result<ManagedWindow, String> {
-            self.capture_window_with_scope_policy(bundle_id, ScopePolicy::RequireFocusedPane)
+            self.capture_with_policy(bundle_id, WindowActivationPolicy::PreserveFocus)
+        }
+        fn capture_with_policy(
+            &mut self,
+            bundle_id: &str,
+            activation: WindowActivationPolicy,
+        ) -> Result<ManagedWindow, String> {
+            self.capture_window_with_scope_policy(
+                bundle_id,
+                ScopePolicy::RequireFocusedPane,
+                activation,
+            )
         }
         fn capture_full_window(&mut self, bundle_id: &str) -> Result<ManagedWindow, String> {
-            self.capture_window_with_scope_policy(bundle_id, ScopePolicy::FullWindow)
+            self.capture_full_window_with_policy(bundle_id, WindowActivationPolicy::PreserveFocus)
+        }
+        fn capture_full_window_with_policy(
+            &mut self,
+            bundle_id: &str,
+            activation: WindowActivationPolicy,
+        ) -> Result<ManagedWindow, String> {
+            self.capture_window_with_scope_policy(bundle_id, ScopePolicy::FullWindow, activation)
         }
         fn capture_window_identity(
             &mut self,
             bundle_id: &str,
         ) -> Result<ManagedWindowIdentity, String> {
-            self.register_captured_window(bundle_id)
+            self.capture_window_identity_with_policy(
+                bundle_id,
+                WindowActivationPolicy::PreserveFocus,
+            )
+        }
+        fn capture_window_identity_with_policy(
+            &mut self,
+            bundle_id: &str,
+            activation: WindowActivationPolicy,
+        ) -> Result<ManagedWindowIdentity, String> {
+            self.register_captured_window(bundle_id, activation)
                 .map(|(identity, _)| identity)
         }
         fn capture_for_scroll(&mut self, bundle_id: &str) -> Result<ManagedWindow, String> {
-            self.capture_window_with_scope_policy(bundle_id, ScopePolicy::RequireFocusedPane)
+            self.capture_for_scroll_with_policy(bundle_id, WindowActivationPolicy::PreserveFocus)
+        }
+        fn capture_for_scroll_with_policy(
+            &mut self,
+            bundle_id: &str,
+            activation: WindowActivationPolicy,
+        ) -> Result<ManagedWindow, String> {
+            self.capture_window_with_scope_policy(
+                bundle_id,
+                ScopePolicy::RequireFocusedPane,
+                activation,
+            )
         }
         fn capture_for_window_key(&mut self, bundle_id: &str) -> Result<ManagedWindow, String> {
-            self.capture_window_with_scope_policy(bundle_id, ScopePolicy::AllowFallback)
+            self.capture_for_window_key_with_policy(
+                bundle_id,
+                WindowActivationPolicy::PreserveFocus,
+            )
+        }
+        fn capture_for_window_key_with_policy(
+            &mut self,
+            bundle_id: &str,
+            activation: WindowActivationPolicy,
+        ) -> Result<ManagedWindow, String> {
+            self.capture_window_with_scope_policy(bundle_id, ScopePolicy::AllowFallback, activation)
         }
         fn read(&mut self, target: &ManagedWindowIdentity) -> Result<ManagedWindow, String> {
             self.validate(target)?;
@@ -4206,9 +4341,8 @@ mod macos {
             if !metadata.enabled || !metadata.editable || !element.settable("AXFocused")? {
                 return Err(blocked("ax_input_not_focusable"));
             }
-            let (application, window) = self.validate(target)?;
-            application.set("AXFrontmost", unsafe { kCFBooleanTrue })?;
-            window.action("AXRaise")?;
+            self.validate(target)?;
+            self.activate_window(target)?;
             self.validate(target).map_err(unconfirmed)?;
             element.set("AXFocused", unsafe { kCFBooleanTrue })
         }
@@ -9047,6 +9181,112 @@ mod macos {
                 find_sidebar_row_archive_action(&observation, "cid-absent"),
                 SidebarArchiveLookup::RowNotFound
             );
+        }
+
+        #[test]
+        fn select_target_window_index_resolves_priority_and_strict_mode() {
+            assert_eq!(select_target_window_index(0, None, None, true), None);
+            assert_eq!(select_target_window_index(0, Some(0), Some(0), true), None);
+            assert_eq!(select_target_window_index(0, None, None, false), None);
+
+            assert_eq!(select_target_window_index(1, None, None, true), Some(0));
+            assert_eq!(select_target_window_index(1, None, None, false), Some(0));
+            assert_eq!(select_target_window_index(1, Some(0), None, true), Some(0));
+            assert_eq!(select_target_window_index(1, None, Some(0), true), Some(0));
+
+            assert_eq!(
+                select_target_window_index(3, Some(2), Some(1), true),
+                Some(2)
+            );
+            assert_eq!(select_target_window_index(3, None, Some(1), true), Some(1));
+            assert_eq!(select_target_window_index(3, None, None, true), None);
+            assert_eq!(
+                select_target_window_index(3, Some(3), Some(1), true),
+                Some(1)
+            );
+            assert_eq!(select_target_window_index(3, Some(3), Some(4), true), None);
+
+            assert_eq!(select_target_window_index(3, Some(0), Some(0), false), None);
+            assert_eq!(select_target_window_index(3, None, Some(1), false), None);
+            assert_eq!(select_target_window_index(3, None, None, false), None);
+        }
+
+        #[test]
+        fn activate_window_with_covers_fast_path_convergence_timeout_and_invalidation() {
+            let mut validations = 0usize;
+            let mut activation_calls = 0usize;
+            let fast = activate_window_with(
+                || {
+                    validations += 1;
+                    Ok("Already Frontmost".to_string())
+                },
+                |_| Ok(true),
+                |_| {
+                    activation_calls += 1;
+                    Ok(())
+                },
+                Duration::from_millis(50),
+                Duration::from_millis(5),
+            );
+            assert_eq!(fast, Ok("Already Frontmost".to_string()));
+            assert_eq!(validations, 1);
+            assert_eq!(activation_calls, 0);
+
+            let mut poll_count = 0usize;
+            let mut bg_activations = 0usize;
+            let converged = activate_window_with(
+                || {
+                    poll_count += 1;
+                    Ok((poll_count, format!("Title #{poll_count}")))
+                },
+                |(count, _)| Ok(*count >= 3),
+                |_| {
+                    bg_activations += 1;
+                    Ok(())
+                },
+                Duration::from_secs(2),
+                Duration::from_millis(2),
+            );
+            assert_eq!(converged, Ok((3, "Title #3".to_string())));
+            assert_eq!(bg_activations, 1);
+            assert_eq!(poll_count, 3);
+
+            let mut timeout_validations = 0usize;
+            let mut timeout_activations = 0usize;
+            let timed_out = activate_window_with(
+                || {
+                    timeout_validations += 1;
+                    Ok(())
+                },
+                |_| Ok(false),
+                |_| {
+                    timeout_activations += 1;
+                    Ok(())
+                },
+                Duration::from_millis(20),
+                Duration::from_millis(2),
+            );
+            assert_eq!(timed_out, Err(blocked("target_window_not_focused")));
+            assert_eq!(timeout_activations, 1);
+            assert!(timeout_validations >= 2);
+
+            let mut invalid_polls = 0usize;
+            let invalidated = activate_window_with(
+                || {
+                    invalid_polls += 1;
+                    if invalid_polls == 1 {
+                        Ok(())
+                    } else {
+                        Err(blocked("target_window_changed"))
+                    }
+                },
+                |_| Ok(false),
+                |_| Ok(()),
+                Duration::from_secs(2),
+                Duration::from_millis(5),
+            );
+            assert_eq!(invalidated, Err(blocked("target_window_changed")));
+            assert_eq!(invalid_polls, 2);
         }
     }
 }

@@ -70,6 +70,12 @@ pub struct ManagedControlReadiness {
     pub dictation: Result<ObservedDictationState, String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowActivationPolicy {
+    InteractiveBringToFront,
+    PreserveFocus,
+}
+
 pub trait ManagedAxProvider: Send {
     fn retain_target(&mut self, _target: &ManagedWindowIdentity) -> Result<(), String> {
         Ok(())
@@ -83,8 +89,22 @@ pub trait ManagedAxProvider: Send {
         false
     }
     fn capture(&mut self, bundle_id: &str) -> Result<ManagedWindow, String>;
+    fn capture_with_policy(
+        &mut self,
+        bundle_id: &str,
+        _activation: WindowActivationPolicy,
+    ) -> Result<ManagedWindow, String> {
+        self.capture(bundle_id)
+    }
     fn capture_full_window(&mut self, bundle_id: &str) -> Result<ManagedWindow, String> {
         self.capture(bundle_id)
+    }
+    fn capture_full_window_with_policy(
+        &mut self,
+        bundle_id: &str,
+        _activation: WindowActivationPolicy,
+    ) -> Result<ManagedWindow, String> {
+        self.capture_full_window(bundle_id)
     }
     fn capture_window_identity(
         &mut self,
@@ -92,11 +112,32 @@ pub trait ManagedAxProvider: Send {
     ) -> Result<ManagedWindowIdentity, String> {
         self.capture_full_window(bundle_id).map(|w| w.identity)
     }
+    fn capture_window_identity_with_policy(
+        &mut self,
+        bundle_id: &str,
+        _activation: WindowActivationPolicy,
+    ) -> Result<ManagedWindowIdentity, String> {
+        self.capture_window_identity(bundle_id)
+    }
     fn capture_for_scroll(&mut self, bundle_id: &str) -> Result<ManagedWindow, String> {
         self.capture(bundle_id)
     }
+    fn capture_for_scroll_with_policy(
+        &mut self,
+        bundle_id: &str,
+        _activation: WindowActivationPolicy,
+    ) -> Result<ManagedWindow, String> {
+        self.capture_for_scroll(bundle_id)
+    }
     fn capture_for_window_key(&mut self, bundle_id: &str) -> Result<ManagedWindow, String> {
         self.capture(bundle_id)
+    }
+    fn capture_for_window_key_with_policy(
+        &mut self,
+        bundle_id: &str,
+        _activation: WindowActivationPolicy,
+    ) -> Result<ManagedWindow, String> {
+        self.capture_for_window_key(bundle_id)
     }
     fn read(&mut self, target: &ManagedWindowIdentity) -> Result<ManagedWindow, String>;
     fn read_container(&mut self, target: &ManagedWindowIdentity) -> Result<ManagedWindow, String> {
@@ -849,7 +890,11 @@ impl<P: ManagedAxProvider + 'static> ManagedAxControls<P> {
             .provider
             .lock()
             .map_err(|_| blocked("ax_lock_poisoned"))?;
-        let window = capture(&mut *provider, adapter)?;
+        let window = capture(
+            &mut *provider,
+            adapter,
+            WindowActivationPolicy::PreserveFocus,
+        )?;
         Ok(ManagedControlReadiness {
             editable_inputs: window
                 .controls
@@ -868,7 +913,11 @@ impl<P: ManagedAxProvider + 'static> ManagedAxControls<P> {
             .provider
             .lock()
             .map_err(|_| blocked("ax_lock_poisoned"))?;
-        let window = capture(&mut *provider, adapter)?;
+        let window = capture(
+            &mut *provider,
+            adapter,
+            WindowActivationPolicy::InteractiveBringToFront,
+        )?;
         let mut leases = self
             .dictation_leases
             .lock()
@@ -914,7 +963,11 @@ impl<P: ManagedAxProvider + 'static> ManagedAxControls<P> {
             .map_err(|_| blocked("ax_lock_poisoned"))?;
         match adapter {
             DictationAdapter::Antigravity => {
-                let window = capture(&mut *provider, DictationAdapter::Antigravity)?;
+                let window = capture(
+                    &mut *provider,
+                    DictationAdapter::Antigravity,
+                    WindowActivationPolicy::InteractiveBringToFront,
+                )?;
                 let (active, control) = live_voice_control(&window)?;
                 provider.press(&window.identity, control)?;
                 let deadline = Instant::now() + self.readback_timeout;
@@ -964,7 +1017,11 @@ impl<P: ManagedAxProvider + 'static> ManagedAxControls<P> {
             .provider
             .lock()
             .map_err(|_| blocked("ax_lock_poisoned"))?;
-        let window = capture(&mut *provider, adapter)?;
+        let window = capture(
+            &mut *provider,
+            adapter,
+            WindowActivationPolicy::PreserveFocus,
+        )?;
         self.stop_in_window(&mut *provider, &window, adapter)
     }
 
@@ -974,7 +1031,11 @@ impl<P: ManagedAxProvider + 'static> ManagedAxControls<P> {
             .provider
             .lock()
             .map_err(|_| blocked("ax_lock_poisoned"))?;
-        let window = capture(&mut *provider, adapter)?;
+        let window = capture(
+            &mut *provider,
+            adapter,
+            WindowActivationPolicy::InteractiveBringToFront,
+        )?;
         let mut leases = self
             .dictation_leases
             .lock()
@@ -1050,7 +1111,11 @@ impl<P: ManagedAxProvider + 'static> ManagedAxControls<P> {
             .provider
             .lock()
             .map_err(|_| blocked("ax_lock_poisoned"))?;
-        let window = capture(&mut *provider, adapter)?;
+        let window = capture(
+            &mut *provider,
+            adapter,
+            WindowActivationPolicy::InteractiveBringToFront,
+        )?;
         focus_in_window(&mut *provider, &window.identity, self.readback_timeout).map(|_| ())
     }
 
@@ -1136,7 +1201,8 @@ impl<P: ManagedAxProvider + 'static> ManagedAxControls<P> {
             .provider
             .lock()
             .map_err(|_| blocked("ax_lock_poisoned"))?;
-        let window = provider.capture_full_window("com.google.antigravity")?;
+        let window =
+            self.capture_full_window_for_key(&mut *provider, DictationAdapter::Antigravity)?;
         provider.activate_window(&window.identity)?;
 
         let timeout = if self.readback_timeout.is_zero() {
@@ -1513,7 +1579,10 @@ impl<P: ManagedAxProvider + 'static> ManagedAxControls<P> {
             .provider
             .lock()
             .map_err(|_| blocked("ax_lock_poisoned"))?;
-        let window = provider.capture_full_window("com.google.antigravity")?;
+        let window = provider.capture_full_window_with_policy(
+            "com.google.antigravity",
+            WindowActivationPolicy::InteractiveBringToFront,
+        )?;
         validate_target(&window.identity, "com.google.antigravity")?;
         provider.archive_conversation(&window.identity)
     }
@@ -1526,7 +1595,10 @@ impl<P: ManagedAxProvider + 'static> ManagedAxControls<P> {
             .provider
             .lock()
             .map_err(|_| blocked("ax_lock_poisoned"))?;
-        let identity = provider.capture_window_identity("com.google.antigravity")?;
+        let identity = provider.capture_window_identity_with_policy(
+            "com.google.antigravity",
+            WindowActivationPolicy::InteractiveBringToFront,
+        )?;
         validate_target(&identity, "com.google.antigravity")?;
         let cid = provider.active_conversation_id(&identity)?;
         let trimmed = cid.trim();
@@ -1553,11 +1625,17 @@ impl<P: ManagedAxProvider + 'static> ManagedAxControls<P> {
             } else {
                 SidebarStepDirection::Next
             };
-            let window = provider.capture_full_window(&request.target_bundle_id)?;
+            let window = provider.capture_full_window_with_policy(
+                &request.target_bundle_id,
+                WindowActivationPolicy::InteractiveBringToFront,
+            )?;
             validate_target(&window.identity, &request.target_bundle_id)?;
             return provider.step_sidebar_conversation(&window.identity, direction);
         }
-        let window = provider.capture_for_scroll(&request.target_bundle_id)?;
+        let window = provider.capture_for_scroll_with_policy(
+            &request.target_bundle_id,
+            WindowActivationPolicy::InteractiveBringToFront,
+        )?;
         validate_target(&window.identity, &request.target_bundle_id)?;
         provider.scroll(&window.identity, request)?;
         if request.jump_to_bottom {
@@ -1572,7 +1650,11 @@ impl<P: ManagedAxProvider + 'static> ManagedAxControls<P> {
             .provider
             .lock()
             .map_err(|_| blocked("ax_lock_poisoned"))?;
-        let window = capture(&mut *provider, adapter)?;
+        let window = capture(
+            &mut *provider,
+            adapter,
+            WindowActivationPolicy::InteractiveBringToFront,
+        )?;
         if adapter == DictationAdapter::GrokBot && prompt.is_none() {
             {
                 let mut leases = self
@@ -1663,7 +1745,11 @@ impl<P: ManagedAxProvider + 'static> ManagedAxControls<P> {
             .provider
             .lock()
             .map_err(|_| blocked("ax_lock_poisoned"))?;
-        let window = capture(&mut *provider, adapter)?;
+        let window = capture(
+            &mut *provider,
+            adapter,
+            WindowActivationPolicy::InteractiveBringToFront,
+        )?;
         let control = focus_in_window(&mut *provider, &window.identity, self.readback_timeout)?;
         provider.shortcut(&window.identity, control, key, modifiers)
     }
@@ -1674,7 +1760,11 @@ impl<P: ManagedAxProvider + 'static> ManagedAxControls<P> {
             .provider
             .lock()
             .map_err(|_| blocked("ax_lock_poisoned"))?;
-        let window = capture(&mut *provider, adapter)?;
+        let window = capture(
+            &mut *provider,
+            adapter,
+            WindowActivationPolicy::InteractiveBringToFront,
+        )?;
         let control = focus_in_window(&mut *provider, &window.identity, self.readback_timeout)?;
         provider.insert_text(&window.identity, control, prompt)
     }
@@ -1752,7 +1842,10 @@ impl<P: ManagedAxProvider + 'static> ManagedAxControls<P> {
         adapter: DictationAdapter,
     ) -> Result<ManagedWindow, String> {
         let bundle = adapter_bundle(adapter);
-        let window = provider.capture_for_window_key(bundle)?;
+        let window = provider.capture_for_window_key_with_policy(
+            bundle,
+            WindowActivationPolicy::InteractiveBringToFront,
+        )?;
         validate_target(&window.identity, bundle)?;
         Ok(window)
     }
@@ -1763,7 +1856,10 @@ impl<P: ManagedAxProvider + 'static> ManagedAxControls<P> {
         adapter: DictationAdapter,
     ) -> Result<ManagedWindow, String> {
         let bundle = adapter_bundle(adapter);
-        let window = provider.capture_full_window(bundle)?;
+        let window = provider.capture_full_window_with_policy(
+            bundle,
+            WindowActivationPolicy::InteractiveBringToFront,
+        )?;
         validate_target(&window.identity, bundle)?;
         Ok(window)
     }
@@ -1932,7 +2028,11 @@ impl<P: ManagedAxProvider + 'static> ManagedAxControls<P> {
                     };
                     return Ok((window.identity, confirmed));
                 }
-                let fallback_window = capture(provider, adapter)?;
+                let fallback_window = capture(
+                    provider,
+                    adapter,
+                    WindowActivationPolicy::InteractiveBringToFront,
+                )?;
                 let control =
                     focus_in_window(provider, &fallback_window.identity, self.readback_timeout)?;
                 let cmd = vec!["command".to_string()];
@@ -2290,7 +2390,11 @@ impl<P: ManagedAxProvider + 'static> ManagedAxControls<P> {
             .provider
             .lock()
             .map_err(|_| blocked("ax_lock_poisoned"))?;
-        let mut window = capture(&mut *provider, adapter)?;
+        let mut window = capture(
+            &mut *provider,
+            adapter,
+            WindowActivationPolicy::InteractiveBringToFront,
+        )?;
         validate_target(&window.identity, adapter_bundle(adapter))?;
 
         let is_popover_visible = |w: &ManagedWindow| {
@@ -2463,9 +2567,10 @@ fn validate_target(target: &ManagedWindowIdentity, bundle: &str) -> Result<(), S
 fn capture<P: ManagedAxProvider>(
     provider: &mut P,
     adapter: DictationAdapter,
+    activation: WindowActivationPolicy,
 ) -> Result<ManagedWindow, String> {
     let bundle = adapter_bundle(adapter);
-    let window = provider.capture(bundle)?;
+    let window = provider.capture_with_policy(bundle, activation)?;
     validate_target(&window.identity, bundle)?;
     Ok(window)
 }
