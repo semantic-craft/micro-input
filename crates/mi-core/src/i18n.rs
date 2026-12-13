@@ -632,6 +632,58 @@ pub const CORE_EN_TABLE: &[(&str, &str)] = &[
         "未找到左侧对话导航栏中的会话列表",
         "No conversations found in the left sidebar",
     ),
+    (
+        "未找到明确的目标窗口，请先打开或取消最小化目标窗口",
+        "Target window not found or ambiguous; open or unminimize the target window",
+    ),
+    (
+        "目标窗口未获得前台焦点，请切到目标窗口后重试",
+        "Target window is not focused; bring the target window to front and retry",
+    ),
+    (
+        "目标应用未运行，请先打开目标应用",
+        "Target app is not running; open the target app first",
+    ),
+    (
+        "目标应用当前没有打开的窗口，请先打开窗口",
+        "Target app has no open window; open a window first",
+    ),
+    (
+        "输入框焦点已变化，请重新聚焦输入框后重试",
+        "Input focus changed; refocus the input field and retry",
+    ),
+    (
+        "无法通过辅助功能访问目标应用，请检查应用状态或权限",
+        "Unable to access target app via Accessibility; check app state or permissions",
+    ),
+    (
+        "目标按钮当前不可点击，请检查界面状态后重试",
+        "Target control is not pressable right now; check the UI state and retry",
+    ),
+    (
+        "未找到右侧面板切换按钮，请确认目标窗口处于对话界面",
+        "Right side panel toggle button not found; switch to a chat view",
+    ),
+    (
+        "右侧面板按钮当前不可用，请检查目标窗口状态",
+        "Right side panel control is currently unavailable; check the target window",
+    ),
+    (
+        "无法读取右侧面板当前展开状态，请稍后重试",
+        "Could not read right side panel state; please retry",
+    ),
+    (
+        "未找到 Side Question 入口，请确认目标窗口处于对话界面",
+        "Side Question control not found; switch to a chat view",
+    ),
+    (
+        "Side Question 按钮当前不可用，请检查目标窗口状态",
+        "Side Question control is currently unavailable; check the target window",
+    ),
+    (
+        "未找到可用的模型选择按钮，请先切到对话输入界面",
+        "Model picker control unavailable; switch to an active chat view",
+    ),
 ];
 
 pub fn en_lookup(zh: &str) -> Option<&'static str> {
@@ -757,6 +809,27 @@ fn localize_managed_error_segment(segment: &str, locale: ResolvedLocale) -> Stri
         "archive_conversation_readback" => Some("会话归档回读未确认，请检查左侧会话栏"),
         "sidebar_conversation_step_readback" => Some("侧栏会话切换回读未确认，请检查目标窗口"),
         "sidebar_conversations_unavailable" => Some("未找到左侧对话导航栏中的会话列表"),
+        "ambiguous_or_missing_target_window" => {
+            Some("未找到明确的目标窗口，请先打开或取消最小化目标窗口")
+        }
+        "target_window_not_focused" => Some("目标窗口未获得前台焦点，请切到目标窗口后重试"),
+        "target_application_missing" => Some("目标应用未运行，请先打开目标应用"),
+        "target_window_missing" => Some("目标应用当前没有打开的窗口，请先打开窗口"),
+        "input_focus_changed" => Some("输入框焦点已变化，请重新聚焦输入框后重试"),
+        "ax_application_unavailable" => Some("无法通过辅助功能访问目标应用，请检查应用状态或权限"),
+        "ax_control_not_pressable" => Some("目标按钮当前不可点击，请检查界面状态后重试"),
+        "side_panel_control_not_found" => {
+            Some("未找到右侧面板切换按钮，请确认目标窗口处于对话界面")
+        }
+        "side_panel_unavailable" => Some("右侧面板按钮当前不可用，请检查目标窗口状态"),
+        "side_panel_state_unknown" => Some("无法读取右侧面板当前展开状态，请稍后重试"),
+        "side_question_control_not_found" => {
+            Some("未找到 Side Question 入口，请确认目标窗口处于对话界面")
+        }
+        "side_question_unavailable" => Some("Side Question 按钮当前不可用，请检查目标窗口状态"),
+        "model_picker_control_unavailable" => {
+            Some("未找到可用的模型选择按钮，请先切到对话输入界面")
+        }
         _ => None,
     };
     if let Some(zh) = known_zh {

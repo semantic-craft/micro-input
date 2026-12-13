@@ -1385,3 +1385,110 @@ fn keypad_slot_copy_projections_pin_zh_and_en_while_preserving_software_layers()
             .unwrap()
     ));
 }
+
+#[test]
+fn managed_ax_and_control_error_codes_localize_bilingually_without_generic_fallback() {
+    use mi_core::i18n::{localize_managed_error_detail, relocalize_status_message};
+
+    let generic_fallbacks = [
+        "目标应用当前无法执行该操作",
+        "Target app cannot perform this action right now",
+        "动作回读未确认，请检查目标应用状态",
+        "Action readback unconfirmed; check target app state",
+    ];
+    let cases = [
+        (
+            "ambiguous_or_missing_target_window",
+            "未找到明确的目标窗口，请先打开或取消最小化目标窗口",
+            "Target window not found or ambiguous; open or unminimize the target window",
+        ),
+        (
+            "target_window_not_focused",
+            "目标窗口未获得前台焦点，请切到目标窗口后重试",
+            "Target window is not focused; bring the target window to front and retry",
+        ),
+        (
+            "target_application_missing",
+            "目标应用未运行，请先打开目标应用",
+            "Target app is not running; open the target app first",
+        ),
+        (
+            "target_window_missing",
+            "目标应用当前没有打开的窗口，请先打开窗口",
+            "Target app has no open window; open a window first",
+        ),
+        (
+            "input_focus_changed",
+            "输入框焦点已变化，请重新聚焦输入框后重试",
+            "Input focus changed; refocus the input field and retry",
+        ),
+        (
+            "ax_application_unavailable",
+            "无法通过辅助功能访问目标应用，请检查应用状态或权限",
+            "Unable to access target app via Accessibility; check app state or permissions",
+        ),
+        (
+            "ax_control_not_pressable",
+            "目标按钮当前不可点击，请检查界面状态后重试",
+            "Target control is not pressable right now; check the UI state and retry",
+        ),
+        (
+            "side_panel_control_not_found",
+            "未找到右侧面板切换按钮，请确认目标窗口处于对话界面",
+            "Right side panel toggle button not found; switch to a chat view",
+        ),
+        (
+            "side_panel_unavailable",
+            "右侧面板按钮当前不可用，请检查目标窗口状态",
+            "Right side panel control is currently unavailable; check the target window",
+        ),
+        (
+            "side_panel_state_unknown",
+            "无法读取右侧面板当前展开状态，请稍后重试",
+            "Could not read right side panel state; please retry",
+        ),
+        (
+            "side_question_control_not_found",
+            "未找到 Side Question 入口，请确认目标窗口处于对话界面",
+            "Side Question control not found; switch to a chat view",
+        ),
+        (
+            "side_question_unavailable",
+            "Side Question 按钮当前不可用，请检查目标窗口状态",
+            "Side Question control is currently unavailable; check the target window",
+        ),
+        (
+            "model_picker_control_unavailable",
+            "未找到可用的模型选择按钮，请先切到对话输入界面",
+            "Model picker control unavailable; switch to an active chat view",
+        ),
+    ];
+
+    for (code, expected_zh, expected_en) in cases {
+        for raw in [
+            code.to_string(),
+            format!("blocked:{code}"),
+            format!("unconfirmed:{code}"),
+        ] {
+            let zh = localize_managed_error_detail(&raw, ResolvedLocale::ZhHans);
+            let en = localize_managed_error_detail(&raw, ResolvedLocale::En);
+            assert_eq!(zh, expected_zh, "zh mismatch for {raw}");
+            assert_eq!(en, expected_en, "en mismatch for {raw}");
+            assert!(
+                !generic_fallbacks.contains(&zh.as_str()),
+                "zh must not hit generic fallback for {raw}"
+            );
+            assert!(
+                !generic_fallbacks.contains(&en.as_str()),
+                "en must not hit generic fallback for {raw}"
+            );
+            assert!(!zh.contains(code), "zh leaked raw code {code}");
+            assert!(!en.contains(code), "en leaked raw code {code}");
+            assert!(!contains_cjk(&en), "en contained CJK for {raw}: {en}");
+        }
+        assert_eq!(
+            relocalize_status_message(&format!("未执行 · {expected_zh}"), ResolvedLocale::En),
+            format!("Not executed · {expected_en}")
+        );
+    }
+}

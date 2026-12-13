@@ -1592,8 +1592,49 @@ impl ProjectionInputs<'_> {
                 return Some(localized);
             }
         }
-        self.can_retry_host_cleanup
-            .then(|| crate::i18n::tr("宿主动作清理未确认，输入已暂停", locale).to_string())
+        if self.can_retry_host_cleanup {
+            return Some(crate::i18n::tr("宿主动作清理未确认，输入已暂停", locale).to_string());
+        }
+        self.unassigned_hardware_layer_caution_notice()
+    }
+
+    fn unassigned_hardware_layer_caution_notice(&self) -> Option<String> {
+        if !self.document_store.host_execution_enabled() {
+            return None;
+        }
+        if self
+            .six_layer_view
+            .as_ref()
+            .is_some_and(|view| view.failure.is_some())
+        {
+            return None;
+        }
+        let observed_layer = self
+            .v070_projection
+            .active_layer
+            .filter(|_| self.v070_projection.supported)
+            .or_else(|| self.six_layer_view.as_ref().map(|view| view.observed_layer))?;
+        let board_layer = BoardLayer::try_from(observed_layer).ok()?;
+        let plan = self.document_store.board_layer_plan()?;
+        if plan.route(board_layer) != &BoardLayerRoute::Unassigned {
+            return None;
+        }
+        let assigned_range = format_assigned_slot_range(plan);
+        let notice = match (self.resolved_locale, self.v070_auto_layer_sync_enabled) {
+            (mi_model::ResolvedLocale::En, false) => format!(
+                "Keypad is on unassigned Slot {observed_layer} (no key output); switch to Slots {assigned_range} or enable Sync Keypad Slot on Switch"
+            ),
+            (mi_model::ResolvedLocale::En, true) => format!(
+                "Keypad is on unassigned Slot {observed_layer} (no key output); switch back to Slots {assigned_range}"
+            ),
+            (mi_model::ResolvedLocale::ZhHans, false) => format!(
+                "小键盘当前位于未分配档位 {observed_layer}（无按键输出），请切回档位 {assigned_range} 或开启「同步切换小键盘档位」"
+            ),
+            (mi_model::ResolvedLocale::ZhHans, true) => format!(
+                "小键盘当前位于未分配档位 {observed_layer}（无按键输出），请切回档位 {assigned_range}"
+            ),
+        };
+        Some(notice)
     }
 
     pub(super) fn build_status_menu_projection(
@@ -2781,4 +2822,28 @@ fn is_session_slot_action(action: &Action, slot_idx: usize) -> bool {
     action.id == open_id
         || action.id == COCKPIT_SLOT_IDS[slot_idx]
         || action.payload.get("command").and_then(|v| v.as_str()) == Some(SLOT_OPEN_CMDS[slot_idx])
+}
+
+fn format_assigned_slot_range(plan: &BoardLayerPlan) -> String {
+    let assigned: Vec<u8> = BoardLayer::ALL
+        .into_iter()
+        .filter(|&layer| plan.route(layer) != &BoardLayerRoute::Unassigned)
+        .map(BoardLayer::number)
+        .collect();
+    if assigned.is_empty() {
+        return "1–4".to_string();
+    }
+    let first = assigned[0];
+    let last = assigned[assigned.len() - 1];
+    if assigned.len() == 1 {
+        first.to_string()
+    } else if assigned.len() == usize::from(last - first + 1) {
+        format!("{first}–{last}")
+    } else {
+        assigned
+            .into_iter()
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
+            .join("/")
+    }
 }
