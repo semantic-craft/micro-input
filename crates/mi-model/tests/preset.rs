@@ -1471,9 +1471,9 @@ fn antigravity_v160_migrates_back_to_session_top_six_and_side_panel_joystick_whi
         );
     }
     for (binding, cmd) in [
-        ("AG15", "sidebar-scroll-up"),
+        ("AG15", "sidebar-group-by-status"),
         ("AG16", "open-side-panel"),
-        ("AG17", "sidebar-scroll-down"),
+        ("AG17", "sidebar-group-by-project"),
         ("AG18", "close-side-panel"),
     ] {
         assert_eq!(
@@ -1556,10 +1556,24 @@ fn antigravity_v160_migrates_back_to_session_top_six_and_side_panel_joystick_whi
         );
     }
     assert_eq!(
+        mi_model::host_router::resolve_host_action(&d.document, Some(&ag_pid), "AG15", true),
+        Some(mi_model::host_router::ResolvedHostAction::AgentCommand {
+            adapter: "antigravity".into(),
+            command: "sidebar-group-by-status".into(),
+        })
+    );
+    assert_eq!(
         mi_model::host_router::resolve_host_action(&d.document, Some(&ag_pid), "AG16", true),
         Some(mi_model::host_router::ResolvedHostAction::AgentCommand {
             adapter: "antigravity".into(),
             command: "open-side-panel".into(),
+        })
+    );
+    assert_eq!(
+        mi_model::host_router::resolve_host_action(&d.document, Some(&ag_pid), "AG17", true),
+        Some(mi_model::host_router::ResolvedHostAction::AgentCommand {
+            adapter: "antigravity".into(),
+            command: "sidebar-group-by-project".into(),
         })
     );
     assert_eq!(
@@ -1855,14 +1869,14 @@ fn antigravity_archive_slot7_and_sidebar_scroll_joystick_migrate_in_place_preser
         mi_model::host_router::resolve_host_action(&d.document, Some(&ag_pid), "AG15", true),
         Some(mi_model::host_router::ResolvedHostAction::AgentCommand {
             adapter: "antigravity".into(),
-            command: "sidebar-scroll-up".into(),
+            command: "sidebar-group-by-status".into(),
         })
     );
     assert_eq!(
         mi_model::host_router::resolve_host_action(&d.document, Some(&ag_pid), "AG17", true),
         Some(mi_model::host_router::ResolvedHostAction::AgentCommand {
             adapter: "antigravity".into(),
-            command: "sidebar-scroll-down".into(),
+            command: "sidebar-group-by-project".into(),
         })
     );
 
@@ -1978,7 +1992,7 @@ fn antigravity_archive_slot7_and_sidebar_scroll_joystick_migrate_in_place_preser
         mi_model::host_router::resolve_host_action(&d.document, Some(&ag_pid), "AG15", true),
         Some(mi_model::host_router::ResolvedHostAction::AgentCommand {
             adapter: "antigravity".into(),
-            command: "sidebar-scroll-up".into(),
+            command: "sidebar-group-by-status".into(),
         })
     );
     assert!(matches!(
@@ -1990,7 +2004,7 @@ fn antigravity_archive_slot7_and_sidebar_scroll_joystick_migrate_in_place_preser
         mi_model::host_router::resolve_host_action(&d.document, Some(&ag_pid), "AG17", true),
         Some(mi_model::host_router::ResolvedHostAction::AgentCommand {
             adapter: "antigravity".into(),
-            command: "sidebar-scroll-down".into(),
+            command: "sidebar-group-by-project".into(),
         })
     );
 
@@ -2095,7 +2109,7 @@ fn antigravity_pre_v2_archive_slot7_migrates_once_and_post_v2_manual_archive_is_
             Some(&json!({
                 "kind": "starter-profile",
                 "preset": "antigravity",
-                "version": preset::ANTIGRAVITY_STARTER_VERSION_COPY_CID_SLOT7,
+                "version": preset::ANTIGRAVITY_STARTER_VERSION_SIDEBAR_GROUPING_JOYSTICK,
             }))
         );
 
@@ -2146,7 +2160,7 @@ fn antigravity_pre_v2_archive_slot7_migrates_once_and_post_v2_manual_archive_is_
             Some(&json!({
                 "kind": "starter-profile",
                 "preset": "antigravity",
-                "version": preset::ANTIGRAVITY_STARTER_VERSION_COPY_CID_SLOT7,
+                "version": preset::ANTIGRAVITY_STARTER_VERSION_SIDEBAR_GROUPING_JOYSTICK,
             }))
         );
         if customize_other_slot {
@@ -2182,4 +2196,305 @@ fn antigravity_pre_v2_archive_slot7_migrates_once_and_post_v2_manual_archive_is_
             })
         );
     }
+}
+
+#[test]
+fn antigravity_sidebar_grouping_and_sidebar_scroll_are_verified_catalog_actions() {
+    let catalog = mi_model::draft::actions();
+    for (id, expected_cmd, expected_en_name, expected_en_short) in [
+        (
+            "ag-sidebar-group-by-status",
+            "sidebar-group-by-status",
+            "Antigravity · Group Sidebar by Status",
+            "By Status",
+        ),
+        (
+            "ag-sidebar-group-by-project",
+            "sidebar-group-by-project",
+            "Antigravity · Group Sidebar by Project",
+            "By Project",
+        ),
+        (
+            "ag-sidebar-scroll-up",
+            "sidebar-scroll-up",
+            "Previous Sidebar Conversation",
+            "Prev Sidebar",
+        ),
+        (
+            "ag-sidebar-scroll-down",
+            "sidebar-scroll-down",
+            "Next Sidebar Conversation",
+            "Next Sidebar",
+        ),
+    ] {
+        let action = catalog
+            .iter()
+            .find(|a| a.id == id)
+            .unwrap_or_else(|| panic!("missing built-in action {id}"));
+        action.validate().unwrap();
+        assert_eq!(action.payload["adapter"], "antigravity");
+        assert_eq!(action.payload["command"], expected_cmd);
+        let cap = mi_model::action_library::capability(action, false);
+        assert!(cap.host_required, "{id} must require host");
+        assert!(
+            cap.execution_available,
+            "{id} must be verified desktop action"
+        );
+        let en = mi_model::i18n::localize_action(action, mi_model::ResolvedLocale::En);
+        assert_eq!(en.name, expected_en_name);
+        assert_eq!(en.short_label, expected_en_short);
+        assert!(!en.summary.is_empty());
+    }
+}
+
+#[test]
+fn antigravity_v2_sidebar_scroll_joystick_migrates_once_and_preserves_v3_rebinds_and_custom_slots()
+{
+    let catalog = mi_model::draft::actions();
+    let scroll_up = catalog
+        .iter()
+        .find(|a| a.id == "ag-sidebar-scroll-up")
+        .unwrap()
+        .clone();
+    let scroll_down = catalog
+        .iter()
+        .find(|a| a.id == "ag-sidebar-scroll-down")
+        .unwrap()
+        .clone();
+    let archive_action = catalog
+        .iter()
+        .find(|a| a.id == "ag-archive-conversation")
+        .unwrap()
+        .clone();
+
+    let v2_source = json!({
+        "kind": "starter-profile",
+        "preset": "antigravity",
+        "version": preset::ANTIGRAVITY_STARTER_VERSION_COPY_CID_SLOT7,
+    });
+    let v3_source = json!({
+        "kind": "starter-profile",
+        "preset": "antigravity",
+        "version": preset::ANTIGRAVITY_STARTER_VERSION_SIDEBAR_GROUPING_JOYSTICK,
+    });
+
+    let mut d = Draft::default();
+    let ids = preset::install_agent_starter_profiles(&mut d).unwrap();
+    let ag_pid = ids
+        .iter()
+        .find(|pid| d.document.editable.graph.profiles[*pid].name == "Antigravity")
+        .unwrap()
+        .clone();
+    let ag_lid = d.document.editable.graph.profiles[&ag_pid].layer_order[0].clone();
+
+    d.assign(&json!(ag_pid), &json!(ag_lid), 16, scroll_up.clone())
+        .unwrap();
+    d.assign(&json!(ag_pid), &json!(ag_lid), 18, scroll_down.clone())
+        .unwrap();
+    d.mutate(|doc| {
+        doc.editable
+            .source_refs
+            .insert(ag_pid.clone(), v2_source.clone());
+        Ok(())
+    })
+    .unwrap();
+
+    assert!(
+        preset::antigravity_layer_needs_sidebar_scroll_joystick_migration(&d.document, &ag_lid)
+    );
+    assert!(preset::starter_profile_needs_legacy_spec_migration(
+        &d.document,
+        &ag_pid
+    ));
+
+    let rev_before = d.revision;
+    preset::install_agent_starter_profiles(&mut d).unwrap();
+    assert_eq!(d.revision, rev_before + 1);
+    assert!(
+        !preset::antigravity_layer_needs_sidebar_scroll_joystick_migration(&d.document, &ag_lid)
+    );
+    assert!(!preset::starter_profile_needs_legacy_spec_migration(
+        &d.document,
+        &ag_pid
+    ));
+    assert_eq!(
+        d.document.editable.source_refs.get(&ag_pid),
+        Some(&v3_source)
+    );
+    assert_eq!(
+        mi_model::host_router::resolve_host_action(&d.document, Some(&ag_pid), "AG15", true),
+        Some(mi_model::host_router::ResolvedHostAction::AgentCommand {
+            adapter: "antigravity".into(),
+            command: "sidebar-group-by-status".into(),
+        })
+    );
+    assert_eq!(
+        mi_model::host_router::resolve_host_action(&d.document, Some(&ag_pid), "AG17", true),
+        Some(mi_model::host_router::ResolvedHostAction::AgentCommand {
+            adapter: "antigravity".into(),
+            command: "sidebar-group-by-project".into(),
+        })
+    );
+
+    let rev_after_migrate = d.revision;
+    preset::install_agent_starter_profiles(&mut d).unwrap();
+    assert_eq!(d.revision, rev_after_migrate);
+
+    d.assign(&json!(ag_pid), &json!(ag_lid), 16, scroll_up.clone())
+        .unwrap();
+    d.assign(&json!(ag_pid), &json!(ag_lid), 18, scroll_down.clone())
+        .unwrap();
+    assert!(
+        !preset::antigravity_layer_needs_sidebar_scroll_joystick_migration(&d.document, &ag_lid)
+    );
+    assert!(!preset::starter_profile_needs_legacy_spec_migration(
+        &d.document,
+        &ag_pid
+    ));
+    let rev_after_rebind = d.revision;
+    preset::install_agent_starter_profiles(&mut d).unwrap();
+    assert_eq!(d.revision, rev_after_rebind);
+    assert_eq!(
+        mi_model::host_router::resolve_host_action(&d.document, Some(&ag_pid), "AG15", true),
+        Some(mi_model::host_router::ResolvedHostAction::AgentCommand {
+            adapter: "antigravity".into(),
+            command: "sidebar-scroll-up".into(),
+        })
+    );
+    assert_eq!(
+        mi_model::host_router::resolve_host_action(&d.document, Some(&ag_pid), "AG17", true),
+        Some(mi_model::host_router::ResolvedHostAction::AgentCommand {
+            adapter: "antigravity".into(),
+            command: "sidebar-scroll-down".into(),
+        })
+    );
+
+    let custom_shortcut = Action {
+        id: "custom-slot-16-shortcut".into(),
+        name: "自定义上推快捷键".into(),
+        category: "快捷键".into(),
+        detail: "保留".into(),
+        payload: json!({
+            "type": "shortcut",
+            "key": "k",
+            "modifiers": ["command"],
+            "target": "com.google.antigravity"
+        }),
+    };
+    d.assign(&json!(ag_pid), &json!(ag_lid), 16, custom_shortcut.clone())
+        .unwrap();
+    d.assign(&json!(ag_pid), &json!(ag_lid), 18, scroll_down.clone())
+        .unwrap();
+    d.mutate(|doc| {
+        doc.editable
+            .source_refs
+            .insert(ag_pid.clone(), v2_source.clone());
+        Ok(())
+    })
+    .unwrap();
+    preset::install_agent_starter_profiles(&mut d).unwrap();
+    assert_eq!(
+        d.document.editable.source_refs.get(&ag_pid),
+        Some(&v3_source)
+    );
+    assert!(matches!(
+        mi_model::host_router::resolve_host_action(&d.document, Some(&ag_pid), "AG15", true),
+        Some(mi_model::host_router::ResolvedHostAction::Shortcut { key, .. }) if key == "k"
+    ));
+    assert_eq!(
+        mi_model::host_router::resolve_host_action(&d.document, Some(&ag_pid), "AG17", true),
+        Some(mi_model::host_router::ResolvedHostAction::AgentCommand {
+            adapter: "antigravity".into(),
+            command: "sidebar-group-by-project".into(),
+        })
+    );
+
+    let custom_down = Action {
+        id: "custom-slot-18-text".into(),
+        name: "自定义下推文本".into(),
+        category: "文本".into(),
+        detail: "保留".into(),
+        payload: json!({"type": "text", "text": "keep-slot18"}),
+    };
+    d.assign(&json!(ag_pid), &json!(ag_lid), 16, custom_shortcut)
+        .unwrap();
+    d.assign(&json!(ag_pid), &json!(ag_lid), 18, custom_down)
+        .unwrap();
+    d.mutate(|doc| {
+        doc.editable.source_refs.insert(ag_pid.clone(), v2_source);
+        Ok(())
+    })
+    .unwrap();
+    preset::install_agent_starter_profiles(&mut d).unwrap();
+    assert_eq!(
+        d.document.editable.source_refs.get(&ag_pid),
+        Some(&v3_source)
+    );
+    assert!(matches!(
+        mi_model::host_router::resolve_host_action(&d.document, Some(&ag_pid), "AG15", true),
+        Some(mi_model::host_router::ResolvedHostAction::Shortcut { key, .. }) if key == "k"
+    ));
+    assert!(matches!(
+        mi_model::host_router::resolve_host_action(&d.document, Some(&ag_pid), "AG17", true),
+        Some(mi_model::host_router::ResolvedHostAction::PasteText { text, .. })
+            if text == "keep-slot18"
+    ));
+
+    d.assign(&json!(ag_pid), &json!(ag_lid), 7, archive_action)
+        .unwrap();
+    d.assign(&json!(ag_pid), &json!(ag_lid), 16, scroll_up)
+        .unwrap();
+    d.assign(&json!(ag_pid), &json!(ag_lid), 18, scroll_down)
+        .unwrap();
+    d.assign(
+        &json!(ag_pid),
+        &json!(ag_lid),
+        9,
+        Action {
+            id: "custom-slot9".into(),
+            name: "自定义槽位9".into(),
+            category: "文本".into(),
+            detail: "保留".into(),
+            payload: json!({"type": "text", "text": "keep-slot9"}),
+        },
+    )
+    .unwrap();
+    d.mutate(|doc| {
+        doc.editable.source_refs.remove(&ag_pid);
+        Ok(())
+    })
+    .unwrap();
+    let rev_before_combined = d.revision;
+    preset::install_agent_starter_profiles(&mut d).unwrap();
+    assert_eq!(d.revision, rev_before_combined + 1);
+    assert_eq!(
+        d.document.editable.source_refs.get(&ag_pid),
+        Some(&v3_source)
+    );
+    assert_eq!(
+        mi_model::host_router::resolve_host_action(&d.document, Some(&ag_pid), "AG07", true),
+        Some(mi_model::host_router::ResolvedHostAction::AgentCommand {
+            adapter: "antigravity".into(),
+            command: "copy-conversation-id".into(),
+        })
+    );
+    assert_eq!(
+        mi_model::host_router::resolve_host_action(&d.document, Some(&ag_pid), "AG15", true),
+        Some(mi_model::host_router::ResolvedHostAction::AgentCommand {
+            adapter: "antigravity".into(),
+            command: "sidebar-group-by-status".into(),
+        })
+    );
+    assert_eq!(
+        mi_model::host_router::resolve_host_action(&d.document, Some(&ag_pid), "AG17", true),
+        Some(mi_model::host_router::ResolvedHostAction::AgentCommand {
+            adapter: "antigravity".into(),
+            command: "sidebar-group-by-project".into(),
+        })
+    );
+    assert!(matches!(
+        mi_model::host_router::resolve_host_action(&d.document, Some(&ag_pid), "AG09", true),
+        Some(mi_model::host_router::ResolvedHostAction::PasteText { text, .. })
+            if text == "keep-slot9"
+    ));
 }

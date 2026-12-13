@@ -3096,9 +3096,9 @@ fn coding_agent_top_six_defaults_migrate_cockpit_slots_and_preserve_explicit_ses
             );
         }
         for (binding, cmd) in [
-            ("AG15", "sidebar-scroll-up"),
+            ("AG15", "sidebar-group-by-status"),
             ("AG16", "open-side-panel"),
-            ("AG17", "sidebar-scroll-down"),
+            ("AG17", "sidebar-group-by-project"),
             ("AG18", "close-side-panel"),
         ] {
             assert_eq!(
@@ -3305,10 +3305,24 @@ fn coding_agent_top_six_defaults_migrate_cockpit_slots_and_preserve_explicit_ses
             );
         }
         assert_eq!(
+            resolve_host_action(doc, Some(&ag_pid), "AG15", true),
+            Some(ResolvedHostAction::AgentCommand {
+                adapter: "antigravity".into(),
+                command: "sidebar-group-by-status".into(),
+            })
+        );
+        assert_eq!(
             resolve_host_action(doc, Some(&ag_pid), "AG16", true),
             Some(ResolvedHostAction::AgentCommand {
                 adapter: "antigravity".into(),
                 command: "open-side-panel".into(),
+            })
+        );
+        assert_eq!(
+            resolve_host_action(doc, Some(&ag_pid), "AG17", true),
+            Some(ResolvedHostAction::AgentCommand {
+                adapter: "antigravity".into(),
+                command: "sidebar-group-by-project".into(),
             })
         );
         assert_eq!(
@@ -3778,7 +3792,7 @@ fn prepare_desktop_profiles_migrates_pre_v2_antigravity_slot7_and_preserves_post
         Some(&json!({
             "kind": "starter-profile",
             "preset": "antigravity",
-            "version": mi_model::preset::ANTIGRAVITY_STARTER_VERSION_COPY_CID_SLOT7,
+            "version": mi_model::preset::ANTIGRAVITY_STARTER_VERSION_SIDEBAR_GROUPING_JOYSTICK,
         }))
     );
 
@@ -3812,6 +3826,211 @@ fn prepare_desktop_profiles_migrates_pre_v2_antigravity_slot7_and_preserves_post
         Some(ResolvedHostAction::AgentCommand {
             adapter: "antigravity".into(),
             command: "archive-conversation".into(),
+        })
+    );
+}
+
+#[test]
+fn prepare_desktop_profiles_migrates_v2_antigravity_sidebar_scroll_joystick_and_runtime_plan_preserving_v3_rebind(
+) {
+    use mi_model::host_router::{resolve_host_action, BottomRowLayout, ResolvedHostAction};
+    use serde_json::json;
+
+    let temp = TempDir::new().unwrap();
+    let mut store = WorkbenchStore::open_isolated(temp.path()).unwrap();
+    let find_pid = |s: &WorkbenchStore, name: &str| {
+        s.document_store
+            .draft
+            .document
+            .editable
+            .graph
+            .profiles
+            .iter()
+            .find(|(_, p)| p.name == name)
+            .unwrap()
+            .0
+            .clone()
+    };
+    let native_codex_pid = find_pid(&store, "Codex");
+    let ag_pid = find_pid(&store, "Antigravity");
+    let dsh_pid = find_pid(&store, "DeepSeek Coder (DSH)");
+    let ag_lid =
+        store.document_store.draft.document.editable.graph.profiles[&ag_pid].layer_order[0].clone();
+
+    let catalog = mi_model::draft::actions();
+    let scroll_up = catalog
+        .iter()
+        .find(|a| a.id == "ag-sidebar-scroll-up")
+        .unwrap()
+        .clone();
+    let scroll_down = catalog
+        .iter()
+        .find(|a| a.id == "ag-sidebar-scroll-down")
+        .unwrap()
+        .clone();
+
+    store
+        .document_store
+        .update(|draft| {
+            draft.assign(&json!(ag_pid), &json!(ag_lid), 16, scroll_up.clone())?;
+            draft.assign(&json!(ag_pid), &json!(ag_lid), 18, scroll_down.clone())?;
+            draft.mutate(|doc| {
+                doc.editable.source_refs.insert(
+                    ag_pid.clone(),
+                    json!({
+                        "kind": "starter-profile",
+                        "preset": "antigravity",
+                        "version": mi_model::preset::ANTIGRAVITY_STARTER_VERSION_COPY_CID_SLOT7,
+                    }),
+                );
+                Ok(())
+            })
+        })
+        .unwrap();
+    assert!(!store.has_all_desktop_agent_presets());
+
+    let desired = mi_model::board_layers::BoardLayerPlan::recommended(
+        native_codex_pid,
+        ag_pid.clone(),
+        dsh_pid,
+    );
+    let applied_plan = mi_model::apply::AppliedSixLayerPlan::compile(
+        &desired,
+        &store.document_store.draft.document,
+        BottomRowLayout::Split,
+        true,
+    )
+    .unwrap();
+    let saved_runtime = json!({
+        "version": 1,
+        "installation": {
+            "status": "Applied",
+            "plan": applied_plan,
+            "target": {
+                "vendor_id": 0x303A,
+                "product_id": 0x8298,
+                "location_id": 0,
+                "usb_parent": 0,
+                "vendor_path": ""
+            },
+            "profile_index": 0,
+            "backup": temp.path().join("backup"),
+            "config": {
+                "path": temp.path().join("karabiner.json"),
+                "original": [],
+                "installed": [],
+                "profile_name": "Default profile",
+                "installed_device": {}
+            }
+        }
+    });
+    std::fs::write(
+        temp.path().join("workbench.json"),
+        serde_json::to_vec(&store.document_store.draft.document).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        temp.path().join("six-layer-runtime.json"),
+        serde_json::to_vec_pretty(&saved_runtime).unwrap(),
+    )
+    .unwrap();
+    drop(store);
+
+    let mut migrated = WorkbenchStore::open_isolated(temp.path()).unwrap();
+    assert!(migrated.has_all_desktop_agent_presets());
+    assert_eq!(
+        resolve_host_action(
+            &migrated.document_store.draft.document,
+            Some(&ag_pid),
+            "AG15",
+            true
+        ),
+        Some(ResolvedHostAction::AgentCommand {
+            adapter: "antigravity".into(),
+            command: "sidebar-group-by-status".into(),
+        })
+    );
+    assert_eq!(
+        resolve_host_action(
+            &migrated.document_store.draft.document,
+            Some(&ag_pid),
+            "AG17",
+            true
+        ),
+        Some(ResolvedHostAction::AgentCommand {
+            adapter: "antigravity".into(),
+            command: "sidebar-group-by-project".into(),
+        })
+    );
+    assert_eq!(
+        migrated
+            .document_store
+            .draft
+            .document
+            .editable
+            .source_refs
+            .get(&ag_pid),
+        Some(&json!({
+            "kind": "starter-profile",
+            "preset": "antigravity",
+            "version": mi_model::preset::ANTIGRAVITY_STARTER_VERSION_SIDEBAR_GROUPING_JOYSTICK,
+        }))
+    );
+    let migrated_ag_host = migrated
+        .six_layer_state()
+        .installation
+        .as_ref()
+        .unwrap()
+        .plan
+        .hosts
+        .iter()
+        .find(|h| h.profile_id == ag_pid)
+        .unwrap();
+    assert_eq!(
+        migrated_ag_host.actions[16],
+        Some(ResolvedHostAction::AgentCommand {
+            adapter: "antigravity".into(),
+            command: "sidebar-group-by-status".into(),
+        })
+    );
+    assert_eq!(
+        migrated_ag_host.actions[18],
+        Some(ResolvedHostAction::AgentCommand {
+            adapter: "antigravity".into(),
+            command: "sidebar-group-by-project".into(),
+        })
+    );
+
+    migrated
+        .document_store
+        .update(|draft| draft.assign(&json!(ag_pid), &json!(ag_lid), 16, scroll_up.clone()))
+        .unwrap();
+    assert!(migrated.has_all_desktop_agent_presets());
+    let rev_before = migrated.document_store.draft.revision;
+    migrated.prepare_desktop_profiles().unwrap();
+    assert_eq!(migrated.document_store.draft.revision, rev_before);
+    let saved_bytes = serde_json::to_vec(&migrated.document_store.draft.document).unwrap();
+    std::fs::write(temp.path().join("workbench.json"), &saved_bytes).unwrap();
+    drop(migrated);
+
+    let mut reopened = WorkbenchStore::open_isolated(temp.path()).unwrap();
+    assert!(reopened.has_all_desktop_agent_presets());
+    reopened.prepare_desktop_profiles().unwrap();
+    assert_eq!(reopened.document_store.draft.revision, rev_before);
+    assert_eq!(
+        std::fs::read(temp.path().join("workbench.json")).unwrap(),
+        saved_bytes
+    );
+    assert_eq!(
+        resolve_host_action(
+            &reopened.document_store.draft.document,
+            Some(&ag_pid),
+            "AG15",
+            true
+        ),
+        Some(ResolvedHostAction::AgentCommand {
+            adapter: "antigravity".into(),
+            command: "sidebar-scroll-up".into(),
         })
     );
 }

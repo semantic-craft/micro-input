@@ -244,9 +244,13 @@ impl SavedSixLayerState {
                 let d18 = slot_action("logical-18");
                 let d19 = slot_action("logical-19");
                 let doc_has_canonical_joystick =
-                    is_action_cmd(d16, "ag-sidebar-scroll-up", "sidebar-scroll-up")
+                    is_action_cmd(d16, "ag-sidebar-group-by-status", "sidebar-group-by-status")
                         && is_action_cmd(d17, "ag-open-side-panel", "open-side-panel")
-                        && is_action_cmd(d18, "ag-sidebar-scroll-down", "sidebar-scroll-down")
+                        && is_action_cmd(
+                            d18,
+                            "ag-sidebar-group-by-project",
+                            "sidebar-group-by-project",
+                        )
                         && is_action_cmd(d19, "ag-close-side-panel", "close-side-panel");
                 if host.actions.len() >= 20 {
                     if doc_has_canonical_joystick {
@@ -263,14 +267,14 @@ impl SavedSixLayerState {
                         let baked_legacy_nav_joystick = matches!(
                             host.actions[16].as_ref(),
                             Some(ResolvedHostAction::AgentCommand { command, .. })
-                                if command == "scroll-up"
+                                if matches!(command.as_str(), "scroll-up" | "sidebar-scroll-up")
                         ) && matches!(
                             host.actions[17].as_ref(),
                             Some(ResolvedHostAction::Shortcut { key, .. }) if key == "["
                         ) && matches!(
                             host.actions[18].as_ref(),
                             Some(ResolvedHostAction::AgentCommand { command, .. })
-                                if command == "scroll-down"
+                                if matches!(command.as_str(), "scroll-down" | "sidebar-scroll-down")
                         ) && matches!(
                             host.actions[19].as_ref(),
                             Some(ResolvedHostAction::Shortcut { key, .. }) if key == "]"
@@ -279,7 +283,7 @@ impl SavedSixLayerState {
                             host.joystick_mode = None;
                             host.actions[16] = Some(ResolvedHostAction::AgentCommand {
                                 adapter: "antigravity".into(),
-                                command: "sidebar-scroll-up".into(),
+                                command: "sidebar-group-by-status".into(),
                             });
                             host.actions[17] = Some(ResolvedHostAction::AgentCommand {
                                 adapter: "antigravity".into(),
@@ -287,7 +291,7 @@ impl SavedSixLayerState {
                             });
                             host.actions[18] = Some(ResolvedHostAction::AgentCommand {
                                 adapter: "antigravity".into(),
-                                command: "sidebar-scroll-down".into(),
+                                command: "sidebar-group-by-project".into(),
                             });
                             host.actions[19] = Some(ResolvedHostAction::AgentCommand {
                                 adapter: "antigravity".into(),
@@ -296,7 +300,23 @@ impl SavedSixLayerState {
                             changed = true;
                         }
                     }
-                    if is_action_cmd(d16, "ag-sidebar-scroll-up", "sidebar-scroll-up")
+                    if is_action_cmd(d16, "ag-sidebar-group-by-status", "sidebar-group-by-status")
+                        && matches!(
+                            host.actions[16].as_ref(),
+                            Some(ResolvedHostAction::AgentCommand { adapter, command })
+                                if adapter == "antigravity"
+                                    && matches!(
+                                        command.as_str(),
+                                        "scroll-up" | "sidebar-scroll-up"
+                                    )
+                        )
+                    {
+                        host.actions[16] = Some(ResolvedHostAction::AgentCommand {
+                            adapter: "antigravity".into(),
+                            command: "sidebar-group-by-status".into(),
+                        });
+                        changed = true;
+                    } else if is_action_cmd(d16, "ag-sidebar-scroll-up", "sidebar-scroll-up")
                         && matches!(
                             host.actions[16].as_ref(),
                             Some(ResolvedHostAction::AgentCommand { adapter, command })
@@ -309,7 +329,25 @@ impl SavedSixLayerState {
                         });
                         changed = true;
                     }
-                    if is_action_cmd(d18, "ag-sidebar-scroll-down", "sidebar-scroll-down")
+                    if is_action_cmd(
+                        d18,
+                        "ag-sidebar-group-by-project",
+                        "sidebar-group-by-project",
+                    ) && matches!(
+                        host.actions[18].as_ref(),
+                        Some(ResolvedHostAction::AgentCommand { adapter, command })
+                            if adapter == "antigravity"
+                                && matches!(
+                                    command.as_str(),
+                                    "scroll-down" | "sidebar-scroll-down"
+                                )
+                    ) {
+                        host.actions[18] = Some(ResolvedHostAction::AgentCommand {
+                            adapter: "antigravity".into(),
+                            command: "sidebar-group-by-project".into(),
+                        });
+                        changed = true;
+                    } else if is_action_cmd(d18, "ag-sidebar-scroll-down", "sidebar-scroll-down")
                         && matches!(
                             host.actions[18].as_ref(),
                             Some(ResolvedHostAction::AgentCommand { adapter, command })

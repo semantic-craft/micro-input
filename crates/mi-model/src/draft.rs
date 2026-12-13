@@ -821,6 +821,8 @@ pub fn actions() -> Vec<Action> {
                 ("ag-side-question", "Antigravity · 打开 Side Question", "Agent", "打开 Antigravity Side Question 侧栏提问并聚焦输入框", json!({"type":"agent_command","adapter":"antigravity","command":"side-question"})),
                 ("ag-open-side-panel", "Antigravity · 打开右边栏", "Agent", "展开 Antigravity 右侧边栏（若已展开则保持不变）", json!({"type":"agent_command","adapter":"antigravity","command":"open-side-panel"})),
                 ("ag-close-side-panel", "Antigravity · 关闭右边栏", "Agent", "收起 Antigravity 右侧边栏（若已收起则保持不变）", json!({"type":"agent_command","adapter":"antigravity","command":"close-side-panel"})),
+                ("ag-sidebar-group-by-status", "Antigravity · 侧栏按状态分组", "Agent", "将 Antigravity 左侧会话栏切换为按状态分组（Group By → Status）", json!({"type":"agent_command","adapter":"antigravity","command":"sidebar-group-by-status"})),
+                ("ag-sidebar-group-by-project", "Antigravity · 侧栏按项目分组", "Agent", "将 Antigravity 左侧会话栏切换为按项目分组（Group By → Project）", json!({"type":"agent_command","adapter":"antigravity","command":"sidebar-group-by-project"})),
                 ("ag-archive-conversation", "归档当前会话", "Agent", "归档 Antigravity 当前打开的会话", json!({"type":"agent_command","adapter":"antigravity","command":"archive-conversation"})),
                 ("ag-copy-conversation-id", "复制当前会话 ID", "Agent", "复制 Antigravity 当前打开会话的 ID 到剪贴板", json!({"type":"agent_command","adapter":"antigravity","command":"copy-conversation-id"})),
                 ("codex-scroll-up", "Codex · 向上滚动对话", "Agent", "向上滚动 Codex 当前对话内容（不抢占窗口焦点）", json!({"type":"agent_command","adapter":"codex","command":"scroll-up"})),

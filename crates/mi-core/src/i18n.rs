@@ -684,6 +684,38 @@ pub const CORE_EN_TABLE: &[(&str, &str)] = &[
         "未找到可用的模型选择按钮，请先切到对话输入界面",
         "Model picker control unavailable; switch to an active chat view",
     ),
+    (
+        "当前目标应用不支持侧栏分组切换",
+        "Current target app does not support sidebar grouping",
+    ),
+    (
+        "未找到左侧栏视图设置按钮，请先展开左侧会话栏",
+        "Sidebar view settings button not found; expand the left sidebar first",
+    ),
+    (
+        "左侧栏视图设置按钮当前不可用，请检查目标窗口状态",
+        "Sidebar view settings control is currently unavailable; check the target window",
+    ),
+    (
+        "未找到可用的侧栏分组选项，请检查 Antigravity 视图菜单",
+        "Sidebar grouping option unavailable; check the Antigravity view menu",
+    ),
+    (
+        "左侧栏视图设置菜单未能打开，请检查目标窗口状态后重试",
+        "Could not open the sidebar view settings menu; check the target window and retry",
+    ),
+    (
+        "侧栏分组子菜单（Group By）未能打开，请重试",
+        "Could not open the Group By sidebar submenu; please retry",
+    ),
+    (
+        "侧栏分组切换回读未确认，请检查左侧会话栏分组状态",
+        "Sidebar grouping switch readback unconfirmed; check the left sidebar grouping",
+    ),
+    (
+        "目标控件当前无法聚焦，请检查界面状态后重试",
+        "Target control is not focusable right now; check the UI state and retry",
+    ),
 ];
 
 pub fn en_lookup(zh: &str) -> Option<&'static str> {
@@ -830,6 +862,20 @@ fn localize_managed_error_segment(segment: &str, locale: ResolvedLocale) -> Stri
         "model_picker_control_unavailable" => {
             Some("未找到可用的模型选择按钮，请先切到对话输入界面")
         }
+        "unsupported_sidebar_grouping_adapter" => Some("当前目标应用不支持侧栏分组切换"),
+        "sidebar_customize_control_not_found" => {
+            Some("未找到左侧栏视图设置按钮，请先展开左侧会话栏")
+        }
+        "sidebar_customize_unavailable" => Some("左侧栏视图设置按钮当前不可用，请检查目标窗口状态"),
+        "sidebar_grouping_option_unavailable" => {
+            Some("未找到可用的侧栏分组选项，请检查 Antigravity 视图菜单")
+        }
+        "sidebar_customize_menu_open" => {
+            Some("左侧栏视图设置菜单未能打开，请检查目标窗口状态后重试")
+        }
+        "sidebar_grouping_submenu_open" => Some("侧栏分组子菜单（Group By）未能打开，请重试"),
+        "sidebar_grouping_readback" => Some("侧栏分组切换回读未确认，请检查左侧会话栏分组状态"),
+        "ax_control_not_focusable" => Some("目标控件当前无法聚焦，请检查界面状态后重试"),
         _ => None,
     };
     if let Some(zh) = known_zh {
@@ -1594,6 +1640,8 @@ pub fn concise_keycap_caption_en(raw_label: &str) -> String {
         "Open Side Question" => return "Side Q".to_string(),
         "Open Right Panel" => return "Open Panel".to_string(),
         "Close Right Panel" => return "Close Panel".to_string(),
+        "Group Sidebar by Status" => return "By Status".to_string(),
+        "Group Sidebar by Project" => return "By Project".to_string(),
         _ => {}
     }
     if let Some(num) = segment.strip_prefix("Session ") {

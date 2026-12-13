@@ -181,6 +181,8 @@ impl DocumentStore {
                         "scroll-to-bottom" => "跳到底部并聚焦输入",
                         "sidebar-scroll-up" => "侧栏上一会话",
                         "sidebar-scroll-down" => "侧栏下一会话",
+                        "sidebar-group-by-status" => "侧栏按状态分组",
+                        "sidebar-group-by-project" => "侧栏按项目分组",
                         "prev-project" => "上一项目",
                         "next-project" => "下一项目",
                         "cycle-working-prev" => "上一个 Working 会话",
@@ -504,9 +506,9 @@ mod tests {
                 assert_eq!(by_id("AG14")["label"], "选择下一模型 / 档位");
                 assert_eq!(by_id("ENC_CLK")["label"], "搜索会话");
                 assert_eq!(state["encoder_hold_label"], "搜索会话");
-                assert_eq!(by_id("AG15")["label"], "侧栏上一会话");
+                assert_eq!(by_id("AG15")["label"], "侧栏按状态分组");
                 assert_eq!(by_id("AG16")["label"], "打开右边栏");
-                assert_eq!(by_id("AG17")["label"], "侧栏下一会话");
+                assert_eq!(by_id("AG17")["label"], "侧栏按项目分组");
                 assert_eq!(by_id("AG18")["label"], "关闭右边栏");
             } else {
                 assert_eq!(by_id("AG00")["label"], "选择 Subagent");

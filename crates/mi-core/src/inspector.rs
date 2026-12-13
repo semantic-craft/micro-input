@@ -671,6 +671,13 @@ impl CodexKeycapId {
             {
                 return Self::Split;
             }
+            if a.id.contains("sidebar-group-by-status") || cmd == Some("sidebar-group-by-status") {
+                return Self::Apps;
+            }
+            if a.id.contains("sidebar-group-by-project") || cmd == Some("sidebar-group-by-project")
+            {
+                return Self::Folder;
+            }
             if a.id.contains("project") {
                 return Self::Folder;
             }

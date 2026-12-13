@@ -359,6 +359,8 @@ pub fn capability(action: &Action, command_execution_enabled: bool) -> ActionCap
                                     | "side-question"
                                     | "open-side-panel"
                                     | "close-side-panel"
+                                    | "sidebar-group-by-status"
+                                    | "sidebar-group-by-project"
                                     | "archive-conversation"
                                     | "copy-conversation-id"
                             ))))

@@ -2042,6 +2042,12 @@ pub(super) fn resolve_silkscreen_icon(slot: u32, action: Option<&Action>) -> Str
     if a.id.contains("side-panel") || matches!(cmd, Some("open-side-panel" | "close-side-panel")) {
         return "◫".to_string();
     }
+    if a.id.contains("sidebar-group-by-status") || cmd == Some("sidebar-group-by-status") {
+        return "☰".to_string();
+    }
+    if a.id.contains("sidebar-group-by-project") || cmd == Some("sidebar-group-by-project") {
+        return "📁".to_string();
+    }
     if a.id.contains("slot-open") || a.id.contains("cockpit-slot") {
         return "💬".to_string();
     }

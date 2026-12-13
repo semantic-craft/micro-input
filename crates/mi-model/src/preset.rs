@@ -722,6 +722,7 @@ fn legacy_agent_specs() -> Vec<AgentProfileSpec> {
 
 pub const LOCAL_CODEX_PROFILE_NAME: &str = "Codex · Micro Input";
 pub const ANTIGRAVITY_STARTER_VERSION_COPY_CID_SLOT7: u64 = 2;
+pub const ANTIGRAVITY_STARTER_VERSION_SIDEBAR_GROUPING_JOYSTICK: u64 = 3;
 
 fn agent_starter_specs() -> (Vec<AgentProfileSpec>, Vec<AgentProfileSpec>) {
     let mut legacy_specs = legacy_agent_specs();
@@ -1835,13 +1836,13 @@ fn canonical_antigravity_joystick_assignments() -> [AgentAssignment; 4] {
     [
         (
             16,
-            "ag-sidebar-scroll-up",
-            "侧栏上一会话",
+            "ag-sidebar-group-by-status",
+            "侧栏按状态分组",
             "Agent",
-            "在 Antigravity 左侧对话导航栏向上切换并滚动对话",
+            "将 Antigravity 左侧会话栏切换为按状态分组（Group By → Status）",
             ActionKind::AgentCommand {
                 adapter: "antigravity".into(),
-                command: "sidebar-scroll-up".into(),
+                command: "sidebar-group-by-status".into(),
             },
         ),
         (
@@ -1857,13 +1858,13 @@ fn canonical_antigravity_joystick_assignments() -> [AgentAssignment; 4] {
         ),
         (
             18,
-            "ag-sidebar-scroll-down",
-            "侧栏下一会话",
+            "ag-sidebar-group-by-project",
+            "侧栏按项目分组",
             "Agent",
-            "在 Antigravity 左侧对话导航栏向下切换并滚动对话",
+            "将 Antigravity 左侧会话栏切换为按项目分组（Group By → Project）",
             ActionKind::AgentCommand {
                 adapter: "antigravity".into(),
-                command: "sidebar-scroll-down".into(),
+                command: "sidebar-group-by-project".into(),
             },
         ),
         (
@@ -2811,6 +2812,11 @@ pub fn install_agent_starter_profiles(draft: &mut Draft) -> Result<Vec<String>, 
                 };
             let first_lid = p.layer_order.first().cloned();
             if !can_upgrade {
+                let ag_version_before = if profile_name == "Antigravity" {
+                    antigravity_starter_version(&work.document, &pid)
+                } else {
+                    0
+                };
                 if profile_name == "Antigravity" {
                     if let Some(lid) = first_lid.clone() {
                         if antigravity_layer_needs_starter_slot_migration(&work.document, &lid) {
@@ -2839,9 +2845,8 @@ pub fn install_agent_starter_profiles(draft: &mut Draft) -> Result<Vec<String>, 
                                             .layers
                                             .get(&lid)
                                             .is_some_and(|l| l.name == "基础层");
-                                    let slot7_archive_migration_pending =
-                                        antigravity_starter_version(doc, &pid)
-                                            < ANTIGRAVITY_STARTER_VERSION_COPY_CID_SLOT7;
+                                    let slot7_archive_migration_pending = ag_version_before
+                                        < ANTIGRAVITY_STARTER_VERSION_COPY_CID_SLOT7;
                                     let should_update_7 = doc
                                         .editable
                                         .graph
@@ -3097,11 +3102,18 @@ pub fn install_agent_starter_profiles(draft: &mut Draft) -> Result<Vec<String>, 
                             };
                             work.assign(&json!(pid), &json!(lid), slot, action)?;
                         }
+                        work.mutate(|doc| {
+                            stamp_antigravity_starter_version(doc, &pid);
+                            Ok(())
+                        })?;
                     }
+                    let grouping_migration_pending =
+                        ag_version_before < ANTIGRAVITY_STARTER_VERSION_SIDEBAR_GROUPING_JOYSTICK;
                     if profile_name == "Antigravity"
-                        && antigravity_layer_needs_sidebar_scroll_joystick_migration(
+                        && antigravity_layer_needs_sidebar_scroll_joystick_migration_with_pending(
                             &work.document,
                             &lid,
+                            grouping_migration_pending,
                         )
                     {
                         let slot_aid = |doc: &LocalDocumentV2, slot: &str| -> Option<String> {
@@ -3119,13 +3131,13 @@ pub fn install_agent_starter_profiles(draft: &mut Draft) -> Result<Vec<String>, 
                         let joystick = canonical_antigravity_joystick_assignments();
                         work.mutate(|doc| {
                             if let Some(id16) = &aid16 {
-                                if doc
-                                    .editable
-                                    .graph
-                                    .actions
-                                    .get(id16)
-                                    .is_some_and(is_unmodified_antigravity_scroll_up_slot16)
-                                {
+                                if doc.editable.graph.actions.get(id16).is_some_and(|a| {
+                                    is_unmodified_antigravity_scroll_up_slot16(a)
+                                        || (grouping_migration_pending
+                                            && is_unmodified_antigravity_sidebar_scroll_up_slot16(
+                                                a,
+                                            ))
+                                }) {
                                     let (_, id, name, category, detail, kind) = &joystick[0];
                                     let new_action = crate::draft::Action {
                                         id: (*id).into(),
@@ -3139,13 +3151,13 @@ pub fn install_agent_starter_profiles(draft: &mut Draft) -> Result<Vec<String>, 
                                 }
                             }
                             if let Some(id18) = &aid18 {
-                                if doc
-                                    .editable
-                                    .graph
-                                    .actions
-                                    .get(id18)
-                                    .is_some_and(is_unmodified_antigravity_scroll_down_slot18)
-                                {
+                                if doc.editable.graph.actions.get(id18).is_some_and(|a| {
+                                    is_unmodified_antigravity_scroll_down_slot18(a)
+                                        || (grouping_migration_pending
+                                            && is_unmodified_antigravity_sidebar_scroll_down_slot18(
+                                                a,
+                                            ))
+                                }) {
                                     let (_, id, name, category, detail, kind) = &joystick[2];
                                     let new_action = crate::draft::Action {
                                         id: (*id).into(),
@@ -3158,6 +3170,15 @@ pub fn install_agent_starter_profiles(draft: &mut Draft) -> Result<Vec<String>, 
                                     rebind_starter_slot_action(doc, &lid, "logical-18", new_action);
                                 }
                             }
+                            stamp_antigravity_starter_version(doc, &pid);
+                            Ok(())
+                        })?;
+                    }
+                    if profile_name == "Antigravity"
+                        && has_explicit_stale_antigravity_starter_version(&work.document, &pid)
+                    {
+                        work.mutate(|doc| {
+                            stamp_antigravity_starter_version(doc, &pid);
                             Ok(())
                         })?;
                     }
@@ -3579,7 +3600,8 @@ pub fn starter_profile_needs_legacy_spec_migration(
     if profile.name == "Antigravity"
         && (antigravity_layer_needs_session_top_six_migration(doc, lid)
             || antigravity_layer_needs_side_panel_joystick_migration(doc, lid)
-            || antigravity_layer_needs_sidebar_scroll_joystick_migration(doc, lid))
+            || antigravity_layer_needs_sidebar_scroll_joystick_migration(doc, lid)
+            || has_explicit_stale_antigravity_starter_version(doc, profile_id))
     {
         return true;
     }
@@ -3659,13 +3681,25 @@ fn antigravity_profile_id_for_layer<'a>(
         .map(|(id, _)| id.as_str())
 }
 
+fn has_explicit_stale_antigravity_starter_version(doc: &LocalDocumentV2, profile_id: &str) -> bool {
+    doc.editable
+        .source_refs
+        .get(profile_id)
+        .is_some_and(|source| {
+            source.get("kind").and_then(Value::as_str) == Some("starter-profile")
+                && source.get("preset").and_then(Value::as_str) == Some("antigravity")
+                && source.get("version").and_then(Value::as_u64).unwrap_or(0)
+                    < ANTIGRAVITY_STARTER_VERSION_SIDEBAR_GROUPING_JOYSTICK
+        })
+}
+
 fn stamp_antigravity_starter_version(doc: &mut LocalDocumentV2, profile_id: &str) {
     doc.editable.source_refs.insert(
         profile_id.to_owned(),
         json!({
             "kind": "starter-profile",
             "preset": "antigravity",
-            "version": ANTIGRAVITY_STARTER_VERSION_COPY_CID_SLOT7,
+            "version": ANTIGRAVITY_STARTER_VERSION_SIDEBAR_GROUPING_JOYSTICK,
         }),
     );
 }
@@ -3692,6 +3726,18 @@ fn is_unmodified_antigravity_scroll_down_slot18(action: &crate::draft::Action) -
     action.id == "desktop-scroll-down"
         && action.payload.get("adapter").and_then(Value::as_str) == Some("antigravity")
         && action.payload.get("command").and_then(Value::as_str) == Some("scroll-down")
+}
+
+fn is_unmodified_antigravity_sidebar_scroll_up_slot16(action: &crate::draft::Action) -> bool {
+    action.id == "ag-sidebar-scroll-up"
+        && action.payload.get("adapter").and_then(Value::as_str) == Some("antigravity")
+        && action.payload.get("command").and_then(Value::as_str) == Some("sidebar-scroll-up")
+}
+
+fn is_unmodified_antigravity_sidebar_scroll_down_slot18(action: &crate::draft::Action) -> bool {
+    action.id == "ag-sidebar-scroll-down"
+        && action.payload.get("adapter").and_then(Value::as_str) == Some("antigravity")
+        && action.payload.get("command").and_then(Value::as_str) == Some("sidebar-scroll-down")
 }
 
 fn is_unmodified_antigravity_terminal_slot8(action: &crate::draft::Action) -> bool {
@@ -3844,6 +3890,11 @@ pub fn antigravity_layer_needs_side_panel_joystick_migration(
                 slot_action("logical-16"),
                 "ag-sidebar-scroll-up",
                 "sidebar-scroll-up",
+            )
+            || is_cmd(
+                slot_action("logical-16"),
+                "ag-sidebar-group-by-status",
+                "sidebar-group-by-status",
             ))
             && is_legacy_nav(
                 slot_action("logical-17"),
@@ -3859,6 +3910,10 @@ pub fn antigravity_layer_needs_side_panel_joystick_migration(
                 slot_action("logical-18"),
                 "ag-sidebar-scroll-down",
                 "sidebar-scroll-down",
+            ) || is_cmd(
+                slot_action("logical-18"),
+                "ag-sidebar-group-by-project",
+                "sidebar-group-by-project",
             ))
             && is_legacy_nav(
                 slot_action("logical-19"),
@@ -3870,9 +3925,10 @@ pub fn antigravity_layer_needs_side_panel_joystick_migration(
     false
 }
 
-pub fn antigravity_layer_needs_sidebar_scroll_joystick_migration(
+fn antigravity_layer_needs_sidebar_scroll_joystick_migration_with_pending(
     doc: &LocalDocumentV2,
     layer_id: &str,
+    grouping_migration_pending: bool,
 ) -> bool {
     if doc.is_protected_oai_layer(layer_id) {
         return false;
@@ -3898,8 +3954,29 @@ pub fn antigravity_layer_needs_sidebar_scroll_joystick_migration(
             .and_then(|b| b.action_id.as_ref())
             .and_then(|id| doc.editable.graph.actions.get(id))
     };
-    slot_action("logical-16").is_some_and(is_unmodified_antigravity_scroll_up_slot16)
-        || slot_action("logical-18").is_some_and(is_unmodified_antigravity_scroll_down_slot18)
+    let a16 = slot_action("logical-16");
+    let a18 = slot_action("logical-18");
+    a16.is_some_and(is_unmodified_antigravity_scroll_up_slot16)
+        || a18.is_some_and(is_unmodified_antigravity_scroll_down_slot18)
+        || (grouping_migration_pending
+            && (a16.is_some_and(is_unmodified_antigravity_sidebar_scroll_up_slot16)
+                || a18.is_some_and(is_unmodified_antigravity_sidebar_scroll_down_slot18)))
+}
+
+pub fn antigravity_layer_needs_sidebar_scroll_joystick_migration(
+    doc: &LocalDocumentV2,
+    layer_id: &str,
+) -> bool {
+    let grouping_migration_pending =
+        antigravity_profile_id_for_layer(doc, layer_id).is_none_or(|pid| {
+            antigravity_starter_version(doc, pid)
+                < ANTIGRAVITY_STARTER_VERSION_SIDEBAR_GROUPING_JOYSTICK
+        });
+    antigravity_layer_needs_sidebar_scroll_joystick_migration_with_pending(
+        doc,
+        layer_id,
+        grouping_migration_pending,
+    )
 }
 
 pub fn coding_agent_layer_needs_encoder_migration(

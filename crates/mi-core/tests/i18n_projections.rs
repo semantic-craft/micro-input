@@ -1462,6 +1462,46 @@ fn managed_ax_and_control_error_codes_localize_bilingually_without_generic_fallb
             "未找到可用的模型选择按钮，请先切到对话输入界面",
             "Model picker control unavailable; switch to an active chat view",
         ),
+        (
+            "unsupported_sidebar_grouping_adapter",
+            "当前目标应用不支持侧栏分组切换",
+            "Current target app does not support sidebar grouping",
+        ),
+        (
+            "sidebar_customize_control_not_found",
+            "未找到左侧栏视图设置按钮，请先展开左侧会话栏",
+            "Sidebar view settings button not found; expand the left sidebar first",
+        ),
+        (
+            "sidebar_customize_unavailable",
+            "左侧栏视图设置按钮当前不可用，请检查目标窗口状态",
+            "Sidebar view settings control is currently unavailable; check the target window",
+        ),
+        (
+            "sidebar_grouping_option_unavailable",
+            "未找到可用的侧栏分组选项，请检查 Antigravity 视图菜单",
+            "Sidebar grouping option unavailable; check the Antigravity view menu",
+        ),
+        (
+            "sidebar_customize_menu_open",
+            "左侧栏视图设置菜单未能打开，请检查目标窗口状态后重试",
+            "Could not open the sidebar view settings menu; check the target window and retry",
+        ),
+        (
+            "sidebar_grouping_submenu_open",
+            "侧栏分组子菜单（Group By）未能打开，请重试",
+            "Could not open the Group By sidebar submenu; please retry",
+        ),
+        (
+            "sidebar_grouping_readback",
+            "侧栏分组切换回读未确认，请检查左侧会话栏分组状态",
+            "Sidebar grouping switch readback unconfirmed; check the left sidebar grouping",
+        ),
+        (
+            "ax_control_not_focusable",
+            "目标控件当前无法聚焦，请检查界面状态后重试",
+            "Target control is not focusable right now; check the UI state and retry",
+        ),
     ];
 
     for (code, expected_zh, expected_en) in cases {
@@ -1491,4 +1531,93 @@ fn managed_ax_and_control_error_codes_localize_bilingually_without_generic_fallb
             format!("Not executed · {expected_en}")
         );
     }
+}
+
+#[test]
+fn antigravity_sidebar_grouping_actions_project_bilingual_captions_cheat_sheet_and_catalog() {
+    let temp = TempDir::new().unwrap();
+    let mut store = open_persisted_isolated_store(temp.path());
+    let ag_id = store
+        .projection()
+        .sidebar
+        .rows
+        .iter()
+        .find(|r| r.display_name == "Antigravity")
+        .unwrap()
+        .profile_id
+        .clone();
+    store.select_and_activate_profile(&ag_id).unwrap();
+
+    let zh_sectors = &store.projection().canvas.joystick.sectors;
+    assert!(zh_sectors
+        .iter()
+        .any(|s| s.logical_slot == 16 && s.concise_label == "按状态"));
+    assert!(zh_sectors
+        .iter()
+        .any(|s| s.logical_slot == 18 && s.concise_label == "按项目"));
+
+    store
+        .dispatch_command(WorkbenchCommand::Header(HeaderAction::SetUiLanguage {
+            language: UiLanguagePreference::En,
+        }))
+        .unwrap();
+    let en_sectors = &store.projection().canvas.joystick.sectors;
+    assert!(en_sectors
+        .iter()
+        .any(|s| s.logical_slot == 16 && s.concise_label == "By Status"));
+    assert!(en_sectors
+        .iter()
+        .any(|s| s.logical_slot == 18 && s.concise_label == "By Project"));
+
+    match &store.projection().inspector.body {
+        InspectorBodyProjection::Editable(body) => {
+            for (action_id, expected_name) in [
+                (
+                    "ag-sidebar-group-by-status",
+                    "Antigravity · Group Sidebar by Status",
+                ),
+                (
+                    "ag-sidebar-group-by-project",
+                    "Antigravity · Group Sidebar by Project",
+                ),
+            ] {
+                let row = body
+                    .filtered_actions
+                    .iter()
+                    .find(|r| r.action_id == action_id)
+                    .unwrap_or_else(|| panic!("missing catalog row {action_id}"));
+                assert_eq!(row.name, expected_name);
+                assert!(!contains_cjk(&row.name));
+                assert!(!contains_cjk(&row.category));
+                assert!(!contains_cjk(&row.detail));
+            }
+        }
+        InspectorBodyProjection::ProtectedLocked(_) => {
+            panic!("expected editable Antigravity layer")
+        }
+    }
+
+    store
+        .dispatch_command(WorkbenchCommand::Overlay(
+            HostOverlayAction::ToggleCheatSheet,
+        ))
+        .unwrap();
+    let ActiveHudContent::InteractiveCheatSheet(sheet) = &store.projection().overlay.content else {
+        panic!("expected interactive cheat sheet");
+    };
+    assert_cheat_sheet_english_budgets(sheet);
+    let ag15 = sheet
+        .key_cells
+        .iter()
+        .find(|c| c.binding_id == "AG15")
+        .unwrap();
+    let ag17 = sheet
+        .key_cells
+        .iter()
+        .find(|c| c.binding_id == "AG17")
+        .unwrap();
+    assert_eq!(ag15.label, "Group Sidebar by Status");
+    assert_eq!(ag15.short_label, "By Status");
+    assert_eq!(ag17.label, "Group Sidebar by Project");
+    assert_eq!(ag17.short_label, "By Proj");
 }

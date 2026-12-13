@@ -565,6 +565,8 @@ pub(crate) fn concise_dial_caption_alias(label: &str) -> Option<&'static str> {
         "打开 Side Question" => Some("Side Q"),
         "打开右边栏" => Some("开右边栏"),
         "关闭右边栏" => Some("关右边栏"),
+        "侧栏按状态分组" => Some("按状态"),
+        "侧栏按项目分组" => Some("按项目"),
         _ => None,
     }
 }

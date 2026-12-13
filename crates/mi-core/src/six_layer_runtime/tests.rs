@@ -1027,7 +1027,7 @@ fn saved_state_migrates_antigravity_v160_top_six_and_mouse_joystick_to_session_a
         migrated_ag.actions[16],
         Some(ResolvedHostAction::AgentCommand {
             adapter: "antigravity".into(),
-            command: "sidebar-scroll-up".into(),
+            command: "sidebar-group-by-status".into(),
         })
     );
     assert_eq!(
@@ -1041,7 +1041,7 @@ fn saved_state_migrates_antigravity_v160_top_six_and_mouse_joystick_to_session_a
         migrated_ag.actions[18],
         Some(ResolvedHostAction::AgentCommand {
             adapter: "antigravity".into(),
-            command: "sidebar-scroll-down".into(),
+            command: "sidebar-group-by-project".into(),
         })
     );
     assert_eq!(
@@ -1224,7 +1224,7 @@ fn saved_state_migrates_antigravity_slot7_archive_and_sidebar_scroll_joystick_pr
         migrated_ag.actions[16],
         Some(ResolvedHostAction::AgentCommand {
             adapter: "antigravity".into(),
-            command: "sidebar-scroll-up".into(),
+            command: "sidebar-group-by-status".into(),
         })
     );
     assert_eq!(
@@ -1238,7 +1238,7 @@ fn saved_state_migrates_antigravity_slot7_archive_and_sidebar_scroll_joystick_pr
         migrated_ag.actions[18],
         Some(ResolvedHostAction::AgentCommand {
             adapter: "antigravity".into(),
-            command: "sidebar-scroll-down".into(),
+            command: "sidebar-group-by-project".into(),
         })
     );
 
@@ -1346,6 +1346,96 @@ fn saved_state_migrates_antigravity_slot7_archive_and_sidebar_scroll_joystick_pr
         Some(ResolvedHostAction::AgentCommand {
             adapter: "antigravity".into(),
             command: "archive-conversation".into(),
+        })
+    );
+
+    {
+        let ag_host = saved
+            .installation
+            .as_mut()
+            .unwrap()
+            .plan
+            .hosts
+            .iter_mut()
+            .find(|h| h.profile_id == ag_pid)
+            .unwrap();
+        ag_host.actions[16] = Some(ResolvedHostAction::AgentCommand {
+            adapter: "antigravity".into(),
+            command: "sidebar-scroll-up".into(),
+        });
+        ag_host.actions[18] = Some(ResolvedHostAction::AgentCommand {
+            adapter: "antigravity".into(),
+            command: "sidebar-scroll-down".into(),
+        });
+    }
+    assert!(saved.migrate_saved_encoder_defaults(&draft.document));
+    assert!(!saved.migrate_saved_encoder_defaults(&draft.document));
+    {
+        let ag_host = saved
+            .installation
+            .as_ref()
+            .unwrap()
+            .plan
+            .hosts
+            .iter()
+            .find(|h| h.profile_id == ag_pid)
+            .unwrap();
+        assert_eq!(
+            ag_host.actions[16],
+            Some(ResolvedHostAction::AgentCommand {
+                adapter: "antigravity".into(),
+                command: "sidebar-group-by-status".into(),
+            })
+        );
+        assert_eq!(
+            ag_host.actions[18],
+            Some(ResolvedHostAction::AgentCommand {
+                adapter: "antigravity".into(),
+                command: "sidebar-group-by-project".into(),
+            })
+        );
+    }
+
+    let scroll_up_action = mi_model::draft::actions()
+        .into_iter()
+        .find(|a| a.id == "ag-sidebar-scroll-up")
+        .unwrap();
+    draft
+        .assign(
+            &serde_json::json!(ag_pid),
+            &serde_json::json!(ag_lid),
+            16,
+            scroll_up_action,
+        )
+        .unwrap();
+    saved
+        .installation
+        .as_mut()
+        .unwrap()
+        .plan
+        .hosts
+        .iter_mut()
+        .find(|h| h.profile_id == ag_pid)
+        .unwrap()
+        .actions[16] = Some(ResolvedHostAction::AgentCommand {
+        adapter: "antigravity".into(),
+        command: "sidebar-scroll-up".into(),
+    });
+    assert!(!saved.migrate_saved_encoder_defaults(&draft.document));
+    assert_eq!(
+        saved
+            .installation
+            .as_ref()
+            .unwrap()
+            .plan
+            .hosts
+            .iter()
+            .find(|h| h.profile_id == ag_pid)
+            .unwrap()
+            .actions[16],
+        Some(ResolvedHostAction::AgentCommand {
+            adapter: "antigravity".into(),
+            command: "sidebar-scroll-up".into(),
         })
     );
 }

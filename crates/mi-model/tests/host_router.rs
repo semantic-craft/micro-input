@@ -226,9 +226,9 @@ fn resolve_host_action_routes_pressed_events_and_supports_wide_key_fallback() {
         ("AG14", "model-picker-next"),
         ("ENC_CW", "model-picker-next"),
         ("ENC_CLK", "search"),
-        ("AG15", "sidebar-scroll-up"),
+        ("AG15", "sidebar-group-by-status"),
         ("AG16", "open-side-panel"),
-        ("AG17", "sidebar-scroll-down"),
+        ("AG17", "sidebar-group-by-project"),
         ("AG18", "close-side-panel"),
     ] {
         assert_eq!(

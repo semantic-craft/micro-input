@@ -1898,3 +1898,88 @@ fn antigravity_copy_conversation_id_and_archive_project_expected_keycaps_and_sil
         CodexKeycapId::Delete
     );
 }
+
+#[test]
+fn antigravity_sidebar_grouping_actions_project_expected_keycaps_and_silkscreen() {
+    let catalog = mi_model::draft::actions();
+    let by_status = catalog
+        .iter()
+        .find(|a| a.id == "ag-sidebar-group-by-status")
+        .expect("ag-sidebar-group-by-status in catalog");
+    let by_project = catalog
+        .iter()
+        .find(|a| a.id == "ag-sidebar-group-by-project")
+        .expect("ag-sidebar-group-by-project in catalog");
+
+    assert_eq!(
+        CodexKeycapId::infer_for_slot(16, Some(by_status)),
+        CodexKeycapId::Apps
+    );
+    assert_eq!(
+        CodexKeycapId::infer_for_slot(18, Some(by_project)),
+        CodexKeycapId::Folder
+    );
+
+    let temp = tempfile::tempdir().unwrap();
+    let mut store = WorkbenchStore::open_isolated(temp.path()).unwrap();
+    let ag_pid = store
+        .sidebar_rows()
+        .iter()
+        .find(|r| r.canonical_agent == Some(CanonicalAgent::Antigravity))
+        .unwrap()
+        .profile_id
+        .clone();
+    store.select_and_activate_profile(&ag_pid).unwrap();
+    store
+        .dispatch_inspector_action(InspectorAction::SelectSlot(8))
+        .unwrap();
+    store
+        .dispatch_inspector_action(InspectorAction::AssignCatalogAction(
+            "ag-sidebar-group-by-status".into(),
+        ))
+        .unwrap();
+    let cell8_status = store
+        .projection()
+        .canvas
+        .keycap_cells
+        .iter()
+        .find(|c| c.binding_id == "AG08")
+        .unwrap()
+        .clone();
+    assert_eq!(cell8_status.silkscreen_icon.as_deref(), Some("☰"));
+    assert_eq!(cell8_status.concise_caption, "按状态");
+    assert_eq!(
+        store
+            .projection()
+            .inspector
+            .editable()
+            .unwrap()
+            .selected_keycap,
+        CodexKeycapId::Apps
+    );
+
+    store
+        .dispatch_inspector_action(InspectorAction::AssignCatalogAction(
+            "ag-sidebar-group-by-project".into(),
+        ))
+        .unwrap();
+    let cell8_project = store
+        .projection()
+        .canvas
+        .keycap_cells
+        .iter()
+        .find(|c| c.binding_id == "AG08")
+        .unwrap()
+        .clone();
+    assert_eq!(cell8_project.silkscreen_icon.as_deref(), Some("📁"));
+    assert_eq!(cell8_project.concise_caption, "按项目");
+    assert_eq!(
+        store
+            .projection()
+            .inspector
+            .editable()
+            .unwrap()
+            .selected_keycap,
+        CodexKeycapId::Folder
+    );
+}
