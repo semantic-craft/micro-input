@@ -84,10 +84,11 @@ private final class SparkleSoftwareUpdateDriver: SoftwareUpdateDriver {
 }
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemValidation {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDelegate, NSMenuItemValidation {
     private var instanceLock: OpaquePointer?
     private var statusItem: NSStatusItem?
     private let popover = NSPopover()
+    private let cautionHUD = HostCautionHUDController()
     private var mainWindow: NSWindow?
     private var notificationObservers: [NSObjectProtocol] = []
     private var lastRenderedLocale: ResolvedLocale = .zhHans
@@ -146,6 +147,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         lastRenderedHostCaution = store.statusMenu.hostCautionNotice
         lastRenderedCanRetryHostCleanup = store.statusMenu.canRetryHostCleanup
         lastRenderedHostExecutionEnabled = store.statusMenu.hostExecutionEnabled
+        cautionHUD.seedInitialNotice(store.statusMenu.hostCautionNotice)
         setupMainMenu()
         setupStatusItem()
         updater.startIfPermitted()
@@ -168,6 +170,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        cautionHUD.dismiss()
         for observer in notificationObservers {
             NotificationCenter.default.removeObserver(observer)
         }
@@ -256,6 +259,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         ) { [weak self] _ in
             MainActor.assumeIsolated {
                 self?.launchAtLogin.reconcileWithSystem()
+                if self?.isMainWindowActive == true {
+                    self?.cautionHUD.dismiss()
+                }
             }
         }
         let localeObs = NotificationCenter.default.addObserver(
@@ -305,6 +311,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                     self.lastRenderedCanRetryHostCleanup = nextCanRetry
                     self.lastRenderedHostExecutionEnabled = nextHostExecutionEnabled
                     self.refreshStatusItemAppearance()
+                    self.syncHostCautionHUD(notice: nextNotice)
                     if self.popover.isShown {
                         self.syncPopoverContentSize()
                     }
@@ -312,6 +319,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 self.observeStoreStatusItemState()
             }
         }
+    }
+
+    private var isMainWindowActive: Bool {
+        guard let win = mainWindow else { return false }
+        return win.isVisible && !win.isMiniaturized && (win.isKeyWindow || (win.isMainWindow && NSApp.isActive))
+    }
+
+    private func syncHostCautionHUD(notice: String?) {
+        let profileName = DesktopAgent.displayName(store.statusMenu.activeProfileName, locale: store.locale)
+        cautionHUD.handleNoticeUpdate(
+            notice: notice,
+            profileName: profileName,
+            isMainWindowActive: isMainWindowActive,
+            isPopoverShown: popover.isShown
+        )
     }
 
     private func refreshStatusItemAppearance() {
@@ -495,8 +517,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         )
         hosting.sizingOptions = [.preferredContentSize]
         popover.behavior = .transient
+        popover.delegate = self
         popover.contentViewController = hosting
         syncPopoverContentSize()
+    }
+
+    func popoverWillShow(_ notification: Notification) {
+        cautionHUD.dismiss()
     }
 
     private func syncPopoverContentSize() {
@@ -514,12 +541,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         if popover.isShown {
             popover.performClose(sender)
         } else {
+            cautionHUD.dismiss()
             syncPopoverContentSize()
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         }
     }
 
     func openMainWindow() {
+        cautionHUD.dismiss()
         if NSApp.activationPolicy() != .regular {
             NSApp.setActivationPolicy(.regular)
             NSApp.applicationIconImage = NSWorkspace.shared.icon(forFile: Bundle.main.bundlePath)
@@ -567,6 +596,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     func windowDidBecomeKey(_ notification: Notification) {
+        cautionHUD.dismiss()
         store.dispatchRaw(["domain": "main_window_active_changed", "action": ["active": true]])
     }
 
@@ -579,6 +609,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     func windowDidDeminiaturize(_ notification: Notification) {
+        cautionHUD.dismiss()
         store.dispatchRaw(["domain": "main_window_active_changed", "action": ["active": true]])
     }
 }
