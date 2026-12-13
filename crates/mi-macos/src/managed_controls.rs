@@ -156,6 +156,13 @@ pub trait ManagedAxProvider: Send {
     }
     fn press(&mut self, target: &ManagedWindowIdentity, control: u64) -> Result<(), String>;
     fn focus(&mut self, target: &ManagedWindowIdentity, control: u64) -> Result<(), String>;
+    fn focus_control(
+        &mut self,
+        _target: &ManagedWindowIdentity,
+        _control: u64,
+    ) -> Result<(), String> {
+        Ok(())
+    }
     fn scroll(
         &mut self,
         target: &ManagedWindowIdentity,
@@ -205,6 +212,12 @@ pub trait ManagedAxProvider: Send {
 pub enum SidebarStepDirection {
     Previous,
     Next,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AntigravitySidebarGrouping {
+    Status,
+    Project,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1188,6 +1201,231 @@ impl<P: ManagedAxProvider + 'static> ManagedAxControls<P> {
                         "side_panel_close"
                     }
                 ));
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    }
+
+    pub fn set_sidebar_grouping(
+        &self,
+        adapter: &str,
+        grouping: AntigravitySidebarGrouping,
+    ) -> Result<(), String> {
+        if !matches!(
+            DictationAdapter::parse(adapter),
+            Some(DictationAdapter::Antigravity)
+        ) {
+            return Err(blocked("unsupported_sidebar_grouping_adapter"));
+        }
+        let mut provider = self
+            .provider
+            .lock()
+            .map_err(|_| blocked("ax_lock_poisoned"))?;
+        let mut current =
+            self.capture_full_window_for_key(&mut *provider, DictationAdapter::Antigravity)?;
+        let identity = current.identity.clone();
+        let timeout = if self.readback_timeout.is_zero() {
+            Duration::from_millis(900)
+        } else {
+            self.readback_timeout
+        };
+        let focus_settle = if self.readback_timeout >= Duration::from_millis(100) {
+            Duration::from_millis(35)
+        } else {
+            Duration::ZERO
+        };
+        let escape_settle = if self.readback_timeout >= Duration::from_millis(100) {
+            Duration::from_millis(30)
+        } else {
+            Duration::ZERO
+        };
+
+        if find_customize_sidebar_trigger(&current).is_none() {
+            let toggle = find_collapsed_sidebar_toggle(&current)
+                .ok_or_else(|| blocked("sidebar_customize_control_not_found"))?;
+            if !toggle.enabled || !toggle.pressable {
+                return Err(blocked("sidebar_customize_unavailable"));
+            }
+            let toggle_id = toggle.id;
+            provider.press(&identity, toggle_id)?;
+            let expand_deadline = Instant::now() + timeout;
+            loop {
+                let polled = read(&mut *provider, &identity).map_err(unconfirmed_error)?;
+                if find_customize_sidebar_trigger(&polled).is_some() {
+                    current = polled;
+                    break;
+                }
+                if Instant::now() >= expand_deadline {
+                    return Err(blocked("sidebar_customize_control_not_found"));
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        }
+
+        let trigger = find_customize_sidebar_trigger(&current)
+            .ok_or_else(|| blocked("sidebar_customize_control_not_found"))?;
+        if !trigger.enabled || !trigger.pressable {
+            return Err(blocked("sidebar_customize_unavailable"));
+        }
+        let trigger_id = trigger.id;
+        let trigger_expanded = trigger.expanded;
+
+        if find_group_by_menu_item(&current).is_none()
+            && matching_sidebar_grouping_options(&current, grouping).is_empty()
+        {
+            if trigger_expanded != Some(true) {
+                provider.press(&identity, trigger_id)?;
+            }
+            let menu_deadline = Instant::now() + timeout;
+            loop {
+                let polled = read(&mut *provider, &identity).map_err(unconfirmed_error)?;
+                if find_group_by_menu_item(&polled).is_some() {
+                    current = polled;
+                    break;
+                }
+                if Instant::now() >= menu_deadline {
+                    if find_customize_sidebar_trigger(&polled)
+                        .is_some_and(|c| c.expanded == Some(true))
+                    {
+                        let _ = provider.send_window_key(&identity, 0x35, &[]);
+                    }
+                    return Err("unconfirmed:sidebar_customize_menu_open".into());
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        }
+
+        if find_group_by_menu_item(&current)
+            .is_some_and(|item| group_by_menu_item_matches_grouping(&item.label, grouping))
+        {
+            let close_timeout = timeout.min(Duration::from_millis(400));
+            let close_deadline = Instant::now() + close_timeout;
+            let escape_fallback_at =
+                Instant::now() + (close_timeout / 3).min(Duration::from_millis(120));
+            let mut sent_escape = false;
+            let close_with_escape = |provider: &mut P, snapshot: &ManagedWindow| {
+                let has_submenu = has_sidebar_grouping_submenu_items(snapshot);
+                let _ = provider.send_window_key(&identity, 0x35, &[]);
+                if has_submenu {
+                    if !escape_settle.is_zero() {
+                        std::thread::sleep(escape_settle);
+                    }
+                    let _ = provider.send_window_key(&identity, 0x35, &[]);
+                }
+            };
+            if let Some(close_trigger) = find_customize_sidebar_trigger(&current)
+                .filter(|c| c.enabled && c.pressable && c.expanded == Some(true))
+            {
+                if provider.press(&identity, close_trigger.id).is_err() {
+                    close_with_escape(&mut *provider, &current);
+                    sent_escape = true;
+                }
+            } else {
+                close_with_escape(&mut *provider, &current);
+                sent_escape = true;
+            }
+            loop {
+                if let Ok(polled) = read(&mut *provider, &identity) {
+                    if is_sidebar_customize_menu_closed(&polled) {
+                        return Ok(());
+                    }
+                    if !sent_escape && Instant::now() >= escape_fallback_at {
+                        close_with_escape(&mut *provider, &polled);
+                        sent_escape = true;
+                    }
+                }
+                if Instant::now() >= close_deadline {
+                    if !sent_escape {
+                        close_with_escape(&mut *provider, &current);
+                    }
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        }
+
+        let initial_options = matching_sidebar_grouping_options(&current, grouping);
+        if initial_options.len() > 1 {
+            dismiss_sidebar_menus_with_escape(&mut *provider, &identity, escape_settle);
+            return Err(blocked("sidebar_grouping_option_unavailable"));
+        }
+        if initial_options.is_empty() {
+            let Some(group_by_item) = find_group_by_menu_item(&current) else {
+                dismiss_sidebar_menus_with_escape(&mut *provider, &identity, escape_settle);
+                return Err(blocked("sidebar_grouping_option_unavailable"));
+            };
+            let group_by_id = group_by_item.id;
+            if let Err(error) = provider.focus_control(&identity, group_by_id) {
+                let _ = provider.send_window_key(&identity, 0x35, &[]);
+                return Err(error);
+            }
+            if !focus_settle.is_zero() {
+                std::thread::sleep(focus_settle);
+            }
+            if let Err(error) = provider.activate_window(&identity) {
+                let _ = provider.send_window_key(&identity, 0x35, &[]);
+                return Err(error);
+            }
+            if let Err(error) = provider.send_window_key(&identity, 0x7C, &[]) {
+                let _ = provider.send_window_key(&identity, 0x35, &[]);
+                return Err(error);
+            }
+            let submenu_deadline = Instant::now() + timeout;
+            loop {
+                let polled = match read(&mut *provider, &identity) {
+                    Ok(window) => window,
+                    Err(error) => {
+                        dismiss_sidebar_menus_with_escape(&mut *provider, &identity, escape_settle);
+                        return Err(unconfirmed_error(error));
+                    }
+                };
+                let options = matching_sidebar_grouping_options(&polled, grouping);
+                if options.len() == 1 {
+                    current = polled;
+                    break;
+                }
+                if options.len() > 1 {
+                    dismiss_sidebar_menus_with_escape(&mut *provider, &identity, escape_settle);
+                    return Err(blocked("sidebar_grouping_option_unavailable"));
+                }
+                if Instant::now() >= submenu_deadline {
+                    dismiss_sidebar_menus_with_escape(&mut *provider, &identity, escape_settle);
+                    return Err("unconfirmed:sidebar_grouping_submenu_open".into());
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        }
+
+        let target_options = matching_sidebar_grouping_options(&current, grouping);
+        let [target_option] = target_options.as_slice() else {
+            dismiss_sidebar_menus_with_escape(&mut *provider, &identity, escape_settle);
+            return Err(blocked("sidebar_grouping_option_unavailable"));
+        };
+        if !target_option.enabled || !target_option.pressable {
+            dismiss_sidebar_menus_with_escape(&mut *provider, &identity, escape_settle);
+            return Err(blocked("sidebar_grouping_option_unavailable"));
+        }
+        let target_option_id = target_option.id;
+        if let Err(error) = provider.press(&identity, target_option_id) {
+            dismiss_sidebar_menus_with_escape(&mut *provider, &identity, escape_settle);
+            return Err(error);
+        }
+
+        let readback_deadline = Instant::now() + timeout;
+        loop {
+            let polled = match read(&mut *provider, &identity) {
+                Ok(window) => window,
+                Err(error) => {
+                    dismiss_sidebar_menus_with_escape(&mut *provider, &identity, escape_settle);
+                    return Err(unconfirmed_error(error));
+                }
+            };
+            if is_sidebar_customize_menu_closed(&polled) {
+                return Ok(());
+            }
+            if Instant::now() >= readback_deadline {
+                dismiss_sidebar_menus_with_escape(&mut *provider, &identity, escape_settle);
+                return Err("unconfirmed:sidebar_grouping_readback".into());
             }
             std::thread::sleep(Duration::from_millis(15));
         }
@@ -2847,6 +3085,95 @@ fn is_antigravity_browser_open(window: &ManagedWindow) -> bool {
             || (c.role == "AXButton"
                 && crate::antigravity_ax_labels::is_open_in_external_browser(&c.label))
     })
+}
+
+fn find_customize_sidebar_trigger(window: &ManagedWindow) -> Option<&ManagedControl> {
+    window.controls.iter().find(|c| {
+        c.role == "AXPopUpButton" && crate::antigravity_ax_labels::is_customize_sidebar(&c.label)
+    })
+}
+
+fn find_collapsed_sidebar_toggle(window: &ManagedWindow) -> Option<&ManagedControl> {
+    window.controls.iter().find(|c| {
+        c.role == "AXButton"
+            && (crate::antigravity_ax_labels::is_open_sidebar(&c.label)
+                || (crate::antigravity_ax_labels::is_toggle_sidebar(&c.label)
+                    && c.expanded == Some(false)))
+    })
+}
+
+fn find_group_by_menu_item(window: &ManagedWindow) -> Option<&ManagedControl> {
+    window.controls.iter().find(|c| {
+        c.role == "AXMenuItem" && crate::antigravity_ax_labels::is_group_by_menu_item(&c.label)
+    })
+}
+
+fn group_by_menu_item_matches_grouping(label: &str, grouping: AntigravitySidebarGrouping) -> bool {
+    match grouping {
+        AntigravitySidebarGrouping::Status => {
+            crate::antigravity_ax_labels::group_by_menu_item_matches_status(label)
+        }
+        AntigravitySidebarGrouping::Project => {
+            crate::antigravity_ax_labels::group_by_menu_item_matches_project(label)
+        }
+    }
+}
+
+fn matching_sidebar_grouping_options(
+    window: &ManagedWindow,
+    grouping: AntigravitySidebarGrouping,
+) -> Vec<&ManagedControl> {
+    window
+        .controls
+        .iter()
+        .filter(|c| {
+            c.role == "AXMenuItem"
+                && match grouping {
+                    AntigravitySidebarGrouping::Status => {
+                        crate::antigravity_ax_labels::is_group_by_status(&c.label)
+                    }
+                    AntigravitySidebarGrouping::Project => {
+                        crate::antigravity_ax_labels::is_group_by_project(&c.label)
+                    }
+                }
+        })
+        .collect()
+}
+
+fn has_sidebar_grouping_submenu_items(window: &ManagedWindow) -> bool {
+    window.controls.iter().any(|c| {
+        c.role == "AXMenuItem"
+            && (crate::antigravity_ax_labels::is_group_by_status(&c.label)
+                || crate::antigravity_ax_labels::is_group_by_project(&c.label))
+    })
+}
+
+fn is_sidebar_customize_menu_closed(window: &ManagedWindow) -> bool {
+    let trigger_expanded =
+        find_customize_sidebar_trigger(window).is_some_and(|c| c.expanded == Some(true));
+    !trigger_expanded
+        && find_group_by_menu_item(window).is_none()
+        && !has_sidebar_grouping_submenu_items(window)
+}
+
+fn unconfirmed_error(error: String) -> String {
+    if error.starts_with("unconfirmed:") {
+        error
+    } else {
+        format!("unconfirmed:{error}")
+    }
+}
+
+fn dismiss_sidebar_menus_with_escape<P: ManagedAxProvider>(
+    provider: &mut P,
+    target: &ManagedWindowIdentity,
+    settle: Duration,
+) {
+    let _ = provider.send_window_key(target, 0x35, &[]);
+    if !settle.is_zero() {
+        std::thread::sleep(settle);
+    }
+    let _ = provider.send_window_key(target, 0x35, &[]);
 }
 
 fn focus_in_window<P: ManagedAxProvider>(

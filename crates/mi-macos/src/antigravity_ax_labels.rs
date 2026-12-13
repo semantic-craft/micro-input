@@ -156,6 +156,30 @@ pub const OPEN_SIDEBAR: BilingualLabelSet = BilingualLabelSet {
     zh: &["打开侧边栏", "展开侧边栏"],
 };
 
+pub const CUSTOMIZE_SIDEBAR: BilingualLabelSet = BilingualLabelSet {
+    key: "customize_sidebar",
+    en: &["Customize Sidebar"],
+    zh: &["自定义侧边栏", "自定义侧栏"],
+};
+
+pub const GROUP_BY_PREFIX: BilingualLabelSet = BilingualLabelSet {
+    key: "group_by_prefix",
+    en: &["Group By"],
+    zh: &["分组方式", "按此分组", "分组"],
+};
+
+pub const GROUP_BY_STATUS: BilingualLabelSet = BilingualLabelSet {
+    key: "group_by_status",
+    en: &["Status"],
+    zh: &["状态"],
+};
+
+pub const GROUP_BY_PROJECT: BilingualLabelSet = BilingualLabelSet {
+    key: "group_by_project",
+    en: &["Project"],
+    zh: &["项目"],
+};
+
 pub const NEW_TAB: BilingualLabelSet = BilingualLabelSet {
     key: "new_tab",
     en: &["New tab", "New Tab"],
@@ -384,6 +408,10 @@ pub const ALL_BILINGUAL_LABEL_SETS: &[&BilingualLabelSet] = &[
     &TOGGLE_SIDE_PANEL,
     &TOGGLE_SIDEBAR,
     &OPEN_SIDEBAR,
+    &CUSTOMIZE_SIDEBAR,
+    &GROUP_BY_PREFIX,
+    &GROUP_BY_STATUS,
+    &GROUP_BY_PROJECT,
     &NEW_TAB,
     &SIDE_QUESTION,
     &NEW_SIDE_QUESTION,
@@ -468,6 +496,64 @@ pub fn is_toggle_sidebar(label: &str) -> bool {
 
 pub fn is_open_sidebar(label: &str) -> bool {
     OPEN_SIDEBAR.matches_ascii_case_insensitive(label)
+}
+
+pub fn is_customize_sidebar(label: &str) -> bool {
+    CUSTOMIZE_SIDEBAR.matches_ascii_case_insensitive(label)
+}
+
+fn strip_group_by_separators(rest: &str) -> &str {
+    rest.trim_start_matches(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                ':' | '：' | '-' | '—' | '–' | '·' | '•' | '/' | '→' | '>' | ',' | '，'
+            )
+    })
+}
+
+fn strip_group_by_prefix(label: &str) -> Option<&str> {
+    let trimmed = label.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    for prefix in GROUP_BY_PREFIX.en {
+        if trimmed.len() >= prefix.len()
+            && trimmed.is_char_boundary(prefix.len())
+            && trimmed[..prefix.len()].eq_ignore_ascii_case(prefix)
+        {
+            let rest = &trimmed[prefix.len()..];
+            if rest.is_empty() || !rest.starts_with(|c: char| c.is_ascii_alphanumeric()) {
+                return Some(strip_group_by_separators(rest));
+            }
+        }
+    }
+    for prefix in GROUP_BY_PREFIX.zh {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            return Some(strip_group_by_separators(rest));
+        }
+    }
+    None
+}
+
+pub fn is_group_by_menu_item(label: &str) -> bool {
+    strip_group_by_prefix(label).is_some()
+}
+
+pub fn is_group_by_status(label: &str) -> bool {
+    GROUP_BY_STATUS.matches_ascii_case_insensitive(label)
+}
+
+pub fn is_group_by_project(label: &str) -> bool {
+    GROUP_BY_PROJECT.matches_ascii_case_insensitive(label)
+}
+
+pub fn group_by_menu_item_matches_status(label: &str) -> bool {
+    strip_group_by_prefix(label).is_some_and(is_group_by_status)
+}
+
+pub fn group_by_menu_item_matches_project(label: &str) -> bool {
+    strip_group_by_prefix(label).is_some_and(is_group_by_project)
 }
 
 pub fn is_new_tab(label: &str) -> bool {
@@ -828,5 +914,146 @@ mod tests {
             assert!(is_scroll_or_send_button(label));
             assert!(!is_scroll_to_bottom(label));
         }
+    }
+
+    #[test]
+    fn matches_en_and_zh_sidebar_grouping_labels_without_false_positives() {
+        for label in [
+            "Customize Sidebar",
+            " customize sidebar ",
+            "自定义侧边栏",
+            "自定义侧栏",
+        ] {
+            assert!(
+                is_customize_sidebar(label),
+                "expected customize match: {label}"
+            );
+        }
+        for label in ["", "Customize Sections", "Toggle Sidebar", "Open Sidebar"] {
+            assert!(
+                !is_customize_sidebar(label),
+                "unexpected customize match: {label}"
+            );
+        }
+
+        for label in ["Status", " status ", "STATUS", "状态"] {
+            assert!(is_group_by_status(label), "expected status match: {label}");
+            assert!(!is_group_by_project(label));
+            assert!(!is_group_by_menu_item(label));
+            assert!(!group_by_menu_item_matches_status(label));
+        }
+        for label in ["Project", " project ", "PROJECT", "项目"] {
+            assert!(
+                is_group_by_project(label),
+                "expected project match: {label}"
+            );
+            assert!(!is_group_by_status(label));
+            assert!(!is_group_by_menu_item(label));
+            assert!(!group_by_menu_item_matches_project(label));
+        }
+        for label in [
+            "",
+            "Status Bar",
+            "Projects",
+            "Project options",
+            "状态栏",
+            "项目管理",
+        ] {
+            assert!(
+                !is_group_by_status(label),
+                "unexpected status match: {label}"
+            );
+            assert!(
+                !is_group_by_project(label),
+                "unexpected project match: {label}"
+            );
+        }
+
+        for label in [
+            "Group By Status",
+            "group by status",
+            "Group By: Status",
+            "Group By - Status",
+            "分组方式 状态",
+            "分组方式：状态",
+            "按此分组: 状态",
+            "分组：状态",
+        ] {
+            assert!(
+                is_group_by_menu_item(label),
+                "expected group-by match: {label}"
+            );
+            assert!(
+                group_by_menu_item_matches_status(label),
+                "expected group-by status match: {label}"
+            );
+            assert!(
+                !group_by_menu_item_matches_project(label),
+                "unexpected group-by project match: {label}"
+            );
+        }
+
+        for label in [
+            "Group By Project",
+            "group by: project",
+            "Group By · Project",
+            "分组方式 项目",
+            "分组方式：项目",
+            "按此分组：项目",
+            "分组 项目",
+        ] {
+            assert!(
+                is_group_by_menu_item(label),
+                "expected group-by match: {label}"
+            );
+            assert!(
+                group_by_menu_item_matches_project(label),
+                "expected group-by project match: {label}"
+            );
+            assert!(
+                !group_by_menu_item_matches_status(label),
+                "unexpected group-by status match: {label}"
+            );
+        }
+
+        for label in [
+            "Group By",
+            "Group By Repo",
+            "Group By None",
+            "分组方式",
+            "分组方式：无",
+        ] {
+            assert!(
+                is_group_by_menu_item(label),
+                "expected group-by match: {label}"
+            );
+            assert!(!group_by_menu_item_matches_status(label));
+            assert!(!group_by_menu_item_matches_project(label));
+        }
+
+        for label in [
+            "",
+            "Group Bylaws",
+            "Group ByStatus",
+            "Group By Status Bar",
+            "Group By Project Settings",
+            "分组方式：状态栏",
+            "分组方式：项目选项",
+            "Grouped By Status",
+            "Sort By Status",
+        ] {
+            assert!(
+                !group_by_menu_item_matches_status(label),
+                "unexpected group-by status match: {label}"
+            );
+            assert!(
+                !group_by_menu_item_matches_project(label),
+                "unexpected group-by project match: {label}"
+            );
+        }
+        assert!(!is_group_by_menu_item("Group Bylaws"));
+        assert!(!is_group_by_menu_item("Group ByStatus"));
+        assert!(!is_group_by_menu_item("Grouped By Status"));
+        assert!(!is_group_by_menu_item("Sort By Status"));
     }
 }

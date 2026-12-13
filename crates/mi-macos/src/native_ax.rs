@@ -82,6 +82,9 @@ impl ManagedAxProvider for NativeAxProvider {
     fn focus(&mut self, _: &ManagedWindowIdentity, _: u64) -> Result<(), String> {
         Err(blocked("macos_required"))
     }
+    fn focus_control(&mut self, _: &ManagedWindowIdentity, _: u64) -> Result<(), String> {
+        Err(blocked("macos_required"))
+    }
     fn scroll(&mut self, _: &ManagedWindowIdentity, _: &DialScrollRequest) -> Result<(), String> {
         Err(blocked("macos_required"))
     }
@@ -3216,6 +3219,18 @@ mod macos {
             let is_antigravity_side_panel_btn = is_antigravity
                 && data.role == "AXButton"
                 && crate::antigravity_ax_labels::is_side_panel_button(&data.label);
+            let is_antigravity_sidebar_customize = is_antigravity
+                && data.role == "AXPopUpButton"
+                && crate::antigravity_ax_labels::is_customize_sidebar(&data.label);
+            let is_antigravity_sidebar_toggle = is_antigravity
+                && data.role == "AXButton"
+                && (crate::antigravity_ax_labels::is_toggle_sidebar(&data.label)
+                    || crate::antigravity_ax_labels::is_open_sidebar(&data.label));
+            let is_antigravity_sidebar_grouping_menu_item = is_antigravity
+                && data.role == "AXMenuItem"
+                && (crate::antigravity_ax_labels::is_group_by_menu_item(&data.label)
+                    || crate::antigravity_ax_labels::is_group_by_status(&data.label)
+                    || crate::antigravity_ax_labels::is_group_by_project(&data.label));
             let is_antigravity_browser_address_bar = is_antigravity
                 && matches!(data.role.as_str(), "AXComboBox" | "AXTextField")
                 && crate::antigravity_ax_labels::is_address_bar(&data.label);
@@ -3263,6 +3278,9 @@ mod macos {
                 && !grokbot_dictation
                 && !grokbot_voice_chat
                 && !is_antigravity_side_panel_btn
+                && !is_antigravity_sidebar_customize
+                && !is_antigravity_sidebar_toggle
+                && !is_antigravity_sidebar_grouping_menu_item
                 && !is_antigravity_browser_address_bar
                 && !is_antigravity_new_tab_search
                 && !chat_heading
@@ -3276,7 +3294,13 @@ mod macos {
             {
                 return None;
             }
-            let pressable = if codex_popover_item || grokbot_voice_chat {
+            let pressable = if codex_popover_item
+                || grokbot_voice_chat
+                || is_antigravity_side_panel_btn
+                || is_antigravity_sidebar_customize
+                || is_antigravity_sidebar_toggle
+                || is_antigravity_sidebar_grouping_menu_item
+            {
                 data.pressable
             } else if antigravity_model_trigger
                 || codex_reasoning_trigger
@@ -3285,8 +3309,6 @@ mod macos {
                 || subagent_trigger
             {
                 true
-            } else if is_antigravity_side_panel_btn {
-                data.pressable
             } else {
                 relevant_button
             };
@@ -3375,7 +3397,8 @@ mod macos {
                 if data.role == "AXPopUpButton" {
                     data.expanded = bool_attribute(attrs.next().flatten())?;
                 } else if data.role == "AXButton"
-                    && crate::antigravity_ax_labels::is_toggle_side_panel(&data.label)
+                    && (crate::antigravity_ax_labels::is_toggle_side_panel(&data.label)
+                        || crate::antigravity_ax_labels::is_toggle_sidebar(&data.label))
                 {
                     if let Ok(vals) = element.attributes(&["AXExpanded"], deadline) {
                         if let Some(val) = vals.into_iter().next().flatten() {
@@ -3457,10 +3480,39 @@ mod macos {
                 || (matches!(control.role.as_str(), "AXComboBox" | "AXTextField")
                     && crate::antigravity_ax_labels::is_address_bar(&control.label))
         }
+        fn lazy_expanded_for_element(element: &Owned) -> Option<bool> {
+            let deadline = Instant::now() + Duration::from_millis(100);
+            let val = element
+                .attributes(&["AXExpanded"], deadline)
+                .ok()?
+                .into_iter()
+                .next()
+                .flatten();
+            bool_attribute(val).ok().flatten()
+        }
+        fn is_sidebar_grouping_menu_item_candidate(control: &ManagedControl) -> bool {
+            control.role == "AXMenuItem"
+                && (crate::antigravity_ax_labels::is_group_by_menu_item(&control.label)
+                    || crate::antigravity_ax_labels::is_group_by_status(&control.label)
+                    || crate::antigravity_ax_labels::is_group_by_project(&control.label))
+        }
         fn filter_controls_from_observation(
             observation: &WindowObservation,
             bundle_id: Option<&str>,
+            assign_id: impl FnMut(usize, &Owned) -> Result<u64, String>,
+        ) -> Result<FilteredObservation, String> {
+            Self::filter_controls_from_observation_with(
+                observation,
+                bundle_id,
+                assign_id,
+                Self::lazy_expanded_for_element,
+            )
+        }
+        fn filter_controls_from_observation_with(
+            observation: &WindowObservation,
+            bundle_id: Option<&str>,
             mut assign_id: impl FnMut(usize, &Owned) -> Result<u64, String>,
+            mut read_lazy_expanded: impl FnMut(&Owned) -> Option<bool>,
         ) -> Result<FilteredObservation, String> {
             let mut controls = Vec::new();
             let mut paths: Vec<Vec<u64>> = Vec::new();
@@ -3500,23 +3552,29 @@ mod macos {
                 {
                     let id = controls[toggle_idx].id;
                     let expanded = node_by_id.get(&id).and_then(|&idx| {
-                        observation.nodes[idx].data.expanded.or_else(|| {
-                            let elem = &observation.nodes[idx].element;
-                            let deadline = Instant::now() + Duration::from_millis(100);
-                            let val = elem
-                                .attributes(&["AXExpanded"], deadline)
-                                .ok()?
-                                .into_iter()
-                                .next()
-                                .flatten();
-                            bool_attribute(val).ok().flatten()
-                        })
+                        observation.nodes[idx]
+                            .data
+                            .expanded
+                            .or_else(|| read_lazy_expanded(&observation.nodes[idx].element))
                     });
                     controls[toggle_idx].expanded = expanded;
                     expanded
                 } else {
                     None
                 };
+                for control in &mut controls {
+                    if control.role == "AXButton"
+                        && crate::antigravity_ax_labels::is_toggle_sidebar(&control.label)
+                        && control.expanded.is_none()
+                    {
+                        control.expanded = node_by_id.get(&control.id).and_then(|&idx| {
+                            observation.nodes[idx]
+                                .data
+                                .expanded
+                                .or_else(|| read_lazy_expanded(&observation.nodes[idx].element))
+                        });
+                    }
+                }
                 let side_panel_expanded = multi_text_areas || toggle_expanded == Some(true);
 
                 if side_panel_expanded {
@@ -3660,6 +3718,65 @@ mod macos {
                             } else {
                                 true
                             }
+                        } else {
+                            true
+                        };
+                        if keep {
+                            retained_ids.insert(c.id);
+                        }
+                        keep
+                    });
+                    control_paths.retain(|(cid, _)| retained_ids.contains(cid));
+                }
+
+                if controls
+                    .iter()
+                    .any(Self::is_sidebar_grouping_menu_item_candidate)
+                {
+                    let mut customize_menu_ancestors: std::collections::HashMap<u64, bool> =
+                        std::collections::HashMap::new();
+                    let mut group_by_menu_ancestors: std::collections::HashMap<u64, bool> =
+                        std::collections::HashMap::new();
+                    let mut retained_ids = std::collections::HashSet::with_capacity(controls.len());
+                    controls.retain(|c| {
+                        let keep = if Self::is_sidebar_grouping_menu_item_candidate(c) {
+                            let path_opt = control_paths
+                                .iter()
+                                .find(|(cid, _)| *cid == c.id)
+                                .map(|(_, p)| p);
+                            path_opt.is_some_and(|path| {
+                                if crate::antigravity_ax_labels::is_group_by_menu_item(&c.label) {
+                                    path.iter().rev().skip(1).any(|&ancestor_id| {
+                                        Self::ancestor_matches_container(
+                                            observation,
+                                            &node_by_id,
+                                            &mut customize_menu_ancestors,
+                                            ancestor_id,
+                                            &["AXMenu"],
+                                            |_, label| {
+                                                crate::antigravity_ax_labels::is_customize_sidebar(
+                                                    label,
+                                                )
+                                            },
+                                        )
+                                    })
+                                } else {
+                                    path.iter().rev().skip(1).any(|&ancestor_id| {
+                                        Self::ancestor_matches_container(
+                                            observation,
+                                            &node_by_id,
+                                            &mut group_by_menu_ancestors,
+                                            ancestor_id,
+                                            &["AXMenu"],
+                                            |_, label| {
+                                                crate::antigravity_ax_labels::is_group_by_menu_item(
+                                                    label,
+                                                )
+                                            },
+                                        )
+                                    })
+                                }
+                            })
                         } else {
                             true
                         };
@@ -4361,6 +4478,20 @@ mod macos {
             let (metadata, element) = self.checked_exact_control(target, control)?;
             if !metadata.enabled || !metadata.editable || !element.settable("AXFocused")? {
                 return Err(blocked("ax_input_not_focusable"));
+            }
+            self.validate(target)?;
+            self.activate_window(target)?;
+            self.validate(target).map_err(unconfirmed)?;
+            element.set("AXFocused", unsafe { kCFBooleanTrue })
+        }
+        fn focus_control(
+            &mut self,
+            target: &ManagedWindowIdentity,
+            control: u64,
+        ) -> Result<(), String> {
+            let (metadata, element) = self.checked_exact_control(target, control)?;
+            if !metadata.enabled || !element.settable("AXFocused")? {
+                return Err(blocked("ax_control_not_focusable"));
             }
             self.validate(target)?;
             self.activate_window(target)?;
@@ -9694,6 +9825,354 @@ mod macos {
             );
             assert_eq!(invalidated, Err(blocked("target_window_changed")));
             assert_eq!(invalid_polls, 2);
+        }
+
+        #[test]
+        fn antigravity_filter_scopes_sidebar_grouping_menu_items_and_populates_toggle_sidebar_expanded(
+        ) {
+            let observation = WindowObservation {
+                nodes: vec![
+                    ObservedNode {
+                        element: Owned::text("win").unwrap(),
+                        parent: None,
+                        data: NodeData {
+                            role: "AXWindow".into(),
+                            ..Default::default()
+                        },
+                    },
+                    ObservedNode {
+                        element: Owned::text("customize-btn").unwrap(),
+                        parent: Some(0),
+                        data: NodeData {
+                            role: "AXPopUpButton".into(),
+                            label: "Customize Sidebar".into(),
+                            enabled: true,
+                            pressable: true,
+                            expanded: Some(true),
+                            ..Default::default()
+                        },
+                    },
+                    ObservedNode {
+                        element: Owned::text("toggle-sidebar-lazy").unwrap(),
+                        parent: Some(0),
+                        data: NodeData {
+                            role: "AXButton".into(),
+                            label: "Toggle Sidebar".into(),
+                            enabled: true,
+                            pressable: true,
+                            expanded: None,
+                            ..Default::default()
+                        },
+                    },
+                    ObservedNode {
+                        element: Owned::text("open-sidebar").unwrap(),
+                        parent: Some(0),
+                        data: NodeData {
+                            role: "AXButton".into(),
+                            label: "Open Sidebar".into(),
+                            enabled: true,
+                            pressable: true,
+                            expanded: None,
+                            ..Default::default()
+                        },
+                    },
+                    ObservedNode {
+                        element: Owned::text("customize-menu").unwrap(),
+                        parent: Some(0),
+                        data: NodeData {
+                            role: "AXMenu".into(),
+                            label: "Customize Sidebar".into(),
+                            ..Default::default()
+                        },
+                    },
+                    ObservedNode {
+                        element: Owned::text("group-by-item-scoped").unwrap(),
+                        parent: Some(4),
+                        data: NodeData {
+                            role: "AXMenuItem".into(),
+                            label: "Group By Project".into(),
+                            enabled: true,
+                            pressable: true,
+                            ..Default::default()
+                        },
+                    },
+                    ObservedNode {
+                        element: Owned::text("status-in-customize-menu").unwrap(),
+                        parent: Some(4),
+                        data: NodeData {
+                            role: "AXMenuItem".into(),
+                            label: "Status".into(),
+                            enabled: true,
+                            pressable: true,
+                            ..Default::default()
+                        },
+                    },
+                    ObservedNode {
+                        element: Owned::text("group-by-submenu").unwrap(),
+                        parent: Some(0),
+                        data: NodeData {
+                            role: "AXMenu".into(),
+                            label: "Group By Project".into(),
+                            ..Default::default()
+                        },
+                    },
+                    ObservedNode {
+                        element: Owned::text("status-scoped").unwrap(),
+                        parent: Some(7),
+                        data: NodeData {
+                            role: "AXMenuItem".into(),
+                            label: "Status".into(),
+                            enabled: true,
+                            pressable: true,
+                            ..Default::default()
+                        },
+                    },
+                    ObservedNode {
+                        element: Owned::text("project-scoped").unwrap(),
+                        parent: Some(7),
+                        data: NodeData {
+                            role: "AXMenuItem".into(),
+                            label: "Project".into(),
+                            enabled: true,
+                            pressable: true,
+                            ..Default::default()
+                        },
+                    },
+                    ObservedNode {
+                        element: Owned::text("other-menu").unwrap(),
+                        parent: Some(0),
+                        data: NodeData {
+                            role: "AXMenu".into(),
+                            label: "Context Menu".into(),
+                            ..Default::default()
+                        },
+                    },
+                    ObservedNode {
+                        element: Owned::text("group-by-wrong-menu").unwrap(),
+                        parent: Some(10),
+                        data: NodeData {
+                            role: "AXMenuItem".into(),
+                            label: "Group By Status".into(),
+                            enabled: true,
+                            pressable: true,
+                            ..Default::default()
+                        },
+                    },
+                    ObservedNode {
+                        element: Owned::text("status-wrong-menu").unwrap(),
+                        parent: Some(10),
+                        data: NodeData {
+                            role: "AXMenuItem".into(),
+                            label: "Status".into(),
+                            enabled: true,
+                            pressable: true,
+                            ..Default::default()
+                        },
+                    },
+                    ObservedNode {
+                        element: Owned::text("project-no-menu").unwrap(),
+                        parent: Some(0),
+                        data: NodeData {
+                            role: "AXMenuItem".into(),
+                            label: "Project".into(),
+                            enabled: true,
+                            pressable: true,
+                            ..Default::default()
+                        },
+                    },
+                    ObservedNode {
+                        element: Owned::text("zh-customize-menu").unwrap(),
+                        parent: Some(0),
+                        data: NodeData {
+                            role: "AXMenu".into(),
+                            label: "自定义侧边栏".into(),
+                            ..Default::default()
+                        },
+                    },
+                    ObservedNode {
+                        element: Owned::text("zh-group-by-scoped").unwrap(),
+                        parent: Some(14),
+                        data: NodeData {
+                            role: "AXMenuItem".into(),
+                            label: "分组方式：状态".into(),
+                            enabled: true,
+                            pressable: true,
+                            ..Default::default()
+                        },
+                    },
+                    ObservedNode {
+                        element: Owned::text("zh-group-by-submenu").unwrap(),
+                        parent: Some(0),
+                        data: NodeData {
+                            role: "AXMenu".into(),
+                            label: "分组方式：状态".into(),
+                            ..Default::default()
+                        },
+                    },
+                    ObservedNode {
+                        element: Owned::text("zh-project-scoped").unwrap(),
+                        parent: Some(16),
+                        data: NodeData {
+                            role: "AXMenuItem".into(),
+                            label: "项目".into(),
+                            enabled: true,
+                            pressable: true,
+                            ..Default::default()
+                        },
+                    },
+                ],
+            };
+
+            let mut lazy_expanded_queries = Vec::new();
+            let filtered = NativeAxProvider::filter_controls_from_observation_with(
+                &observation,
+                Some("com.google.antigravity"),
+                |node_idx, _| Ok(node_idx as u64 + 1),
+                |elem| {
+                    let key = elem.string().unwrap_or_default();
+                    lazy_expanded_queries.push(key.clone());
+                    (key == "toggle-sidebar-lazy").then_some(false)
+                },
+            )
+            .unwrap();
+
+            assert_eq!(lazy_expanded_queries, vec!["toggle-sidebar-lazy"]);
+
+            let toggle_sidebar = filtered
+                .controls
+                .iter()
+                .find(|c| c.label == "Toggle Sidebar")
+                .expect("Toggle Sidebar must be retained");
+            assert_eq!(toggle_sidebar.expanded, Some(false));
+            assert!(toggle_sidebar.pressable);
+
+            let open_sidebar = filtered
+                .controls
+                .iter()
+                .find(|c| c.label == "Open Sidebar")
+                .expect("Open Sidebar must be retained");
+            assert_eq!(open_sidebar.expanded, None);
+
+            let kept_ids: Vec<u64> = filtered.controls.iter().map(|c| c.id).collect();
+            assert_eq!(kept_ids, vec![2, 3, 4, 6, 9, 10, 16, 18]);
+
+            let path_ids: Vec<u64> = filtered.control_paths.iter().map(|(id, _)| *id).collect();
+            assert_eq!(path_ids, kept_ids);
+        }
+
+        #[test]
+        #[ignore = "mutates live Antigravity sidebar grouping and restores original mode"]
+        fn live_antigravity_sidebar_grouping_roundtrip() {
+            use crate::managed_controls::{AntigravitySidebarGrouping, ManagedAxControls};
+
+            let detect_current_grouping = || -> Option<AntigravitySidebarGrouping> {
+                let mut probe = NativeAxProvider::default();
+                let mut window = probe
+                    .capture_full_window_with_policy(
+                        "com.google.antigravity",
+                        WindowActivationPolicy::InteractiveBringToFront,
+                    )
+                    .ok()?;
+                let identity = window.identity.clone();
+                let trigger = window.controls.iter().find(|c| {
+                    c.role == "AXPopUpButton"
+                        && crate::antigravity_ax_labels::is_customize_sidebar(&c.label)
+                })?;
+                let trigger_id = trigger.id;
+                let was_open = trigger.expanded == Some(true);
+                if !was_open {
+                    probe.press(&identity, trigger_id).ok()?;
+                }
+                let deadline = Instant::now() + Duration::from_millis(800);
+                let mut detected = None;
+                while Instant::now() < deadline {
+                    if let Ok(polled) = probe.read(&identity) {
+                        window = polled;
+                        if let Some(item) = window.controls.iter().find(|c| {
+                            c.role == "AXMenuItem"
+                                && crate::antigravity_ax_labels::is_group_by_menu_item(&c.label)
+                        }) {
+                            if crate::antigravity_ax_labels::group_by_menu_item_matches_status(
+                                &item.label,
+                            ) {
+                                detected = Some(AntigravitySidebarGrouping::Status);
+                            } else if crate::antigravity_ax_labels::group_by_menu_item_matches_project(
+                                &item.label,
+                            ) {
+                                detected = Some(AntigravitySidebarGrouping::Project);
+                            }
+                            break;
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                if !was_open {
+                    let _ = probe.press(&identity, trigger_id);
+                    let close_deadline = Instant::now() + Duration::from_millis(400);
+                    while Instant::now() < close_deadline {
+                        if let Ok(polled) = probe.read(&identity) {
+                            let expanded = polled.controls.iter().any(|c| {
+                                c.role == "AXPopUpButton"
+                                    && crate::antigravity_ax_labels::is_customize_sidebar(&c.label)
+                                    && c.expanded == Some(true)
+                            });
+                            if !expanded {
+                                break;
+                            }
+                        }
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                }
+                detected
+            };
+
+            let assert_no_open_grouping_menus = |phase: &str| {
+                let mut probe = NativeAxProvider::default();
+                let window = probe
+                    .capture_full_window("com.google.antigravity")
+                    .expect("capture live Antigravity window after grouping");
+                let trigger_expanded = window.controls.iter().any(|c| {
+                    c.role == "AXPopUpButton"
+                        && crate::antigravity_ax_labels::is_customize_sidebar(&c.label)
+                        && c.expanded == Some(true)
+                });
+                let open_items: Vec<_> = window
+                    .controls
+                    .iter()
+                    .filter(|c| c.role == "AXMenuItem")
+                    .map(|c| c.label.clone())
+                    .collect();
+                assert!(
+                    !trigger_expanded && open_items.is_empty(),
+                    "{phase}: expected zero open menus, trigger_expanded={trigger_expanded}, items={open_items:?}"
+                );
+            };
+
+            let original = detect_current_grouping();
+            println!("live Antigravity initial sidebar grouping: {original:?}");
+
+            let controls = ManagedAxControls::new(NativeAxProvider::default());
+            controls
+                .set_sidebar_grouping("antigravity", AntigravitySidebarGrouping::Project)
+                .expect("switch sidebar grouping to Project");
+            assert_no_open_grouping_menus("after Project");
+
+            controls
+                .set_sidebar_grouping("antigravity", AntigravitySidebarGrouping::Status)
+                .expect("switch sidebar grouping to Status");
+            assert_no_open_grouping_menus("after Status");
+
+            controls
+                .set_sidebar_grouping("antigravity", AntigravitySidebarGrouping::Status)
+                .expect("idempotent Status sidebar grouping");
+            assert_no_open_grouping_menus("after idempotent Status");
+
+            if original == Some(AntigravitySidebarGrouping::Project) {
+                controls
+                    .set_sidebar_grouping("antigravity", AntigravitySidebarGrouping::Project)
+                    .expect("restore original Project sidebar grouping");
+                assert_no_open_grouping_menus("after restore Project");
+            }
         }
     }
 }

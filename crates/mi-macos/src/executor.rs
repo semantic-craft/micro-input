@@ -1,6 +1,6 @@
 use crate::managed_controls::{
-    CodexReasoningAction, ManagedAxControls, ManagedControlReadiness, ModelPickerConfirmResult,
-    ObservedDictationState, SubagentOpenResult,
+    AntigravitySidebarGrouping, CodexReasoningAction, ManagedAxControls, ManagedControlReadiness,
+    ModelPickerConfirmResult, ObservedDictationState, SubagentOpenResult,
 };
 use crate::native_ax::NativeAxProvider;
 use mi_model::host_router::{ResolvedHostAction, ResolvedMacroEvent};
@@ -938,6 +938,13 @@ pub trait HostOsDriver: Send + Sync {
     }
     fn close_side_panel(&self, _adapter: &str) -> Result<(), String> {
         Err("blocked:unsupported_side_panel_adapter".into())
+    }
+    fn set_sidebar_grouping(
+        &self,
+        _adapter: &str,
+        _grouping: AntigravitySidebarGrouping,
+    ) -> Result<(), String> {
+        Err("blocked:unsupported_sidebar_grouping_adapter".into())
     }
     fn archive_conversation(&self, _adapter: &str) -> Result<(), String> {
         Err("blocked:unsupported_agent_command".into())
@@ -2867,6 +2874,21 @@ impl HostOsDriver for MacOsSystemDriver {
         self.managed_controls.set_side_panel_open(adapter, false)
     }
 
+    fn set_sidebar_grouping(
+        &self,
+        adapter: &str,
+        grouping: AntigravitySidebarGrouping,
+    ) -> Result<(), String> {
+        if adapter != "antigravity" {
+            return Err("blocked:unsupported_sidebar_grouping_adapter".into());
+        }
+        if !self.is_accessibility_trusted() {
+            return Err("accessibility_untrusted".to_string());
+        }
+        self.managed_controls
+            .set_sidebar_grouping(adapter, grouping)
+    }
+
     fn archive_conversation(&self, adapter: &str) -> Result<(), String> {
         if adapter != "antigravity" {
             return Err("blocked:unsupported_agent_adapter".into());
@@ -3054,6 +3076,10 @@ pub enum RecordedOsEvent {
     OpenBrowser(String),
     OpenSidePanel(String),
     CloseSidePanel(String),
+    SetSidebarGrouping {
+        adapter: String,
+        grouping: AntigravitySidebarGrouping,
+    },
     ArchiveConversation(String),
     CopyConversationId(String),
     SendModelPickerKey {
@@ -3421,6 +3447,21 @@ impl HostOsDriver for RecordingOsDriver {
         }
         st.events
             .push(RecordedOsEvent::CloseSidePanel(adapter.to_string()));
+        Ok(())
+    }
+    fn set_sidebar_grouping(
+        &self,
+        adapter: &str,
+        grouping: AntigravitySidebarGrouping,
+    ) -> Result<(), String> {
+        let mut st = self.state.lock().unwrap();
+        if !self.accessibility_trusted.load(Ordering::SeqCst) {
+            return Err("accessibility_untrusted".to_string());
+        }
+        st.events.push(RecordedOsEvent::SetSidebarGrouping {
+            adapter: adapter.to_string(),
+            grouping,
+        });
         Ok(())
     }
     fn archive_conversation(&self, adapter: &str) -> Result<(), String> {
@@ -4444,6 +4485,31 @@ impl<D: HostOsDriver> LiveHostActionExecutor<D> {
                         return make_receipt("blocked", "accessibility_untrusted".to_string());
                     }
                     match self.driver.close_side_panel(effective_adapter) {
+                        Ok(()) => make_receipt("executed", desc.detail),
+                        Err(error) => make_receipt(managed_error_outcome(&error), error),
+                    }
+                } else if command == "sidebar-group-by-status" && effective_adapter == "antigravity"
+                {
+                    if !self.driver.is_accessibility_trusted() {
+                        return make_receipt("blocked", "accessibility_untrusted".to_string());
+                    }
+                    match self
+                        .driver
+                        .set_sidebar_grouping(effective_adapter, AntigravitySidebarGrouping::Status)
+                    {
+                        Ok(()) => make_receipt("executed", desc.detail),
+                        Err(error) => make_receipt(managed_error_outcome(&error), error),
+                    }
+                } else if command == "sidebar-group-by-project"
+                    && effective_adapter == "antigravity"
+                {
+                    if !self.driver.is_accessibility_trusted() {
+                        return make_receipt("blocked", "accessibility_untrusted".to_string());
+                    }
+                    match self.driver.set_sidebar_grouping(
+                        effective_adapter,
+                        AntigravitySidebarGrouping::Project,
+                    ) {
                         Ok(()) => make_receipt("executed", desc.detail),
                         Err(error) => make_receipt(managed_error_outcome(&error), error),
                     }
