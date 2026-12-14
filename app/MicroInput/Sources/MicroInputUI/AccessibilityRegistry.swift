@@ -11,10 +11,8 @@ public enum AccessibilityID {
     public static let headerUndo = "mi.header.undo"
     public static let headerRedo = "mi.header.redo"
     public static let headerCheatsheet = "mi.header.cheatsheet"
-    public static let headerSettings = "mi.header.settings"
     public static let headerHardwarePowerCapsule = "mi.header.hardware-power-capsule"
     public static let headerCandidateDevicePicker = "mi.header.candidate-device-picker"
-    public static let headerReturnToHost = "mi.header.return-to-host"
 
     public static let boardChassis = "mi.board.chassis"
     public static func boardKey(_ slot: Int) -> String {
@@ -54,12 +52,19 @@ public enum AccessibilityID {
     public static let inspectorBottomRowKeyPicker = "mi.inspector.bottom-row-key-picker"
     public static let inspectorEncoderSurfacePicker = "mi.inspector.encoder-surface-picker"
     public static let inspectorPresetModelSelection = "mi.inspector.preset-model-selection"
+    public static let inspectorPresetCodexScrollChat = "mi.inspector.preset-codex-scroll-chat"
+    public static let inspectorPresetCodexReasoningEffort = "mi.inspector.preset-codex-reasoning-effort"
+    public static let inspectorPresetCycleWorkingBlueDot = "mi.inspector.preset-cycle-working-blue-dot"
+    public static let inspectorPresetDualScroll = "mi.inspector.preset-dual-scroll"
+    public static let inspectorPresetMousePointerAndScroll = "mi.inspector.preset-mouse-pointer-and-scroll"
     public static let inspectorJoystickModePicker = "mi.inspector.joystick-mode-picker"
     public static let inspectorJoystickModeSummary = "mi.inspector.joystick-mode-summary"
     public static let inspectorJoystickOpenAdvanced = "mi.inspector.joystick-open-advanced"
     public static let inspectorJoystickScrollNotice = "mi.inspector.joystick-scroll-notice"
     public static let inspectorJoystickUnifiedCaption = "mi.inspector.joystick-unified-caption"
     public static let inspectorJoystickDirectionPicker = "mi.inspector.joystick-direction-picker"
+    public static let inspectorJoystickPresetDualScroll = "mi.inspector.joystick-preset-dual-scroll"
+    public static let inspectorJoystickPresetMousePointer = "mi.inspector.joystick-preset-mouse-pointer"
     public static func inspectorMousePreset(_ id: String) -> String {
         "mi.inspector.mouse-preset.\(id)"
     }
@@ -71,6 +76,10 @@ public enum AccessibilityID {
     public static let inspectorStickSpeedSlider = "mi.inspector.stick-speed-slider"
     public static let inspectorStickSpeedSave = "mi.inspector.stick-speed-save"
     public static let inspectorShortcutRecorder = "mi.inspector.shortcut-recorder"
+    public static func inspectorShortcutQuickChord(_ key: String) -> String {
+        "mi.inspector.shortcut-quick-chord.\(sanitizeSegment(key))"
+    }
+    public static let inspectorShortcutRecorderCancel = "mi.inspector.shortcut-recorder-cancel"
     public static let inspectorBindFnKey = "mi.inspector.bind-fn-key"
     public static let inspectorKeycapSearch = "mi.inspector.keycap-search"
     public static func inspectorKeycapGlyph(_ id: String) -> String {
@@ -96,6 +105,30 @@ public enum AccessibilityID {
     public static let lightingWorkingColor = "mi.lighting.working-color"
     public static let lightingBrightness = "mi.lighting.brightness"
     public static let lightingTimeout = "mi.lighting.timeout"
+    public enum LightingToggle: Sendable {
+        case enabled
+        case autoSessionColor
+        case onlyAttention
+        case glowOnWorking
+    }
+
+    public static func lightingToggle(_ toggle: LightingToggle) -> String {
+        switch toggle {
+        case .enabled:
+            return lightingEnabledToggle
+        case .autoSessionColor:
+            return lightingAutoSessionColorToggle
+        case .onlyAttention:
+            return lightingOnlyAttentionToggle
+        case .glowOnWorking:
+            return lightingGlowOnWorkingToggle
+        }
+    }
+
+    public static let lightingTestPreviewAuto = "mi.lighting.test-preview.auto"
+    public static let lightingTestPreviewCompleted = "mi.lighting.test-preview.completed"
+    public static let lightingTestPreviewThinking = "mi.lighting.test-preview.thinking"
+    public static let lightingTestPreviewAwaitingInput = "mi.lighting.test-preview.awaiting-input"
     public static func lightingTestPreview(_ kind: String) -> String {
         "mi.lighting.test-preview.\(kind)"
     }
@@ -147,10 +180,40 @@ public enum AccessibilityID {
     public static let deviceV070StickSpeedSave = "mi.device.v070.stick-speed-save"
     public static let deviceV070DeadzoneSlider = "mi.device.v070.deadzone-slider"
     public static let deviceV070DeadzoneSave = "mi.device.v070.deadzone-save"
+    public static let deviceV070AdvancedCurvesDisclosure = "mi.device.v070.advanced-curves-disclosure"
     public static let deviceV070MouseApply = "mi.device.v070.mouse-apply"
+
+    public enum V070CurveSlider: String, Sendable {
+        case moveDelta = "move-delta"
+        case maxSpeed = "max-speed"
+        case wheelDelta = "wheel-delta"
+        case wheelMaxSpeed = "wheel-max-speed"
+        case stickSpeed = "stick-speed"
+        case stickScroll = "stick-scroll"
+    }
+
+    public static func deviceV070CurveSlider(_ key: V070CurveSlider) -> String {
+        deviceV070CurveSlider(key.rawValue)
+    }
+
     public static func deviceV070CurveSlider(_ key: String) -> String {
         "mi.device.v070.curve-slider.\(key)"
     }
+
+    public enum V070PowerToggle: Sendable {
+        case autoSleep
+        case hostSleep
+    }
+
+    public static func deviceV070PowerToggle(_ toggle: V070PowerToggle) -> String {
+        switch toggle {
+        case .autoSleep:
+            return deviceV070PmAutoSleep
+        case .hostSleep:
+            return deviceV070PmHostSleep
+        }
+    }
+
     public static let deviceV070PmAutoSleep = "mi.device.v070.pm-auto-sleep"
     public static let deviceV070PmHostSleep = "mi.device.v070.pm-host-sleep"
     public static let deviceV070PmSleepAfter = "mi.device.v070.pm-sleep-after"
@@ -218,7 +281,33 @@ public enum AccessibilityID {
     public static let modalMacroDelay = "mi.modal.macro.delay"
     public static let modalMacroAddStep = "mi.modal.macro.add-step"
     public static let modalMacroClearSteps = "mi.modal.macro.clear-steps"
+    public enum Disclosure: Sendable {
+        case deviceAdvancedLayers
+        case firmwareReleaseNotes
+        case deviceV070AdvancedCurves
+    }
+
+    public static func disclosure(_ section: Disclosure) -> String {
+        switch section {
+        case .deviceAdvancedLayers:
+            return deviceAdvancedLayersDisclosure
+        case .firmwareReleaseNotes:
+            return firmwareReleaseNotes
+        case .deviceV070AdvancedCurves:
+            return deviceV070AdvancedCurvesDisclosure
+        }
+    }
+
     public static let modalMacroBindOnSave = "mi.modal.macro.bind-on-save"
+    public static func modalMacroStepMoveUp(_ index: Int) -> String {
+        "mi.modal.macro.step.\(index).move-up"
+    }
+    public static func modalMacroStepMoveDown(_ index: Int) -> String {
+        "mi.modal.macro.step.\(index).move-down"
+    }
+    public static func modalMacroStepRemove(_ index: Int) -> String {
+        "mi.modal.macro.step.\(index).remove"
+    }
 
     public static let modalMultiName = "mi.modal.multi.name"
     public static let modalMultiTerm = "mi.modal.multi.term"
@@ -261,6 +350,18 @@ public enum AccessibilityID {
 
     public static let modalMacroLibraryNewMacro = "mi.modal.macro-library.new-macro"
     public static let modalMacroLibraryNewMulti = "mi.modal.macro-library.new-multi"
+    public static func modalMacroLibraryEditMacro(_ id: String) -> String {
+        "mi.modal.macro-library.macro.\(id).edit"
+    }
+    public static func modalMacroLibraryBindMacro(_ id: String) -> String {
+        "mi.modal.macro-library.macro.\(id).bind"
+    }
+    public static func modalMacroLibraryEditMulti(_ id: String) -> String {
+        "mi.modal.macro-library.multi.\(id).edit"
+    }
+    public static func modalMacroLibraryBindMulti(_ id: String) -> String {
+        "mi.modal.macro-library.multi.\(id).bind"
+    }
 
     public static let overlayCheatsheet = "mi.overlay.cheatsheet"
     public static let overlayCheatsheetClose = "mi.overlay.cheatsheet-close"
@@ -302,10 +403,8 @@ public enum AccessibilityID {
         headerUndo,
         headerRedo,
         headerCheatsheet,
-        headerSettings,
         headerHardwarePowerCapsule,
         headerCandidateDevicePicker,
-        headerReturnToHost,
         boardChassis,
         boardEncoder,
         boardJoystick,
@@ -330,12 +429,19 @@ public enum AccessibilityID {
         inspectorBottomRowKeyPicker,
         inspectorEncoderSurfacePicker,
         inspectorPresetModelSelection,
+        inspectorPresetCodexScrollChat,
+        inspectorPresetCodexReasoningEffort,
+        inspectorPresetCycleWorkingBlueDot,
+        inspectorPresetDualScroll,
+        inspectorPresetMousePointerAndScroll,
         inspectorJoystickModePicker,
         inspectorJoystickModeSummary,
         inspectorJoystickOpenAdvanced,
         inspectorJoystickScrollNotice,
         inspectorJoystickUnifiedCaption,
         inspectorJoystickDirectionPicker,
+        inspectorJoystickPresetDualScroll,
+        inspectorJoystickPresetMousePointer,
         inspectorV070Card,
         inspectorSyncHardware,
         inspectorRestoreSectors,
@@ -344,6 +450,7 @@ public enum AccessibilityID {
         inspectorStickSpeedSlider,
         inspectorStickSpeedSave,
         inspectorShortcutRecorder,
+        inspectorShortcutRecorderCancel,
         inspectorBindFnKey,
         inspectorKeycapSearch,
         inspectorActionSearch,
@@ -362,6 +469,10 @@ public enum AccessibilityID {
         lightingWorkingColor,
         lightingBrightness,
         lightingTimeout,
+        lightingTestPreviewAuto,
+        lightingTestPreviewCompleted,
+        lightingTestPreviewThinking,
+        lightingTestPreviewAwaitingInput,
         lightingAcknowledgeAll,
         lightingEditLayer,
         profilesList,
@@ -389,6 +500,7 @@ public enum AccessibilityID {
         deviceV070StickSpeedSave,
         deviceV070DeadzoneSlider,
         deviceV070DeadzoneSave,
+        deviceV070AdvancedCurvesDisclosure,
         deviceV070MouseApply,
         deviceV070PmAutoSleep,
         deviceV070PmHostSleep,

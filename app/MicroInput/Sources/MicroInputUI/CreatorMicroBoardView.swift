@@ -618,7 +618,7 @@ struct SimpleLightingControlCard: View {
                         subtitle: compact ? nil : store.tr("启用小键盘会话状态灯与环境底光反馈"),
                         showsDivider: lp.lightingEnabled,
                         value: lp.lightingEnabled,
-                        id: AccessibilityID.lightingEnabledToggle
+                        control: .enabled
                     ) { store.dispatch("session_strip", ["SetLightingEnabled": $0]) }
 
                     if lp.lightingEnabled {
@@ -627,7 +627,7 @@ struct SimpleLightingControlCard: View {
                             subtitle: compact ? nil : store.tr("按进行中、待确认与已完成状态自动切换灯光颜色"),
                             showsDivider: true,
                             value: lp.autoSessionColor,
-                            id: AccessibilityID.lightingAutoSessionColorToggle
+                            control: .autoSessionColor
                         ) { store.dispatch("session_strip", ["SetAutoSessionColor": $0]) }
 
                         let showSessionSaRgbSync = !compact
@@ -637,7 +637,7 @@ struct SimpleLightingControlCard: View {
                             subtitle: compact ? nil : store.tr("待审批呼吸并点亮底光，已完成常亮"),
                             showsDivider: true,
                             value: lp.onlyGlowOnAttentionOrCompleted,
-                            id: AccessibilityID.lightingOnlyAttentionToggle
+                            control: .onlyAttention
                         ) { store.dispatch("session_strip", ["SetOnlyGlowOnAttentionOrCompleted": $0]) }
 
                         lightingSwitchRow(
@@ -645,7 +645,7 @@ struct SimpleLightingControlCard: View {
                             subtitle: compact ? nil : store.tr("任务运行期间以柔和呼吸灯效提示后台进展"),
                             showsDivider: showSessionSaRgbSync,
                             value: lp.glowOnWorking,
-                            id: AccessibilityID.lightingGlowOnWorkingToggle
+                            control: .glowOnWorking
                         ) { store.dispatch("session_strip", ["SetGlowOnWorking": $0]) }
 
                         if showSessionSaRgbSync {
@@ -728,18 +728,18 @@ struct SimpleLightingControlCard: View {
                                 Spacer()
                                 Button(store.tr("恢复自动")) { store.dispatch("session_strip", ["TriggerTestLighting": NSNull()]) }
                                     .surfaceButton(.ghost)
-                                    .accessibilityIdentifier(AccessibilityID.lightingTestPreview("auto"))
+                                    .accessibilityIdentifier(AccessibilityID.lightingTestPreviewAuto)
                             }
                             HStack(spacing: 6) {
                                 Button(store.tr("完成与空闲")) { store.dispatch("session_strip", ["TriggerTestLighting": "completed"]) }
                                     .surfaceButton(.secondary)
-                                    .accessibilityIdentifier(AccessibilityID.lightingTestPreview("completed"))
+                                    .accessibilityIdentifier(AccessibilityID.lightingTestPreviewCompleted)
                                 Button(store.tr("进行中")) { store.dispatch("session_strip", ["TriggerTestLighting": "thinking"]) }
                                     .surfaceButton(.secondary)
-                                    .accessibilityIdentifier(AccessibilityID.lightingTestPreview("thinking"))
+                                    .accessibilityIdentifier(AccessibilityID.lightingTestPreviewThinking)
                                 Button(store.tr("待确认")) { store.dispatch("session_strip", ["TriggerTestLighting": "awaiting_input"]) }
                                     .surfaceButton(.secondary)
-                                    .accessibilityIdentifier(AccessibilityID.lightingTestPreview("awaiting-input"))
+                                    .accessibilityIdentifier(AccessibilityID.lightingTestPreviewAwaitingInput)
                             }
                             Rectangle().fill(UITheme.rowDivider).frame(height: 1)
                             HStack {
@@ -756,16 +756,16 @@ struct SimpleLightingControlCard: View {
                             HStack(spacing: 6) {
                                 Button(store.tr("完成与空闲")) { store.dispatch("session_strip", ["TriggerTestLighting": "completed"]) }
                                     .surfaceButton(.secondary)
-                                    .accessibilityIdentifier(AccessibilityID.lightingTestPreview("completed"))
+                                    .accessibilityIdentifier(AccessibilityID.lightingTestPreviewCompleted)
                                 Button(store.tr("进行中")) { store.dispatch("session_strip", ["TriggerTestLighting": "thinking"]) }
                                     .surfaceButton(.secondary)
-                                    .accessibilityIdentifier(AccessibilityID.lightingTestPreview("thinking"))
+                                    .accessibilityIdentifier(AccessibilityID.lightingTestPreviewThinking)
                                 Button(store.tr("待确认")) { store.dispatch("session_strip", ["TriggerTestLighting": "awaiting_input"]) }
                                     .surfaceButton(.secondary)
-                                    .accessibilityIdentifier(AccessibilityID.lightingTestPreview("awaiting-input"))
+                                    .accessibilityIdentifier(AccessibilityID.lightingTestPreviewAwaitingInput)
                                 Button(store.tr("恢复自动")) { store.dispatch("session_strip", ["TriggerTestLighting": NSNull()]) }
                                     .surfaceButton(.ghost)
-                                    .accessibilityIdentifier(AccessibilityID.lightingTestPreview("auto"))
+                                    .accessibilityIdentifier(AccessibilityID.lightingTestPreviewAuto)
                             }
                         }
                         SettingsRow(store.tr("未读完成灯状态"), subtitle: store.tr("清除所有已完成会话的未读蓝灯提示")) {
@@ -786,7 +786,7 @@ struct SimpleLightingControlCard: View {
         subtitle: String?,
         showsDivider: Bool,
         value: Bool,
-        id: String,
+        control: AccessibilityID.LightingToggle,
         onChange: @escaping @Sendable @MainActor (Bool) -> Void
     ) -> some View {
         SettingsRow(title, subtitle: subtitle, showsDivider: showsDivider) {
@@ -795,7 +795,7 @@ struct SimpleLightingControlCard: View {
             }))
                 .labelsHidden()
                 .toggleStyle(NeutralSwitchToggleStyle())
-                .accessibilityIdentifier(id)
+                .accessibilityIdentifier(AccessibilityID.lightingToggle(control))
         }
     }
 }

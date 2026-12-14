@@ -435,6 +435,8 @@ struct MacroEditorSheet: View {
                                             Image(systemName: "arrow.up")
                                         }
                                         .surfaceButton(.icon)
+                                        .accessibilityLabel(store.tr("上移步骤"))
+                                        .accessibilityIdentifier(AccessibilityID.modalMacroStepMoveUp(step.index))
                                     }
                                     if step.index + 1 < model.steps.count {
                                         Button {
@@ -443,11 +445,14 @@ struct MacroEditorSheet: View {
                                             Image(systemName: "arrow.down")
                                         }
                                         .surfaceButton(.icon)
+                                        .accessibilityLabel(store.tr("下移步骤"))
+                                        .accessibilityIdentifier(AccessibilityID.modalMacroStepMoveDown(step.index))
                                     }
                                     Button(store.tr("删除")) {
                                         store.dispatch("editor", ["MacroRemoveStep": step.index])
                                     }
                                     .surfaceButton(.ghost)
+                                    .accessibilityIdentifier(AccessibilityID.modalMacroStepRemove(step.index))
                                 }
                             }
                         }

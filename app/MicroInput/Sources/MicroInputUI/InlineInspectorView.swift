@@ -298,10 +298,12 @@ struct CreatorMicroInlineInspectorView: View {
                                 store.dispatch("canvas", ["ApplyKnobJoystickPreset": "CodexScrollChatAndBottom"])
                             }
                             .surfaceButton(.secondary)
+                            .accessibilityIdentifier(AccessibilityID.inspectorPresetCodexScrollChat)
                             Button(store.tr("调整推理档位")) {
                                 store.dispatch("canvas", ["ApplyKnobJoystickPreset": "CodexReasoningEffortAndSpeed"])
                             }
                             .surfaceButton(.secondary)
+                            .accessibilityIdentifier(AccessibilityID.inspectorPresetCodexReasoningEffort)
                         }
                     } else if agentKind == .antigravity {
                         HStack(spacing: 8) {
@@ -309,16 +311,19 @@ struct CreatorMicroInlineInspectorView: View {
                                 store.dispatch("canvas", ["ApplyKnobJoystickPreset": "CycleWorkingAndBlueDot"])
                             }
                             .surfaceButton(.secondary)
+                            .accessibilityIdentifier(AccessibilityID.inspectorPresetCycleWorkingBlueDot)
                             Button(store.tr("双滚轮预设")) {
                                 store.dispatch("canvas", ["ApplyKnobJoystickPreset": "DualScrollProjectsAndChat"])
                             }
                             .surfaceButton(.secondary)
+                            .accessibilityIdentifier(AccessibilityID.inspectorPresetDualScroll)
                         }
                     }
                     Button(store.tr("摇杆鼠标 + 旋钮滚轮")) {
                         store.dispatch("canvas", ["ApplyKnobJoystickPreset": "MousePointerAndScroll"])
                     }
                     .surfaceButton(.secondary)
+                    .accessibilityIdentifier(AccessibilityID.inspectorPresetMousePointerAndScroll)
                 }
             }
         } else if (16...19).contains(slot) || insp.selectedSurface == "Joystick" {
@@ -549,11 +554,13 @@ struct CreatorMicroInlineInspectorView: View {
                                 store.dispatch("canvas", ["ApplyKnobJoystickPreset": "DualScrollProjectsAndChat"])
                             }
                             .surfaceButton(.secondary)
+                            .accessibilityIdentifier(AccessibilityID.inspectorJoystickPresetDualScroll)
                         }
                         Button(store.tr("摇杆鼠标 + 旋钮滚轮")) {
                             store.dispatch("canvas", ["ApplyKnobJoystickPreset": "MousePointerAndScroll"])
                         }
                         .surfaceButton(.secondary)
+                        .accessibilityIdentifier(AccessibilityID.inspectorJoystickPresetMousePointer)
                     }
                 }
             }
@@ -593,12 +600,14 @@ struct CreatorMicroInlineInspectorView: View {
                             store.dispatch("inspector", "CommitRecordedShortcut")
                         }
                         .surfaceButton(.secondary)
+                        .accessibilityIdentifier(AccessibilityID.inspectorShortcutQuickChord(key))
                     }
                     Spacer()
                     Button(store.tr("取消")) {
                         store.dispatch("inspector", "CancelShortcutRecording")
                     }
                     .surfaceButton(.ghost)
+                    .accessibilityIdentifier(AccessibilityID.inspectorShortcutRecorderCancel)
                 }
                 .padding(10)
                 .background(
@@ -932,7 +941,7 @@ struct ClassicActionLibrarySheet: View {
                     Image(systemName: "xmark")
                 }
                 .surfaceButton(.icon)
-                .accessibilityIdentifier(AccessibilityID.modalCancel)
+                .accessibilityIdentifier(AccessibilityID.modalClose)
             }
 
             if let edit {
@@ -1019,7 +1028,7 @@ struct ClassicMacroAndMultiLibrarySheet: View {
                     Image(systemName: "xmark")
                 }
                 .surfaceButton(.icon)
-                .accessibilityIdentifier(AccessibilityID.modalCancel)
+                .accessibilityIdentifier(AccessibilityID.modalClose)
             }
 
             if let edit {
@@ -1043,11 +1052,13 @@ struct ClassicMacroAndMultiLibrarySheet: View {
                                                     store.dispatch("editor", ["OpenMacroEditor": ["macro_id": mac.id]])
                                                 }
                                                 .surfaceButton(.ghost)
+                                                .accessibilityIdentifier(AccessibilityID.modalMacroLibraryEditMacro(mac.id))
                                                 Button(store.tr("绑定")) {
                                                     store.dispatch("editor", ["MacroBindExisting": ["macro_id": mac.id]])
                                                     dismiss()
                                                 }
                                                 .surfaceButton(.secondary)
+                                                .accessibilityIdentifier(AccessibilityID.modalMacroLibraryBindMacro(mac.id))
                                             }
                                         }
                                     }
@@ -1073,11 +1084,13 @@ struct ClassicMacroAndMultiLibrarySheet: View {
                                                     store.dispatch("editor", ["OpenMultiEditor": ["multi_id": mul.id]])
                                                 }
                                                 .surfaceButton(.ghost)
+                                                .accessibilityIdentifier(AccessibilityID.modalMacroLibraryEditMulti(mul.id))
                                                 Button(store.tr("绑定")) {
                                                     store.dispatch("editor", ["MultiBindExisting": ["multi_id": mul.id]])
                                                     dismiss()
                                                 }
                                                 .surfaceButton(.secondary)
+                                                .accessibilityIdentifier(AccessibilityID.modalMacroLibraryBindMulti(mul.id))
                                             }
                                         }
                                     }

@@ -865,5 +865,7 @@ public enum L10n {
         "使用传统六层板载档位模式": "Use Legacy 6-Layer Board Mode",
         "关闭时自动按当前方案同步硬件（推荐）；开启后恢复传统 1–6 档位物理路由与锁定控制。": "Off: automatically syncs hardware to the active profile (recommended). On: restores legacy 1-6 physical slot routing and lock controls.",
         "当前硬件层状态": "Hardware Layer Status",
+        "上移步骤": "Move step up",
+        "下移步骤": "Move step down",
     ]
 }

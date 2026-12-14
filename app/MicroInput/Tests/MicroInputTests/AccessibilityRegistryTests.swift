@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import Darwin
 import Foundation
 import SwiftUI
 import XCTest
@@ -146,6 +147,17 @@ final class AccessibilityRegistryTests: XCTestCase {
             )
             XCTAssertTrue(seen.insert(id).inserted, "Duplicate static AccessibilityID: \(id)")
         }
+        XCTAssertFalse(seen.contains("mi.header.settings"))
+        XCTAssertFalse(seen.contains("mi.header.return-to-host"))
+        XCTAssertTrue(seen.contains(AccessibilityID.deviceV070AdvancedCurvesDisclosure))
+        XCTAssertTrue(seen.contains(AccessibilityID.inspectorShortcutRecorderCancel))
+        XCTAssertTrue(seen.contains(AccessibilityID.inspectorPresetCodexScrollChat))
+        XCTAssertTrue(seen.contains(AccessibilityID.inspectorPresetCodexReasoningEffort))
+        XCTAssertTrue(seen.contains(AccessibilityID.inspectorPresetCycleWorkingBlueDot))
+        XCTAssertTrue(seen.contains(AccessibilityID.inspectorPresetDualScroll))
+        XCTAssertTrue(seen.contains(AccessibilityID.inspectorPresetMousePointerAndScroll))
+        XCTAssertTrue(seen.contains(AccessibilityID.inspectorJoystickPresetDualScroll))
+        XCTAssertTrue(seen.contains(AccessibilityID.inspectorJoystickPresetMousePointer))
     }
 
     func testDynamicIDHelpersProduceDeterministicMIPrefixedIdentifiers() {
@@ -173,6 +185,22 @@ final class AccessibilityRegistryTests: XCTestCase {
         XCTAssertEqual(AccessibilityID.modalLightingZoneColor("backlight", "#3B82F6"), "mi.modal.lighting.backlight.color.3b82f6")
         XCTAssertEqual(AccessibilityID.dropdownOption(value: "stable", index: 0), "mi.dropdown.option.0.stable")
         XCTAssertEqual(AccessibilityID.dropdownOption(value: "全部", index: 0), "mi.dropdown.option.item-0")
+        XCTAssertEqual(AccessibilityID.inspectorShortcutQuickChord("r"), "mi.inspector.shortcut-quick-chord.r")
+        XCTAssertEqual(AccessibilityID.modalMacroLibraryEditMacro("m1"), "mi.modal.macro-library.macro.m1.edit")
+        XCTAssertEqual(AccessibilityID.modalMacroLibraryBindMacro("m1"), "mi.modal.macro-library.macro.m1.bind")
+        XCTAssertEqual(AccessibilityID.modalMacroLibraryEditMulti("u1"), "mi.modal.macro-library.multi.u1.edit")
+        XCTAssertEqual(AccessibilityID.modalMacroLibraryBindMulti("u1"), "mi.modal.macro-library.multi.u1.bind")
+        XCTAssertEqual(AccessibilityID.modalMacroStepMoveUp(1), "mi.modal.macro.step.1.move-up")
+        XCTAssertEqual(AccessibilityID.modalMacroStepMoveDown(0), "mi.modal.macro.step.0.move-down")
+        XCTAssertEqual(AccessibilityID.modalMacroStepRemove(2), "mi.modal.macro.step.2.remove")
+        XCTAssertEqual(
+            AccessibilityID.disclosure(.deviceV070AdvancedCurves),
+            AccessibilityID.deviceV070AdvancedCurvesDisclosure
+        )
+        XCTAssertEqual(
+            AccessibilityID.deviceV070CurveSlider(.moveDelta),
+            "mi.device.v070.curve-slider.move-delta"
+        )
     }
 
     func testNeutralTrackSliderSteppingAndFormatting() {
@@ -186,6 +214,17 @@ final class AccessibilityRegistryTests: XCTestCase {
         XCTAssertEqual(NeutralTrackSlider.steppedValue(from: 24, delta: 1, in: 1...40), 25, accuracy: 1e-9)
         XCTAssertEqual(NeutralTrackSlider.steppedValue(from: 100, delta: 1, in: 0...100), 100, accuracy: 1e-9)
 
+        XCTAssertEqual(NeutralTrackSlider.steppedValue(from: 0.0, delta: 0.15, in: 0.0...1.0), 0.15, accuracy: 1e-9)
+        XCTAssertEqual(NeutralTrackSlider.steppedValue(from: 0.15, delta: 0.15, in: 0.0...1.0), 0.30, accuracy: 1e-9)
+        XCTAssertEqual(NeutralTrackSlider.steppedValue(from: 0.30, delta: 0.15, in: 0.0...1.0), 0.45, accuracy: 1e-9)
+        XCTAssertEqual(NeutralTrackSlider.steppedValue(from: 0.45, delta: -0.15, in: 0.0...1.0), 0.30, accuracy: 1e-9)
+        XCTAssertEqual(NeutralTrackSlider.steppedValue(from: 0.90, delta: 0.15, in: 0.0...0.95), 0.95, accuracy: 1e-9)
+
+        XCTAssertEqual(NeutralTrackSlider.steppedValue(from: 0.0, delta: 1.5, in: 0.0...10.0), 1.5, accuracy: 1e-9)
+        XCTAssertEqual(NeutralTrackSlider.steppedValue(from: 1.5, delta: 1.5, in: 0.0...10.0), 3.0, accuracy: 1e-9)
+        XCTAssertEqual(NeutralTrackSlider.steppedValue(from: 3.0, delta: -1.5, in: 0.0...10.0), 1.5, accuracy: 1e-9)
+        XCTAssertEqual(NeutralTrackSlider.steppedValue(from: 1.0, delta: 1.5, in: 1.0...10.0), 2.5, accuracy: 1e-9)
+
         XCTAssertEqual(
             NeutralTrackSlider.formattedAccessibilityValue(68, in: 0...100, step: 1, showsPercentage: true),
             "68%"
@@ -197,6 +236,14 @@ final class AccessibilityRegistryTests: XCTestCase {
         XCTAssertEqual(
             NeutralTrackSlider.formattedAccessibilityValue(0.15, in: 0.02...0.45, step: 0.01, showsPercentage: false),
             "0.15"
+        )
+        XCTAssertEqual(
+            NeutralTrackSlider.formattedAccessibilityValue(0.30, in: 0.0...1.0, step: 0.15, showsPercentage: false),
+            "0.30"
+        )
+        XCTAssertEqual(
+            NeutralTrackSlider.formattedAccessibilityValue(1.5, in: 0.0...10.0, step: 1.5, showsPercentage: false),
+            "1.50"
         )
     }
 
@@ -363,5 +410,372 @@ final class AccessibilityRegistryTests: XCTestCase {
         let csIds = allAXIdentifiers(in: csAX)
         XCTAssertTrue(csIds.contains(AccessibilityID.overlayCheatsheet))
         XCTAssertTrue(csIds.contains(AccessibilityID.overlayCheatsheetClose))
+
+        let (actionWin, _, actionTitle) = makeHostedWindow(
+            ClassicActionLibrarySheet(store: store),
+            width: 640,
+            height: 520
+        )
+        defer { actionWin.orderOut(nil) }
+        let actionAX = try XCTUnwrap(findAXWindow(titled: actionTitle))
+        let actionIds = allAXIdentifiers(in: actionAX)
+        XCTAssertTrue(actionIds.contains(AccessibilityID.modalActionLibrary))
+        XCTAssertTrue(actionIds.contains(AccessibilityID.modalClose))
+        XCTAssertFalse(actionIds.contains(AccessibilityID.modalCancel))
+
+        let (libWin, _, libTitle) = makeHostedWindow(
+            ClassicMacroAndMultiLibrarySheet(store: store),
+            width: 640,
+            height: 520
+        )
+        defer { libWin.orderOut(nil) }
+        let libAX = try XCTUnwrap(findAXWindow(titled: libTitle))
+        let libIds = allAXIdentifiers(in: libAX)
+        XCTAssertTrue(libIds.contains(AccessibilityID.modalMacroLibrary))
+        XCTAssertTrue(libIds.contains(AccessibilityID.modalClose))
+        XCTAssertFalse(libIds.contains(AccessibilityID.modalCancel))
+
+        store.dispatch("editor", ["OpenMacroEditor": ["macro_id": NSNull()]])
+        store.dispatch("editor", ["MacroSetName": "Smoke Macro"])
+        store.dispatch("editor", ["MacroAddTapKey": ["key": "a", "delay_ms": 20]])
+        store.dispatch("editor", ["MacroAddTapKey": ["key": "b", "delay_ms": 30]])
+        guard case .macroEditor(let macroModel) = store.activeModal else {
+            return XCTFail("Expected active macroEditor modal")
+        }
+        let (macroWin, _, macroTitle) = makeHostedWindow(
+            MacroEditorSheet(store: store, model: macroModel),
+            width: 640,
+            height: 560
+        )
+        defer { macroWin.orderOut(nil) }
+        let macroAX = try XCTUnwrap(findAXWindow(titled: macroTitle))
+        let macroIds = allAXIdentifiers(in: macroAX)
+        XCTAssertTrue(macroIds.contains(AccessibilityID.modalMacro))
+        XCTAssertTrue(macroIds.contains(AccessibilityID.modalClose))
+        XCTAssertTrue(macroIds.contains(AccessibilityID.modalMacroStepMoveDown(0)))
+        XCTAssertTrue(macroIds.contains(AccessibilityID.modalMacroStepMoveUp(1)))
+        XCTAssertTrue(macroIds.contains(AccessibilityID.modalMacroStepRemove(0)))
+        XCTAssertTrue(macroIds.contains(AccessibilityID.modalMacroStepRemove(1)))
+        let moveUp = try XCTUnwrap(findAXElement(id: AccessibilityID.modalMacroStepMoveUp(1), in: macroAX))
+        let moveDown = try XCTUnwrap(findAXElement(id: AccessibilityID.modalMacroStepMoveDown(0), in: macroAX))
+        XCTAssertFalse((axString(moveUp, kAXDescriptionAttribute) ?? axString(moveUp, kAXTitleAttribute) ?? "").isEmpty)
+        XCTAssertFalse((axString(moveDown, kAXDescriptionAttribute) ?? axString(moveDown, kAXTitleAttribute) ?? "").isEmpty)
+
+        store.dispatch("editor", ["MacroSave": ["bind_to_selected_slot": false]])
+        let savedMacroId = try XCTUnwrap(store.inspector.editableInspector?.macros.first?.id)
+        let (savedLibWin, _, savedLibTitle) = makeHostedWindow(
+            ClassicMacroAndMultiLibrarySheet(store: store),
+            width: 640,
+            height: 520
+        )
+        defer { savedLibWin.orderOut(nil) }
+        let savedLibAX = try XCTUnwrap(findAXWindow(titled: savedLibTitle))
+        let savedLibIds = allAXIdentifiers(in: savedLibAX)
+        XCTAssertTrue(savedLibIds.contains(AccessibilityID.modalMacroLibraryEditMacro(savedMacroId)))
+        XCTAssertTrue(savedLibIds.contains(AccessibilityID.modalMacroLibraryBindMacro(savedMacroId)))
+
+        store.dispatch("canvas", ["SelectLogicalSlot": 6])
+        store.dispatch("inspector", "StartShortcutRecording")
+        let (recWin, _, recTitle) = makeHostedWindow(
+            WorkbenchRootView(store: store),
+            width: 1180,
+            height: 740
+        )
+        defer { recWin.orderOut(nil) }
+        let recAX = try XCTUnwrap(findAXWindow(titled: recTitle))
+        let recIds = allAXIdentifiers(in: recAX)
+        XCTAssertTrue(recIds.contains(AccessibilityID.inspectorShortcutQuickChord("r")))
+        XCTAssertTrue(recIds.contains(AccessibilityID.inspectorShortcutQuickChord("k")))
+        XCTAssertTrue(recIds.contains(AccessibilityID.inspectorShortcutQuickChord("l")))
+        XCTAssertTrue(recIds.contains(AccessibilityID.inspectorShortcutRecorderCancel))
+        store.dispatch("inspector", "CancelShortcutRecording")
+
+        store.dispatch("canvas", ["SelectSurface": "EncoderCw"])
+        let (encWin, _, encTitle) = makeHostedWindow(
+            WorkbenchRootView(store: store),
+            width: 1180,
+            height: 740
+        )
+        defer { encWin.orderOut(nil) }
+        let encAX = try XCTUnwrap(findAXWindow(titled: encTitle))
+        let encIds = allAXIdentifiers(in: encAX)
+        XCTAssertTrue(encIds.contains(AccessibilityID.inspectorPresetModelSelection))
+        XCTAssertTrue(encIds.contains(AccessibilityID.inspectorPresetMousePointerAndScroll))
+
+        store.dispatch("canvas", ["SelectSurface": "Joystick"])
+        let (joyWin, _, joyTitle) = makeHostedWindow(
+            WorkbenchRootView(store: store),
+            width: 1180,
+            height: 740
+        )
+        defer { joyWin.orderOut(nil) }
+        let joyAX = try XCTUnwrap(findAXWindow(titled: joyTitle))
+        let joyIds = allAXIdentifiers(in: joyAX)
+        XCTAssertTrue(joyIds.contains(AccessibilityID.inspectorJoystickPresetMousePointer))
+    }
+
+    @MainActor
+    func testDisclosureSectionsExposePressableToggleValueAndPreserveChildIdentifiers() throws {
+        struct StatefulDisclosureHost: View {
+            @State var expanded = false
+            @State var legacyOn = false
+
+            var body: some View {
+                NeutralDisclosureSection(
+                    "硬件与脱机层（高级）",
+                    isExpanded: $expanded,
+                    disclosure: .deviceAdvancedLayers
+                ) {
+                    Toggle("Legacy", isOn: $legacyOn)
+                        .toggleStyle(NeutralSwitchToggleStyle())
+                        .accessibilityIdentifier(AccessibilityID.deviceLegacyBoardLayersToggle)
+                }
+                .padding(16)
+            }
+        }
+
+        let (discWin, discHost, discTitle) = makeHostedWindow(
+            StatefulDisclosureHost(),
+            width: 380,
+            height: 220
+        )
+        defer { discWin.orderOut(nil) }
+        let discAX = try XCTUnwrap(findAXWindow(titled: discTitle))
+        let discToggle = try XCTUnwrap(findAXElement(id: AccessibilityID.deviceAdvancedLayersDisclosure, in: discAX))
+        XCTAssertEqual(axString(discToggle, kAXRoleAttribute), kAXButtonRole)
+        XCTAssertEqual(axString(discToggle, kAXValueAttribute), "collapsed")
+        XCTAssertTrue(axActions(discToggle).contains(kAXPressAction))
+        XCTAssertNil(findAXElement(id: AccessibilityID.deviceLegacyBoardLayersToggle, in: discAX))
+
+        XCTAssertEqual(AXUIElementPerformAction(discToggle, kAXPressAction as CFString), .success)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        discHost.layoutSubtreeIfNeeded()
+
+        let expandedToggle = try XCTUnwrap(findAXElement(id: AccessibilityID.deviceAdvancedLayersDisclosure, in: discAX))
+        XCTAssertEqual(axString(expandedToggle, kAXValueAttribute), "expanded")
+        let childToggle = try XCTUnwrap(findAXElement(id: AccessibilityID.deviceLegacyBoardLayersToggle, in: discAX))
+        XCTAssertEqual(axString(childToggle, kAXRoleAttribute), kAXCheckBoxRole)
+
+        var firmwareModel = FirmwareSliceModel()
+        firmwareModel.releaseTag = "v0.7.0"
+        firmwareModel.releaseNotes = "Release notes body"
+        let (fwWin, fwHost, fwTitle) = makeHostedWindow(
+            FirmwareUpdateSettingsSection(model: firmwareModel, locale: .zhHans, onConnectKeyboard: nil) { _ in },
+            width: 560,
+            height: 620
+        )
+        defer { fwWin.orderOut(nil) }
+        let fwAX = try XCTUnwrap(findAXWindow(titled: fwTitle))
+        let fwDisclosure = try XCTUnwrap(findAXElement(id: AccessibilityID.firmwareReleaseNotes, in: fwAX))
+        XCTAssertEqual(axString(fwDisclosure, kAXRoleAttribute), kAXButtonRole)
+        XCTAssertEqual(axString(fwDisclosure, kAXValueAttribute), "collapsed")
+        XCTAssertTrue(axActions(fwDisclosure).contains(kAXPressAction))
+        XCTAssertEqual(AXUIElementPerformAction(fwDisclosure, kAXPressAction as CFString), .success)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        fwHost.layoutSubtreeIfNeeded()
+        let fwExpanded = try XCTUnwrap(findAXElement(id: AccessibilityID.firmwareReleaseNotes, in: fwAX))
+        XCTAssertEqual(axString(fwExpanded, kAXValueAttribute), "expanded")
+
+        var v070Model = V070HardwareSliceModel()
+        v070Model.supported = true
+        v070Model.synced = true
+        let (v070Win, v070Host, v070Title) = makeHostedWindow(
+            ScrollView {
+                V070HardwareSettingsSection(model: v070Model, locale: .zhHans) { _ in }
+            },
+            width: 640,
+            height: 980
+        )
+        defer { v070Win.orderOut(nil) }
+        let v070AX = try XCTUnwrap(findAXWindow(titled: v070Title))
+        let curvesDisclosure = try XCTUnwrap(
+            findAXElement(id: AccessibilityID.deviceV070AdvancedCurvesDisclosure, in: v070AX)
+        )
+        XCTAssertEqual(axString(curvesDisclosure, kAXRoleAttribute), kAXButtonRole)
+        XCTAssertEqual(axString(curvesDisclosure, kAXValueAttribute), "collapsed")
+        XCTAssertTrue(axActions(curvesDisclosure).contains(kAXPressAction))
+        XCTAssertNil(findAXElement(id: AccessibilityID.deviceV070CurveSlider(.moveDelta), in: v070AX))
+
+        XCTAssertEqual(AXUIElementPerformAction(curvesDisclosure, kAXPressAction as CFString), .success)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        v070Host.layoutSubtreeIfNeeded()
+
+        let curvesExpanded = try XCTUnwrap(
+            findAXElement(id: AccessibilityID.deviceV070AdvancedCurvesDisclosure, in: v070AX)
+        )
+        XCTAssertEqual(axString(curvesExpanded, kAXValueAttribute), "expanded")
+        let moveDeltaSlider = try XCTUnwrap(
+            findAXElement(id: AccessibilityID.deviceV070CurveSlider(.moveDelta), in: v070AX)
+        )
+        XCTAssertEqual(axString(moveDeltaSlider, kAXRoleAttribute), kAXSliderRole)
+        XCTAssertNotNil(findAXElement(id: AccessibilityID.deviceV070MouseApply, in: v070AX))
+    }
+
+    func testIsolatedStartupProbeGatingAndNoFollowAtomicWrite() throws {
+        let baseDir = try makeIsolatedTempDir("startup-probe")
+        defer { try? FileManager.default.removeItem(at: baseDir) }
+
+        let fakeHome = baseDir.appendingPathComponent("home")
+        let fakeProd = fakeHome.appendingPathComponent("Library/Application Support/MicroInput")
+        let safeRun = baseDir.appendingPathComponent("qa-run")
+        let safeDocs = safeRun.appendingPathComponent("documents")
+        let safeEvidence = safeRun.appendingPathComponent("evidence")
+        try FileManager.default.createDirectory(at: fakeProd, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: safeDocs, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: safeEvidence, withIntermediateDirectories: true)
+
+        let validEnv = [
+            "MI_HOST_AUDIT_LOG": safeEvidence.appendingPathComponent("audit.jsonl").path,
+            "MI_DOCUMENT_DIR": safeDocs.path,
+        ]
+
+        XCTAssertNil(
+            IsolatedStartupProbe.resolveEvidenceDirectory(
+                bundleIdentifier: nil,
+                environment: validEnv,
+                homeDirectory: fakeHome
+            )
+        )
+        XCTAssertNil(
+            IsolatedStartupProbe.resolveEvidenceDirectory(
+                bundleIdentifier: "com.semanticcraft.microinput",
+                environment: validEnv,
+                homeDirectory: fakeHome
+            )
+        )
+        XCTAssertNil(
+            IsolatedStartupProbe.resolveEvidenceDirectory(
+                bundleIdentifier: "com.semanticcraft.microinput.qa-spoof",
+                environment: validEnv,
+                homeDirectory: fakeHome
+            )
+        )
+        XCTAssertEqual(
+            IsolatedStartupProbe.resolveEvidenceDirectory(
+                bundleIdentifier: "com.semanticcraft.microinput.qa",
+                environment: validEnv,
+                homeDirectory: fakeHome
+            )?.path,
+            safeEvidence.path
+        )
+        XCTAssertEqual(
+            IsolatedStartupProbe.resolveEvidenceDirectory(
+                bundleIdentifier: "com.semanticcraft.microinput.qa.abc123",
+                environment: validEnv,
+                homeDirectory: fakeHome
+            )?.path,
+            safeEvidence.path
+        )
+
+        XCTAssertNil(
+            IsolatedStartupProbe.resolveEvidenceDirectory(
+                bundleIdentifier: "com.semanticcraft.microinput.qa",
+                environment: ["MI_HOST_AUDIT_LOG": validEnv["MI_HOST_AUDIT_LOG"]!],
+                homeDirectory: fakeHome
+            )
+        )
+        XCTAssertNil(
+            IsolatedStartupProbe.resolveEvidenceDirectory(
+                bundleIdentifier: "com.semanticcraft.microinput.qa",
+                environment: [
+                    "MI_HOST_AUDIT_LOG": "relative/evidence/audit.jsonl",
+                    "MI_DOCUMENT_DIR": safeDocs.path,
+                ],
+                homeDirectory: fakeHome
+            )
+        )
+        for badAudit in [
+            "/tmp/mi-qa/audit.jsonl",
+            "/private/tmp/mi-qa/audit.jsonl",
+            "/TMP/mi-qa/audit.jsonl",
+            fakeProd.appendingPathComponent("audit.jsonl").path,
+        ] {
+            XCTAssertNil(
+                IsolatedStartupProbe.resolveEvidenceDirectory(
+                    bundleIdentifier: "com.semanticcraft.microinput.qa",
+                    environment: [
+                        "MI_HOST_AUDIT_LOG": badAudit,
+                        "MI_DOCUMENT_DIR": safeDocs.path,
+                    ],
+                    homeDirectory: fakeHome
+                ),
+                "Expected probe to reject audit path: \(badAudit)"
+            )
+        }
+        for badDocs in [
+            "/tmp/mi-docs",
+            "/private/tmp/mi-docs",
+            fakeProd.path,
+            fakeProd.appendingPathComponent("nested").path,
+        ] {
+            XCTAssertNil(
+                IsolatedStartupProbe.resolveEvidenceDirectory(
+                    bundleIdentifier: "com.semanticcraft.microinput.qa",
+                    environment: [
+                        "MI_HOST_AUDIT_LOG": validEnv["MI_HOST_AUDIT_LOG"]!,
+                        "MI_DOCUMENT_DIR": badDocs,
+                    ],
+                    homeDirectory: fakeHome
+                ),
+                "Expected probe to reject document path: \(badDocs)"
+            )
+        }
+
+        let symlinkToProd = baseDir.appendingPathComponent("link-to-prod")
+        try FileManager.default.createSymbolicLink(at: symlinkToProd, withDestinationURL: fakeProd)
+        XCTAssertNil(
+            IsolatedStartupProbe.resolveEvidenceDirectory(
+                bundleIdentifier: "com.semanticcraft.microinput.qa",
+                environment: [
+                    "MI_HOST_AUDIT_LOG": symlinkToProd.appendingPathComponent("audit.jsonl").path,
+                    "MI_DOCUMENT_DIR": safeDocs.path,
+                ],
+                homeDirectory: fakeHome
+            )
+        )
+
+        let victimFile = baseDir.appendingPathComponent("victim.txt")
+        try Data("untouched".utf8).write(to: victimFile)
+        let prePlantedSymlink = safeEvidence.appendingPathComponent(".preplanted.tmp")
+        try FileManager.default.createSymbolicLink(at: prePlantedSymlink, withDestinationURL: victimFile)
+
+        let payload = Data("{\"trigger\":\"workbench_ready\"}".utf8)
+        XCTAssertFalse(
+            IsolatedStartupProbe.writeAtomically(
+                payload,
+                to: safeEvidence,
+                fileName: "app-ready.json",
+                candidateTempNames: [".preplanted.tmp"]
+            )
+        )
+        XCTAssertEqual(try String(contentsOf: victimFile, encoding: .utf8), "untouched")
+        var linkStat = stat()
+        XCTAssertEqual(lstat(prePlantedSymlink.path, &linkStat), 0)
+        XCTAssertEqual(linkStat.st_mode & S_IFMT, S_IFLNK)
+
+        XCTAssertTrue(
+            IsolatedStartupProbe.writeAtomically(
+                payload,
+                to: safeEvidence,
+                fileName: "app-ready.json",
+                candidateTempNames: [".preplanted.tmp", ".fresh-\(UUID().uuidString).tmp"]
+            )
+        )
+        XCTAssertEqual(try String(contentsOf: victimFile, encoding: .utf8), "untouched")
+        let writtenURL = safeEvidence.appendingPathComponent("app-ready.json")
+        XCTAssertEqual(try Data(contentsOf: writtenURL), payload)
+        var targetStat = stat()
+        XCTAssertEqual(lstat(writtenURL.path, &targetStat), 0)
+        XCTAssertEqual(targetStat.st_mode & 0o777, 0o600)
+
+        let symlinkEvidence = baseDir.appendingPathComponent("evidence-link")
+        try FileManager.default.createSymbolicLink(at: symlinkEvidence, withDestinationURL: safeEvidence)
+        XCTAssertFalse(
+            IsolatedStartupProbe.writeAtomically(
+                payload,
+                to: symlinkEvidence,
+                fileName: "should-not-write.json"
+            )
+        )
     }
 }

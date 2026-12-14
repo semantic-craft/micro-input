@@ -81,6 +81,7 @@ public struct FirmwareUpdateSettingsSection: View {
     let onConnectKeyboard: (() -> Void)?
     let dispatch: (Any) -> Void
     @State private var confirmation: Confirmation?
+    @State private var showReleaseNotes = false
     private enum Confirmation: String, Identifiable {
         case prepare
         case install
@@ -160,17 +161,19 @@ public struct FirmwareUpdateSettingsSection: View {
                             .accessibilityIdentifier(AccessibilityID.firmwareDownload)
                     }
                     if !model.releaseNotes.isEmpty {
-                        DisclosureGroup(tr("发行说明")) {
+                        NeutralDisclosureSection(
+                            tr("发行说明"),
+                            isExpanded: $showReleaseNotes,
+                            disclosure: .firmwareReleaseNotes
+                        ) {
                             Text(model.releaseNotes)
                                 .font(UITheme.caption)
                                 .foregroundStyle(UITheme.textSecondary)
                                 .textSelection(.enabled)
                                 .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.top, 8)
                         }
-                        .tint(UITheme.textPrimary)
                         .padding(20)
-                        .accessibilityElement(children: .contain)
-                        .accessibilityIdentifier(AccessibilityID.firmwareReleaseNotes)
                     }
                 }
                 SettingsRow(
@@ -728,24 +731,25 @@ public struct V070HardwareSettingsSection: View {
                         }
                     }
                 }
-                DisclosureGroup(tr("高级曲线参数"), isExpanded: $showAdvancedMouseParams) {
+                NeutralDisclosureSection(
+                    tr("高级曲线参数"),
+                    isExpanded: $showAdvancedMouseParams,
+                    disclosure: .deviceV070AdvancedCurves
+                ) {
                     VStack(spacing: 0) {
                         Rectangle().fill(UITheme.rowDivider).frame(height: 1).padding(.top, 10)
-                        mouseSliderRow(tr("指针初速"), subtitle: tr("按键鼠标单步位移（推荐 4–32，固件上限 127）"), text: $mouseCurveDraft.moveDelta, defaultRange: 1...32, unit: "px/tick", id: AccessibilityID.deviceV070CurveSlider("move-delta"))
-                        mouseSliderRow(tr("指针上限"), subtitle: tr("按键鼠标加速上限（推荐 4–40，固件上限 100）"), text: $mouseCurveDraft.maxSpeed, defaultRange: 1...40, unit: "px/tick", id: AccessibilityID.deviceV070CurveSlider("max-speed"))
-                        mouseSliderRow(tr("滚轮步进"), subtitle: tr("旋钮或按键单步滚动（推荐 1–16，固件上限 127）"), text: $mouseCurveDraft.wheelDelta, defaultRange: 1...16, unit: "x/tick", id: AccessibilityID.deviceV070CurveSlider("wheel-delta"))
-                        mouseSliderRow(tr("滚轮上限"), subtitle: tr("旋钮或按键滚轮上限（推荐 1–32，固件上限 100）"), text: $mouseCurveDraft.wheelMaxSpeed, defaultRange: 1...32, unit: "x/tick", id: AccessibilityID.deviceV070CurveSlider("wheel-max-speed"))
-                        mouseSliderRow(tr("摇杆指针"), subtitle: tr("模拟摇杆满偏转步长（推荐 8–40，固件上限 255）"), text: $mouseCurveDraft.stickSpeed, defaultRange: 1...40, unit: "px/tick", id: AccessibilityID.deviceV070CurveSlider("stick-speed"))
-                        mouseSliderRow(tr("摇杆滚轮"), subtitle: tr("模拟摇杆滚轮分频间隔（10–120，越小越快；上限 255）"), text: $mouseCurveDraft.stickScroll, defaultRange: 10...120, unit: "ticks", id: AccessibilityID.deviceV070CurveSlider("stick-scroll"))
+                        mouseSliderRow(tr("指针初速"), subtitle: tr("按键鼠标单步位移（推荐 4–32，固件上限 127）"), text: $mouseCurveDraft.moveDelta, defaultRange: 1...32, unit: "px/tick", curve: .moveDelta)
+                        mouseSliderRow(tr("指针上限"), subtitle: tr("按键鼠标加速上限（推荐 4–40，固件上限 100）"), text: $mouseCurveDraft.maxSpeed, defaultRange: 1...40, unit: "px/tick", curve: .maxSpeed)
+                        mouseSliderRow(tr("滚轮步进"), subtitle: tr("旋钮或按键单步滚动（推荐 1–16，固件上限 127）"), text: $mouseCurveDraft.wheelDelta, defaultRange: 1...16, unit: "x/tick", curve: .wheelDelta)
+                        mouseSliderRow(tr("滚轮上限"), subtitle: tr("旋钮或按键滚轮上限（推荐 1–32，固件上限 100）"), text: $mouseCurveDraft.wheelMaxSpeed, defaultRange: 1...32, unit: "x/tick", curve: .wheelMaxSpeed)
+                        mouseSliderRow(tr("摇杆指针"), subtitle: tr("模拟摇杆满偏转步长（推荐 8–40，固件上限 255）"), text: $mouseCurveDraft.stickSpeed, defaultRange: 1...40, unit: "px/tick", curve: .stickSpeed)
+                        mouseSliderRow(tr("摇杆滚轮"), subtitle: tr("模拟摇杆滚轮分频间隔（10–120，越小越快；上限 255）"), text: $mouseCurveDraft.stickScroll, defaultRange: 10...120, unit: "ticks", curve: .stickScroll)
                         SettingsRow(tr("自定义参数"), subtitle: mouseCurveDraft.validationHint(locale) ?? tr("仅将上方 6 项自定义曲线参数写入设备"), showsDivider: false) {
                             Button(tr("应用鼠标参数")) { applyMouseCurveDraft() }
                                 .surfaceButton(.secondary).disabled(model.busy || mouseCurveDraft.validated == nil).accessibilityIdentifier(AccessibilityID.deviceV070MouseApply)
                         }
                     }
                 }
-                .font(.system(size: 14, weight: .medium))
-                .foregroundStyle(UITheme.textPrimary)
-                .tint(UITheme.textPrimary)
                 .padding(.horizontal, 20)
                 .padding(.vertical, 14)
             }
@@ -766,7 +770,7 @@ public struct V070HardwareSettingsSection: View {
                             dispatchPmConfig(autoSleep: next, hostSleep: pmHostSleepDraft, sleepAfterMin: pmSleepAfterMinDraft)
                         }
                     ),
-                    id: AccessibilityID.deviceV070PmAutoSleep
+                    control: .autoSleep
                 )
                 toggleRow(
                     tr("跟随宿主休眠"),
@@ -778,7 +782,7 @@ public struct V070HardwareSettingsSection: View {
                             dispatchPmConfig(autoSleep: pmAutoSleepDraft, hostSleep: next, sleepAfterMin: pmSleepAfterMinDraft)
                         }
                     ),
-                    id: AccessibilityID.deviceV070PmHostSleep
+                    control: .hostSleep
                 )
                 SettingsRow(
                     tr("休眠等待时长"),
@@ -818,9 +822,9 @@ public struct V070HardwareSettingsSection: View {
         dispatch(V070HardwareCommand.applyPmConfig(autoSleep: autoSleep, hostSleep: hostSleep, sleepAfterMin: sleepAfterMin))
     }
 
-    private func toggleRow(_ title: String, subtitle: String, isOn: Binding<Bool>, id: String) -> some View {
+    private func toggleRow(_ title: String, subtitle: String, isOn: Binding<Bool>, control: AccessibilityID.V070PowerToggle) -> some View {
         SettingsRow(title, subtitle: subtitle, showsDivider: true) {
-            Toggle("", isOn: isOn).labelsHidden().toggleStyle(NeutralSwitchToggleStyle()).disabled(model.busy).accessibilityIdentifier(id)
+            Toggle("", isOn: isOn).labelsHidden().toggleStyle(NeutralSwitchToggleStyle()).disabled(model.busy).accessibilityIdentifier(AccessibilityID.deviceV070PowerToggle(control))
         }
     }
 
@@ -837,7 +841,7 @@ public struct V070HardwareSettingsSection: View {
         text: Binding<String>,
         defaultRange: ClosedRange<Int>,
         unit: String,
-        id: String
+        curve: AccessibilityID.V070CurveSlider
     ) -> some View {
         let current = Int(text.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines)) ?? defaultRange.lowerBound
         let bounds = Double(min(defaultRange.lowerBound, current))...Double(max(defaultRange.upperBound, current))
@@ -850,7 +854,7 @@ public struct V070HardwareSettingsSection: View {
                     showsPercentage: false
                 )
                 .disabled(model.busy)
-                .accessibilityIdentifier(id)
+                .accessibilityIdentifier(AccessibilityID.deviceV070CurveSlider(curve))
                 Text("\(current) \(unit)")
                     .font(UITheme.monoBadge)
                     .foregroundStyle(UITheme.textSecondary)

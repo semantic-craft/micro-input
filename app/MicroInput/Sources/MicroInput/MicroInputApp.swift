@@ -7,58 +7,6 @@ import Sparkle
 import SwiftUI
 
 @MainActor
-private enum IsolatedStartupProbe {
-    private static var startedUptimeNs: UInt64?
-    private static var didEmit = false
-
-    static func markLaunchStartIfIsolated() {
-        guard startedUptimeNs == nil,
-              let auditLog = ProcessInfo.processInfo.environment["MI_HOST_AUDIT_LOG"]?
-                  .trimmingCharacters(in: .whitespacesAndNewlines),
-              !auditLog.isEmpty
-        else {
-            return
-        }
-        startedUptimeNs = DispatchTime.now().uptimeNanoseconds
-    }
-
-    static func emitWorkbenchReadyOnce() {
-        guard !didEmit,
-              let auditLog = ProcessInfo.processInfo.environment["MI_HOST_AUDIT_LOG"]?
-                  .trimmingCharacters(in: .whitespacesAndNewlines),
-              !auditLog.isEmpty
-        else {
-            return
-        }
-        didEmit = true
-        let nowNs = DispatchTime.now().uptimeNanoseconds
-        let startNs = startedUptimeNs ?? nowNs
-        let monotonicReadyMs = Double(nowNs >= startNs ? (nowNs - startNs) : 0) / 1_000_000.0
-        let payload: [String: Any] = [
-            "pid": Int(ProcessInfo.processInfo.processIdentifier),
-            "ready_at_unix_ms": Int(Date().timeIntervalSince1970 * 1000),
-            "monotonic_ready_ms": monotonicReadyMs,
-            "trigger": "workbench_ready",
-        ]
-        guard let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]) else {
-            return
-        }
-        let evidenceDir = URL(fileURLWithPath: auditLog).deletingLastPathComponent()
-        let targetURL = evidenceDir.appendingPathComponent("app-ready.json")
-        let tempURL = evidenceDir.appendingPathComponent(".app-ready.\(ProcessInfo.processInfo.processIdentifier).tmp")
-        if FileManager.default.createFile(
-            atPath: tempURL.path,
-            contents: data,
-            attributes: [.posixPermissions: 0o600]
-        ) {
-            if Darwin.rename(tempURL.path, targetURL.path) != 0 {
-                try? FileManager.default.removeItem(at: tempURL)
-            }
-        }
-    }
-}
-
-@MainActor
 private final class SMAppServiceLaunchAtLoginDriver: LaunchAtLoginDriver {
     func currentStatus() -> LaunchAtLoginDriverStatus {
         switch SMAppService.mainApp.status {

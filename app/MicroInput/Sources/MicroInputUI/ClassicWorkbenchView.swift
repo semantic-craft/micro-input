@@ -1012,7 +1012,11 @@ private struct WorkbenchSettingsPage: View {
                         onConnectKeyboard: { store.dispatch("header", "ConnectKeyboard") }
                     ) { store.dispatch("firmware", $0) }
                     SettingsCard {
-                        DisclosureGroup(store.tr("硬件与脱机层（高级）"), isExpanded: $showAdvancedHardwareLayers) {
+                        NeutralDisclosureSection(
+                            store.tr("硬件与脱机层（高级）"),
+                            isExpanded: $showAdvancedHardwareLayers,
+                            disclosure: .deviceAdvancedLayers
+                        ) {
                             VStack(alignment: .leading, spacing: 0) {
                                 Rectangle().fill(UITheme.rowDivider).frame(height: 1).padding(.top, 10)
 
@@ -1073,13 +1077,8 @@ private struct WorkbenchSettingsPage: View {
                                 }
                             }
                         }
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(UITheme.textPrimary)
-                        .tint(UITheme.textPrimary)
                         .padding(.horizontal, 20)
                         .padding(.vertical, 14)
-                        .accessibilityElement(children: .contain)
-                        .accessibilityIdentifier(AccessibilityID.deviceAdvancedLayersDisclosure)
                     }
                     .onAppear {
                         if navigation.expandAdvancedHardwareLayersOnDevice {

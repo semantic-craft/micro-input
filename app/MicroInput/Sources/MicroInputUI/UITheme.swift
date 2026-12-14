@@ -645,6 +645,53 @@ private struct NeutralSwitchBody: View {
     }
 }
 
+public struct NeutralDisclosureSection<Content: View>: View {
+    private let title: String
+    @Binding private var isExpanded: Bool
+    private let disclosure: AccessibilityID.Disclosure
+    private let content: Content
+
+    public init(
+        _ title: String,
+        isExpanded: Binding<Bool>,
+        disclosure: AccessibilityID.Disclosure,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.title = title
+        self._isExpanded = isExpanded
+        self.disclosure = disclosure
+        self.content = content()
+    }
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Button {
+                isExpanded.toggle()
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(UITheme.textSecondary)
+                        .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                        .frame(width: 12, height: 12)
+                    Text(title)
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(UITheme.textPrimary)
+                    Spacer(minLength: 0)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier(AccessibilityID.disclosure(disclosure))
+            .accessibilityValue(isExpanded ? "expanded" : "collapsed")
+
+            if isExpanded {
+                content
+            }
+        }
+    }
+}
+
 public struct NeutralTrackSlider: View {
     @Binding public var value: Double
     public let range: ClosedRange<Double>
@@ -681,18 +728,20 @@ public struct NeutralTrackSlider: View {
 
     nonisolated public static func steppedValue(from current: Double, delta: Double, in range: ClosedRange<Double>) -> Double {
         let clampedCurrent = min(max(current, range.lowerBound), range.upperBound)
-        let raw = min(max(clampedCurrent + delta, range.lowerBound), range.upperBound)
+        let candidate = clampedCurrent + delta
+        if candidate >= range.upperBound {
+            return range.upperBound
+        }
+        if candidate <= range.lowerBound {
+            return range.lowerBound
+        }
         let stepMag = abs(delta)
-        guard stepMag > 0 else { return raw }
-        if stepMag >= 1.0 && stepMag.rounded() == stepMag {
-            return min(max(raw.rounded(), range.lowerBound), range.upperBound)
-        }
-        let scale = (1.0 / stepMag).rounded()
-        if scale > 0 {
-            let rounded = (raw * scale).rounded() / scale
-            return min(max(rounded, range.lowerBound), range.upperBound)
-        }
-        return raw
+        guard stepMag.isFinite, stepMag > 0 else { return candidate }
+        let steps = ((candidate - range.lowerBound) / stepMag).rounded()
+        let snapped = min(max(range.lowerBound + steps * stepMag, range.lowerBound), range.upperBound)
+        let precision = 1_000_000_000.0
+        let cleaned = (snapped * precision).rounded() / precision
+        return min(max(cleaned, range.lowerBound), range.upperBound)
     }
 
     nonisolated public static func formattedAccessibilityValue(
