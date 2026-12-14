@@ -1707,3 +1707,372 @@ fn set_lighting_fails_atomically_on_dry_run_and_live_when_preview_lacks_verified
         );
     }
 }
+
+#[test]
+fn set_lighting_protected_preview_and_blocked_sa_rgb_fail_atomically() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut store = WorkbenchStore::open_isolated(dir.path()).expect("open isolated");
+    let doc = &store.document_store.draft.document;
+    let codex_pid = doc
+        .editable
+        .graph
+        .profiles
+        .iter()
+        .find(|(_, p)| {
+            p.layer_order
+                .first()
+                .is_some_and(|lid| doc.is_protected_oai_layer(lid))
+        })
+        .map(|(id, _)| id.clone())
+        .expect("protected native OAI Codex profile present");
+    assert!(
+        store
+            .handle_agent_rpc(AgentRpcRequest::new(act_req(
+                "set_lighting",
+                json!({ "ambient_color": "pure_white" }),
+                None,
+                false,
+                None,
+            )))
+            .ok
+    );
+    assert!(
+        store
+            .handle_agent_rpc(AgentRpcRequest::new(act_req(
+                "switch_profile",
+                json!({ "profile_id": codex_pid }),
+                None,
+                false,
+                None,
+            )))
+            .ok
+    );
+
+    let before_enabled = store
+        .projection()
+        .session_strip
+        .lighting_popover
+        .lighting_enabled;
+    let before_ambient = store
+        .projection()
+        .session_strip
+        .lighting_popover
+        .ambient_color;
+    assert!(before_enabled);
+    assert_eq!(before_ambient, mi_core::AmbientColorPreset::PureWhite);
+
+    for preview_val in [json!("completed"), json!("off")] {
+        for dry_run in [true, false] {
+            let resp = store.handle_agent_rpc(AgentRpcRequest::new(act_req(
+                "set_lighting",
+                json!({
+                    "lighting_enabled": false,
+                    "ambient_color": "ocean_blue",
+                    "preview": preview_val
+                }),
+                None,
+                dry_run,
+                None,
+            )));
+            assert!(
+                !resp.ok,
+                "protected preview={preview_val} must fail (dry_run={dry_run})"
+            );
+            assert_eq!(resp.error.unwrap().code, AgentErrorCode::Conflict);
+            assert_eq!(
+                store
+                    .projection()
+                    .session_strip
+                    .lighting_popover
+                    .lighting_enabled,
+                before_enabled
+            );
+            assert_eq!(
+                store
+                    .projection()
+                    .session_strip
+                    .lighting_popover
+                    .ambient_color,
+                before_ambient
+            );
+        }
+    }
+
+    let corrupt_path = dir.path().join("corrupt-doc.json");
+    std::fs::write(&corrupt_path, b"{corrupt").unwrap();
+    assert!(store.document_store.open(corrupt_path).is_err());
+    for dry_run in [true, false] {
+        let resp = store.handle_agent_rpc(AgentRpcRequest::new(act_req(
+            "set_lighting",
+            json!({
+                "lighting_enabled": false,
+                "session_sa_rgb_sync": true
+            }),
+            None,
+            dry_run,
+            None,
+        )));
+        assert!(
+            !resp.ok,
+            "blocked document session_sa_rgb_sync must fail (dry_run={dry_run})"
+        );
+        assert_eq!(resp.error.unwrap().code, AgentErrorCode::Conflict);
+        assert_eq!(
+            store
+                .projection()
+                .session_strip
+                .lighting_popover
+                .lighting_enabled,
+            before_enabled
+        );
+    }
+}
+
+#[test]
+fn cross_profile_set_lighting_and_reset_lighting_into_codex_custom_layer_preserves_macro_editor() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut store = WorkbenchStore::open_isolated(dir.path()).expect("open isolated");
+    let doc = &store.document_store.draft.document;
+    let codex_pid = doc
+        .editable
+        .graph
+        .profiles
+        .iter()
+        .find(|(_, p)| {
+            p.layer_order
+                .first()
+                .is_some_and(|lid| doc.is_protected_oai_layer(lid))
+        })
+        .map(|(id, _)| id.clone())
+        .expect("protected native OAI Codex profile");
+
+    let custom_layer_resp = store.handle_agent_rpc(AgentRpcRequest::new(act_req(
+        "create_layer",
+        json!({ "profile_id": codex_pid, "name": "Codex Custom Layer" }),
+        None,
+        false,
+        None,
+    )));
+    assert!(
+        custom_layer_resp.ok,
+        "create custom layer under Codex failed: {:?}",
+        custom_layer_resp.error
+    );
+    let custom_lid = custom_layer_resp.result.unwrap()["outcome"]["created_layer_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let other_resp = store.handle_agent_rpc(AgentRpcRequest::new(act_req(
+        "create_profile",
+        json!({ "name": "Other Workspace Profile" }),
+        None,
+        false,
+        None,
+    )));
+    assert!(other_resp.ok);
+    let other_pid = other_resp.result.unwrap()["outcome"]["created_profile_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        store
+            .handle_agent_rpc(AgentRpcRequest::new(act_req(
+                "browse_profile",
+                json!({ "profile_id": other_pid }),
+                None,
+                false,
+                None,
+            )))
+            .ok
+    );
+
+    store
+        .dispatch_command(WorkbenchCommand::Editor(
+            mi_core::EditorAction::OpenMacroEditor { macro_id: None },
+        ))
+        .unwrap();
+    store
+        .dispatch_command(WorkbenchCommand::Editor(
+            mi_core::EditorAction::MacroSetName("Keep Cross-Profile Macro".into()),
+        ))
+        .unwrap();
+
+    let lighting_resp = store.handle_agent_rpc(AgentRpcRequest::new(act_req(
+        "set_lighting",
+        json!({
+            "profile_id": codex_pid,
+            "layer_id": custom_lid,
+            "zone": "backlight",
+            "effect": "solid",
+            "brightness_percent": 65,
+            "color_hex": "#114477"
+        }),
+        None,
+        false,
+        None,
+    )));
+    assert!(
+        lighting_resp.ok,
+        "cross-profile set_lighting failed: {:?}",
+        lighting_resp.error
+    );
+    match store.active_modal() {
+        Some(mi_core::EditorModalProjection::MacroEditor(modal)) => {
+            assert_eq!(modal.name, "Keep Cross-Profile Macro");
+        }
+        other => panic!("MacroEditor must survive cross-profile set_lighting, got {other:?}"),
+    }
+
+    assert!(
+        store
+            .handle_agent_rpc(AgentRpcRequest::new(act_req(
+                "browse_profile",
+                json!({ "profile_id": other_pid }),
+                None,
+                false,
+                None,
+            )))
+            .ok
+    );
+    let reset_token = store
+        .handle_agent_rpc(AgentRpcRequest::new(act_req(
+            "reset_layer_lighting",
+            json!({ "profile_id": codex_pid, "layer_id": custom_lid }),
+            None,
+            true,
+            None,
+        )))
+        .result
+        .unwrap()["confirm_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let reset_resp = store.handle_agent_rpc(AgentRpcRequest::new(act_req(
+        "reset_layer_lighting",
+        json!({ "profile_id": codex_pid, "layer_id": custom_lid }),
+        None,
+        false,
+        Some(reset_token),
+    )));
+    assert!(
+        reset_resp.ok,
+        "cross-profile reset_layer_lighting failed: {:?}",
+        reset_resp.error
+    );
+    match store.active_modal() {
+        Some(mi_core::EditorModalProjection::MacroEditor(modal)) => {
+            assert_eq!(modal.name, "Keep Cross-Profile Macro");
+        }
+        other => {
+            panic!("MacroEditor must survive cross-profile reset_layer_lighting, got {other:?}")
+        }
+    }
+}
+
+#[test]
+fn name_length_preflight_rejects_oversized_and_blank_names_before_selection_change() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut store = WorkbenchStore::open_isolated(dir.path()).expect("open isolated");
+
+    let p1 = store
+        .handle_agent_rpc(AgentRpcRequest::new(act_req(
+            "create_profile",
+            json!({ "name": "Anchor Profile" }),
+            None,
+            false,
+            None,
+        )))
+        .result
+        .unwrap();
+    let p1_id = p1["outcome"]["created_profile_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let l1_id = p1["selected_layer_id"].as_str().unwrap().to_string();
+
+    let p2 = store
+        .handle_agent_rpc(AgentRpcRequest::new(act_req(
+            "create_profile",
+            json!({ "name": "Target Profile" }),
+            None,
+            false,
+            None,
+        )))
+        .result
+        .unwrap();
+    let p2_id = p2["outcome"]["created_profile_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let l2_id = p2["selected_layer_id"].as_str().unwrap().to_string();
+
+    assert!(
+        store
+            .handle_agent_rpc(AgentRpcRequest::new(act_req(
+                "browse_profile",
+                json!({ "profile_id": p1_id }),
+                None,
+                false,
+                None,
+            )))
+            .ok
+    );
+    assert_eq!(store.selected_profile_id(), Some(p1_id.as_str()));
+    assert_eq!(store.selected_layer_id(), Some(l1_id.as_str()));
+
+    let long_name = "x".repeat(257);
+    let blank_name = "   \t  ".to_string();
+
+    for bad_name in [&long_name, &blank_name] {
+        for (intent, args) in [
+            ("create_profile", json!({ "name": bad_name })),
+            (
+                "rename_profile",
+                json!({ "profile_id": p2_id, "name": bad_name }),
+            ),
+            (
+                "create_layer",
+                json!({ "profile_id": p2_id, "name": bad_name }),
+            ),
+            (
+                "rename_layer",
+                json!({ "profile_id": p2_id, "layer_id": l2_id, "name": bad_name }),
+            ),
+            (
+                "duplicate_layer",
+                json!({ "profile_id": p2_id, "layer_id": l2_id, "name": bad_name }),
+            ),
+        ] {
+            for dry_run in [true, false] {
+                let resp = store.handle_agent_rpc(AgentRpcRequest::new(act_req(
+                    intent,
+                    args.clone(),
+                    None,
+                    dry_run,
+                    None,
+                )));
+                assert!(
+                    !resp.ok,
+                    "{intent} with invalid name len={} (dry_run={dry_run}) must fail",
+                    bad_name.len()
+                );
+                assert_eq!(
+                    resp.error.unwrap().code,
+                    AgentErrorCode::InvalidRequest,
+                    "{intent} must fail with invalid_request"
+                );
+                assert_eq!(
+                    store.selected_profile_id(),
+                    Some(p1_id.as_str()),
+                    "{intent} must not mutate selected_profile_id on failure"
+                );
+                assert_eq!(
+                    store.selected_layer_id(),
+                    Some(l1_id.as_str()),
+                    "{intent} must not mutate selected_layer_id on failure"
+                );
+            }
+        }
+    }
+}

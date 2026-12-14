@@ -183,7 +183,7 @@ pub(crate) enum LightingPreviewStopReason {
     SystemTerminate,
 }
 
-fn validate_lighting_for_preview(lights: &Lighting) -> Result<(), String> {
+pub(crate) fn validate_lighting_for_preview(lights: &Lighting) -> Result<(), String> {
     let params: mi_proto::lighting_candidate::LightingPreviewCandidate =
         serde_json::from_value(serde_json::to_value(lights).map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;

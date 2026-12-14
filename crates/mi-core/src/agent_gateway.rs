@@ -1692,12 +1692,42 @@ fn ensure_layer_not_protected(
     Ok(())
 }
 
+fn validate_document_name(name: &str) -> Result<(), AgentRpcResponse> {
+    if name.trim().is_empty() || name.len() > 256 {
+        return Err(AgentRpcResponse::err(
+            AgentErrorCode::InvalidRequest,
+            "name must be 1..=256 bytes and not blank",
+            None,
+        ));
+    }
+    Ok(())
+}
+
+fn optional_document_name(
+    args: &Map<String, Value>,
+    key: &str,
+) -> Result<Option<String>, AgentRpcResponse> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            validate_document_name(trimmed)?;
+            Ok(Some(trimmed.to_string()))
+        }
+        Some(_) => Err(AgentRpcResponse::err(
+            AgentErrorCode::InvalidRequest,
+            format!("argument '{key}' must be a string"),
+            None,
+        )),
+    }
+}
+
 fn validate_layer_lighting_edits(
     store: &WorkbenchStore,
     pid: &str,
     lid: &str,
     changes: &LightingChanges,
-) -> Result<(), AgentRpcResponse> {
+) -> Result<Lighting, AgentRpcResponse> {
     let doc = &store.document_store.draft.document;
     ensure_layer_not_protected(store, lid)?;
     let profile = doc.editable.graph.profiles.get(pid).ok_or_else(|| {
@@ -1713,6 +1743,7 @@ fn validate_layer_lighting_edits(
     } else {
         vec![lid]
     };
+    let mut target_lighting = None;
     for target_lid in targets {
         let mut simulated = doc
             .lighting(target_lid)
@@ -1744,12 +1775,15 @@ fn validate_layer_lighting_edits(
                 .edit(changes.zone, LightingEdit::Color(rgb))
                 .map_err(|e| AgentRpcResponse::err(AgentErrorCode::InvalidRequest, e, None))?;
         }
+        if target_lid == lid {
+            target_lighting = Some(simulated);
+        }
     }
-    Ok(())
+    Ok(target_lighting.unwrap_or_else(Lighting::creator_micro_2_defaults))
 }
 
 fn prepare_intent(
-    store: &WorkbenchStore,
+    store: &mut WorkbenchStore,
     tier: AllowTier,
     intent: &str,
     args: &Map<String, Value>,
@@ -1857,6 +1891,7 @@ fn prepare_intent(
         }
         "create_profile" => {
             let name = require_str(args, "name")?.to_string();
+            validate_document_name(&name)?;
             Ok(PreparedIntent {
                 tier,
                 target_fingerprint: format!("create_profile:{name}"),
@@ -1867,6 +1902,7 @@ fn prepare_intent(
         "rename_profile" => {
             let profile_id = require_str(args, "profile_id")?.to_string();
             let name = require_str(args, "name")?.to_string();
+            validate_document_name(&name)?;
             if !graph.profiles.contains_key(&profile_id) {
                 return Err(AgentRpcResponse::err(
                     AgentErrorCode::NotFound,
@@ -1887,6 +1923,7 @@ fn prepare_intent(
         }
         "duplicate_profile" => {
             let profile_id = require_str(args, "profile_id")?.to_string();
+            let explicit_name = optional_document_name(args, "name")?;
             let Some(profile) = graph.profiles.get(&profile_id) else {
                 return Err(AgentRpcResponse::err(
                     AgentErrorCode::NotFound,
@@ -1894,9 +1931,14 @@ fn prepare_intent(
                     None,
                 ));
             };
-            let name = optional_str(args, "name")?
-                .map(str::to_owned)
-                .unwrap_or_else(|| format!("{} Copy", profile.name));
+            let name = match explicit_name {
+                Some(n) => n,
+                None => {
+                    let fallback = format!("{} Copy", profile.name);
+                    validate_document_name(&fallback)?;
+                    fallback
+                }
+            };
             Ok(PreparedIntent {
                 tier,
                 target_fingerprint: format!("duplicate_profile:{profile_id}:{name}"),
@@ -1910,6 +1952,7 @@ fn prepare_intent(
         }
         "create_layer" => {
             let name = require_str(args, "name")?.to_string();
+            validate_document_name(&name)?;
             let profile_id = optional_str(args, "profile_id")?.map(str::to_owned);
             if let Some(pid) = profile_id.as_deref() {
                 if !graph.profiles.contains_key(pid) {
@@ -1933,6 +1976,7 @@ fn prepare_intent(
         }
         "rename_layer" => {
             let name = require_str(args, "name")?.to_string();
+            validate_document_name(&name)?;
             let (profile_id, layer_id) = resolve_target_profile_and_layer(store, args, false)?;
             ensure_layer_not_protected(store, &layer_id)?;
             Ok(PreparedIntent {
@@ -1952,9 +1996,19 @@ fn prepare_intent(
             })
         }
         "duplicate_layer" => {
-            let name = optional_str(args, "name")?.unwrap_or("").to_string();
+            let explicit_name = optional_document_name(args, "name")?;
             let (profile_id, layer_id) = resolve_target_profile_and_layer(store, args, false)?;
             ensure_layer_not_protected(store, &layer_id)?;
+            if explicit_name.is_none() {
+                let src_layer_name = graph
+                    .layers
+                    .get(&layer_id)
+                    .map(|l| l.name.as_str())
+                    .unwrap_or("默认层");
+                let fallback = format!("{src_layer_name} 副本");
+                validate_document_name(&fallback)?;
+            }
+            let name = explicit_name.unwrap_or_default();
             Ok(PreparedIntent {
                 tier,
                 target_fingerprint: format!("duplicate_layer:{profile_id}:{layer_id}:{name}"),
@@ -2218,6 +2272,33 @@ fn prepare_intent(
             store
                 .require_awake_for_agent()
                 .map_err(map_workbench_error)?;
+            if changes.session_sa_rgb_sync.is_some() {
+                if store.is_firmware_update_reserved_for_agent() {
+                    return Err(AgentRpcResponse::err(
+                        AgentErrorCode::Conflict,
+                        "firmware update is reserving the device",
+                        None,
+                    ));
+                }
+                if store.is_document_store_blocked_for_agent() {
+                    return Err(AgentRpcResponse::err(
+                        AgentErrorCode::Conflict,
+                        "local document is blocked and read-only",
+                        None,
+                    ));
+                }
+            }
+            if matches!(
+                changes.preview,
+                Some(LightingPreviewArg::TestPhase(_) | LightingPreviewArg::ClearAll)
+            ) && store.is_active_lighting_protected_for_agent()
+            {
+                return Err(AgentRpcResponse::err(
+                    AgentErrorCode::Conflict,
+                    "protected native OAI layer lighting is locked for preview",
+                    None,
+                ));
+            }
             let has_layer_edit = changes.effect.is_some()
                 || changes.brightness_percent.is_some()
                 || changes.speed_percent.is_some()
@@ -2234,12 +2315,14 @@ fn prepare_intent(
             }
             if has_layer_edit || wants_layer_preview {
                 let (pid, lid) = resolve_target_profile_and_layer(store, args, false)?;
-                if has_layer_edit {
-                    validate_layer_lighting_edits(store, &pid, &lid, &changes)?;
-                }
+                let simulated_lighting = if has_layer_edit {
+                    Some(validate_layer_lighting_edits(store, &pid, &lid, &changes)?)
+                } else {
+                    None
+                };
                 if wants_layer_preview {
                     store
-                        .can_begin_lighting_preview_for_agent(&lid, has_layer_edit)
+                        .can_begin_lighting_preview_for_agent(&lid, simulated_lighting.as_ref())
                         .map_err(|err| match err {
                             WorkbenchError::ProtectedLayerLocked => map_workbench_error(err),
                             other => AgentRpcResponse::err(
@@ -2890,6 +2973,13 @@ fn execute_plan(store: &mut WorkbenchStore, plan: IntentPlan) -> Result<Value, A
             Ok(json!({ "slot": store.selected_binding_slot() }))
         }
         IntentPlan::SetLighting(changes) => {
+            if let Some(enabled) = changes.session_sa_rgb_sync {
+                store
+                    .dispatch_command(WorkbenchCommand::V070Hardware(
+                        V070HardwareAction::SetSessionSaRgbSync { enabled },
+                    ))
+                    .map_err(map_workbench_error)?;
+            }
             if let Some(v) = changes.lighting_enabled {
                 store
                     .dispatch_command(WorkbenchCommand::SessionStrip(
@@ -2946,92 +3036,94 @@ fn execute_plan(store: &mut WorkbenchStore, plan: IntentPlan) -> Result<Value, A
                     ))
                     .map_err(map_workbench_error)?;
             }
-            if let Some(enabled) = changes.session_sa_rgb_sync {
-                store
-                    .dispatch_command(WorkbenchCommand::V070Hardware(
-                        V070HardwareAction::SetSessionSaRgbSync { enabled },
-                    ))
-                    .map_err(map_workbench_error)?;
-            }
             let has_layer_edit = changes.effect.is_some()
                 || changes.brightness_percent.is_some()
                 || changes.speed_percent.is_some()
                 || changes.magic_percent.is_some()
                 || changes.color_hex.is_some();
-            if has_layer_edit || matches!(changes.preview, Some(LightingPreviewArg::BeginLayer)) {
-                if let Some(pid) = changes.target_profile_id.as_deref() {
-                    if store.selected_profile_id() != Some(pid) {
-                        store
-                            .dispatch_command(WorkbenchCommand::Sidebar(
-                                SidebarAction::BrowseProfile(pid.to_string()),
-                            ))
-                            .map_err(map_workbench_error)?;
-                    }
-                }
-                if let Some(lid) = changes.target_layer_id.as_deref() {
-                    if store.selected_layer_id() != Some(lid) {
-                        store
-                            .dispatch_command(WorkbenchCommand::Canvas(CanvasAction::SelectLayer(
-                                lid.to_string(),
-                            )))
-                            .map_err(map_workbench_error)?;
-                    }
-                }
-            }
-            if has_layer_edit {
+            let wants_layer_preview =
+                matches!(changes.preview, Some(LightingPreviewArg::BeginLayer));
+            if has_layer_edit || wants_layer_preview {
                 store.preserve_modal_around(|store| -> Result<(), AgentRpcResponse> {
-                    if let Some(effect) = changes.effect {
-                        store
-                            .dispatch_command(WorkbenchCommand::Editor(
-                                EditorAction::LightingEditEffect {
-                                    zone: changes.zone,
-                                    effect,
-                                    all_layers: changes.all_layers,
-                                },
-                            ))
-                            .map_err(map_workbench_error)?;
+                    if let Some(pid) = changes.target_profile_id.as_deref() {
+                        if store.selected_profile_id() != Some(pid) {
+                            store
+                                .dispatch_command(WorkbenchCommand::Sidebar(
+                                    SidebarAction::BrowseProfile(pid.to_string()),
+                                ))
+                                .map_err(map_workbench_error)?;
+                        }
                     }
-                    if let Some(brightness_percent) = changes.brightness_percent {
-                        store
-                            .dispatch_command(WorkbenchCommand::Editor(
-                                EditorAction::LightingEditBrightness {
-                                    zone: changes.zone,
-                                    brightness_percent,
-                                    all_layers: changes.all_layers,
-                                },
-                            ))
-                            .map_err(map_workbench_error)?;
+                    if let Some(lid) = changes.target_layer_id.as_deref() {
+                        if store.selected_layer_id() != Some(lid) {
+                            store
+                                .dispatch_command(WorkbenchCommand::Canvas(
+                                    CanvasAction::SelectLayer(lid.to_string()),
+                                ))
+                                .map_err(map_workbench_error)?;
+                        }
                     }
-                    if let Some(speed_percent) = changes.speed_percent {
-                        store
-                            .dispatch_command(WorkbenchCommand::Editor(
-                                EditorAction::LightingEditSpeed {
-                                    zone: changes.zone,
-                                    speed_percent,
-                                    all_layers: changes.all_layers,
-                                },
-                            ))
-                            .map_err(map_workbench_error)?;
+                    if has_layer_edit {
+                        if let Some(effect) = changes.effect {
+                            store
+                                .dispatch_command(WorkbenchCommand::Editor(
+                                    EditorAction::LightingEditEffect {
+                                        zone: changes.zone,
+                                        effect,
+                                        all_layers: changes.all_layers,
+                                    },
+                                ))
+                                .map_err(map_workbench_error)?;
+                        }
+                        if let Some(brightness_percent) = changes.brightness_percent {
+                            store
+                                .dispatch_command(WorkbenchCommand::Editor(
+                                    EditorAction::LightingEditBrightness {
+                                        zone: changes.zone,
+                                        brightness_percent,
+                                        all_layers: changes.all_layers,
+                                    },
+                                ))
+                                .map_err(map_workbench_error)?;
+                        }
+                        if let Some(speed_percent) = changes.speed_percent {
+                            store
+                                .dispatch_command(WorkbenchCommand::Editor(
+                                    EditorAction::LightingEditSpeed {
+                                        zone: changes.zone,
+                                        speed_percent,
+                                        all_layers: changes.all_layers,
+                                    },
+                                ))
+                                .map_err(map_workbench_error)?;
+                        }
+                        if let Some(magic_percent) = changes.magic_percent {
+                            store
+                                .dispatch_command(WorkbenchCommand::Editor(
+                                    EditorAction::LightingEditMagic {
+                                        zone: changes.zone,
+                                        magic_percent,
+                                        all_layers: changes.all_layers,
+                                    },
+                                ))
+                                .map_err(map_workbench_error)?;
+                        }
+                        if let Some(color_hex) = changes.color_hex {
+                            store
+                                .dispatch_command(WorkbenchCommand::Editor(
+                                    EditorAction::LightingEditColorHex {
+                                        zone: changes.zone,
+                                        color_hex,
+                                        all_layers: changes.all_layers,
+                                    },
+                                ))
+                                .map_err(map_workbench_error)?;
+                        }
                     }
-                    if let Some(magic_percent) = changes.magic_percent {
+                    if wants_layer_preview {
                         store
                             .dispatch_command(WorkbenchCommand::Editor(
-                                EditorAction::LightingEditMagic {
-                                    zone: changes.zone,
-                                    magic_percent,
-                                    all_layers: changes.all_layers,
-                                },
-                            ))
-                            .map_err(map_workbench_error)?;
-                    }
-                    if let Some(color_hex) = changes.color_hex {
-                        store
-                            .dispatch_command(WorkbenchCommand::Editor(
-                                EditorAction::LightingEditColorHex {
-                                    zone: changes.zone,
-                                    color_hex,
-                                    all_layers: changes.all_layers,
-                                },
+                                EditorAction::LightingBeginPreview,
                             ))
                             .map_err(map_workbench_error)?;
                     }
@@ -3040,15 +3132,7 @@ fn execute_plan(store: &mut WorkbenchStore, plan: IntentPlan) -> Result<Value, A
             }
             if let Some(preview) = changes.preview {
                 match preview {
-                    LightingPreviewArg::BeginLayer => {
-                        store.preserve_modal_around(|store| {
-                            store
-                                .dispatch_command(WorkbenchCommand::Editor(
-                                    EditorAction::LightingBeginPreview,
-                                ))
-                                .map_err(map_workbench_error)
-                        })?;
-                    }
+                    LightingPreviewArg::BeginLayer => {}
                     LightingPreviewArg::ClearAll => {
                         let _ = store.dispatch_command(WorkbenchCommand::Editor(
                             EditorAction::LightingEndPreview,
@@ -3249,17 +3333,21 @@ fn execute_plan(store: &mut WorkbenchStore, plan: IntentPlan) -> Result<Value, A
             profile_id,
             layer_id,
         } => {
-            store
-                .dispatch_command(WorkbenchCommand::Sidebar(SidebarAction::BrowseProfile(
-                    profile_id,
-                )))
-                .map_err(map_workbench_error)?;
-            store
-                .dispatch_command(WorkbenchCommand::Canvas(CanvasAction::SelectLayer(
-                    layer_id.clone(),
-                )))
-                .map_err(map_workbench_error)?;
-            store.preserve_modal_around(|store| {
+            store.preserve_modal_around(|store| -> Result<(), AgentRpcResponse> {
+                if store.selected_profile_id() != Some(profile_id.as_str()) {
+                    store
+                        .dispatch_command(WorkbenchCommand::Sidebar(SidebarAction::BrowseProfile(
+                            profile_id,
+                        )))
+                        .map_err(map_workbench_error)?;
+                }
+                if store.selected_layer_id() != Some(layer_id.as_str()) {
+                    store
+                        .dispatch_command(WorkbenchCommand::Canvas(CanvasAction::SelectLayer(
+                            layer_id.clone(),
+                        )))
+                        .map_err(map_workbench_error)?;
+                }
                 store
                     .dispatch_command(WorkbenchCommand::Editor(EditorAction::LightingResetLayer))
                     .map_err(map_workbench_error)

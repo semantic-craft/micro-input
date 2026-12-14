@@ -1137,10 +1137,25 @@ impl WorkbenchStore {
         self.require_awake()
     }
 
+    pub(crate) fn is_active_lighting_protected_for_agent(&self) -> bool {
+        self.is_active_lighting_protected()
+    }
+
+    pub(crate) fn is_firmware_update_reserved_for_agent(&self) -> bool {
+        self.firmware_update.reserved() || self.firmware_update.projection.busy
+    }
+
+    pub(crate) fn is_document_store_blocked_for_agent(&mut self) -> bool {
+        self.document_store.draft.read_only
+            || self.document_store.host_store().draft.read_only
+            || self.document_store.host_store().favorite_actions().is_err()
+            || self.document_store.update(|_| Ok(())).is_err()
+    }
+
     pub(crate) fn can_begin_lighting_preview_for_agent(
         &self,
         target_layer_id: &str,
-        will_have_layer_lighting: bool,
+        simulated_lighting: Option<&mi_model::lighting::Lighting>,
     ) -> Result<(), WorkbenchError> {
         self.require_awake()?;
         if self
@@ -1156,17 +1171,23 @@ impl WorkbenchStore {
                 "灯光预览已在进行中或正在切换".into(),
             ));
         }
-        if !will_have_layer_lighting
-            && self
+        let lights = match simulated_lighting {
+            Some(simulated) => simulated.clone(),
+            None => self
                 .document_store
                 .draft
                 .document
                 .lighting(target_layer_id)
-                .is_err()
-        {
-            return Err(WorkbenchError::Routing(
-                "当前图层尚未配置双区灯效，请先初始化灯效后再预览".into(),
-            ));
+                .map_err(|_| {
+                    WorkbenchError::Routing(
+                        "当前图层尚未配置双区灯效，请先初始化灯效后再预览".into(),
+                    )
+                })?,
+        };
+        if let Err(err) = lighting_preview_store::validate_lighting_for_preview(&lights) {
+            return Err(WorkbenchError::Routing(format!(
+                "当前灯光配置无效，无法启动硬件预览：{err}"
+            )));
         }
         if self
             .config
