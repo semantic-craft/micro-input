@@ -1,0 +1,421 @@
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+use std::process::{Command, Output, Stdio};
+
+use mi_ipc::agent_protocol::{
+    agent_socket_path, decode_agent_request, AgentErrorCode, AgentRpcOp, AgentRpcResponse,
+};
+use mi_ipc::server::{UnixJsonServer, UnixServerConfig};
+use mi_macos::DocumentInstanceLock;
+use mi_model::draft::{Action, ActionKind, Draft};
+use serde_json::{json, Value};
+use tempfile::TempDir;
+
+fn run_mi(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_mi"))
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn run_mi_with_stdin(args: &[&str], stdin_bytes: &[u8]) -> Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_mi"))
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(stdin_bytes).unwrap();
+    child.wait_with_output().unwrap()
+}
+
+fn make_short_tempdir() -> TempDir {
+    tempfile::Builder::new()
+        .prefix("mi")
+        .tempdir_in("/tmp")
+        .unwrap()
+}
+
+fn make_private_doc_dir(root: &TempDir) -> std::path::PathBuf {
+    let doc_dir = root.path().join("d");
+    std::fs::create_dir(&doc_dir).unwrap();
+    std::fs::set_permissions(&doc_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    doc_dir
+}
+
+#[test]
+fn offline_status_snapshot_query_and_act_exit_codes_are_deterministic() {
+    let tmp = TempDir::new().unwrap();
+    let doc_dir = make_private_doc_dir(&tmp);
+    let doc_str = doc_dir.to_str().unwrap();
+
+    let mut draft = Draft::default();
+    let pid = draft.document.editable.graph.profile_order[0].clone();
+    let lid = draft.document.editable.graph.profiles[&pid].layer_order[0].clone();
+    let shell_action = Action {
+        id: mi_model::document::new_id(),
+        name: "Secret Shell".into(),
+        category: "Shell".into(),
+        detail: String::new(),
+        payload: serde_json::to_value(ActionKind::ShellCommand {
+            command: "echo SECRET_SHELL_BODY".into(),
+            working_directory: "/tmp".into(),
+        })
+        .unwrap(),
+    };
+    let aid = shell_action.id.clone();
+    draft
+        .document
+        .editable
+        .graph
+        .actions
+        .insert(aid.clone(), shell_action);
+    let ctrl = draft.document.editable.graph.layers[&lid].control_order[0].clone();
+    draft
+        .document
+        .editable
+        .graph
+        .layers
+        .get_mut(&lid)
+        .unwrap()
+        .controls
+        .get_mut(&ctrl)
+        .unwrap()
+        .action_id = Some(aid);
+    std::fs::write(
+        doc_dir.join("workbench.json"),
+        serde_json::to_vec(&draft.document).unwrap(),
+    )
+    .unwrap();
+
+    let status_out = run_mi(&["status", "--doc-dir", doc_str, "--json"]);
+    assert_eq!(status_out.status.code(), Some(0));
+    let status_json: Value = serde_json::from_slice(&status_out.stdout).unwrap();
+    assert_eq!(status_json["api_version"], 2);
+    assert_eq!(status_json["ok"], true);
+    assert_eq!(status_json["result"]["mode"], "offline");
+    assert_eq!(status_json["result"]["document_present"], true);
+
+    let snap_out = run_mi(&[
+        "snapshot",
+        "--doc-dir",
+        doc_str,
+        "--sections",
+        "status,profiles,board",
+        "--json",
+    ]);
+    assert_eq!(snap_out.status.code(), Some(0));
+    let snap_text = String::from_utf8(snap_out.stdout).unwrap();
+    assert!(!snap_text.contains("SECRET_SHELL_BODY"));
+    let snap_json: Value = serde_json::from_str(&snap_text).unwrap();
+    assert_eq!(snap_json["result"]["mode"], "offline");
+    assert!(snap_json["result"]["profiles"]["profiles"].is_array());
+
+    let query_slot = run_mi(&[
+        "query",
+        "slot",
+        "--doc-dir",
+        doc_str,
+        "--profile",
+        &pid,
+        "--layer",
+        &lid,
+        "--slot",
+        "0",
+        "--json",
+    ]);
+    assert_eq!(query_slot.status.code(), Some(0));
+    let slot_json: Value = serde_json::from_slice(&query_slot.stdout).unwrap();
+    assert_eq!(
+        slot_json["result"]["bound_action"]["has_redacted_body"],
+        true
+    );
+    assert!(!slot_json.to_string().contains("SECRET_SHELL_BODY"));
+
+    let bad_arg = run_mi(&["query", "bogus", "--doc-dir", doc_str, "--json"]);
+    assert_eq!(bad_arg.status.code(), Some(2));
+    let bad_arg_json: Value = serde_json::from_slice(&bad_arg.stdout).unwrap();
+    assert_eq!(bad_arg_json["error"]["code"], "invalid_request");
+
+    let missing_profile = run_mi(&[
+        "query",
+        "profile",
+        "--doc-dir",
+        doc_str,
+        "--profile",
+        "nonexistent-id",
+        "--json",
+    ]);
+    assert_eq!(missing_profile.status.code(), Some(6));
+    let missing_json: Value = serde_json::from_slice(&missing_profile.stdout).unwrap();
+    assert_eq!(missing_json["error"]["code"], "not_found");
+
+    let offline_act = run_mi(&["act", "undo", "--doc-dir", doc_str, "--json"]);
+    assert_eq!(offline_act.status.code(), Some(3));
+    let act_json: Value = serde_json::from_slice(&offline_act.stdout).unwrap();
+    assert_eq!(act_json["ok"], false);
+    assert_eq!(act_json["error"]["code"], "app_not_running");
+    assert!(act_json["error"]["details"]["hint"]
+        .as_str()
+        .unwrap()
+        .contains("Micro Input"));
+
+    assert!(!doc_dir.join("instance.lock").exists());
+    assert!(!doc_dir.join("workbench.lock").exists());
+}
+
+#[test]
+fn live_ipc_roundtrips_status_act_error_exit_codes_doctor_and_mcp() {
+    let tmp = make_short_tempdir();
+    let doc_dir = make_private_doc_dir(&tmp);
+    let doc_str = doc_dir.to_str().unwrap();
+
+    let _lock = DocumentInstanceLock::acquire_with_pid(&doc_dir, std::process::id() as i32)
+        .unwrap()
+        .unwrap();
+
+    let _server = UnixJsonServer::bind(
+        agent_socket_path(&doc_dir),
+        UnixServerConfig::default(),
+        |raw| {
+            let req = match decode_agent_request(raw) {
+                Ok(r) => r,
+                Err(err_resp) => return serde_json::to_vec(&err_resp).unwrap(),
+            };
+            let resp = match req.op {
+                AgentRpcOp::Status => AgentRpcResponse::ok(json!({
+                    "mode": "live",
+                    "document_revision": 7,
+                    "accessibility_trusted": true,
+                    "competing_input_app_running": false,
+                    "app_version": "0.13.0",
+                })),
+                AgentRpcOp::Snapshot { .. } => AgentRpcResponse::ok(json!({
+                    "status": { "mode": "live", "document_revision": 7 }
+                })),
+                AgentRpcOp::Query(q) => AgentRpcResponse::ok(json!({
+                    "mode": "live",
+                    "target": q.target,
+                })),
+                AgentRpcOp::Act(act) => match act.intent.as_str() {
+                    "firmware_install" => AgentRpcResponse::err(
+                        AgentErrorCode::PolicyDenied,
+                        "firmware_install is denied",
+                        None,
+                    ),
+                    "delete_profile" if act.confirm_token.is_none() => AgentRpcResponse::err(
+                        AgentErrorCode::ConfirmRequired,
+                        "confirm required",
+                        Some(json!({"confirm_token": "cfm-test-1"})),
+                    ),
+                    "delete_profile" if act.confirm_token.as_deref() == Some("cfm-test-1") => {
+                        AgentRpcResponse::ok(json!({"deleted": true}))
+                    }
+                    "rename_profile" if act.expected_revision == Some(1) => {
+                        AgentRpcResponse::err(AgentErrorCode::StaleRevision, "stale revision", None)
+                    }
+                    _ => AgentRpcResponse::ok(json!({
+                        "intent": act.intent,
+                        "dry_run": act.dry_run,
+                    })),
+                },
+            };
+            serde_json::to_vec(&resp).unwrap()
+        },
+    )
+    .unwrap();
+
+    let live_status = run_mi(&["status", "--doc-dir", doc_str, "--json"]);
+    assert_eq!(live_status.status.code(), Some(0));
+    let live_status_json: Value = serde_json::from_slice(&live_status.stdout).unwrap();
+    assert_eq!(live_status_json["result"]["mode"], "live");
+    assert_eq!(live_status_json["result"]["document_revision"], 7);
+
+    let denied = run_mi(&["act", "firmware_install", "--doc-dir", doc_str, "--json"]);
+    assert_eq!(denied.status.code(), Some(4));
+
+    let confirm_step1 = run_mi(&[
+        "act",
+        "delete_profile",
+        "--args-json",
+        r#"{"profile_id":"p1"}"#,
+        "--doc-dir",
+        doc_str,
+        "--json",
+    ]);
+    assert_eq!(confirm_step1.status.code(), Some(4));
+    let step1_json: Value = serde_json::from_slice(&confirm_step1.stdout).unwrap();
+    let token = step1_json["error"]["details"]["confirm_token"]
+        .as_str()
+        .unwrap();
+
+    let confirm_step2 = run_mi(&[
+        "act",
+        "delete_profile",
+        "--args-json",
+        r#"{"profile_id":"p1"}"#,
+        "--confirm-token",
+        token,
+        "--doc-dir",
+        doc_str,
+        "--json",
+    ]);
+    assert_eq!(confirm_step2.status.code(), Some(0));
+
+    let stale = run_mi(&[
+        "act",
+        "rename_profile",
+        "--args-json",
+        r#"{"profile_id":"p1","name":"X"}"#,
+        "--expected-revision",
+        "1",
+        "--doc-dir",
+        doc_str,
+        "--json",
+    ]);
+    assert_eq!(stale.status.code(), Some(5));
+
+    let doctor = run_mi(&["doctor", "--doc-dir", doc_str, "--json"]);
+    assert_eq!(doctor.status.code(), Some(0));
+    let doctor_json: Value = serde_json::from_slice(&doctor.stdout).unwrap();
+    assert_eq!(doctor_json["result"]["mode"], "live");
+    assert_eq!(doctor_json["result"]["instance_lock"]["state"], "held");
+    assert_eq!(doctor_json["result"]["agent_socket"]["live_ping"], "ok");
+
+    let manifest = run_mi(&["manifest", "--json"]);
+    assert_eq!(manifest.status.code(), Some(0));
+    let manifest_json: Value = serde_json::from_slice(&manifest.stdout).unwrap();
+    assert_eq!(
+        manifest_json["result"]["mcp"]["command"],
+        json!(["mi", "mcp"])
+    );
+    assert_eq!(
+        manifest_json["result"]["mcp"]["tools"]
+            .as_array()
+            .unwrap()
+            .len(),
+        4
+    );
+
+    let mcp_input = concat!(
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"mi_snapshot","arguments":{"sections":["status"]}}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"mi_act","arguments":{"intent":"undo","dry_run":true}}}"#,
+        "\n",
+    );
+    let mcp_out = run_mi_with_stdin(&["mcp", "--doc-dir", doc_str], mcp_input.as_bytes());
+    assert_eq!(mcp_out.status.code(), Some(0));
+    assert!(
+        mcp_out.stderr.is_empty(),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&mcp_out.stderr)
+    );
+    let replies: Vec<Value> = String::from_utf8(mcp_out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(replies.len(), 4);
+    assert_eq!(replies[1]["result"]["tools"].as_array().unwrap().len(), 4);
+    assert!(serde_json::to_vec(&replies[1]["result"]).unwrap().len() < 6 * 1024);
+    assert_eq!(
+        replies[2]["result"]["structuredContent"]["result"]["status"]["mode"],
+        "live"
+    );
+    assert_eq!(replies[3]["result"]["isError"], false);
+    assert_eq!(
+        replies[3]["result"]["structuredContent"]["result"]["dry_run"],
+        true
+    );
+}
+
+#[test]
+fn held_instance_lock_without_socket_and_non_private_doc_dir_report_socket_unavailable() {
+    let tmp = make_short_tempdir();
+    let doc_dir = make_private_doc_dir(&tmp);
+    let doc_str = doc_dir.to_str().unwrap();
+
+    let _lock = DocumentInstanceLock::acquire_with_pid(&doc_dir, std::process::id() as i32)
+        .unwrap()
+        .unwrap();
+
+    let act_out = run_mi(&["act", "undo", "--doc-dir", doc_str, "--json"]);
+    assert_eq!(act_out.status.code(), Some(3));
+    let act_json: Value = serde_json::from_slice(&act_out.stdout).unwrap();
+    assert_eq!(act_json["ok"], false);
+    assert_eq!(act_json["error"]["code"], "socket_unavailable");
+    assert_eq!(
+        act_json["error"]["details"]["owner_pid"],
+        json!(std::process::id() as i32)
+    );
+
+    let doctor_out = run_mi(&["doctor", "--doc-dir", doc_str, "--json"]);
+    assert_eq!(doctor_out.status.code(), Some(0));
+    let doctor_json: Value = serde_json::from_slice(&doctor_out.stdout).unwrap();
+    assert_eq!(doctor_json["result"]["instance_lock"]["state"], "held");
+    assert_eq!(doctor_json["result"]["instance_lock"]["owner_alive"], true);
+    assert_eq!(
+        doctor_json["result"]["agent_socket"]["live_ping"],
+        "socket_unavailable"
+    );
+    let issues: Vec<&str> = doctor_json["result"]["issues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        !issues.iter().any(|msg| msg.contains("not running")),
+        "held instance.lock must not claim app is not running: {issues:?}"
+    );
+    assert!(
+        issues.iter().any(|msg| msg.contains("agent.sock")),
+        "expected socket issue in {issues:?}"
+    );
+
+    let wide_dir = tmp.path().join("w");
+    std::fs::create_dir(&wide_dir).unwrap();
+    std::fs::set_permissions(&wide_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let sock_path = agent_socket_path(&wide_dir);
+    let _listener = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
+    std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let wide_doc_str = wide_dir.to_str().unwrap();
+    let wide_doctor = run_mi(&["doctor", "--doc-dir", wide_doc_str, "--json"]);
+    assert_eq!(wide_doctor.status.code(), Some(0));
+    let wide_json: Value = serde_json::from_slice(&wide_doctor.stdout).unwrap();
+    assert_eq!(wide_json["result"]["doc_dir"]["private_ok"], false);
+    assert_eq!(wide_json["result"]["doc_dir"]["mode"], "0755");
+    assert_eq!(
+        wide_json["result"]["agent_socket"]["live_ping"],
+        "socket_unavailable"
+    );
+    let wide_issues: Vec<&str> = wide_json["result"]["issues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        !wide_issues.iter().any(|msg| msg.contains("not running")),
+        "0755 doc_dir must not claim app is not running: {wide_issues:?}"
+    );
+    assert!(
+        wide_issues.iter().any(|msg| msg.contains("0700")),
+        "expected 0700 doc_dir permission issue in {wide_issues:?}"
+    );
+
+    let bad_json_flag = run_mi(&["status", "--json=false"]);
+    assert_eq!(bad_json_flag.status.code(), Some(2));
+    let empty_doc_dir = run_mi(&["--doc-dir", "", "status", "--json"]);
+    assert_eq!(empty_doc_dir.status.code(), Some(2));
+    let empty_json: Value = serde_json::from_slice(&empty_doc_dir.stdout).unwrap();
+    assert_eq!(empty_json["error"]["code"], "invalid_request");
+}

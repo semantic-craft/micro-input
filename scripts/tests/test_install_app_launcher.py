@@ -43,10 +43,16 @@ def _make_fake_bundle(
     designated_req: str = DEV_ID_DR,
     verify_rc: int = 0,
     spctl_rc: int = 0,
+    include_cli_helper: bool = False,
 ) -> Path:
     contents = bundle_path / 'Contents'
     (contents / 'MacOS').mkdir(parents=True, exist_ok=True)
     (contents / 'MacOS/MicroInput').write_text('#!/bin/sh\n', encoding='utf-8')
+    if include_cli_helper:
+        (contents / 'Helpers').mkdir(parents=True, exist_ok=True)
+        helper = contents / 'Helpers/mi'
+        helper.write_text('#!/bin/sh\n', encoding='utf-8')
+        helper.chmod(0o755)
     with (contents / 'Info.plist').open('wb') as handle:
         plistlib.dump(
             {
@@ -438,6 +444,131 @@ class InstallAppTests(unittest.TestCase):
         )
         self.assertEqual(report.terminated_pids, [101, 102])
         self.assertEqual(runner.killed, [(101, signal.SIGTERM), (102, signal.SIGTERM)])
+
+    def test_cli_link_default_custom_no_link_dry_run_idempotent_and_non_symlink_protection(self):
+        src = _make_fake_bundle(
+            self.root / 'src/Micro Input.app',
+            version='11',
+            designated_req=DEV_ID_DR,
+            include_cli_helper=True,
+        )
+        dest = self.root / 'Applications/Micro Input.app'
+        fake_home = self.root / 'fake-home'
+        fake_home.mkdir()
+        default_link = fake_home / '.local/bin/mi'
+
+        runner = FakeCommandRunner()
+        with patch.object(install_mod.Path, 'home', return_value=fake_home):
+            dry_report = install_mod.install_app(
+                source=src,
+                dest=dest,
+                dry_run=True,
+                runner=runner,
+                kill_fn=runner.kill,
+                sleep_fn=lambda _: None,
+                lsregister_path=self.fake_lsregister,
+            )
+            self.assertEqual(dry_report.status, 'dry_run')
+            self.assertTrue(dry_report.cli_link.enabled)
+            self.assertEqual(dry_report.cli_link.path, str(default_link))
+            self.assertEqual(dry_report.cli_link.target, str(dest / 'Contents/Helpers/mi'))
+            self.assertEqual(dry_report.cli_link.status, 'planned')
+            self.assertFalse(default_link.parent.exists())
+
+            report_default = install_mod.install_app(
+                source=src,
+                dest=dest,
+                runner=runner,
+                kill_fn=runner.kill,
+                sleep_fn=lambda _: None,
+                lsregister_path=self.fake_lsregister,
+            )
+            self.assertEqual(report_default.cli_link.status, 'linked')
+            self.assertTrue(default_link.is_symlink())
+            self.assertEqual(str(default_link.readlink()), str(dest / 'Contents/Helpers/mi'))
+
+        custom_bin = self.root / 'custom-bin'
+        custom_link = custom_bin / 'mi'
+        custom_bin.mkdir()
+        custom_link.symlink_to('/nonexistent/old/mi')
+        stdout_buf = io.StringIO()
+        with patch.object(install_mod, 'default_runner', runner), \
+             patch.object(install_mod, 'LSREGISTER', self.fake_lsregister), \
+             patch.object(sys, 'stdout', stdout_buf):
+            rc = install_mod.main([
+                str(src),
+                '--dest',
+                str(dest),
+                '--cli-link-dir',
+                str(custom_bin),
+                '--json',
+            ])
+        self.assertEqual(rc, 0)
+        payload = json.loads(stdout_buf.getvalue())
+        self.assertEqual(payload['cli_link']['enabled'], True)
+        self.assertEqual(payload['cli_link']['path'], str(custom_link))
+        self.assertEqual(payload['cli_link']['target'], str(dest / 'Contents/Helpers/mi'))
+        self.assertEqual(payload['cli_link']['status'], 'linked')
+        self.assertEqual(str(custom_link.readlink()), str(dest / 'Contents/Helpers/mi'))
+
+        relink_report = install_mod.install_app(
+            source=src,
+            dest=dest,
+            cli_link_dir=custom_bin,
+            runner=runner,
+            kill_fn=runner.kill,
+            sleep_fn=lambda _: None,
+            lsregister_path=self.fake_lsregister,
+        )
+        self.assertEqual(relink_report.cli_link.status, 'linked')
+        self.assertEqual(str(custom_link.readlink()), str(dest / 'Contents/Helpers/mi'))
+
+        disabled_bin = self.root / 'disabled-bin'
+        stdout_disabled = io.StringIO()
+        with patch.object(install_mod, 'default_runner', runner), \
+             patch.object(install_mod, 'LSREGISTER', self.fake_lsregister), \
+             patch.object(sys, 'stdout', stdout_disabled):
+            rc_disabled = install_mod.main([
+                str(src),
+                '--dest',
+                str(dest),
+                '--cli-link-dir',
+                str(disabled_bin),
+                '--no-cli-link',
+                '--json',
+            ])
+        self.assertEqual(rc_disabled, 0)
+        disabled_payload = json.loads(stdout_disabled.getvalue())
+        self.assertEqual(disabled_payload['cli_link']['enabled'], False)
+        self.assertEqual(disabled_payload['cli_link']['status'], 'disabled')
+        self.assertFalse(disabled_bin.exists())
+
+        conflict_bin = self.root / 'conflict-bin'
+        conflict_bin.mkdir()
+        regular_file = conflict_bin / 'mi'
+        regular_file.write_text('user binary\n', encoding='utf-8')
+        with self.assertRaises(install_mod.InstallerError) as conflict_ctx:
+            install_mod.install_app(
+                source=src,
+                dest=dest,
+                cli_link_dir=conflict_bin,
+                runner=runner,
+                kill_fn=runner.kill,
+                sleep_fn=lambda _: None,
+                lsregister_path=self.fake_lsregister,
+            )
+        self.assertIn('non-symlink', str(conflict_ctx.exception))
+        self.assertEqual(regular_file.read_text(encoding='utf-8'), 'user binary\n')
+
+    def test_parse_designated_requirement_accepts_adhoc_comment_prefix(self):
+        self.assertEqual(
+            install_mod.parse_designated_requirement('# designated => cdhash H"038c83ec8160b41c7b68a3e3e498c95e168fb1f7"\n'),
+            'cdhash H"038c83ec8160b41c7b68a3e3e498c95e168fb1f7"',
+        )
+        self.assertEqual(
+            install_mod.parse_designated_requirement(f'designated => {DEV_ID_DR}\n'),
+            DEV_ID_DR,
+        )
 
 
 if __name__ == '__main__':

@@ -32,7 +32,7 @@ if [[ "$qa_build" -eq 1 ]]; then
 fi
 
 export MI_RUST_PROFILE="$profile"
-cargo build --locked ${cargo_flags[@]+"${cargo_flags[@]}"} -p mi-model --bin mi
+cargo build --locked ${cargo_flags[@]+"${cargo_flags[@]}"} -p mi-cli --bin mi
 cargo build --locked ${cargo_flags[@]+"${cargo_flags[@]}"} ${ffi_flags[@]+"${ffi_flags[@]}"} -p mi-ffi
 swift_bin_dir="$(swift build --package-path app/MicroInput ${swift_flags[@]+"${swift_flags[@]}"} --show-bin-path)"
 rm -f "target/$profile/libmi_ffi.dylib" "$swift_bin_dir/MicroInput"
@@ -40,11 +40,13 @@ swift build --package-path app/MicroInput ${swift_flags[@]+"${swift_flags[@]}"}
 touch target/.metadata_never_index app/MicroInput/.build/.metadata_never_index 2>/dev/null || true
 
 bundle=target/MicroInput.app
-mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources" "$bundle/Contents/Frameworks"
+mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Helpers" "$bundle/Contents/Resources" "$bundle/Contents/Frameworks"
 swift scripts/generate-app-icon.swift
 swift scripts/verify-app-icon.swift target/AppIcon.iconset
 iconutil -c icns target/AppIcon.iconset -o "$bundle/Contents/Resources/AppIcon.icns"
 cp "$swift_bin_dir/MicroInput" "$bundle/Contents/MacOS/MicroInput"
+cp "target/$profile/mi" "$bundle/Contents/Helpers/mi"
+chmod 0755 "$bundle/Contents/Helpers/mi"
 cp app/MicroInput/Info.plist "$bundle/Contents/Info.plist"
 cp app/MicroInput/Resources/Firmware-Licenses.txt "$bundle/Contents/Resources/Firmware-Licenses.txt"
 

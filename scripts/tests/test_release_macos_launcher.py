@@ -263,6 +263,45 @@ Load command 23
                 'stub-home-profile',
             )
 
+    def test_release_script_stages_and_hardens_helpers_mi_cli(self):
+        script_text = SCRIPT_PATH.read_text(encoding='utf-8')
+        self.assertIn("'-p', 'mi-cli', '--bin', 'mi'", script_text)
+        self.assertIn("'Contents/Helpers'", script_text)
+        self.assertIn('harden_staged_macho_binary(staged_cli', script_text)
+
+        with tempfile.TemporaryDirectory(prefix='mi-release-helper-') as tmp:
+            root = Path(tmp).resolve()
+            helper = root / 'mi'
+            helper.write_bytes(b'\xcf\xfa\xed\xfe/workspace/crates/mi-cli/src/main.rs\x00')
+            calls: list[list[str]] = []
+
+            def fake_runner(cmd, *, cwd):
+                calls.append(list(cmd))
+                if cmd[0] == 'lipo':
+                    return 'arm64\n'
+                return ''
+
+            orig_scrub = release_mod.scrub_macho_build_rpaths
+            scrubbed: list[Path] = []
+            try:
+                release_mod.scrub_macho_build_rpaths = lambda p: scrubbed.append(p)
+                release_mod.harden_staged_macho_binary(helper, cwd=root, runner=fake_runner)
+            finally:
+                release_mod.scrub_macho_build_rpaths = orig_scrub
+
+            self.assertEqual(scrubbed, [helper])
+            self.assertEqual(calls[0], ['/usr/bin/strip', '-x', str(helper)])
+            self.assertEqual(calls[1], ['lipo', '-archs', str(helper)])
+
+            dirty_helper = root / 'mi-dirty'
+            dirty_helper.write_bytes(b'\xcf\xfa\xed\xfe' + b'/Us' + b'ers/builder/.cargo/registry\x00')
+            try:
+                release_mod.scrub_macho_build_rpaths = lambda _p: None
+                with self.assertRaises(RuntimeError):
+                    release_mod.harden_staged_macho_binary(dirty_helper, cwd=root, runner=fake_runner)
+            finally:
+                release_mod.scrub_macho_build_rpaths = orig_scrub
+
 
 if __name__ == '__main__':
     unittest.main()
