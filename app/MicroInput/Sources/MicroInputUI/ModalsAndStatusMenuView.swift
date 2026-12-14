@@ -58,6 +58,7 @@ public struct StatusMenuPopoverView: View {
                 )
                 .toggleStyle(NeutralSwitchToggleStyle(showsLabel: true, allowsKeyboardFocus: false))
                 .fixedSize()
+                .accessibilityIdentifier(AccessibilityID.popoverExecutionToggle)
             }
 
             StatusMenuHardwareStrip(
@@ -80,6 +81,7 @@ public struct StatusMenuPopoverView: View {
                     Spacer(minLength: 4)
                     Button(store.tr("打开辅助功能设置")) { store.dispatch("status_menu", "OpenAccessibilitySettings") }
                         .surfaceButton(.primary)
+                        .accessibilityIdentifier(AccessibilityID.popoverAccessibilityButton)
                 }
                 .padding(10)
                 .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(UITheme.subtleSurface))
@@ -99,6 +101,7 @@ public struct StatusMenuPopoverView: View {
                     if sm.canRetryHostCleanup {
                         Button(store.tr("重试清理")) { store.dispatch("status_menu", "RetryHostCleanup") }
                             .surfaceButton(.secondary)
+                            .accessibilityIdentifier(AccessibilityID.popoverRetryCleanup)
                     }
                 }
                 .padding(10)
@@ -121,6 +124,7 @@ public struct StatusMenuPopoverView: View {
                         ))
                         .labelsHidden()
                         .toggleStyle(NeutralSwitchToggleStyle())
+                        .accessibilityIdentifier(AccessibilityID.popoverProfileLock)
                     }
                     if let notice = sm.competingHostNotice {
                         Text(notice).font(UITheme.micro).foregroundStyle(UITheme.textSecondary)
@@ -178,6 +182,9 @@ public struct StatusMenuPopoverView: View {
                         }
                         .buttonStyle(.plain)
                         .focusEffectDisabled()
+                        .accessibilityIdentifier(AccessibilityID.popoverFavorite(fav.slotIndex))
+                        .accessibilityAddTraits(fav.isActive ? .isSelected : [])
+                        .accessibilityValue(fav.isActive ? "active" : "inactive")
                     }
                 }
             }
@@ -205,6 +212,7 @@ public struct StatusMenuPopoverView: View {
                     )
                     .labelsHidden()
                     .toggleStyle(NeutralSwitchToggleStyle())
+                    .accessibilityIdentifier(AccessibilityID.popoverRadialToggle)
                 }
 
                 HStack {
@@ -221,6 +229,7 @@ public struct StatusMenuPopoverView: View {
                     )
                     .labelsHidden()
                     .toggleStyle(NeutralSwitchToggleStyle())
+                    .accessibilityIdentifier(AccessibilityID.popoverLightingToggle)
                 }
             }
 
@@ -234,6 +243,7 @@ public struct StatusMenuPopoverView: View {
                     store.dispatch("status_menu", "OpenMainWorkbenchWindow")
                     onOpenMainWindow()
                 }
+                .accessibilityIdentifier(AccessibilityID.popoverOpenWorkbench)
 
                 PopoverActionRow(
                     icon: "gearshape",
@@ -247,6 +257,7 @@ public struct StatusMenuPopoverView: View {
                         onOpenMainWindow()
                     }
                 }
+                .accessibilityIdentifier(AccessibilityID.popoverOpenSettings)
 
                 let effectiveCanCheck = updater?.canCheckForUpdates ?? canCheckForUpdates
                 PopoverActionRow(
@@ -261,6 +272,7 @@ public struct StatusMenuPopoverView: View {
                 }
                 .disabled(!effectiveCanCheck)
                 .opacity(effectiveCanCheck ? 1.0 : 0.45)
+                .accessibilityIdentifier(AccessibilityID.popoverCheckUpdates)
 
                 PopoverActionRow(
                     icon: "power",
@@ -269,6 +281,7 @@ public struct StatusMenuPopoverView: View {
                 ) {
                     NSApplication.shared.terminate(nil)
                 }
+                .accessibilityIdentifier(AccessibilityID.popoverQuit)
             }
         }
         .padding(.horizontal, 14)
@@ -277,6 +290,8 @@ public struct StatusMenuPopoverView: View {
         .fixedSize(horizontal: false, vertical: true)
         .background(UITheme.pageBackground)
         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(AccessibilityID.popoverRoot)
     }
 }
 
@@ -343,6 +358,7 @@ struct MacroEditorSheet: View {
                     Image(systemName: "xmark")
                 }
                 .surfaceButton(.icon)
+                .accessibilityIdentifier(AccessibilityID.modalClose)
             }
 
             SettingsCard {
@@ -356,6 +372,7 @@ struct MacroEditorSheet: View {
                     )
                     .textFieldStyle(.roundedBorder)
                     .frame(width: 240)
+                    .accessibilityIdentifier(AccessibilityID.modalMacroName)
                 }
                 SettingsRow(store.tr("添加单击步骤"), subtitle: store.tr("输入键名（如 a, return, space）与间隔毫秒数")) {
                     HStack(spacing: 8) {
@@ -368,6 +385,7 @@ struct MacroEditorSheet: View {
                         )
                         .textFieldStyle(.roundedBorder)
                         .frame(width: 96)
+                        .accessibilityIdentifier(AccessibilityID.modalMacroKey)
 
                         TextField(
                             "30",
@@ -379,6 +397,7 @@ struct MacroEditorSheet: View {
                         )
                         .textFieldStyle(.roundedBorder)
                         .frame(width: 60)
+                        .accessibilityIdentifier(AccessibilityID.modalMacroDelay)
 
                         Button(store.tr("+ 添加")) {
                             store.dispatch("editor", [
@@ -386,11 +405,13 @@ struct MacroEditorSheet: View {
                             ])
                         }
                         .surfaceButton(.secondary)
+                        .accessibilityIdentifier(AccessibilityID.modalMacroAddStep)
 
                         Button(store.tr("清空")) {
                             store.dispatch("editor", "MacroClearSteps")
                         }
                         .surfaceButton(.ghost)
+                        .accessibilityIdentifier(AccessibilityID.modalMacroClearSteps)
                     }
                 }
             }
@@ -414,6 +435,8 @@ struct MacroEditorSheet: View {
                                             Image(systemName: "arrow.up")
                                         }
                                         .surfaceButton(.icon)
+                                        .accessibilityLabel(store.tr("上移步骤"))
+                                        .accessibilityIdentifier(AccessibilityID.modalMacroStepMoveUp(step.index))
                                     }
                                     if step.index + 1 < model.steps.count {
                                         Button {
@@ -422,11 +445,14 @@ struct MacroEditorSheet: View {
                                             Image(systemName: "arrow.down")
                                         }
                                         .surfaceButton(.icon)
+                                        .accessibilityLabel(store.tr("下移步骤"))
+                                        .accessibilityIdentifier(AccessibilityID.modalMacroStepMoveDown(step.index))
                                     }
                                     Button(store.tr("删除")) {
                                         store.dispatch("editor", ["MacroRemoveStep": step.index])
                                     }
                                     .surfaceButton(.ghost)
+                                    .accessibilityIdentifier(AccessibilityID.modalMacroStepRemove(step.index))
                                 }
                             }
                         }
@@ -444,20 +470,25 @@ struct MacroEditorSheet: View {
             HStack {
                 Toggle(store.tr("保存后立即绑定到当前选中按键"), isOn: $bindOnSave)
                     .toggleStyle(NeutralSwitchToggleStyle(showsLabel: true))
+                    .accessibilityIdentifier(AccessibilityID.modalMacroBindOnSave)
                 Spacer()
                 Button(store.tr("取消")) {
                     store.dispatch("editor", "CloseModal")
                 }
                 .surfaceButton(.ghost)
+                .accessibilityIdentifier(AccessibilityID.modalCancel)
                 Button(store.tr("保存宏序列")) {
                     store.dispatch("editor", ["MacroSave": ["bind_to_selected_slot": bindOnSave]])
                 }
                 .surfaceButton(.primary)
+                .accessibilityIdentifier(AccessibilityID.modalConfirm)
             }
         }
         .padding(20)
         .frame(width: 600)
         .background(UITheme.pageBackground)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(AccessibilityID.modalMacro)
     }
 }
 
@@ -501,6 +532,7 @@ struct MultiEditorSheet: View {
                     Image(systemName: "xmark")
                 }
                 .surfaceButton(.icon)
+                .accessibilityIdentifier(AccessibilityID.modalClose)
             }
 
             SettingsCard {
@@ -514,6 +546,7 @@ struct MultiEditorSheet: View {
                     )
                     .textFieldStyle(.roundedBorder)
                     .frame(width: 220)
+                    .accessibilityIdentifier(AccessibilityID.modalMultiName)
                 }
                 SettingsRow(store.tr("双击判定窗口 (ms)"), subtitle: store.tr("区分单击与连续双击的时间窗口")) {
                     TextField(
@@ -526,6 +559,7 @@ struct MultiEditorSheet: View {
                     )
                     .textFieldStyle(.roundedBorder)
                     .frame(width: 84)
+                    .accessibilityIdentifier(AccessibilityID.modalMultiTerm)
                 }
             }
 
@@ -554,6 +588,7 @@ struct MultiEditorSheet: View {
                                 ])
                             }
                         }
+                        .accessibilityIdentifier(AccessibilityID.modalMultiBranch(br.branch))
                     }
                 }
             }
@@ -567,20 +602,25 @@ struct MultiEditorSheet: View {
             HStack {
                 Toggle(store.tr("保存后立即绑定到当前按键"), isOn: $bindOnSave)
                     .toggleStyle(NeutralSwitchToggleStyle(showsLabel: true))
+                    .accessibilityIdentifier(AccessibilityID.modalMultiBindOnSave)
                 Spacer()
                 Button(store.tr("取消")) {
                     store.dispatch("editor", "CloseModal")
                 }
                 .surfaceButton(.ghost)
+                .accessibilityIdentifier(AccessibilityID.modalCancel)
                 Button(store.tr("保存四分支动作")) {
                     store.dispatch("editor", ["MultiSave": ["bind_to_selected_slot": bindOnSave]])
                 }
                 .surfaceButton(.primary)
+                .accessibilityIdentifier(AccessibilityID.modalConfirm)
             }
         }
         .padding(20)
         .frame(width: 600)
         .background(UITheme.pageBackground)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(AccessibilityID.modalMulti)
     }
 }
 
@@ -616,12 +656,14 @@ struct LightingEditorSheet: View {
                     )
                 )
                 .toggleStyle(NeutralSwitchToggleStyle(showsLabel: true))
+                .accessibilityIdentifier(AccessibilityID.modalLightingApplyAll)
                 Button {
                     store.dispatch("editor", "CloseModal")
                 } label: {
                     Image(systemName: "xmark")
                 }
                 .surfaceButton(.icon)
+                .accessibilityIdentifier(AccessibilityID.modalClose)
             }
 
             if !model.hasLighting {
@@ -634,6 +676,7 @@ struct LightingEditorSheet: View {
                             store.dispatch("editor", "LightingAddDefault")
                         }
                         .surfaceButton(.primary)
+                        .accessibilityIdentifier(AccessibilityID.modalLightingInitDefault)
                     }
                 }
             } else {
@@ -662,6 +705,7 @@ struct LightingEditorSheet: View {
                     store.dispatch("editor", "LightingResetLayer")
                 }
                 .surfaceButton(.ghost)
+                .accessibilityIdentifier(AccessibilityID.modalLightingReset)
                 Spacer()
                 if model.hasLighting {
                     Button(
@@ -677,21 +721,27 @@ struct LightingEditorSheet: View {
                         )
                     }
                     .surfaceButton(.secondary)
+                    .accessibilityIdentifier(AccessibilityID.modalLightingPreview)
+                    .accessibilityValue(model.previewActive ? "active" : "inactive")
                     Button(store.tr("完成")) {
                         store.dispatch("editor", "CloseModal")
                     }
                     .surfaceButton(.primary)
+                    .accessibilityIdentifier(AccessibilityID.modalConfirm)
                 } else {
                     Button(store.tr("关闭")) {
                         store.dispatch("editor", "CloseModal")
                     }
                     .surfaceButton(.secondary)
+                    .accessibilityIdentifier(AccessibilityID.modalCancel)
                 }
             }
         }
         .padding(20)
         .frame(width: 640)
         .background(UITheme.pageBackground)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(AccessibilityID.modalLighting)
     }
 
     @ViewBuilder
@@ -716,6 +766,7 @@ struct LightingEditorSheet: View {
                         ),
                         minTriggerWidth: 148
                     )
+                    .accessibilityIdentifier(AccessibilityID.modalLightingZoneEffect(zone.zone))
                 }
 
                 SettingsRow(store.tr("颜色"), subtitle: store.tr("选择静态背光或动态呼吸主色"), showsDivider: true) {
@@ -747,6 +798,9 @@ struct LightingEditorSheet: View {
                             .focusEffectDisabled()
                             .disabled(!zone.canEditColor)
                             .opacity(zone.canEditColor ? 1.0 : 0.38)
+                            .accessibilityIdentifier(AccessibilityID.modalLightingZoneColor(zone.zone, hex))
+                            .accessibilityAddTraits(isSelected ? .isSelected : [])
+                            .accessibilityValue(hex)
                         }
                     }
                 }
@@ -757,7 +811,9 @@ struct LightingEditorSheet: View {
                         set: { val in
                             store.dispatch("editor", ["LightingEditBrightness": ["zone": zone.zone, "brightness_percent": Int(val.rounded()), "all_layers": model.applyToAllLayers]])
                         }
-                    ), in: 0...100).disabled(!zone.canEditBrightness)
+                    ), in: 0...100)
+                    .disabled(!zone.canEditBrightness)
+                    .accessibilityIdentifier(AccessibilityID.modalLightingZoneBrightness(zone.zone))
                 }
 
                 SettingsRow(store.tr("速度"), subtitle: store.tr("调节呼吸或追光灯效的循环速率"), showsDivider: true) {
@@ -766,7 +822,9 @@ struct LightingEditorSheet: View {
                         set: { val in
                             store.dispatch("editor", ["LightingEditSpeed": ["zone": zone.zone, "speed_percent": Int(val.rounded()), "all_layers": model.applyToAllLayers]])
                         }
-                    ), in: 0...100).disabled(!zone.canEditSpeed)
+                    ), in: 0...100)
+                    .disabled(!zone.canEditSpeed)
+                    .accessibilityIdentifier(AccessibilityID.modalLightingZoneSpeed(zone.zone))
                 }
 
                 SettingsRow(store.tr("渐变跨度"), subtitle: store.tr("调节渐变跨度与动态光效细节")) {
@@ -775,7 +833,9 @@ struct LightingEditorSheet: View {
                         set: { val in
                             store.dispatch("editor", ["LightingEditMagic": ["zone": zone.zone, "magic_percent": Int(val.rounded()), "all_layers": model.applyToAllLayers]])
                         }
-                    ), in: 0...100).disabled(!zone.canEditMagic)
+                    ), in: 0...100)
+                    .disabled(!zone.canEditMagic)
+                    .accessibilityIdentifier(AccessibilityID.modalLightingZoneMagic(zone.zone))
                 }
             }
         }
@@ -800,6 +860,7 @@ struct ReconnectComparisonSheet: View {
                     Image(systemName: "xmark")
                 }
                 .surfaceButton(.icon)
+                .accessibilityIdentifier(AccessibilityID.modalClose)
             }
 
             if needsIdentityConfirm {
@@ -809,6 +870,7 @@ struct ReconnectComparisonSheet: View {
                             store.dispatch("device", "ConfirmComparisonIdentity")
                         }
                         .surfaceButton(.primary)
+                        .accessibilityIdentifier(AccessibilityID.modalReconnectConfirmIdentity)
                     }
                 }
             }
@@ -841,21 +903,26 @@ struct ReconnectComparisonSheet: View {
                     store.dispatch("device", ["ResolveComparison": "KeepLocal"])
                 }
                 .surfaceButton(.secondary)
+                .accessibilityIdentifier(AccessibilityID.modalReconnectKeepLocal)
                 Button(store.tr("采用设备配置")) {
                     store.dispatch("device", ["ResolveComparison": "UseDevice"])
                 }
                 .surfaceButton(.secondary)
+                .accessibilityIdentifier(AccessibilityID.modalReconnectUseDevice)
                 Spacer()
                 Button(store.tr("自动合并")) {
                     store.dispatch("device", ["ResolveComparison": "Merge"])
                 }
                 .surfaceButton(needsIdentityConfirm ? .secondary : .primary)
                 .disabled(!model.canMerge)
+                .accessibilityIdentifier(AccessibilityID.modalConfirm)
             }
         }
         .padding(20)
         .frame(width: 620)
         .background(UITheme.pageBackground)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(AccessibilityID.modalReconnect)
     }
 }
 
@@ -876,6 +943,7 @@ struct ApplyPreparationSheet: View {
                     Image(systemName: "xmark")
                 }
                 .surfaceButton(.icon)
+                .accessibilityIdentifier(AccessibilityID.modalClose)
             }
 
             Text(
@@ -924,12 +992,14 @@ struct ApplyPreparationSheet: View {
                 }
                 .surfaceButton(.secondary)
                 .disabled(model.backupPrepared)
+                .accessibilityIdentifier(AccessibilityID.modalApplyBackup)
 
                 Button(store.tr("2. 确认候选配置")) {
                     store.dispatch("device", "TakePreparedCandidate")
                 }
                 .surfaceButton(.primary)
                 .disabled(!model.backupPrepared || model.candidateTaken)
+                .accessibilityIdentifier(AccessibilityID.modalConfirm)
 
                 Spacer()
 
@@ -937,10 +1007,13 @@ struct ApplyPreparationSheet: View {
                     store.dispatch("device", "CancelApplyPreview")
                 }
                 .surfaceButton(.ghost)
+                .accessibilityIdentifier(AccessibilityID.modalCancel)
             }
         }
         .padding(20)
         .frame(width: 620)
         .background(UITheme.pageBackground)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(AccessibilityID.modalApply)
     }
 }

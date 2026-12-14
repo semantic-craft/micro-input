@@ -76,6 +76,12 @@ _SUBSECOND_REPEATING_TIMER_RE = re.compile(
     r'\bTimer\s*(?:\(\s*timeInterval\s*:|\.scheduledTimer\s*\(\s*withTimeInterval\s*:)\s*'
     r'(0?\.\d+)\s*,[^)\n]{0,120}\brepeats\s*:\s*true\b'
 )
+_ACCESSIBILITY_ID_CALL_RE = re.compile(
+    r'\.(?:setAccessibilityIdentifier|accessibilityIdentifier)\s*\('
+    r'|\.accessibility\s*\(\s*identifier\s*:'
+)
+_ACCESSIBILITY_ID_REF_RE = re.compile(r'\bAccessibilityID\s*\.')
+_ACCESSIBILITY_REGISTRY_REL_PATH = 'app/MicroInput/Sources/MicroInputUI/AccessibilityRegistry.swift'
 _EXPECTED_FFI_EXPORTS = frozenset({
     'mi_core_run_qa_from_env',
     'mi_core_acquire_instance_lock',
@@ -199,28 +205,141 @@ def _blank_rust_comments_and_literals(src: str) -> str:
     return ''.join(out)
 
 
-def _blank_swift_comments(src: str) -> str:
+def _swift_string_open(src: str, idx: int) -> tuple[int, int, bool] | None:
+    n = len(src)
+    j = idx
+    while j < n and src[j] == '#':
+        j += 1
+    hashes = j - idx
+    if j >= n or src[j] != '"':
+        return None
+    if src.startswith('"""', j):
+        return (j + 3, hashes, True)
+    return (j + 1, hashes, False)
+
+
+def _scan_swift_string(
+    src: str,
+    open_start: int,
+    content_start: int,
+    hashes: int,
+    is_multiline: bool,
+    blank_strings: bool,
+) -> tuple[list[str], int]:
     n = len(src)
     out: list[str] = []
-    i = 0
+    open_tok = src[open_start:content_start]
+    out.append(re.sub(r'[^\n]', ' ', open_tok) if blank_strings else open_tok)
+    i = content_start
+    close_tok = ('"""' if is_multiline else '"') + ('#' * hashes)
+    escape_prefix = '\\' + ('#' * hashes)
+    interp_prefix = escape_prefix + '('
     while i < n:
+        if src.startswith(close_tok, i):
+            out.append(re.sub(r'[^\n]', ' ', close_tok) if blank_strings else close_tok)
+            return out, i + len(close_tok)
+        if src.startswith(interp_prefix, i):
+            out.append(re.sub(r'[^\n]', ' ', interp_prefix) if blank_strings else interp_prefix)
+            nested_out, next_i = _scan_swift_code(
+                src,
+                i + len(interp_prefix),
+                blank_strings=blank_strings,
+                stop_on_rparen=True,
+            )
+            out.extend(nested_out)
+            i = next_i
+            continue
+        if src.startswith(escape_prefix, i):
+            step = min(len(escape_prefix) + 1, n - i)
+            seg = src[i : i + step]
+            out.append(re.sub(r'[^\n]', ' ', seg) if blank_strings else seg)
+            i += step
+            continue
+        ch = src[i]
+        out.append(' ' if (blank_strings and ch != '\n') else ch)
+        i += 1
+    return out, n
+
+
+def _scan_swift_code(
+    src: str,
+    start: int,
+    blank_strings: bool,
+    stop_on_rparen: bool,
+) -> tuple[list[str], int]:
+    n = len(src)
+    out: list[str] = []
+    i = start
+    paren_depth = 0
+    while i < n:
+        if stop_on_rparen:
+            if src[i] == '(':
+                paren_depth += 1
+                out.append('(')
+                i += 1
+                continue
+            if src[i] == ')':
+                if paren_depth == 0:
+                    out.append(' ' if blank_strings else ')')
+                    return out, i + 1
+                paren_depth -= 1
+                out.append(')')
+                i += 1
+                continue
         if src.startswith('//', i):
             end = src.find('\n', i + 2)
             skipped = n if end == -1 else end + 1
             out.append(re.sub(r'[^\n]', ' ', src[i:skipped]))
             i = skipped
-        elif src.startswith('/*', i):
+            continue
+        if src.startswith('/*', i):
             skipped = _advance_block_comment(src, i)
             out.append(re.sub(r'[^\n]', ' ', src[i:skipped]))
             i = skipped
-        elif src[i] == '"':
-            skipped = _advance_quoted_string(src, i)
-            out.append(src[i:skipped])
-            i = skipped
-        else:
-            out.append(src[i])
-            i += 1
+            continue
+        opened = _swift_string_open(src, i)
+        if opened is not None:
+            content_start, hashes, is_multiline = opened
+            str_out, next_i = _scan_swift_string(
+                src,
+                i,
+                content_start,
+                hashes,
+                is_multiline,
+                blank_strings=blank_strings,
+            )
+            out.extend(str_out)
+            i = next_i
+            continue
+        out.append(src[i])
+        i += 1
+    return out, i
+
+
+def _blank_swift_comments(src: str) -> str:
+    out, _ = _scan_swift_code(src, 0, blank_strings=False, stop_on_rparen=False)
     return ''.join(out)
+
+
+def _blank_swift_comments_and_strings(src: str) -> str:
+    out, _ = _scan_swift_code(src, 0, blank_strings=True, stop_on_rparen=False)
+    return ''.join(out)
+
+
+def _find_matching_swift_paren(code_only: str, open_idx: int) -> int | None:
+    depth = 1
+    i = open_idx + 1
+    n = len(code_only)
+    while i < n:
+        ch = code_only[i]
+        if ch == '(':
+            depth += 1
+        elif ch == ')':
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return None
 
 
 def _find_matching_delimiter(src: str, open_idx: int, open_ch: str, close_ch: str) -> int:
@@ -623,6 +742,36 @@ def find_forbidden_repeating_subsecond_timer(rel_path: str, swift_src: str) -> l
     return violations
 
 
+def find_raw_accessibility_identifier(rel_path: str, swift_src: str) -> list[str]:
+    if rel_path == _ACCESSIBILITY_REGISTRY_REL_PATH or rel_path.startswith('app/MicroInput/Tests/'):
+        return []
+    clean_src = _blank_swift_comments(swift_src)
+    code_only = _blank_swift_comments_and_strings(swift_src)
+    lines = clean_src.splitlines()
+    violations: list[str] = []
+    seen_lines: set[int] = set()
+    for match in _ACCESSIBILITY_ID_CALL_RE.finditer(code_only):
+        open_paren = code_only.find('(', match.start(), match.end())
+        if open_paren == -1:
+            continue
+        close_paren = _find_matching_swift_paren(code_only, open_paren)
+        if close_paren is None:
+            arg_span = clean_src[open_paren + 1 :]
+        else:
+            arg_span = clean_src[open_paren + 1 : close_paren]
+        has_string_literal = '"' in arg_span
+        has_registry_ref = _ACCESSIBILITY_ID_REF_RE.search(arg_span) is not None
+        if close_paren is None or has_string_literal or not has_registry_ref:
+            lineno = clean_src.count('\n', 0, match.start()) + 1
+            if lineno not in seen_lines:
+                seen_lines.add(lineno)
+                violations.append(
+                    f'{rel_path}:{lineno}: raw or non-registry accessibility identifier; '
+                    f'use AccessibilityID.* from AccessibilityRegistry.swift: {lines[lineno - 1].strip()}'
+                )
+    return violations
+
+
 def run_boundary_checks(root: Path = ROOT) -> None:
     assert not (root / 'crates/mi-gpui').exists(), 'Retired crates/mi-gpui directory still exists'
     assert not (root / 'crates/mi-ffi/src/bin/uniffi-bindgen.rs').exists(), 'UniFFI bindgen is forbidden in mi-ffi'
@@ -732,6 +881,14 @@ def run_boundary_checks(root: Path = ROOT) -> None:
     ]
     assert not timer_violations, (
         'Hardcoded sub-second repeating Swift Timer violation:\n  ' + '\n  '.join(timer_violations)
+    )
+    raw_ax_id_violations = [
+        v
+        for rel, swift_text in sorted(all_swift_sources.items())
+        for v in find_raw_accessibility_identifier(rel, swift_text)
+    ]
+    assert not raw_ax_id_violations, (
+        'Raw SwiftUI/AppKit accessibilityIdentifier literal violation:\n  ' + '\n  '.join(raw_ax_id_violations)
     )
 
     ffi_tree_output = subprocess.check_output(

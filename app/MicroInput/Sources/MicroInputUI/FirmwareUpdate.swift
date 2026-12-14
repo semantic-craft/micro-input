@@ -81,6 +81,7 @@ public struct FirmwareUpdateSettingsSection: View {
     let onConnectKeyboard: (() -> Void)?
     let dispatch: (Any) -> Void
     @State private var confirmation: Confirmation?
+    @State private var showReleaseNotes = false
     private enum Confirmation: String, Identifiable {
         case prepare
         case install
@@ -125,12 +126,12 @@ public struct FirmwareUpdateSettingsSection: View {
                         if !model.deviceReserved && model.currentVersion == nil, let onConnectKeyboard {
                             Button(tr("连接有线键盘")) { onConnectKeyboard() }
                                 .surfaceButton(.secondary)
-                                .accessibilityIdentifier("firmware-connect")
+                                .accessibilityIdentifier(AccessibilityID.firmwareConnect)
                         }
                         Button(tr("检查固件更新")) { dispatch(["Check": ["channel": model.channel]]) }
                             .surfaceButton(.secondary)
                             .disabled(!model.canCheck)
-                            .accessibilityIdentifier("firmware-check")
+                            .accessibilityIdentifier(AccessibilityID.firmwareCheck)
                     }
                 }
                 SettingsRow(
@@ -143,7 +144,7 @@ public struct FirmwareUpdateSettingsSection: View {
                         selection: model.channel
                     ) { dispatch(["Check": ["channel": $0]]) }
                     .disabled(!model.canCheck)
-                    .accessibilityIdentifier("firmware-channel")
+                    .accessibilityIdentifier(AccessibilityID.firmwareChannel)
                 }
                 if !model.versionStatus.isEmpty {
                     SettingsRow(tr("版本比较"), subtitle: model.versionStatus, showsDivider: true)
@@ -157,19 +158,22 @@ public struct FirmwareUpdateSettingsSection: View {
                         Button(tr(model.downloaded ? "重新下载" : "下载并校验")) { dispatch("Download") }
                             .surfaceButton(.secondary)
                             .disabled(!model.canDownload)
-                            .accessibilityIdentifier("firmware-download")
+                            .accessibilityIdentifier(AccessibilityID.firmwareDownload)
                     }
                     if !model.releaseNotes.isEmpty {
-                        DisclosureGroup(tr("发行说明")) {
+                        NeutralDisclosureSection(
+                            tr("发行说明"),
+                            isExpanded: $showReleaseNotes,
+                            disclosure: .firmwareReleaseNotes
+                        ) {
                             Text(model.releaseNotes)
                                 .font(UITheme.caption)
                                 .foregroundStyle(UITheme.textSecondary)
                                 .textSelection(.enabled)
                                 .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.top, 8)
                         }
-                        .tint(UITheme.textPrimary)
                         .padding(20)
-                        .accessibilityIdentifier("firmware-release-notes")
                     }
                 }
                 SettingsRow(
@@ -180,7 +184,7 @@ public struct FirmwareUpdateSettingsSection: View {
                     Button(tr("准备更新")) { confirmation = .prepare }
                         .surfaceButton(.secondary)
                         .disabled(!model.canPrepare)
-                        .accessibilityIdentifier("firmware-prepare")
+                        .accessibilityIdentifier(AccessibilityID.firmwarePrepare)
                 }
                 if model.deviceReserved {
                     SettingsRow(
@@ -197,11 +201,11 @@ public struct FirmwareUpdateSettingsSection: View {
                                 overrideLabel: model.selectedPort ?? tr("请选择设备串口")
                             ) { dispatch(["SelectPort": ["path": $0]]) }
                             .disabled(model.busy || model.ports.isEmpty)
-                            .accessibilityIdentifier("firmware-port")
+                            .accessibilityIdentifier(AccessibilityID.firmwarePort)
                             Button(tr("查找串口")) { dispatch("ScanPorts") }
                                 .surfaceButton(.secondary)
                                 .disabled(model.busy)
-                                .accessibilityIdentifier("firmware-scan")
+                                .accessibilityIdentifier(AccessibilityID.firmwareScan)
                         }
                     }
                     SettingsRow(
@@ -212,7 +216,7 @@ public struct FirmwareUpdateSettingsSection: View {
                         Button(tr("安装固件…")) { confirmation = .install }
                             .surfaceButton(.secondary)
                             .disabled(!model.canInstall)
-                            .accessibilityIdentifier("firmware-install")
+                            .accessibilityIdentifier(AccessibilityID.firmwareInstall)
                     }
                 }
                 SettingsRow(tr(model.phase == "flash_verified" ? "写入校验通过" : "更新状态"), subtitle: tr(model.message)) {
@@ -232,20 +236,21 @@ public struct FirmwareUpdateSettingsSection: View {
                                     NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
                                 }
                                 .surfaceButton(.secondary)
-                                .accessibilityIdentifier("firmware-reveal-backup")
+                                .accessibilityIdentifier(AccessibilityID.firmwareRevealBackup)
                             }
                             if model.deviceReserved {
                                 Button(tr("结束更新")) { dispatch("Finish") }
                                     .surfaceButton(.ghost)
                                     .disabled(model.busy)
-                                    .accessibilityIdentifier("firmware-finish")
+                                    .accessibilityIdentifier(AccessibilityID.firmwareFinish)
                             }
                         }
                     }
                 }
             }
         }
-        .accessibilityIdentifier("firmware-settings")
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(AccessibilityID.firmwareSection)
         .alert(
             confirmation?.title(locale) ?? "",
             isPresented: Binding(get: { confirmation != nil }, set: { if !$0 { confirmation = nil } }),
@@ -588,7 +593,8 @@ public struct V070HardwareSettingsSection: View {
                 pmSection
             }
         }
-        .accessibilityIdentifier("v070-hardware-settings")
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(AccessibilityID.deviceV070Section)
         .onChange(of: model.synced) { _, synced in
             guard synced else { return }
             deviceNameDraft = model.deviceName.name
@@ -617,7 +623,7 @@ public struct V070HardwareSettingsSection: View {
                     Button(tr("刷新状态")) { dispatch(V070HardwareCommand.refresh()) }
                         .surfaceButton(.secondary)
                         .disabled(!model.supported || model.busy)
-                        .accessibilityIdentifier("v070-refresh")
+                        .accessibilityIdentifier(AccessibilityID.deviceV070Refresh)
                 }
             }
             SettingsCard {
@@ -628,9 +634,9 @@ public struct V070HardwareSettingsSection: View {
                         HStack(spacing: 8) {
                             TextField(tr("设备名称"), text: $deviceNameDraft)
                                 .textFieldStyle(.roundedBorder).controlSize(.small).frame(width: 136).disabled(model.busy)
-                                .accessibilityIdentifier("v070-device-name-field")
+                                .accessibilityIdentifier(AccessibilityID.deviceV070NameField)
                             Button(tr("应用名称")) { dispatch(V070HardwareCommand.renameDevice(name: trimmedDeviceName)) }
-                                .surfaceButton(.secondary).disabled(!canApplyDeviceName).accessibilityIdentifier("v070-device-rename")
+                                .surfaceButton(.secondary).disabled(!canApplyDeviceName).accessibilityIdentifier(AccessibilityID.deviceV070Rename)
                         }
                     }
                     SettingsRow(tr("状态同步"), subtitle: tr(model.lastError ?? model.statusMessage), showsDivider: hasSerial) {
@@ -677,7 +683,8 @@ public struct V070HardwareSettingsSection: View {
                             Button(tr(item.title)) { dispatch(V070HardwareCommand.applyMousePreset(item.id)) }
                                 .surfaceButton(model.mouse.preset == item.id ? .primary : .secondary)
                                 .disabled(model.busy)
-                                .accessibilityIdentifier("v070-mouse-preset-\(item.id)")
+                                .accessibilityIdentifier(AccessibilityID.deviceV070MousePreset(item.id))
+                                .accessibilityAddTraits(model.mouse.preset == item.id ? .isSelected : [])
                         }
                     }
                 }
@@ -696,7 +703,7 @@ public struct V070HardwareSettingsSection: View {
                             showsPercentage: false
                         )
                         .disabled(model.busy)
-                        .accessibilityIdentifier("v070-stick-speed-quick-slider")
+                        .accessibilityIdentifier(AccessibilityID.deviceV070StickSpeedSlider)
                         Text("\(currentStickSpeed)")
                             .font(UITheme.monoBadge)
                             .foregroundStyle(UITheme.textSecondary)
@@ -705,7 +712,7 @@ public struct V070HardwareSettingsSection: View {
                             Button(tr("保存速度")) { applyMouseCurveDraft() }
                                 .surfaceButton(.secondary)
                                 .disabled(model.busy || mouseCurveDraft.validated == nil)
-                                .accessibilityIdentifier("v070-stick-speed-save")
+                                .accessibilityIdentifier(AccessibilityID.deviceV070StickSpeedSave)
                         }
                     }
                 }
@@ -713,35 +720,36 @@ public struct V070HardwareSettingsSection: View {
                     HStack(spacing: 10) {
                         NeutralTrackSlider(
                             value: Binding(get: { deadzoneDraft }, set: { deadzoneDraft = (($0 * 100.0).rounded() / 100.0) }),
-                            in: 0.02...0.45, trackWidth: 132, showsPercentage: false
-                        ).disabled(model.busy).accessibilityIdentifier("v070-deadzone-slider")
+                            in: 0.02...0.45, step: 0.01, trackWidth: 132, showsPercentage: false
+                        ).disabled(model.busy).accessibilityIdentifier(AccessibilityID.deviceV070DeadzoneSlider)
                         Text(String(format: "%.2f", deadzoneDraft)).font(UITheme.monoBadge).foregroundStyle(UITheme.textSecondary).frame(width: 42, alignment: .trailing)
                         if abs(deadzoneDraft - model.mouse.deadzone) > 0.001 {
                             Button(tr("保存死区")) { dispatch(V070HardwareCommand.applyJoystickDeadzone(deadzoneDraft)) }
                                 .surfaceButton(.secondary)
                                 .disabled(model.busy || !V070MouseDraft.isValidDeadzone(deadzoneDraft))
-                                .accessibilityIdentifier("v070-deadzone-save")
+                                .accessibilityIdentifier(AccessibilityID.deviceV070DeadzoneSave)
                         }
                     }
                 }
-                DisclosureGroup(tr("高级曲线参数"), isExpanded: $showAdvancedMouseParams) {
+                NeutralDisclosureSection(
+                    tr("高级曲线参数"),
+                    isExpanded: $showAdvancedMouseParams,
+                    disclosure: .deviceV070AdvancedCurves
+                ) {
                     VStack(spacing: 0) {
                         Rectangle().fill(UITheme.rowDivider).frame(height: 1).padding(.top, 10)
-                        mouseSliderRow(tr("指针初速"), subtitle: tr("按键鼠标单步位移（推荐 4–32，固件上限 127）"), text: $mouseCurveDraft.moveDelta, defaultRange: 1...32, unit: "px/tick", id: "v070-mouse-move-delta-slider")
-                        mouseSliderRow(tr("指针上限"), subtitle: tr("按键鼠标加速上限（推荐 4–40，固件上限 100）"), text: $mouseCurveDraft.maxSpeed, defaultRange: 1...40, unit: "px/tick", id: "v070-mouse-max-speed-slider")
-                        mouseSliderRow(tr("滚轮步进"), subtitle: tr("旋钮或按键单步滚动（推荐 1–16，固件上限 127）"), text: $mouseCurveDraft.wheelDelta, defaultRange: 1...16, unit: "x/tick", id: "v070-mouse-wheel-delta-slider")
-                        mouseSliderRow(tr("滚轮上限"), subtitle: tr("旋钮或按键滚轮上限（推荐 1–32，固件上限 100）"), text: $mouseCurveDraft.wheelMaxSpeed, defaultRange: 1...32, unit: "x/tick", id: "v070-mouse-wheel-max-speed-slider")
-                        mouseSliderRow(tr("摇杆指针"), subtitle: tr("模拟摇杆满偏转步长（推荐 8–40，固件上限 255）"), text: $mouseCurveDraft.stickSpeed, defaultRange: 1...40, unit: "px/tick", id: "v070-mouse-stick-speed-slider")
-                        mouseSliderRow(tr("摇杆滚轮"), subtitle: tr("模拟摇杆滚轮分频间隔（10–120，越小越快；上限 255）"), text: $mouseCurveDraft.stickScroll, defaultRange: 10...120, unit: "ticks", id: "v070-mouse-stick-scroll-slider")
+                        mouseSliderRow(tr("指针初速"), subtitle: tr("按键鼠标单步位移（推荐 4–32，固件上限 127）"), text: $mouseCurveDraft.moveDelta, defaultRange: 1...32, unit: "px/tick", curve: .moveDelta)
+                        mouseSliderRow(tr("指针上限"), subtitle: tr("按键鼠标加速上限（推荐 4–40，固件上限 100）"), text: $mouseCurveDraft.maxSpeed, defaultRange: 1...40, unit: "px/tick", curve: .maxSpeed)
+                        mouseSliderRow(tr("滚轮步进"), subtitle: tr("旋钮或按键单步滚动（推荐 1–16，固件上限 127）"), text: $mouseCurveDraft.wheelDelta, defaultRange: 1...16, unit: "x/tick", curve: .wheelDelta)
+                        mouseSliderRow(tr("滚轮上限"), subtitle: tr("旋钮或按键滚轮上限（推荐 1–32，固件上限 100）"), text: $mouseCurveDraft.wheelMaxSpeed, defaultRange: 1...32, unit: "x/tick", curve: .wheelMaxSpeed)
+                        mouseSliderRow(tr("摇杆指针"), subtitle: tr("模拟摇杆满偏转步长（推荐 8–40，固件上限 255）"), text: $mouseCurveDraft.stickSpeed, defaultRange: 1...40, unit: "px/tick", curve: .stickSpeed)
+                        mouseSliderRow(tr("摇杆滚轮"), subtitle: tr("模拟摇杆滚轮分频间隔（10–120，越小越快；上限 255）"), text: $mouseCurveDraft.stickScroll, defaultRange: 10...120, unit: "ticks", curve: .stickScroll)
                         SettingsRow(tr("自定义参数"), subtitle: mouseCurveDraft.validationHint(locale) ?? tr("仅将上方 6 项自定义曲线参数写入设备"), showsDivider: false) {
                             Button(tr("应用鼠标参数")) { applyMouseCurveDraft() }
-                                .surfaceButton(.secondary).disabled(model.busy || mouseCurveDraft.validated == nil).accessibilityIdentifier("v070-mouse-apply")
+                                .surfaceButton(.secondary).disabled(model.busy || mouseCurveDraft.validated == nil).accessibilityIdentifier(AccessibilityID.deviceV070MouseApply)
                         }
                     }
                 }
-                .font(.system(size: 14, weight: .medium))
-                .foregroundStyle(UITheme.textPrimary)
-                .tint(UITheme.textPrimary)
                 .padding(.horizontal, 20)
                 .padding(.vertical, 14)
             }
@@ -762,7 +770,7 @@ public struct V070HardwareSettingsSection: View {
                             dispatchPmConfig(autoSleep: next, hostSleep: pmHostSleepDraft, sleepAfterMin: pmSleepAfterMinDraft)
                         }
                     ),
-                    id: "v070-pm-auto-sleep"
+                    control: .autoSleep
                 )
                 toggleRow(
                     tr("跟随宿主休眠"),
@@ -774,7 +782,7 @@ public struct V070HardwareSettingsSection: View {
                             dispatchPmConfig(autoSleep: pmAutoSleepDraft, hostSleep: next, sleepAfterMin: pmSleepAfterMinDraft)
                         }
                     ),
-                    id: "v070-pm-host-sleep"
+                    control: .hostSleep
                 )
                 SettingsRow(
                     tr("休眠等待时长"),
@@ -794,7 +802,7 @@ public struct V070HardwareSettingsSection: View {
                         ),
                         minTriggerWidth: 120
                     )
-                    .disabled(model.busy).accessibilityIdentifier("v070-pm-sleep-after")
+                    .disabled(model.busy).accessibilityIdentifier(AccessibilityID.deviceV070PmSleepAfter)
                 }
             }
         }
@@ -814,9 +822,9 @@ public struct V070HardwareSettingsSection: View {
         dispatch(V070HardwareCommand.applyPmConfig(autoSleep: autoSleep, hostSleep: hostSleep, sleepAfterMin: sleepAfterMin))
     }
 
-    private func toggleRow(_ title: String, subtitle: String, isOn: Binding<Bool>, id: String) -> some View {
+    private func toggleRow(_ title: String, subtitle: String, isOn: Binding<Bool>, control: AccessibilityID.V070PowerToggle) -> some View {
         SettingsRow(title, subtitle: subtitle, showsDivider: true) {
-            Toggle("", isOn: isOn).labelsHidden().toggleStyle(NeutralSwitchToggleStyle()).disabled(model.busy).accessibilityIdentifier(id)
+            Toggle("", isOn: isOn).labelsHidden().toggleStyle(NeutralSwitchToggleStyle()).disabled(model.busy).accessibilityIdentifier(AccessibilityID.deviceV070PowerToggle(control))
         }
     }
 
@@ -833,7 +841,7 @@ public struct V070HardwareSettingsSection: View {
         text: Binding<String>,
         defaultRange: ClosedRange<Int>,
         unit: String,
-        id: String
+        curve: AccessibilityID.V070CurveSlider
     ) -> some View {
         let current = Int(text.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines)) ?? defaultRange.lowerBound
         let bounds = Double(min(defaultRange.lowerBound, current))...Double(max(defaultRange.upperBound, current))
@@ -846,7 +854,7 @@ public struct V070HardwareSettingsSection: View {
                     showsPercentage: false
                 )
                 .disabled(model.busy)
-                .accessibilityIdentifier(id)
+                .accessibilityIdentifier(AccessibilityID.deviceV070CurveSlider(curve))
                 Text("\(current) \(unit)")
                     .font(UITheme.monoBadge)
                     .foregroundStyle(UITheme.textSecondary)
@@ -991,7 +999,8 @@ struct V070JoystickFirmwareModeRow: View {
                 Button(tr(item.title)) { dispatch(V070HardwareCommand.applyJoystickHardwareMode(item.id)) }
                     .surfaceButton(model.activeJoystickMode == item.id ? .primary : .secondary)
                     .disabled(!model.supported || model.busy)
-                    .accessibilityIdentifier("v070-joystick-mode-\(item.id)")
+                    .accessibilityIdentifier(AccessibilityID.deviceV070JoystickMode(item.id))
+                    .accessibilityAddTraits(model.activeJoystickMode == item.id ? .isSelected : [])
             }
         }
     }
@@ -1018,11 +1027,12 @@ struct InspectorJoystickDeadzoneRow: View {
                     set: { deadzoneDraft = (($0 * 100.0).rounded() / 100.0) }
                 ),
                 in: 0.02...0.45,
+                step: 0.01,
                 trackWidth: 112,
                 showsPercentage: false
             )
             .disabled(hw.busy)
-            .accessibilityIdentifier("inspector-deadzone-slider")
+            .accessibilityIdentifier(AccessibilityID.inspectorDeadzoneSlider)
             Text(String(format: "%.2f", deadzoneDraft))
                 .font(UITheme.monoBadge)
                 .foregroundStyle(UITheme.textSecondary)
@@ -1033,7 +1043,7 @@ struct InspectorJoystickDeadzoneRow: View {
                 }
                 .surfaceButton(.secondary)
                 .disabled(hw.busy || !V070MouseDraft.isValidDeadzone(deadzoneDraft))
-                .accessibilityIdentifier("inspector-deadzone-save")
+                .accessibilityIdentifier(AccessibilityID.inspectorDeadzoneSave)
             }
         }
         .onChange(of: hw.mouse.deadzone) { _, next in deadzoneDraft = next }
@@ -1061,7 +1071,7 @@ struct InspectorJoystickStickSpeedRow: View {
                 in: bounds, trackWidth: 112, showsPercentage: false
             )
             .disabled(hw.busy)
-            .accessibilityIdentifier("inspector-stick-speed-slider")
+            .accessibilityIdentifier(AccessibilityID.inspectorStickSpeedSlider)
             Text("\(stickSpeedDraft)").font(UITheme.monoBadge).foregroundStyle(UITheme.textSecondary).frame(minWidth: 26, alignment: .trailing)
             if stickSpeedDraft != hw.mouse.stickSpeed {
                 Button(store.tr("保存速度")) {
@@ -1073,7 +1083,7 @@ struct InspectorJoystickStickSpeedRow: View {
                 }
                 .surfaceButton(.secondary)
                 .disabled(hw.busy || !(1...255).contains(stickSpeedDraft))
-                .accessibilityIdentifier("inspector-stick-speed-save")
+                .accessibilityIdentifier(AccessibilityID.inspectorStickSpeedSave)
             }
         }
         .onChange(of: hw.mouse.stickSpeed) { _, next in stickSpeedDraft = next }

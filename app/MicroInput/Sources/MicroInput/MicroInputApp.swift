@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import MicroInputCoreFFI
 import MicroInputUI
 import ServiceManagement
@@ -105,6 +106,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     }
 
     override init() {
+        IsolatedStartupProbe.markLaunchStartIfIsolated()
         let qaCode = mi_core_run_qa_from_env()
         if qaCode >= 0 {
             Darwin.exit(qaCode)
@@ -494,6 +496,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
             button.imagePosition = .imageOnly
             button.target = self
             button.action = #selector(toggleStatusPopover(_:))
+            button.setAccessibilityIdentifier(AccessibilityID.statusBarButton)
         }
         self.statusItem = item
         refreshStatusItemAppearance()
@@ -584,6 +587,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
                 updater: updater,
                 launchAtLogin: launchAtLogin
             )
+            .onAppear {
+                IsolatedStartupProbe.emitWorkbenchReadyOnce()
+            }
         )
         win.makeKeyAndOrderFront(nil)
         win.makeFirstResponder(nil)

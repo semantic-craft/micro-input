@@ -587,7 +587,7 @@ public struct StartupAndLanguageSettingsSection: View {
                         ),
                         minTriggerWidth: 132
                     )
-                    .accessibilityIdentifier("settings-ui-language")
+                    .accessibilityIdentifier(AccessibilityID.settingsUiLanguage)
                 }
 
                 SettingsRow(
@@ -601,7 +601,7 @@ public struct StartupAndLanguageSettingsSection: View {
                                 launchAtLogin.openLoginItemsSettings()
                             }
                             .surfaceButton(.secondary)
-                            .accessibilityIdentifier("settings-open-login-items")
+                            .accessibilityIdentifier(AccessibilityID.settingsOpenLoginItems)
                         }
                         Toggle(
                             "",
@@ -613,7 +613,7 @@ public struct StartupAndLanguageSettingsSection: View {
                         .labelsHidden()
                         .toggleStyle(NeutralSwitchToggleStyle())
                         .disabled(launchAtLogin.isUnavailable)
-                        .accessibilityIdentifier("settings-launch-at-login")
+                        .accessibilityIdentifier(AccessibilityID.settingsLaunchAtLogin)
                     }
                 }
 
@@ -645,7 +645,7 @@ public struct StartupAndLanguageSettingsSection: View {
                     )
                     .labelsHidden()
                     .toggleStyle(NeutralSwitchToggleStyle())
-                    .accessibilityIdentifier("settings-silent-at-login")
+                    .accessibilityIdentifier(AccessibilityID.settingsSilentAtLogin)
                 }
             }
         }
@@ -700,7 +700,7 @@ public struct AboutAndUpdatesSettingsSection: View {
                             }
                             .surfaceButton(.primary)
                             .disabled(!updater.canCheckForUpdates)
-                            .accessibilityIdentifier("settings-check-for-updates")
+                            .accessibilityIdentifier(AccessibilityID.settingsCheckForUpdates)
                         }
                     }
 
@@ -715,7 +715,7 @@ public struct AboutAndUpdatesSettingsSection: View {
                         .labelsHidden()
                         .toggleStyle(NeutralSwitchToggleStyle())
                         .disabled(updater.serviceStatus != .ready)
-                        .accessibilityIdentifier("settings-auto-check-updates")
+                        .accessibilityIdentifier(AccessibilityID.settingsAutoCheckUpdates)
                     }
                 }
             }
@@ -742,13 +742,13 @@ public struct AboutAndUpdatesSettingsSection: View {
                                 openURLHandler(updater.identity.repositoryURL)
                             }
                             .surfaceButton(.secondary)
-                            .accessibilityIdentifier("settings-open-repository")
+                            .accessibilityIdentifier(AccessibilityID.settingsOpenRepository)
 
                             Button(L10n.tr("发行说明", locale)) {
                                 openURLHandler(updater.identity.releasesURL)
                             }
                             .surfaceButton(.secondary)
-                            .accessibilityIdentifier("settings-open-releases")
+                            .accessibilityIdentifier(AccessibilityID.settingsOpenReleases)
                         }
                     }
                 }

@@ -69,12 +69,15 @@ struct CreatorMicroStageView: View {
                         .menuIndicator(.hidden)
                         .focusEffectDisabled()
                         .fixedSize()
+                        .accessibilityIdentifier(AccessibilityID.boardLayerMenu)
+                        .accessibilityValue(s.inspectorLayerName)
 
                         if let profileId = s.selectedProfileId, profileId != s.activeHostProfileId {
                             Button(store.tr("启用此方案")) {
                                 store.dispatch("sidebar", ["SelectProfile": profileId])
                             }
                             .surfaceButton(.primary)
+                            .accessibilityIdentifier(AccessibilityID.boardActivateProfile)
                         }
                         if s.showsProfileLockControls, s.selectedProfileId != nil {
                             let isLockedToSelected = s.isProfileLocked && s.lockedProfileId == s.selectedProfileId
@@ -82,6 +85,8 @@ struct CreatorMicroStageView: View {
                                 store.dispatch("sidebar", ["SetProfileLocked": !isLockedToSelected])
                             }
                             .surfaceButton(isLockedToSelected ? .primary : .secondary)
+                            .accessibilityIdentifier(AccessibilityID.boardLockProfile)
+                            .accessibilityValue(isLockedToSelected ? "locked" : "unlocked")
                         }
                         if let agent = DesktopAgent.named(s.selectedRawName), !agent.isGeneralFallback {
                             Button(store.tr("打开应用")) {
@@ -90,6 +95,7 @@ struct CreatorMicroStageView: View {
                                 }
                             }
                             .surfaceButton(.secondary)
+                            .accessibilityIdentifier(AccessibilityID.boardOpenApp)
                         }
                     }
                     CreatorMicroBoardView(store: store, agentKind: agentKind)
@@ -149,24 +155,28 @@ struct CreatorMicroStageView: View {
                     store.dispatch("header", "OpenAccessibilitySettings")
                 }
                 .surfaceButton(.primary)
+                .accessibilityIdentifier(AccessibilityID.boardBannerAccessibility)
             }
             if h.canRetryHostCleanup {
                 Button(store.tr("重试清理")) {
                     store.dispatch("header", "RetryHostCleanup")
                 }
                 .surfaceButton(.secondary)
+                .accessibilityIdentifier(AccessibilityID.boardBannerRetryCleanup)
             }
             if !h.deviceConnected {
                 Button(store.tr("重新检测键盘")) {
                     store.dispatch("header", "ConnectKeyboard")
                 }
                 .surfaceButton(.primary)
+                .accessibilityIdentifier(AccessibilityID.boardBannerConnect)
             }
             if !h.hostExecutionEnabled {
                 Button(store.tr("开启按键映射")) {
                     store.dispatch("header", ["SetExecutionEnabled": true])
                 }
                 .surfaceButton(.secondary)
+                .accessibilityIdentifier(AccessibilityID.boardBannerEnableExecution)
             }
         }
         .padding(.horizontal, 16)
@@ -203,7 +213,8 @@ struct QuickSwitchProfileStripView: View {
                     }
                 }
             }
-            .accessibilityIdentifier("quick-switch-profile-strip")
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier(AccessibilityID.boardQuickSwitchStrip)
         }
     }
 
@@ -260,7 +271,7 @@ private struct QuickSwitchProfilePillButton: View {
         .buttonStyle(.plain)
         .focusEffectDisabled()
         .onHover { isHovered = $0 }
-        .accessibilityIdentifier("quick-switch-profile-\(item.profileId)")
+        .accessibilityIdentifier(AccessibilityID.boardQuickSwitch(item.profileId))
         .accessibilityAddTraits(highlighted ? .isSelected : [])
     }
 }
@@ -322,6 +333,8 @@ struct CreatorMicroBoardView: View, Equatable {
         .padding(12)
         .background(RoundedRectangle(cornerRadius: 20, style: .continuous).fill(UITheme.surface))
         .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).stroke(UITheme.strongBorder, lineWidth: 1))
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(AccessibilityID.boardChassis)
     }
 
     private func rotaryEncoderCell(c: CanvasSliceModel) -> some View {
@@ -369,6 +382,9 @@ struct CreatorMicroBoardView: View, Equatable {
         .help(locale == .en
             ? "Rotary knob (click to switch CCW / CW / Press / Hold\(holdTip))"
             : "无极金属旋钮（点击切换左旋 / 右旋 / 短按 / 长按配置\(holdTip)）")
+        .accessibilityIdentifier(AccessibilityID.boardEncoder)
+        .accessibilityValue(isSelected ? c.selectedSurface : "idle")
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
     private func analogJoystickCell(c: CanvasSliceModel) -> some View {
@@ -442,6 +458,9 @@ struct CreatorMicroBoardView: View, Equatable {
             : (locale == .en
                 ? "8-way stick (click to cycle Up / Left / Down / Right)"
                 : "8 向摇杆（点击切换上 / 左 / 下 / 右方向配置）"))
+        .accessibilityIdentifier(AccessibilityID.boardJoystick)
+        .accessibilityValue(isHwMode ? c.joystickMode : activeDir)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
     private func programmableKeyCell(slot: Int, c: CanvasSliceModel, ss: SessionStripSliceModel) -> some View {
@@ -505,6 +524,7 @@ struct CreatorMicroBoardView: View, Equatable {
                 )
             )
             .toggleStyle(NeutralSwitchToggleStyle(showsLabel: true))
+            .accessibilityIdentifier(AccessibilityID.boardShowLabels)
             Spacer(minLength: 0)
             Menu {
                 if agentKind.supportsLiveSessionSlots {
@@ -554,6 +574,7 @@ struct CreatorMicroBoardView: View, Equatable {
             .menuIndicator(.hidden)
             .focusEffectDisabled()
             .fixedSize()
+            .accessibilityIdentifier(AccessibilityID.boardLayoutOptions)
         }
     }
 }
@@ -596,7 +617,8 @@ struct SimpleLightingControlCard: View {
                         store.tr("开启灯光"),
                         subtitle: compact ? nil : store.tr("启用小键盘会话状态灯与环境底光反馈"),
                         showsDivider: lp.lightingEnabled,
-                        value: lp.lightingEnabled
+                        value: lp.lightingEnabled,
+                        control: .enabled
                     ) { store.dispatch("session_strip", ["SetLightingEnabled": $0]) }
 
                     if lp.lightingEnabled {
@@ -604,7 +626,8 @@ struct SimpleLightingControlCard: View {
                             store.tr("随会话状态变色"),
                             subtitle: compact ? nil : store.tr("按进行中、待确认与已完成状态自动切换灯光颜色"),
                             showsDivider: true,
-                            value: lp.autoSessionColor
+                            value: lp.autoSessionColor,
+                            control: .autoSessionColor
                         ) { store.dispatch("session_strip", ["SetAutoSessionColor": $0]) }
 
                         let showSessionSaRgbSync = !compact
@@ -613,14 +636,16 @@ struct SimpleLightingControlCard: View {
                             store.tr("仅点亮待响应会话"),
                             subtitle: compact ? nil : store.tr("待审批呼吸并点亮底光，已完成常亮"),
                             showsDivider: true,
-                            value: lp.onlyGlowOnAttentionOrCompleted
+                            value: lp.onlyGlowOnAttentionOrCompleted,
+                            control: .onlyAttention
                         ) { store.dispatch("session_strip", ["SetOnlyGlowOnAttentionOrCompleted": $0]) }
 
                         lightingSwitchRow(
                             store.tr("进行中的会话也亮呼吸灯"),
                             subtitle: compact ? nil : store.tr("任务运行期间以柔和呼吸灯效提示后台进展"),
                             showsDivider: showSessionSaRgbSync,
-                            value: lp.glowOnWorking
+                            value: lp.glowOnWorking,
+                            control: .glowOnWorking
                         ) { store.dispatch("session_strip", ["SetGlowOnWorking": $0]) }
 
                         if showSessionSaRgbSync {
@@ -639,7 +664,7 @@ struct SimpleLightingControlCard: View {
                                 .labelsHidden()
                                 .toggleStyle(NeutralSwitchToggleStyle())
                                 .disabled(store.v070Hardware.busy)
-                                .accessibilityIdentifier("v070-session-sa-rgb-sync")
+                                .accessibilityIdentifier(AccessibilityID.lightingV070SaRgbSync)
                             }
                         }
                     }
@@ -658,6 +683,7 @@ struct SimpleLightingControlCard: View {
                                     set: { store.dispatch("session_strip", ["SetAmbientColor": $0]) }
                                 )
                             )
+                            .accessibilityIdentifier(AccessibilityID.lightingAmbientColor)
                         }
                         SettingsRow(store.tr("进行中时的颜色"), subtitle: compact ? nil : store.tr("后台代理持续生成或执行工具时的灯光"), showsDivider: true) {
                             SelectDropdown(
@@ -667,6 +693,7 @@ struct SimpleLightingControlCard: View {
                                     set: { store.dispatch("session_strip", ["SetWorkingColor": $0]) }
                                 )
                             )
+                            .accessibilityIdentifier(AccessibilityID.lightingWorkingColor)
                         }
                         SettingsRow(store.tr("整体亮度"), subtitle: compact ? nil : store.tr("调节 Creator Micro 会话灯光的整体亮度"), showsDivider: true) {
                             SelectDropdown(
@@ -677,6 +704,7 @@ struct SimpleLightingControlCard: View {
                                 ),
                                 minTriggerWidth: 116
                             )
+                            .accessibilityIdentifier(AccessibilityID.lightingBrightness)
                         }
                         SettingsRow(store.tr("自动熄灯"), subtitle: compact ? nil : store.tr("无操作后自动熄灭灯光，按键或会话变化时自动亮起")) {
                             SelectDropdown(
@@ -687,6 +715,7 @@ struct SimpleLightingControlCard: View {
                                 ),
                                 minTriggerWidth: 116
                             )
+                            .accessibilityIdentifier(AccessibilityID.lightingTimeout)
                         }
                     }
                 }
@@ -699,14 +728,18 @@ struct SimpleLightingControlCard: View {
                                 Spacer()
                                 Button(store.tr("恢复自动")) { store.dispatch("session_strip", ["TriggerTestLighting": NSNull()]) }
                                     .surfaceButton(.ghost)
+                                    .accessibilityIdentifier(AccessibilityID.lightingTestPreviewAuto)
                             }
                             HStack(spacing: 6) {
                                 Button(store.tr("完成与空闲")) { store.dispatch("session_strip", ["TriggerTestLighting": "completed"]) }
                                     .surfaceButton(.secondary)
+                                    .accessibilityIdentifier(AccessibilityID.lightingTestPreviewCompleted)
                                 Button(store.tr("进行中")) { store.dispatch("session_strip", ["TriggerTestLighting": "thinking"]) }
                                     .surfaceButton(.secondary)
+                                    .accessibilityIdentifier(AccessibilityID.lightingTestPreviewThinking)
                                 Button(store.tr("待确认")) { store.dispatch("session_strip", ["TriggerTestLighting": "awaiting_input"]) }
                                     .surfaceButton(.secondary)
+                                    .accessibilityIdentifier(AccessibilityID.lightingTestPreviewAwaitingInput)
                             }
                             Rectangle().fill(UITheme.rowDivider).frame(height: 1)
                             HStack {
@@ -714,6 +747,7 @@ struct SimpleLightingControlCard: View {
                                 Spacer()
                                 Button(store.tr("全部标为已读")) { store.dispatch("session_strip", "AcknowledgeAllCompleted") }
                                     .surfaceButton(.ghost)
+                                    .accessibilityIdentifier(AccessibilityID.lightingAcknowledgeAll)
                             }
                         }
                         .padding(16)
@@ -722,22 +756,29 @@ struct SimpleLightingControlCard: View {
                             HStack(spacing: 6) {
                                 Button(store.tr("完成与空闲")) { store.dispatch("session_strip", ["TriggerTestLighting": "completed"]) }
                                     .surfaceButton(.secondary)
+                                    .accessibilityIdentifier(AccessibilityID.lightingTestPreviewCompleted)
                                 Button(store.tr("进行中")) { store.dispatch("session_strip", ["TriggerTestLighting": "thinking"]) }
                                     .surfaceButton(.secondary)
+                                    .accessibilityIdentifier(AccessibilityID.lightingTestPreviewThinking)
                                 Button(store.tr("待确认")) { store.dispatch("session_strip", ["TriggerTestLighting": "awaiting_input"]) }
                                     .surfaceButton(.secondary)
+                                    .accessibilityIdentifier(AccessibilityID.lightingTestPreviewAwaitingInput)
                                 Button(store.tr("恢复自动")) { store.dispatch("session_strip", ["TriggerTestLighting": NSNull()]) }
                                     .surfaceButton(.ghost)
+                                    .accessibilityIdentifier(AccessibilityID.lightingTestPreviewAuto)
                             }
                         }
                         SettingsRow(store.tr("未读完成灯状态"), subtitle: store.tr("清除所有已完成会话的未读蓝灯提示")) {
                             Button(store.tr("全部标为已读")) { store.dispatch("session_strip", "AcknowledgeAllCompleted") }
                                 .surfaceButton(.secondary)
+                                .accessibilityIdentifier(AccessibilityID.lightingAcknowledgeAll)
                         }
                     }
                 }
             }
         }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(AccessibilityID.lightingCard)
     }
 
     private func lightingSwitchRow(
@@ -745,6 +786,7 @@ struct SimpleLightingControlCard: View {
         subtitle: String?,
         showsDivider: Bool,
         value: Bool,
+        control: AccessibilityID.LightingToggle,
         onChange: @escaping @Sendable @MainActor (Bool) -> Void
     ) -> some View {
         SettingsRow(title, subtitle: subtitle, showsDivider: showsDivider) {
@@ -753,6 +795,7 @@ struct SimpleLightingControlCard: View {
             }))
                 .labelsHidden()
                 .toggleStyle(NeutralSwitchToggleStyle())
+                .accessibilityIdentifier(AccessibilityID.lightingToggle(control))
         }
     }
 }
@@ -826,6 +869,9 @@ private struct BoardKeycapCellButton: View, Equatable {
             : (locale == .en
                 ? "Key \(slot + 1), \(sublabel.isEmpty ? unboundKey : sublabel)"
                 : "按键 \(slot + 1)，\(sublabel.isEmpty ? unboundKey : sublabel)"))
+        .accessibilityIdentifier(AccessibilityID.boardKey(slot))
+        .accessibilityValue(isTaskRole ? SessionKeyStatusView.label(for: sessionSlot, locale: locale) : sublabel)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
     private var taskKeycapSurface: some View {
@@ -915,8 +961,10 @@ private struct StatusIndicatorClusterCellView: View {
             .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(UITheme.subtleSurface))
             .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(UITheme.hairlineBorder, lineWidth: 1))
             .help(summary)
+            .accessibilityElement(children: .combine)
             .accessibilityLabel(summary)
-            .accessibilityIdentifier("status-indicator-cluster")
+            .accessibilityIdentifier(AccessibilityID.boardStatusIndicatorCluster)
+            .accessibilityValue(summary)
         } else {
             let board = store.sidebar.boardLayers
             let matchesLayer = board.layers.contains { $0.layer == c.boardPreviewLayer && $0.profileId == c.selectedProfileId }
@@ -943,8 +991,10 @@ private struct StatusIndicatorClusterCellView: View {
             .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(UITheme.subtleSurface))
             .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(UITheme.hairlineBorder, lineWidth: 1))
             .help(previewLabel)
+            .accessibilityElement(children: .combine)
             .accessibilityLabel(previewLabel)
-            .accessibilityIdentifier("status-indicator-cluster")
+            .accessibilityIdentifier(AccessibilityID.boardStatusIndicatorCluster)
+            .accessibilityValue(previewLabel)
         }
     }
 }
@@ -990,7 +1040,7 @@ struct CreatorMicroSessionListView: View {
                             store.dispatch("session_strip", "AcknowledgeAllCompleted")
                         }
                         .surfaceButton(.ghost)
-                        .accessibilityIdentifier("session-acknowledge-all")
+                        .accessibilityIdentifier(AccessibilityID.sessionsAcknowledgeAll)
                     }
                     Button {
                         isLightingPopoverPresented.toggle()
@@ -1002,7 +1052,7 @@ struct CreatorMicroSessionListView: View {
                         }
                     }
                     .surfaceButton(.secondary)
-                    .accessibilityIdentifier("session-lighting-filter")
+                    .accessibilityIdentifier(AccessibilityID.sessionsLightingFilter)
                     .popover(isPresented: $isLightingPopoverPresented, arrowEdge: .bottom) {
                         ScrollView {
                             SimpleLightingControlCard(store: store, compact: true)

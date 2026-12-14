@@ -76,6 +76,7 @@ struct CreatorMicroInlineInspectorView: View {
                         store.dispatch("canvas", "UnlockBySwitchingOrCreatingCustomLayer")
                     }
                     .surfaceButton(.primary)
+                    .accessibilityIdentifier(AccessibilityID.inspectorUnlockProtected)
                 }
                 .padding(14)
                 .background(UITheme.subtleSurface)
@@ -151,11 +152,13 @@ struct CreatorMicroInlineInspectorView: View {
                     onOpenFullActionLibrary()
                 }
                 .surfaceButton(.secondary)
+                .accessibilityIdentifier(AccessibilityID.inspectorMoreActions)
 
                 Button(store.tr("绑定宏…")) {
                     onOpenMacroLibrary()
                 }
                 .surfaceButton(.secondary)
+                .accessibilityIdentifier(AccessibilityID.inspectorBindMacro)
 
                 Spacer()
             }
@@ -163,6 +166,8 @@ struct CreatorMicroInlineInspectorView: View {
             .padding(.vertical, 12)
             .background(UITheme.surface)
         }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(AccessibilityID.inspectorRoot)
     }
 
     private func titleForSlot(slot: Int, isSplit: Bool, insp: InspectorSliceModel, locale: ResolvedLocale) -> String {
@@ -223,6 +228,7 @@ struct CreatorMicroInlineInspectorView: View {
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
+                .accessibilityIdentifier(AccessibilityID.inspectorSlotRolePicker)
             }
         } else if slot == 10 || slot == 11 {
             VStack(alignment: .leading, spacing: 10) {
@@ -234,6 +240,7 @@ struct CreatorMicroInlineInspectorView: View {
                     )
                 )
                 .toggleStyle(NeutralSwitchToggleStyle(showsLabel: true))
+                .accessibilityIdentifier(AccessibilityID.inspectorBottomRowSplitToggle)
 
                 if insp.bottomRowLayout == "split" {
                     Picker(
@@ -248,6 +255,7 @@ struct CreatorMicroInlineInspectorView: View {
                     }
                     .pickerStyle(.segmented)
                     .labelsHidden()
+                    .accessibilityIdentifier(AccessibilityID.inspectorBottomRowKeyPicker)
                 }
             }
         } else if (13...15).contains(slot) || insp.selectedSurface.hasPrefix("Encoder") {
@@ -275,14 +283,14 @@ struct CreatorMicroInlineInspectorView: View {
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
-                .accessibilityIdentifier("inspector-encoder-surface-picker")
+                .accessibilityIdentifier(AccessibilityID.inspectorEncoderSurfacePicker)
 
                 VStack(alignment: .leading, spacing: 6) {
                     Button(store.tr("模型选择（直旋模型 · 按下搜会话）")) {
                         store.dispatch("canvas", ["ApplyKnobJoystickPreset": "ModelSelectionAndMouse"])
                     }
                     .surfaceButton(.primary)
-                    .accessibilityIdentifier("inspector-preset-model-selection")
+                    .accessibilityIdentifier(AccessibilityID.inspectorPresetModelSelection)
 
                     if agentKind == .codex {
                         HStack(spacing: 8) {
@@ -290,10 +298,12 @@ struct CreatorMicroInlineInspectorView: View {
                                 store.dispatch("canvas", ["ApplyKnobJoystickPreset": "CodexScrollChatAndBottom"])
                             }
                             .surfaceButton(.secondary)
+                            .accessibilityIdentifier(AccessibilityID.inspectorPresetCodexScrollChat)
                             Button(store.tr("调整推理档位")) {
                                 store.dispatch("canvas", ["ApplyKnobJoystickPreset": "CodexReasoningEffortAndSpeed"])
                             }
                             .surfaceButton(.secondary)
+                            .accessibilityIdentifier(AccessibilityID.inspectorPresetCodexReasoningEffort)
                         }
                     } else if agentKind == .antigravity {
                         HStack(spacing: 8) {
@@ -301,16 +311,19 @@ struct CreatorMicroInlineInspectorView: View {
                                 store.dispatch("canvas", ["ApplyKnobJoystickPreset": "CycleWorkingAndBlueDot"])
                             }
                             .surfaceButton(.secondary)
+                            .accessibilityIdentifier(AccessibilityID.inspectorPresetCycleWorkingBlueDot)
                             Button(store.tr("双滚轮预设")) {
                                 store.dispatch("canvas", ["ApplyKnobJoystickPreset": "DualScrollProjectsAndChat"])
                             }
                             .surfaceButton(.secondary)
+                            .accessibilityIdentifier(AccessibilityID.inspectorPresetDualScroll)
                         }
                     }
                     Button(store.tr("摇杆鼠标 + 旋钮滚轮")) {
                         store.dispatch("canvas", ["ApplyKnobJoystickPreset": "MousePointerAndScroll"])
                     }
                     .surfaceButton(.secondary)
+                    .accessibilityIdentifier(AccessibilityID.inspectorPresetMousePointerAndScroll)
                 }
             }
         } else if (16...19).contains(slot) || insp.selectedSurface == "Joystick" {
@@ -349,7 +362,7 @@ struct CreatorMicroInlineInspectorView: View {
                 .pickerStyle(.segmented)
                 .labelsHidden()
                 .disabled(!isEditable)
-                .accessibilityIdentifier("inspector-joystick-mode-picker")
+                .accessibilityIdentifier(AccessibilityID.inspectorJoystickModePicker)
 
                 if unified {
                     if isUnsupportedHardwareMode {
@@ -360,7 +373,7 @@ struct CreatorMicroInlineInspectorView: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(UITheme.cautionSoft))
                             .fixedSize(horizontal: false, vertical: true)
-                            .accessibilityIdentifier("inspector-joystick-mode-summary")
+                            .accessibilityIdentifier(AccessibilityID.inspectorJoystickModeSummary)
                     } else if showScrollUnavailableNotice {
                         HStack(alignment: .center, spacing: 10) {
                             Image(systemName: "info.circle")
@@ -376,20 +389,21 @@ struct CreatorMicroInlineInspectorView: View {
                                     onOpenAdvancedHardwareSettings()
                                 }
                                 .surfaceButton(.secondary)
-                                .accessibilityIdentifier("inspector-joystick-open-advanced-hardware")
+                                .accessibilityIdentifier(AccessibilityID.inspectorJoystickOpenAdvanced)
                             }
                         }
                         .padding(10)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(UITheme.cautionSoft))
                         .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(UITheme.hairlineBorder, lineWidth: 1))
-                        .accessibilityIdentifier("inspector-joystick-scroll-setup-notice")
+                        .accessibilityElement(children: .contain)
+                        .accessibilityIdentifier(AccessibilityID.inspectorJoystickScrollNotice)
                     } else {
                         Text(store.tr("切换方案时自动同步，无需写入固件"))
                             .font(UITheme.micro)
                             .foregroundStyle(UITheme.textSecondary)
                             .fixedSize(horizontal: false, vertical: true)
-                            .accessibilityIdentifier("inspector-joystick-unified-sync-caption")
+                            .accessibilityIdentifier(AccessibilityID.inspectorJoystickUnifiedCaption)
                     }
                 } else if !modeSummary.isEmpty {
                     Text(modeSummary)
@@ -402,7 +416,7 @@ struct CreatorMicroInlineInspectorView: View {
                                 .fill(isUnsupportedHardwareMode ? UITheme.cautionSoft : Color.clear)
                         )
                         .fixedSize(horizontal: false, vertical: true)
-                        .accessibilityIdentifier("inspector-joystick-mode-summary")
+                        .accessibilityIdentifier(AccessibilityID.inspectorJoystickModeSummary)
                 }
 
                 if currentMode == "mouse" || currentMode == "scroll" {
@@ -422,7 +436,8 @@ struct CreatorMicroInlineInspectorView: View {
                                         }
                                         .surfaceButton(hw.mouse.preset == presetId ? .primary : .secondary)
                                         .disabled(hw.busy)
-                                        .accessibilityIdentifier("inspector-mouse-preset-\(presetId)")
+                                        .accessibilityIdentifier(AccessibilityID.inspectorMousePreset(presetId))
+                                        .accessibilityAddTraits(hw.mouse.preset == presetId ? .isSelected : [])
                                     }
                                 }
                                 InspectorJoystickStickSpeedRow(store: store, hw: hw)
@@ -438,7 +453,8 @@ struct CreatorMicroInlineInspectorView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(UITheme.subtleSurface))
                         .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(UITheme.hairlineBorder, lineWidth: 1))
-                        .accessibilityIdentifier("inspector-joystick-v070-card")
+                        .accessibilityElement(children: .contain)
+                        .accessibilityIdentifier(AccessibilityID.inspectorV070Card)
                     } else {
                         let isSynced = hw.activeJoystickMode == currentMode
                         let modeTitle = store.tr(currentMode == "mouse" ? "0.7.0 硬件鼠标指针" : "0.7.0 硬件模拟滚轮")
@@ -456,7 +472,7 @@ struct CreatorMicroInlineInspectorView: View {
                                 }
                                 .surfaceButton(isSynced ? .secondary : .primary)
                                 .disabled(!hw.supported || hw.busy)
-                                .accessibilityIdentifier("inspector-joystick-sync-hardware")
+                                .accessibilityIdentifier(AccessibilityID.inspectorSyncHardware)
                             }
 
                             if hw.supported {
@@ -469,7 +485,8 @@ struct CreatorMicroInlineInspectorView: View {
                                         }
                                         .surfaceButton(hw.mouse.preset == presetId ? .primary : .secondary)
                                         .disabled(hw.busy)
-                                        .accessibilityIdentifier("inspector-mouse-preset-\(presetId)")
+                                        .accessibilityIdentifier(AccessibilityID.inspectorMousePreset(presetId))
+                                        .accessibilityAddTraits(hw.mouse.preset == presetId ? .isSelected : [])
                                     }
                                 }
                                 InspectorJoystickStickSpeedRow(store: store, hw: hw)
@@ -484,7 +501,8 @@ struct CreatorMicroInlineInspectorView: View {
                         .padding(12)
                         .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(UITheme.subtleSurface))
                         .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(UITheme.hairlineBorder, lineWidth: 1))
-                        .accessibilityIdentifier("inspector-joystick-v070-card")
+                        .accessibilityElement(children: .contain)
+                        .accessibilityIdentifier(AccessibilityID.inspectorV070Card)
                     }
                 } else if currentMode == "logical_sectors" {
                     if !unified, hw.activeJoystickMode == "mouse" || hw.activeJoystickMode == "scroll" {
@@ -499,7 +517,7 @@ struct CreatorMicroInlineInspectorView: View {
                             }
                             .surfaceButton(.secondary)
                             .disabled(!hw.supported || hw.busy)
-                            .accessibilityIdentifier("inspector-joystick-restore-sectors")
+                            .accessibilityIdentifier(AccessibilityID.inspectorRestoreSectors)
                         }
                         .padding(10)
                         .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(UITheme.subtleSurface))
@@ -523,6 +541,7 @@ struct CreatorMicroInlineInspectorView: View {
                     }
                     .pickerStyle(.segmented)
                     .labelsHidden()
+                    .accessibilityIdentifier(AccessibilityID.inspectorJoystickDirectionPicker)
 
                     if hw.supported {
                         InspectorJoystickDeadzoneRow(store: store, hw: hw)
@@ -535,11 +554,13 @@ struct CreatorMicroInlineInspectorView: View {
                                 store.dispatch("canvas", ["ApplyKnobJoystickPreset": "DualScrollProjectsAndChat"])
                             }
                             .surfaceButton(.secondary)
+                            .accessibilityIdentifier(AccessibilityID.inspectorJoystickPresetDualScroll)
                         }
                         Button(store.tr("摇杆鼠标 + 旋钮滚轮")) {
                             store.dispatch("canvas", ["ApplyKnobJoystickPreset": "MousePointerAndScroll"])
                         }
                         .surfaceButton(.secondary)
+                        .accessibilityIdentifier(AccessibilityID.inspectorJoystickPresetMousePointer)
                     }
                 }
             }
@@ -557,11 +578,13 @@ struct CreatorMicroInlineInspectorView: View {
                     store.dispatch("inspector", "BindAppleFnKey")
                 }
                 .surfaceButton(.secondary)
+                .accessibilityIdentifier(AccessibilityID.inspectorBindFnKey)
 
                 Button(store.tr("设为空键")) {
                     store.dispatch("inspector", "UnassignSelectedSlot")
                 }
                 .surfaceButton(.ghost)
+                .accessibilityIdentifier(AccessibilityID.inspectorClearSlot)
             }
 
             if edit.shortcutRecorder.isRecording {
@@ -577,12 +600,14 @@ struct CreatorMicroInlineInspectorView: View {
                             store.dispatch("inspector", "CommitRecordedShortcut")
                         }
                         .surfaceButton(.secondary)
+                        .accessibilityIdentifier(AccessibilityID.inspectorShortcutQuickChord(key))
                     }
                     Spacer()
                     Button(store.tr("取消")) {
                         store.dispatch("inspector", "CancelShortcutRecording")
                     }
                     .surfaceButton(.ghost)
+                    .accessibilityIdentifier(AccessibilityID.inspectorShortcutRecorderCancel)
                 }
                 .padding(10)
                 .background(
@@ -593,6 +618,9 @@ struct CreatorMicroInlineInspectorView: View {
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
                         .stroke(UITheme.hairlineBorder, lineWidth: 1)
                 )
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier(AccessibilityID.inspectorShortcutRecorder)
+                .accessibilityValue("recording")
             } else {
                 Button {
                     store.dispatch("inspector", "StartShortcutRecording")
@@ -623,6 +651,8 @@ struct CreatorMicroInlineInspectorView: View {
                 }
                 .buttonStyle(.plain)
                 .focusEffectDisabled()
+                .accessibilityIdentifier(AccessibilityID.inspectorShortcutRecorder)
+                .accessibilityValue(edit.shortcutRecorder.previewBadge)
             }
         }
     }
@@ -657,12 +687,14 @@ private struct SessionSlotExplanationSection: View {
                     store.dispatch("session_strip", ["ActivateSlot": slot])
                 }
                 .surfaceButton(.primary)
+                .accessibilityIdentifier(AccessibilityID.inspectorSessionJump)
 
                 if sessionSlot?.isUnreadBlueDot == true {
                     Button(store.tr("标为已读熄灯")) {
                         store.dispatch("session_strip", "AcknowledgeAllCompleted")
                     }
                     .surfaceButton(.secondary)
+                    .accessibilityIdentifier(AccessibilityID.inspectorSessionAcknowledge)
                 }
             }
         }
@@ -714,6 +746,7 @@ private struct KeycapGlyphGridSectionView: View, Equatable {
                 .textFieldStyle(.roundedBorder)
                 .controlSize(.small)
                 .frame(width: 128)
+                .accessibilityIdentifier(AccessibilityID.inspectorKeycapSearch)
                 .onSubmit {
                     if let first = filteredKeycaps.first {
                         store.dispatch("inspector", [
@@ -778,6 +811,8 @@ private struct KeycapGlyphCellButton: View, Equatable {
         .buttonStyle(.plain)
         .focusEffectDisabled()
         .help(item.chineseHint)
+        .accessibilityIdentifier(AccessibilityID.inspectorKeycapGlyph(item.keycapId))
+        .accessibilityAddTraits(item.isSelected ? .isSelected : [])
     }
 }
 
@@ -815,6 +850,7 @@ private struct AgentActionCatalogSectionView: View, Equatable {
             )
             .textFieldStyle(.roundedBorder)
             .controlSize(.small)
+            .accessibilityIdentifier(AccessibilityID.inspectorActionSearch)
             .onSubmit {
                 if let first = filteredActions.first {
                     store.dispatch("inspector", ["AssignCatalogAction": first.actionId])
@@ -881,6 +917,8 @@ private struct ActionCatalogRowButton: View, Equatable {
         }
         .buttonStyle(.plain)
         .focusEffectDisabled()
+        .accessibilityIdentifier(AccessibilityID.inspectorCatalogAction(act.actionId))
+        .accessibilityAddTraits(isBound ? .isSelected : [])
     }
 }
 
@@ -903,6 +941,7 @@ struct ClassicActionLibrarySheet: View {
                     Image(systemName: "xmark")
                 }
                 .surfaceButton(.icon)
+                .accessibilityIdentifier(AccessibilityID.modalClose)
             }
 
             if let edit {
@@ -917,6 +956,7 @@ struct ClassicActionLibrarySheet: View {
                         )
                     )
                     .textFieldStyle(.roundedBorder)
+                    .accessibilityIdentifier(AccessibilityID.modalActionLibrarySearch)
 
                     SelectDropdown(
                         options: categories.map { SelectOption(value: $0, title: $0) },
@@ -926,6 +966,7 @@ struct ClassicActionLibrarySheet: View {
                         ),
                         minTriggerWidth: 132
                     )
+                    .accessibilityIdentifier(AccessibilityID.modalActionLibraryCategory)
                 }
 
                 ScrollView {
@@ -941,6 +982,7 @@ struct ClassicActionLibrarySheet: View {
                                     dismiss()
                                 }
                                 .surfaceButton(act.isCurrentlyBound ? .ghost : .secondary)
+                                .accessibilityIdentifier(AccessibilityID.modalActionLibraryBind(act.actionId))
                             }
                         }
                     }
@@ -951,6 +993,8 @@ struct ClassicActionLibrarySheet: View {
         .padding(20)
         .frame(width: 620)
         .background(UITheme.pageBackground)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(AccessibilityID.modalActionLibrary)
     }
 }
 
@@ -971,17 +1015,20 @@ struct ClassicMacroAndMultiLibrarySheet: View {
                     store.dispatch("editor", ["OpenMacroEditor": ["macro_id": NSNull()]])
                 }
                 .surfaceButton(.secondary)
+                .accessibilityIdentifier(AccessibilityID.modalMacroLibraryNewMacro)
                 Button(store.tr("+ 新建四分支…")) {
                     dismiss()
                     store.dispatch("editor", ["OpenMultiEditor": ["multi_id": NSNull()]])
                 }
                 .surfaceButton(.secondary)
+                .accessibilityIdentifier(AccessibilityID.modalMacroLibraryNewMulti)
                 Button {
                     dismiss()
                 } label: {
                     Image(systemName: "xmark")
                 }
                 .surfaceButton(.icon)
+                .accessibilityIdentifier(AccessibilityID.modalClose)
             }
 
             if let edit {
@@ -1005,11 +1052,13 @@ struct ClassicMacroAndMultiLibrarySheet: View {
                                                     store.dispatch("editor", ["OpenMacroEditor": ["macro_id": mac.id]])
                                                 }
                                                 .surfaceButton(.ghost)
+                                                .accessibilityIdentifier(AccessibilityID.modalMacroLibraryEditMacro(mac.id))
                                                 Button(store.tr("绑定")) {
                                                     store.dispatch("editor", ["MacroBindExisting": ["macro_id": mac.id]])
                                                     dismiss()
                                                 }
                                                 .surfaceButton(.secondary)
+                                                .accessibilityIdentifier(AccessibilityID.modalMacroLibraryBindMacro(mac.id))
                                             }
                                         }
                                     }
@@ -1035,11 +1084,13 @@ struct ClassicMacroAndMultiLibrarySheet: View {
                                                     store.dispatch("editor", ["OpenMultiEditor": ["multi_id": mul.id]])
                                                 }
                                                 .surfaceButton(.ghost)
+                                                .accessibilityIdentifier(AccessibilityID.modalMacroLibraryEditMulti(mul.id))
                                                 Button(store.tr("绑定")) {
                                                     store.dispatch("editor", ["MultiBindExisting": ["multi_id": mul.id]])
                                                     dismiss()
                                                 }
                                                 .surfaceButton(.secondary)
+                                                .accessibilityIdentifier(AccessibilityID.modalMacroLibraryBindMulti(mul.id))
                                             }
                                         }
                                     }
@@ -1054,5 +1105,7 @@ struct ClassicMacroAndMultiLibrarySheet: View {
         .padding(20)
         .frame(width: 620)
         .background(UITheme.pageBackground)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(AccessibilityID.modalMacroLibrary)
     }
 }

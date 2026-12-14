@@ -143,6 +143,7 @@ private struct StagedPresetImportSheet: View {
                     Image(systemName: "xmark")
                 }
                 .surfaceButton(.icon)
+                .accessibilityIdentifier(AccessibilityID.modalClose)
             }
 
             SettingsCard {
@@ -175,15 +176,19 @@ private struct StagedPresetImportSheet: View {
                     store.dispatch("status_menu", "CancelStagedPresetImport")
                 }
                 .surfaceButton(.ghost)
+                .accessibilityIdentifier(AccessibilityID.modalCancel)
                 Button(store.tr("确认导入草稿")) {
                     store.dispatch("status_menu", "ConfirmStagedPresetImport")
                 }
                 .surfaceButton(.primary)
+                .accessibilityIdentifier(AccessibilityID.modalConfirm)
             }
         }
         .padding(20)
         .frame(width: 540)
         .background(UITheme.pageBackground)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(AccessibilityID.modalStagedImport)
     }
 }
 
@@ -323,6 +328,7 @@ struct CheatSheetOverlayView: View {
                     }
                     .surfaceButton(.icon)
                     .keyboardShortcut(.cancelAction)
+                    .accessibilityIdentifier(AccessibilityID.overlayCheatsheetClose)
                 }
                 .frame(width: chassisWidth)
 
@@ -359,6 +365,8 @@ struct CheatSheetOverlayView: View {
         .onExitCommand {
             store.dispatch("overlay", "CloseCheatSheet")
         }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(AccessibilityID.overlayCheatsheet)
     }
 
     @ViewBuilder
@@ -719,7 +727,9 @@ struct HardwarePowerStatusCapsule: View {
         .background(Capsule().fill(UITheme.subtleSurface))
         .overlay(Capsule().stroke(UITheme.hairlineBorder, lineWidth: 1))
         .fixedSize()
-        .accessibilityIdentifier("hardware-power-status-capsule")
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier(AccessibilityID.headerHardwarePowerCapsule)
+        .accessibilityValue(badge.summaryLabel)
     }
 }
 
@@ -750,7 +760,7 @@ struct CandidateDevicePickerPill: View {
             minTriggerWidth: 112,
             onSelect: onSelect
         )
-        .accessibilityIdentifier("candidate-device-picker")
+        .accessibilityIdentifier(AccessibilityID.headerCandidateDevicePicker)
     }
 }
 
@@ -771,7 +781,8 @@ struct StatusMenuHardwareStrip: View {
                     stripItems
                 }
             }
-            .accessibilityIdentifier("status-menu-hardware-strip")
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier(AccessibilityID.popoverHardwareStrip)
         }
     }
 
@@ -831,7 +842,7 @@ struct SessionTitleRow: View {
         .focusEffectDisabled()
         .help(detailText ?? "")
         .accessibilityHint(detailText ?? "")
-        .accessibilityIdentifier("session-title-\(slotIndex)")
+        .accessibilityIdentifier(AccessibilityID.sessionsRow(slotIndex))
         .accessibilityLabel(locale == .en
             ? "Session \(slotIndex + 1), \(title), \(SessionKeyStatusView.label(for: sessionSlot, locale: locale))"
             : "会话 \(slotIndex + 1)，\(title)，\(SessionKeyStatusView.label(for: sessionSlot, locale: locale))")

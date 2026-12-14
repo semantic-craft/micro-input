@@ -157,7 +157,7 @@ public struct DropdownMenuCardView<Value: Hashable>: View {
     @ViewBuilder
     private var optionList: some View {
         VStack(alignment: .leading, spacing: 2) {
-            ForEach(options) { option in
+            ForEach(Array(options.enumerated()), id: \.element.id) { index, option in
                 let isSelected = (option.value == selectedValue)
                 let isHovered = (hoveredValue == option.value)
                 Button {
@@ -190,6 +190,10 @@ public struct DropdownMenuCardView<Value: Hashable>: View {
                 }
                 .buttonStyle(.plain)
                 .focusEffectDisabled()
+                .accessibilityIdentifier(
+                    AccessibilityID.dropdownOption(value: String(describing: option.value), index: index)
+                )
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
                 .onHover { inside in
                     hoveredValue = inside ? option.value : (hoveredValue == option.value ? nil : hoveredValue)
                 }
@@ -219,6 +223,8 @@ public struct DropdownMenuCardView<Value: Hashable>: View {
         .padding(.horizontal, hostedInPanel ? 22 : 0)
         .padding(.top, hostedInPanel ? 12 : 0)
         .padding(.bottom, hostedInPanel ? 28 : 0)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(AccessibilityID.dropdownMenu)
     }
 }
 
@@ -450,6 +456,7 @@ public struct SelectDropdown<Value: Hashable>: View {
         .buttonStyle(.plain)
         .focusEffectDisabled()
         .opacity(isEnabled ? 1.0 : 0.42)
+        .accessibilityValue(currentTitle)
         .onHover { isHovered = $0 }
         .onDisappear { controller.close() }
     }
@@ -615,19 +622,22 @@ private struct NeutralSwitchBody: View {
     }
 
     var body: some View {
+        let stateValue = configuration.isOn ? "on" : "off"
         Group {
             if allowsKeyboardFocus {
                 Button { configuration.isOn.toggle() } label: { switchContent }
                     .buttonStyle(.plain)
                     .focusEffectDisabled()
                     .contentShape(Rectangle())
+                    .accessibilityValue(stateValue)
+                    .accessibilityAddTraits(.isToggle)
             } else {
                 switchContent
                     .contentShape(Rectangle())
                     .onTapGesture { if isEnabled { configuration.isOn.toggle() } }
                     .accessibilityElement(children: .combine)
-                    .accessibilityAddTraits(.isButton)
-                    .accessibilityValue(configuration.isOn ? "1" : "0")
+                    .accessibilityAddTraits([.isButton, .isToggle])
+                    .accessibilityValue(stateValue)
                     .accessibilityAction { if isEnabled { configuration.isOn.toggle() } }
             }
         }
@@ -635,29 +645,129 @@ private struct NeutralSwitchBody: View {
     }
 }
 
+public struct NeutralDisclosureSection<Content: View>: View {
+    private let title: String
+    @Binding private var isExpanded: Bool
+    private let disclosure: AccessibilityID.Disclosure
+    private let content: Content
+
+    public init(
+        _ title: String,
+        isExpanded: Binding<Bool>,
+        disclosure: AccessibilityID.Disclosure,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.title = title
+        self._isExpanded = isExpanded
+        self.disclosure = disclosure
+        self.content = content()
+    }
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Button {
+                isExpanded.toggle()
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(UITheme.textSecondary)
+                        .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                        .frame(width: 12, height: 12)
+                    Text(title)
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(UITheme.textPrimary)
+                    Spacer(minLength: 0)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier(AccessibilityID.disclosure(disclosure))
+            .accessibilityValue(isExpanded ? "expanded" : "collapsed")
+
+            if isExpanded {
+                content
+            }
+        }
+    }
+}
+
 public struct NeutralTrackSlider: View {
     @Binding public var value: Double
     public let range: ClosedRange<Double>
+    public let step: Double
     public let trackWidth: CGFloat
     public let showsPercentage: Bool
+    public let onEditingChanged: ((Bool) -> Void)?
     @Environment(\.isEnabled) private var isEnabled
+    @State private var isDragging = false
 
     public init(
         value: Binding<Double>,
         in range: ClosedRange<Double> = 0...100,
+        step: Double? = nil,
         trackWidth: CGFloat = 156,
-        showsPercentage: Bool = true
+        showsPercentage: Bool = true,
+        onEditingChanged: ((Bool) -> Void)? = nil
     ) {
         self._value = value
         self.range = range
+        self.step = Self.resolvedStep(for: range, explicitStep: step)
         self.trackWidth = trackWidth
         self.showsPercentage = showsPercentage
+        self.onEditingChanged = onEditingChanged
+    }
+
+    nonisolated public static func resolvedStep(for range: ClosedRange<Double>, explicitStep: Double?) -> Double {
+        if let explicitStep, explicitStep.isFinite, explicitStep > 0 {
+            return explicitStep
+        }
+        let span = range.upperBound - range.lowerBound
+        return span <= 2.0 ? 0.01 : 1.0
+    }
+
+    nonisolated public static func steppedValue(from current: Double, delta: Double, in range: ClosedRange<Double>) -> Double {
+        let clampedCurrent = min(max(current, range.lowerBound), range.upperBound)
+        let candidate = clampedCurrent + delta
+        if candidate >= range.upperBound {
+            return range.upperBound
+        }
+        if candidate <= range.lowerBound {
+            return range.lowerBound
+        }
+        let stepMag = abs(delta)
+        guard stepMag.isFinite, stepMag > 0 else { return candidate }
+        let steps = ((candidate - range.lowerBound) / stepMag).rounded()
+        let snapped = min(max(range.lowerBound + steps * stepMag, range.lowerBound), range.upperBound)
+        let precision = 1_000_000_000.0
+        let cleaned = (snapped * precision).rounded() / precision
+        return min(max(cleaned, range.lowerBound), range.upperBound)
+    }
+
+    nonisolated public static func formattedAccessibilityValue(
+        _ value: Double,
+        in range: ClosedRange<Double>,
+        step: Double,
+        showsPercentage: Bool
+    ) -> String {
+        let clamped = min(max(value, range.lowerBound), range.upperBound)
+        if showsPercentage {
+            return "\(Int(clamped.rounded()))%"
+        }
+        if step >= 1.0 && step.rounded() == step {
+            return "\(Int(clamped.rounded()))"
+        }
+        return String(format: "%.2f", clamped)
     }
 
     private var normalized: CGFloat {
         let span = max(0.0001, range.upperBound - range.lowerBound)
         let clamped = min(max(value, range.lowerBound), range.upperBound)
         return CGFloat((clamped - range.lowerBound) / span)
+    }
+
+    private var formattedValue: String {
+        Self.formattedAccessibilityValue(value, in: range, step: step, showsPercentage: showsPercentage)
     }
 
     public var body: some View {
@@ -676,11 +786,22 @@ public struct NeutralTrackSlider: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
                 .gesture(
-                    DragGesture(minimumDistance: 0).onChanged { drag in
-                        guard isEnabled else { return }
-                        let fraction = min(max((drag.location.x - thumbSize * 0.5) / max(1, usable), 0), 1)
-                        value = range.lowerBound + Double(fraction) * (range.upperBound - range.lowerBound)
-                    }
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { drag in
+                            guard isEnabled else { return }
+                            if !isDragging {
+                                isDragging = true
+                                onEditingChanged?(true)
+                            }
+                            let fraction = min(max((drag.location.x - thumbSize * 0.5) / max(1, usable), 0), 1)
+                            value = range.lowerBound + Double(fraction) * (range.upperBound - range.lowerBound)
+                        }
+                        .onEnded { _ in
+                            if isDragging {
+                                isDragging = false
+                                onEditingChanged?(false)
+                            }
+                        }
                 )
             }
             .frame(width: trackWidth, height: 22)
@@ -693,6 +814,38 @@ public struct NeutralTrackSlider: View {
             }
         }
         .opacity(isEnabled ? 1.0 : 0.40)
+        .accessibilityElement(children: .ignore)
+        .accessibilityRepresentation {
+            let safeUpper = max(range.upperBound, range.lowerBound + max(step, 0.01))
+            Slider(
+                value: Binding(
+                    get: { min(max(value, range.lowerBound), safeUpper) },
+                    set: { newValue in
+                        guard isEnabled else { return }
+                        value = min(max(newValue, range.lowerBound), range.upperBound)
+                    }
+                ),
+                in: range.lowerBound...safeUpper,
+                step: step,
+                onEditingChanged: { editing in
+                    onEditingChanged?(editing)
+                }
+            )
+            .accessibilityValue(formattedValue)
+            .accessibilityAdjustableAction { direction in
+                guard isEnabled else { return }
+                onEditingChanged?(true)
+                switch direction {
+                case .increment:
+                    value = Self.steppedValue(from: value, delta: step, in: range)
+                case .decrement:
+                    value = Self.steppedValue(from: value, delta: -step, in: range)
+                @unknown default:
+                    break
+                }
+                onEditingChanged?(false)
+            }
+        }
     }
 }
 

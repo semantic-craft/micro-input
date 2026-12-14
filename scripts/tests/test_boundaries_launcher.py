@@ -192,3 +192,80 @@ mi-macos = { path = "../mi-macos" }
             ),
             [],
         )
+
+    def test_raw_accessibility_identifier_guard(self):
+        bad_swift = '\n'.join([
+            'Button("Connect") {}',
+            '    .accessibilityIdentifier("header-connect")',
+            'button.setAccessibilityIdentifier("status-bar")',
+            'Text("x").accessibilityIdentifier(#"raw-id"#)',
+            'Text("y").accessibilityIdentifier(',
+            '    "multiline-id"',
+            ')',
+            'Text("s").accessibilityIdentifier(String("raw"))',
+            'Text("t").accessibilityIdentifier(flag ? "a" : "b")',
+            'Text("l").accessibility(identifier: "raw")',
+            'Text("v").accessibilityIdentifier(rawVar)',
+            'Text("p").accessibilityIdentifier(AccessibilityID.lightingTestPreview("auto"))',
+            'let interp = "\\(flag ? "/*" : "ok")"',
+            'Text("after-interp").accessibilityIdentifier("after-interp")',
+            'let rawBlock = #"/* not a comment"#',
+            'Text("after-raw").accessibilityIdentifier("after-raw")',
+            'let multi = """',
+            '/* not a block comment',
+            '"""',
+            'Text("after-multi").accessibilityIdentifier("after-multi")',
+        ])
+        hits = module.find_raw_accessibility_identifier(
+            "app/MicroInput/Sources/MicroInputUI/ClassicWorkbenchView.swift",
+            bad_swift,
+        )
+        self.assertEqual(len(hits), 12, hits)
+        self.assertIn("AccessibilityID", hits[0])
+        joined_hits = '\n'.join(hits)
+        for marker in (
+            '"header-connect"',
+            '"status-bar"',
+            '#"raw-id"#',
+            'String("raw")',
+            'flag ? "a" : "b"',
+            'identifier: "raw"',
+            'rawVar',
+            '"auto"',
+            '"after-interp"',
+            '"after-raw"',
+            '"after-multi"',
+        ):
+            self.assertIn(marker, joined_hits)
+
+        good_swift = '\n'.join([
+            '// .accessibilityIdentifier("commented-out")',
+            '/* button.setAccessibilityIdentifier("block-comment") */',
+            'let doc = ".accessibilityIdentifier(\\"inside-string\\")"',
+            'let interpComment = "prefix \\(flag ? /* .accessibilityIdentifier("c") */ 1 : 2)"',
+            'Button("Connect") {}',
+            '    .accessibilityIdentifier(AccessibilityID.headerConnect)',
+            '    .accessibilityIdentifier(AccessibilityID.boardKey(slot))',
+            'button.setAccessibilityIdentifier(AccessibilityID.statusBarButton)',
+        ])
+        self.assertEqual(
+            module.find_raw_accessibility_identifier(
+                "app/MicroInput/Sources/MicroInputUI/ClassicWorkbenchView.swift",
+                good_swift,
+            ),
+            [],
+        )
+        self.assertEqual(
+            module.find_raw_accessibility_identifier(
+                "app/MicroInput/Sources/MicroInputUI/AccessibilityRegistry.swift",
+                bad_swift,
+            ),
+            [],
+        )
+        self.assertEqual(
+            module.find_raw_accessibility_identifier(
+                "app/MicroInput/Tests/MicroInputTests/AccessibilityRegistryTests.swift",
+                bad_swift,
+            ),
+            [],
+        )
