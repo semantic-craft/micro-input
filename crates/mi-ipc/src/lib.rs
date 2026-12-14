@@ -1,3 +1,5 @@
+pub mod agent_protocol;
+pub mod server;
 mod ws;
 
 use std::io::{Read, Write};
@@ -76,18 +78,66 @@ pub(crate) fn validate_socket_path(
     Ok(uid)
 }
 
+pub(crate) fn validate_private_socket_for_client(
+    path: &Path,
+) -> Result<libc::uid_t, UnixTransportError> {
+    let uid = unsafe { libc::getuid() };
+    let metadata = std::fs::symlink_metadata(path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            UnixTransportError::Unavailable
+        } else {
+            UnixTransportError::InvalidPeer
+        }
+    })?;
+    if metadata.file_type().is_symlink()
+        || !metadata.file_type().is_socket()
+        || metadata.uid() != uid
+        || metadata.mode() & 0o077 != 0
+    {
+        return Err(UnixTransportError::InvalidPeer);
+    }
+    let parent = path.parent().ok_or(UnixTransportError::InvalidPeer)?;
+    let parent_meta =
+        std::fs::symlink_metadata(parent).map_err(|_| UnixTransportError::InvalidPeer)?;
+    if parent_meta.file_type().is_symlink()
+        || !parent_meta.is_dir()
+        || parent_meta.uid() != uid
+        || parent_meta.mode() & 0o077 != 0
+    {
+        return Err(UnixTransportError::InvalidPeer);
+    }
+    Ok(uid)
+}
+
+pub(crate) fn is_unix_socket_live(path: &Path) -> bool {
+    match UnixStream::connect(path) {
+        Ok(stream) => {
+            drop(stream);
+            true
+        }
+        Err(err) => !matches!(
+            err.kind(),
+            std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+        ),
+    }
+}
+
 pub(crate) fn connect_unix_with_peer_uid(
     path: &Path,
     timeout: Duration,
     expected_uid: libc::uid_t,
 ) -> Result<UnixStream, UnixTransportError> {
     let stream = UnixStream::connect(path).map_err(|_| UnixTransportError::Unavailable)?;
-    stream
-        .set_read_timeout(Some(timeout))
-        .map_err(|_| UnixTransportError::Unavailable)?;
-    stream
-        .set_write_timeout(Some(timeout))
-        .map_err(|_| UnixTransportError::Unavailable)?;
+    if let Err(err) = stream.set_read_timeout(Some(timeout)) {
+        if err.raw_os_error() != Some(libc::EINVAL) {
+            return Err(UnixTransportError::Unavailable);
+        }
+    }
+    if let Err(err) = stream.set_write_timeout(Some(timeout)) {
+        if err.raw_os_error() != Some(libc::EINVAL) {
+            return Err(UnixTransportError::Unavailable);
+        }
+    }
     let mut peer_uid: libc::uid_t = 0;
     let mut peer_gid: libc::gid_t = 0;
     let peer_rc = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut peer_uid, &mut peer_gid) };
@@ -144,6 +194,11 @@ impl UnixJsonTransport {
         self.exchange(request_bytes, SocketPolicy::Private)
     }
 
+    pub fn exchange_concurrent(&self, request_bytes: &[u8]) -> Result<Vec<u8>, UnixTransportError> {
+        let uid = validate_private_socket_for_client(&self.path)?;
+        self.exchange_connected(request_bytes, uid)
+    }
+
     pub fn exchange_owner_writable_socket(
         &self,
         request_bytes: &[u8],
@@ -158,6 +213,14 @@ impl UnixJsonTransport {
     ) -> Result<Vec<u8>, UnixTransportError> {
         let _guard = self.lock_path();
         let uid = validate_socket_path(&self.path, policy)?;
+        self.exchange_connected(request_bytes, uid)
+    }
+
+    fn exchange_connected(
+        &self,
+        request_bytes: &[u8],
+        uid: libc::uid_t,
+    ) -> Result<Vec<u8>, UnixTransportError> {
         if request_bytes.len() > self.request_limit || request_bytes.contains(&b'\n') {
             return Err(UnixTransportError::InvalidReply);
         }
@@ -165,9 +228,14 @@ impl UnixJsonTransport {
         let mut frame = Vec::with_capacity(request_bytes.len() + 1);
         frame.extend_from_slice(request_bytes);
         frame.push(b'\n');
-        stream
-            .write_all(&frame)
-            .map_err(|_| UnixTransportError::Unavailable)?;
+        if let Err(err) = stream.write_all(&frame) {
+            if !matches!(
+                err.kind(),
+                std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+            ) {
+                return Err(UnixTransportError::Unavailable);
+            }
+        }
         let mut response = Vec::new();
         let mut buf = [0u8; 1024];
         while response.len() <= self.response_limit {

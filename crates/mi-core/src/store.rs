@@ -605,6 +605,8 @@ pub struct WorkbenchStore {
     input_lost_session: Option<u64>,
     projection_generation: u64,
     projection: WorkbenchProjection,
+    pub(crate) agent_confirm_tokens: crate::agent_gateway::ConfirmTokenStore,
+    agent_server: Option<mi_ipc::server::UnixJsonServer>,
 }
 
 impl WorkbenchStore {
@@ -775,6 +777,8 @@ impl WorkbenchStore {
             input_lost_session: None,
             projection_generation: 0,
             projection: WorkbenchProjection::default(),
+            agent_confirm_tokens: crate::agent_gateway::ConfirmTokenStore::default(),
+            agent_server: None,
         };
 
         store.sync_routing_snapshot();
@@ -816,6 +820,10 @@ impl WorkbenchStore {
             store.apply_locale_transition(initial_locale);
         }
         store.commit_runtime_update();
+        store.agent_server = crate::agent_gateway::start_agent_ipc_server(
+            &store.config.document_dir,
+            store.hardware_event_tx.clone(),
+        );
         Ok(store)
     }
 
@@ -1062,7 +1070,215 @@ impl WorkbenchStore {
         if dirty || self.external_runtime_dirty() {
             self.commit_runtime_update();
         }
+        self.drain_pending_agent_rpcs();
         self.projection_generation != before_gen
+    }
+
+    fn drain_pending_agent_rpcs(&mut self) {
+        let rpcs = self.hardware_event_tx.take_agent_rpcs();
+        if rpcs.is_empty() {
+            return;
+        }
+        for rpc in rpcs {
+            if !rpc.try_claim() {
+                continue;
+            }
+            let response = crate::agent_gateway::handle_request(self, rpc.request);
+            rpc.reply.send(response);
+        }
+        if self.external_runtime_dirty() {
+            self.commit_runtime_update();
+        }
+    }
+
+    pub fn agent_socket_path(&self) -> Option<PathBuf> {
+        self.agent_server.as_ref().map(|s| s.path().to_path_buf())
+    }
+
+    pub fn handle_agent_rpc(
+        &mut self,
+        request: mi_ipc::agent_protocol::AgentRpcRequest,
+    ) -> mi_ipc::agent_protocol::AgentRpcResponse {
+        crate::agent_gateway::handle_request(self, request)
+    }
+
+    pub(crate) fn observed_firmware_version_for_agent(&self) -> Option<String> {
+        self.observed_firmware_version()
+    }
+
+    pub(crate) fn has_active_v070_device_for_agent(&self) -> bool {
+        self.has_active_v070_device()
+    }
+
+    pub(crate) fn resolved_active_profile_id_for_agent(&self) -> Option<String> {
+        self.resolved_active_profile_id()
+    }
+
+    pub(crate) fn active_profile_display_name_for_agent(&self) -> String {
+        self.active_profile_display_name()
+    }
+
+    pub(crate) fn device_session_connected_for_agent(&self) -> bool {
+        self.device_session_connected()
+    }
+
+    pub(crate) fn resolve_action_by_id_for_agent(
+        &self,
+        action_id: &str,
+    ) -> Result<Action, WorkbenchError> {
+        self.resolve_action_by_id(action_id)
+    }
+
+    pub(crate) fn is_protected_oai_profile_for_agent(&self, profile_id: &str) -> bool {
+        self.is_protected_oai_profile(profile_id)
+    }
+
+    pub(crate) fn require_awake_for_agent(&self) -> Result<(), WorkbenchError> {
+        self.require_awake()
+    }
+
+    pub(crate) fn is_active_lighting_protected_with_selection_for_agent(
+        &self,
+        selected_profile_id: Option<&str>,
+        selected_layer_id: Option<&str>,
+    ) -> bool {
+        if self.six_layer_state.installation.is_some() || self.six_layer_running.is_some() {
+            return false;
+        }
+        let Some(active_pid) = self.resolved_active_profile_id() else {
+            return false;
+        };
+        let doc = &self.document_store.draft.document;
+        let Some(profile) = doc.editable.graph.profiles.get(&active_pid) else {
+            return false;
+        };
+        if selected_profile_id == Some(active_pid.as_str()) {
+            if let Some(lid) = selected_layer_id {
+                if profile.layer_order.iter().any(|id| id == lid) {
+                    return doc.is_protected_oai_layer(lid);
+                }
+            }
+        }
+        profile
+            .layer_order
+            .first()
+            .is_some_and(|lid| doc.is_protected_oai_layer(lid))
+    }
+
+    pub(crate) fn is_firmware_update_reserved_for_agent(&self) -> bool {
+        self.firmware_update.reserved() || self.firmware_update.projection.busy
+    }
+
+    pub(crate) fn is_document_store_blocked_for_agent(&mut self) -> bool {
+        self.document_store.draft.read_only
+            || self.document_store.host_store().draft.read_only
+            || self.document_store.host_store().favorite_actions().is_err()
+            || self.document_store.update(|_| Ok(())).is_err()
+    }
+
+    pub(crate) fn can_begin_lighting_preview_for_agent(
+        &self,
+        target_layer_id: &str,
+        simulated_lighting: Option<&mi_model::lighting::Lighting>,
+    ) -> Result<(), WorkbenchError> {
+        self.require_awake()?;
+        if self
+            .document_store
+            .draft
+            .document
+            .is_protected_oai_layer(target_layer_id)
+        {
+            return Err(WorkbenchError::ProtectedLayerLocked);
+        }
+        if self.is_lighting_preview_busy() {
+            return Err(WorkbenchError::Routing(
+                "灯光预览已在进行中或正在切换".into(),
+            ));
+        }
+        let lights = match simulated_lighting {
+            Some(simulated) => simulated.clone(),
+            None => self
+                .document_store
+                .draft
+                .document
+                .lighting(target_layer_id)
+                .map_err(|_| {
+                    WorkbenchError::Routing(
+                        "当前图层尚未配置双区灯效，请先初始化灯效后再预览".into(),
+                    )
+                })?,
+        };
+        if let Err(err) = lighting_preview_store::validate_lighting_for_preview(&lights) {
+            return Err(WorkbenchError::Routing(format!(
+                "当前灯光配置无效，无法启动硬件预览：{err}"
+            )));
+        }
+        if self
+            .config
+            .lighting_preview_starter
+            .requires_verified_session()
+        {
+            if self.firmware_update.reserved() {
+                return Err(WorkbenchError::Routing(
+                    "固件更新流程正在占用设备，请结束后再试".into(),
+                ));
+            }
+            if self.six_layer_job.is_some() {
+                return Err(WorkbenchError::Routing(
+                    "六层操作正在进行，请稍后重试灯光预览".into(),
+                ));
+            }
+            if let Some(running) = &self.six_layer_running {
+                if !running.readiness.configuration_observed
+                    || !running.readiness.keyboard_grabbed
+                    || running.receiver.failure().is_some()
+                {
+                    return Err(WorkbenchError::Routing(
+                        "六层 USB 独占会话尚未就绪，无法启动硬件灯光预览".into(),
+                    ));
+                }
+            } else {
+                let session = self.device_session.as_ref().ok_or_else(|| {
+                    WorkbenchError::Routing(
+                        "尚未连接已核验的 USB 专用独占键盘，无法启动硬件灯光预览".into(),
+                    )
+                })?;
+                if session.is_disconnected() || !session.has_exclusive_vendor_link() {
+                    return Err(WorkbenchError::Routing(
+                        "需要已连接的 USB 专用独占会话".into(),
+                    ));
+                }
+                if !self.hardware_rpc_verified {
+                    return Err(WorkbenchError::Routing(
+                        "正在核验 USB 键盘会话，请稍后再试".into(),
+                    ));
+                }
+                if session.request_count() >= 900 {
+                    return Err(WorkbenchError::Routing(
+                        "当前 USB 会话请求配额即将耗尽，请稍后重试预览".into(),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn preserve_modal_around<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        let prev_modal = self.active_modal.clone();
+        let out = f(self);
+        let keep_updated_lighting = matches!(
+            (&prev_modal, &self.active_modal),
+            (
+                Some(EditorModalProjection::LightingEditor(_)),
+                Some(EditorModalProjection::LightingEditor(_))
+            )
+        );
+        if !keep_updated_lighting && self.active_modal != prev_modal {
+            self.active_modal = prev_modal;
+            self.projection.active_modal = self.active_modal.clone();
+            self.commit_runtime_update();
+        }
+        out
     }
 
     pub fn six_layer_state(&self) -> &crate::six_layer_runtime::SavedSixLayerState {
@@ -2127,6 +2343,9 @@ impl WorkbenchStore {
         self.end_lighting_preview_blocking(LightingPreviewStopReason::SystemTerminate);
         self.teardown_v070_session_sa_rgb();
         self.hardware_event_tx.close();
+        if let Some(mut server) = self.agent_server.take() {
+            server.shutdown();
+        }
         self.wake_live_session_poller();
         if let Some(session) = &self.device_session {
             session.disconnect();
@@ -2148,6 +2367,9 @@ impl Drop for WorkbenchStore {
         self.detach_lighting_preview_on_drop();
         self.teardown_v070_session_sa_rgb();
         self.hardware_event_tx.close();
+        if let Some(mut server) = self.agent_server.take() {
+            server.shutdown();
+        }
         self.wake_live_session_poller();
         if let Some(session) = &self.device_session {
             session.disconnect();

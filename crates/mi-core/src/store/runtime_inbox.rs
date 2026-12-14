@@ -3,7 +3,7 @@ use mi_session::InputEventKind;
 use std::{
     collections::VecDeque,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
         Arc, Mutex,
     },
 };
@@ -14,6 +14,88 @@ pub(super) const INPUT_BATCH: usize = 32;
 pub(super) const CONTROL_BATCH: usize = 10;
 pub(super) const V070_PROFILE_LAYER_CAPACITY: usize = 16;
 pub(super) const CHEAT_SHEET_NOTIF_CAPACITY: usize = 16;
+pub(crate) const AGENT_RPC_CAPACITY: usize = 16;
+
+pub(crate) struct AgentReplySender(
+    std::sync::mpsc::SyncSender<mi_ipc::agent_protocol::AgentRpcResponse>,
+);
+
+impl AgentReplySender {
+    pub(crate) fn send(self, response: mi_ipc::agent_protocol::AgentRpcResponse) {
+        let _ = self.0.send(response);
+    }
+}
+
+pub(crate) fn agent_reply_channel() -> (
+    AgentReplySender,
+    std::sync::mpsc::Receiver<mi_ipc::agent_protocol::AgentRpcResponse>,
+) {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    (AgentReplySender(tx), rx)
+}
+
+const RPC_PENDING: u8 = 0;
+const RPC_CLAIMED: u8 = 1;
+const RPC_CANCELLED: u8 = 2;
+
+#[derive(Clone, Default)]
+pub(crate) struct AgentRpcClaim(Arc<AtomicU8>);
+
+impl AgentRpcClaim {
+    pub(crate) fn new() -> Self {
+        Self(Arc::new(AtomicU8::new(RPC_PENDING)))
+    }
+
+    pub(crate) fn try_claim(&self) -> bool {
+        self.0
+            .compare_exchange(
+                RPC_PENDING,
+                RPC_CLAIMED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    pub(crate) fn try_cancel(&self) -> bool {
+        self.0
+            .compare_exchange(
+                RPC_PENDING,
+                RPC_CANCELLED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Acquire) == RPC_CANCELLED
+    }
+}
+
+pub(crate) struct PendingAgentRpc {
+    pub request: mi_ipc::agent_protocol::AgentRpcRequest,
+    pub reply: AgentReplySender,
+    pub claim: AgentRpcClaim,
+}
+
+impl PendingAgentRpc {
+    pub(crate) fn try_claim(&self) -> bool {
+        self.claim.try_claim()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.claim.is_cancelled()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AgentRpcEnqueueError {
+    Closed,
+    Busy,
+}
 
 fn detach_if_preview_started(event: HardwareLoopEvent) {
     if let HardwareLoopEvent::LightingPreviewStarted {
@@ -42,6 +124,7 @@ struct Pending {
     encoder_hold_timer: Option<HardwareLoopEvent>,
     lighting_preview_started: Option<HardwareLoopEvent>,
     lighting_preview_ended: Option<HardwareLoopEvent>,
+    agent_rpc: VecDeque<PendingAgentRpc>,
 }
 
 impl Pending {
@@ -59,6 +142,7 @@ impl Pending {
             || self.encoder_hold_timer.is_some()
             || self.lighting_preview_started.is_some()
             || self.lighting_preview_ended.is_some()
+            || !self.agent_rpc.is_empty()
     }
 }
 
@@ -96,6 +180,28 @@ impl RuntimeInbox {
 
     pub(crate) fn is_closed(&self) -> bool {
         self.pending.lock().unwrap().closed
+    }
+
+    pub(crate) fn send_agent_rpc(&self, rpc: PendingAgentRpc) -> Result<(), AgentRpcEnqueueError> {
+        {
+            let mut pending = self.pending.lock().unwrap();
+            if pending.closed {
+                return Err(AgentRpcEnqueueError::Closed);
+            }
+            if pending.agent_rpc.len() >= AGENT_RPC_CAPACITY {
+                return Err(AgentRpcEnqueueError::Busy);
+            }
+            pending.agent_rpc.push_back(rpc);
+        }
+        self.ready.notify_one();
+        self.notify_wake();
+        Ok(())
+    }
+
+    pub(super) fn take_agent_rpcs(&self) -> Vec<PendingAgentRpc> {
+        self.wake_signaled.store(false, Ordering::SeqCst);
+        let mut pending = self.pending.lock().unwrap();
+        pending.agent_rpc.drain(..).collect()
     }
     pub(super) fn open_source(&self, session_id: u64) {
         let mut pending = self.pending.lock().unwrap();
@@ -725,5 +831,92 @@ mod tests {
             })
             .collect();
         assert_eq!(bounded_layers, (5_u8..=20).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn agent_rpc_queue_bounds_at_16_wakes_owner_survives_open_source_and_closes_cleanly() {
+        use mi_ipc::agent_protocol::{AgentRpcOp, AgentRpcRequest, AgentRpcResponse};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let inbox = RuntimeInbox::default();
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_clone = Arc::clone(&wakes);
+        inbox.set_wake_callback(Some(Arc::new(move || {
+            wakes_clone.fetch_add(1, Ordering::AcqRel);
+        })));
+
+        let mut receivers = Vec::new();
+        for _ in 0..AGENT_RPC_CAPACITY {
+            let (tx, rx) = agent_reply_channel();
+            inbox
+                .send_agent_rpc(PendingAgentRpc {
+                    request: AgentRpcRequest::new(AgentRpcOp::Status),
+                    reply: tx,
+                    claim: AgentRpcClaim::new(),
+                })
+                .unwrap();
+            receivers.push(rx);
+        }
+        assert!(inbox.has_pending());
+        assert_eq!(wakes.load(Ordering::Acquire), 1);
+
+        let (overflow_tx, _overflow_rx) = agent_reply_channel();
+        assert_eq!(
+            inbox.send_agent_rpc(PendingAgentRpc {
+                request: AgentRpcRequest::new(AgentRpcOp::Status),
+                reply: overflow_tx,
+                claim: AgentRpcClaim::new(),
+            }),
+            Err(AgentRpcEnqueueError::Busy)
+        );
+
+        inbox.open_source(42);
+        let drained = inbox.take_agent_rpcs();
+        assert_eq!(drained.len(), AGENT_RPC_CAPACITY);
+        assert!(!inbox.has_pending());
+        for rpc in drained {
+            assert!(rpc.try_claim());
+            rpc.reply
+                .send(AgentRpcResponse::ok(serde_json::json!({"ok": true})));
+        }
+        for rx in receivers {
+            assert!(rx.recv().unwrap().ok);
+        }
+
+        let (cancel_tx, _cancel_rx) = agent_reply_channel();
+        let cancel_claim = AgentRpcClaim::new();
+        inbox
+            .send_agent_rpc(PendingAgentRpc {
+                request: AgentRpcRequest::new(AgentRpcOp::Status),
+                reply: cancel_tx,
+                claim: cancel_claim.clone(),
+            })
+            .unwrap();
+        assert!(cancel_claim.try_cancel());
+        let cancelled_batch = inbox.take_agent_rpcs();
+        assert_eq!(cancelled_batch.len(), 1);
+        assert!(cancelled_batch[0].is_cancelled());
+        assert!(!cancelled_batch[0].try_claim());
+
+        let (tx, rx) = agent_reply_channel();
+        inbox
+            .send_agent_rpc(PendingAgentRpc {
+                request: AgentRpcRequest::new(AgentRpcOp::Status),
+                reply: tx,
+                claim: AgentRpcClaim::new(),
+            })
+            .unwrap();
+        inbox.close();
+        assert!(rx.recv().is_err());
+
+        let (closed_tx, _closed_rx) = agent_reply_channel();
+        assert_eq!(
+            inbox.send_agent_rpc(PendingAgentRpc {
+                request: AgentRpcRequest::new(AgentRpcOp::Status),
+                reply: closed_tx,
+                claim: AgentRpcClaim::new(),
+            }),
+            Err(AgentRpcEnqueueError::Closed)
+        );
     }
 }
