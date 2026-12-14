@@ -76,6 +76,10 @@ _SUBSECOND_REPEATING_TIMER_RE = re.compile(
     r'\bTimer\s*(?:\(\s*timeInterval\s*:|\.scheduledTimer\s*\(\s*withTimeInterval\s*:)\s*'
     r'(0?\.\d+)\s*,[^)\n]{0,120}\brepeats\s*:\s*true\b'
 )
+_RAW_ACCESSIBILITY_IDENTIFIER_RE = re.compile(
+    r'\.(?:setAccessibilityIdentifier|accessibilityIdentifier)\s*\(\s*#*"'
+)
+_ACCESSIBILITY_REGISTRY_REL_PATH = 'app/MicroInput/Sources/MicroInputUI/AccessibilityRegistry.swift'
 _EXPECTED_FFI_EXPORTS = frozenset({
     'mi_core_run_qa_from_env',
     'mi_core_acquire_instance_lock',
@@ -623,6 +627,24 @@ def find_forbidden_repeating_subsecond_timer(rel_path: str, swift_src: str) -> l
     return violations
 
 
+def find_raw_accessibility_identifier(rel_path: str, swift_src: str) -> list[str]:
+    if rel_path == _ACCESSIBILITY_REGISTRY_REL_PATH:
+        return []
+    clean_src = _blank_swift_comments(swift_src)
+    lines = clean_src.splitlines()
+    violations: list[str] = []
+    seen_lines: set[int] = set()
+    for match in _RAW_ACCESSIBILITY_IDENTIFIER_RE.finditer(clean_src):
+        lineno = clean_src.count('\n', 0, match.start()) + 1
+        if lineno not in seen_lines:
+            seen_lines.add(lineno)
+            violations.append(
+                f'{rel_path}:{lineno}: raw accessibility identifier literal; '
+                f'use AccessibilityID.* from AccessibilityRegistry.swift: {lines[lineno - 1].strip()}'
+            )
+    return violations
+
+
 def run_boundary_checks(root: Path = ROOT) -> None:
     assert not (root / 'crates/mi-gpui').exists(), 'Retired crates/mi-gpui directory still exists'
     assert not (root / 'crates/mi-ffi/src/bin/uniffi-bindgen.rs').exists(), 'UniFFI bindgen is forbidden in mi-ffi'
@@ -732,6 +754,14 @@ def run_boundary_checks(root: Path = ROOT) -> None:
     ]
     assert not timer_violations, (
         'Hardcoded sub-second repeating Swift Timer violation:\n  ' + '\n  '.join(timer_violations)
+    )
+    raw_ax_id_violations = [
+        v
+        for rel, swift_text in sorted(all_swift_sources.items())
+        for v in find_raw_accessibility_identifier(rel, swift_text)
+    ]
+    assert not raw_ax_id_violations, (
+        'Raw SwiftUI/AppKit accessibilityIdentifier literal violation:\n  ' + '\n  '.join(raw_ax_id_violations)
     )
 
     ffi_tree_output = subprocess.check_output(

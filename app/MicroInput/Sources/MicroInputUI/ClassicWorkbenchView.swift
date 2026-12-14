@@ -168,6 +168,7 @@ struct WorkbenchHeaderBarView: View {
                 }
                 .surfaceButton(.primary)
                 .fixedSize()
+                .accessibilityIdentifier(AccessibilityID.headerConnect)
             }
 
             if let powerStatus = h.powerStatus {
@@ -190,6 +191,7 @@ struct WorkbenchHeaderBarView: View {
             )
             .toggleStyle(NeutralSwitchToggleStyle(showsLabel: true, allowsKeyboardFocus: false))
             .fixedSize()
+            .accessibilityIdentifier(AccessibilityID.headerExecutionToggle)
 
             HStack(spacing: 6) {
                 Button {
@@ -201,6 +203,8 @@ struct WorkbenchHeaderBarView: View {
                 .disabled(!h.canUndo)
                 .keyboardShortcut("z", modifiers: [.command])
                 .help(store.tr("撤销上一步修改 (⌘Z)"))
+                .accessibilityLabel(store.tr("撤销"))
+                .accessibilityIdentifier(AccessibilityID.headerUndo)
 
                 Button {
                     store.dispatch("header", "Redo")
@@ -211,6 +215,8 @@ struct WorkbenchHeaderBarView: View {
                 .disabled(!h.canRedo)
                 .keyboardShortcut("z", modifiers: [.command, .shift])
                 .help(store.tr("重做上一步修改 (⇧⌘Z)"))
+                .accessibilityLabel(store.tr("重做"))
+                .accessibilityIdentifier(AccessibilityID.headerRedo)
 
                 Button {
                     store.dispatch("overlay", "ToggleCheatSheet")
@@ -223,6 +229,8 @@ struct WorkbenchHeaderBarView: View {
                 }
                 .surfaceButton(.secondary)
                 .fixedSize()
+                .accessibilityIdentifier(AccessibilityID.headerCheatsheet)
+                .accessibilityValue(h.cheatSheetVisible ? "on" : "off")
             }
         }
         .padding(.horizontal, 16)
@@ -279,6 +287,7 @@ private struct WorkbenchSidebarView: View {
                         .menuIndicator(.hidden)
                         .focusEffectDisabled()
                         .fixedSize()
+                        .accessibilityIdentifier(AccessibilityID.profilesManageMenu)
 
                         Menu {
                             Button(store.tr("导入预设文件…")) {
@@ -313,6 +322,7 @@ private struct WorkbenchSidebarView: View {
                         .menuIndicator(.hidden)
                         .focusEffectDisabled()
                         .fixedSize()
+                        .accessibilityIdentifier(AccessibilityID.profilesImportExportMenu)
                     }
                 }
 
@@ -332,6 +342,8 @@ private struct WorkbenchSidebarView: View {
                     }
                     .padding(8)
                 }
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier(AccessibilityID.profilesList)
             }
 
             if s.unifiedProfileMode {
@@ -354,6 +366,7 @@ private struct WorkbenchSidebarView: View {
                             )
                             .labelsHidden()
                             .toggleStyle(NeutralSwitchToggleStyle())
+                            .accessibilityIdentifier(AccessibilityID.profilesShowOtherToggle)
                         }
                     }
                 }
@@ -380,6 +393,7 @@ private struct WorkbenchSidebarView: View {
                             )
                             .labelsHidden()
                             .toggleStyle(NeutralSwitchToggleStyle())
+                            .accessibilityIdentifier(AccessibilityID.profilesShowOtherToggle)
                         }
                         if showHardwareLayerSync {
                             SettingsRow(
@@ -397,7 +411,7 @@ private struct WorkbenchSidebarView: View {
                                 .labelsHidden()
                                 .toggleStyle(NeutralSwitchToggleStyle())
                                 .disabled(store.v070Hardware.busy)
-                                .accessibilityIdentifier("v070-auto-layer-sync")
+                                .accessibilityIdentifier(AccessibilityID.profilesV070AutoLayerSync)
                             }
                         }
                     }
@@ -500,7 +514,7 @@ private struct QuickSwitchSideButtonSettingsCard: View {
                         ),
                         minTriggerWidth: 168
                     )
-                    .accessibilityIdentifier("side-button-behavior-picker")
+                    .accessibilityIdentifier(AccessibilityID.profilesSideButtonBehavior)
                 }
 
                 if !editableRows.isEmpty {
@@ -546,7 +560,7 @@ private struct QuickSwitchSideButtonSettingsCard: View {
                                 }
                                 .buttonStyle(.plain)
                                 .focusEffectDisabled()
-                                .accessibilityIdentifier("quick-switch-member-\(row.profileId)")
+                                .accessibilityIdentifier(AccessibilityID.profilesQuickSwitchMember(row.profileId))
                                 .accessibilityAddTraits(isMember ? .isSelected : [])
                             }
                         }
@@ -556,7 +570,8 @@ private struct QuickSwitchSideButtonSettingsCard: View {
                 }
             }
         }
-        .accessibilityIdentifier("quick-switch-side-button-card")
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(AccessibilityID.profilesSideButtonCard)
     }
 }
 
@@ -613,6 +628,9 @@ private struct SidebarProfileRowButton: View, Equatable {
             }
             .buttonStyle(.plain)
             .focusEffectDisabled()
+            .accessibilityIdentifier(AccessibilityID.profilesRow(row.profileId))
+            .accessibilityAddTraits(row.isSelected ? .isSelected : [])
+            .accessibilityValue(row.isActiveHost ? "active" : (row.isSelected ? "selected" : "idle"))
 
             if unifiedProfileMode && !row.isProtectedOai {
                 Button {
@@ -629,7 +647,8 @@ private struct SidebarProfileRowButton: View, Equatable {
                 .padding(.trailing, 6)
                 .help(L10n.tr(isQuickSwitchMember ? "移出常用轮切方案" : "加入常用轮切方案", locale))
                 .accessibilityLabel(L10n.tr(isQuickSwitchMember ? "移出常用轮切方案" : "加入常用轮切方案", locale))
-                .accessibilityIdentifier("profile-row-quick-switch-\(row.profileId)")
+                .accessibilityIdentifier(AccessibilityID.profilesQuickSwitchStar(row.profileId))
+                .accessibilityValue(isQuickSwitchMember ? "on" : "off")
             }
         }
         .background(
@@ -670,6 +689,7 @@ struct BoardLayersPanel: View {
                 }
                 .surfaceButton(.ghost)
                 .help(store.tr("档位 1 未接管时保留原厂按键，接管后按当前方案执行；档位 2 / 3 / 4 默认为 Antigravity / DeepSeek Harness / Cursor，档位 5 / 6 留空"))
+                .accessibilityIdentifier(AccessibilityID.deviceBoardReset)
             }
 
             SettingsCard {
@@ -709,7 +729,7 @@ struct BoardLayersPanel: View {
                             }
                             .buttonStyle(.plain)
                             .focusEffectDisabled()
-                            .accessibilityIdentifier("board-preview-\(row.layer)")
+                            .accessibilityIdentifier(AccessibilityID.deviceBoardPreview(row.layer))
 
                             SelectDropdown(
                                 options: options,
@@ -719,7 +739,7 @@ struct BoardLayersPanel: View {
                             ) { chosen in
                                 assign(row.layer, chosen == Self.unassignedValue ? nil : chosen)
                             }
-                            .accessibilityIdentifier("board-assignment-\(row.layer)")
+                            .accessibilityIdentifier(AccessibilityID.deviceBoardAssignment(row.layer))
                         }
                         .padding(.horizontal, 20)
                         .padding(.vertical, 12)
@@ -738,6 +758,7 @@ struct BoardLayersPanel: View {
                             store.dispatch("sidebar", "PreviewUsbStartup")
                         }
                         .surfaceButton(.ghost)
+                        .accessibilityIdentifier(AccessibilityID.deviceBoardUsbPreview)
 
                         SelectDropdown(
                             options: options,
@@ -748,6 +769,7 @@ struct BoardLayersPanel: View {
                             let payload: Any = chosen == Self.unassignedValue ? NSNull() : chosen
                             store.dispatch("sidebar", ["SetUsbStartupProfile": payload])
                         }
+                        .accessibilityIdentifier(AccessibilityID.deviceBoardUsbStartup)
                     }
                 }
 
@@ -761,14 +783,14 @@ struct BoardLayersPanel: View {
                                 store.dispatch("sidebar", "RestoreBoardLayers")
                             }
                             .surfaceButton(.ghost)
-                            .accessibilityIdentifier("board-restore")
+                            .accessibilityIdentifier(AccessibilityID.deviceBoardRestore)
                         }
                         Button(store.tr("应用到键盘")) {
                             store.dispatch("sidebar", "ProvisionBoardLayers")
                         }
                         .surfaceButton(.primary)
                         .disabled(!board.canApply)
-                        .accessibilityIdentifier("board-apply")
+                        .accessibilityIdentifier(AccessibilityID.deviceBoardApply)
                     }
                 }
             }
@@ -825,7 +847,8 @@ private struct WorkbenchNavigationView: View {
             }
             .buttonStyle(.plain)
             .focusEffectDisabled()
-            .accessibilityIdentifier("navigation-version-badge")
+            .accessibilityIdentifier(AccessibilityID.navVersionBadge)
+            .accessibilityValue(versionLabel)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 24)
@@ -870,7 +893,7 @@ private struct WorkbenchNavigationView: View {
                 }
                 .buttonStyle(.plain)
                 .focusEffectDisabled()
-                .accessibilityIdentifier("navigation-\(item.symbol)")
+                .accessibilityIdentifier(AccessibilityID.navItem(symbol: item.symbol))
                 .accessibilityAddTraits(isSelected ? .isSelected : [])
             }
         }
@@ -932,6 +955,7 @@ private struct WorkbenchSettingsPage: View {
                                 }
                                 .surfaceButton(.secondary)
                                 .disabled(!store.canvas.canAddLighting)
+                                .accessibilityIdentifier(AccessibilityID.lightingEditLayer)
                             }
                         }
                     }
@@ -949,6 +973,7 @@ private struct WorkbenchSettingsPage: View {
                                     store.dispatch("header", "ConnectKeyboard")
                                 }
                                 .surfaceButton(.primary)
+                                .accessibilityIdentifier(AccessibilityID.deviceConnect)
                             }
                             if !store.sidebar.unifiedProfileMode {
                                 SettingsRow(store.tr("当前档位状态"), subtitle: store.sidebar.boardLayers.observedStatus)
@@ -970,7 +995,7 @@ private struct WorkbenchSettingsPage: View {
                                     ),
                                     minTriggerWidth: 128
                                 )
-                                .accessibilityIdentifier("device-bottom-row-layout")
+                                .accessibilityIdentifier(AccessibilityID.deviceBottomRowLayout)
                             }
                         }
                     }
@@ -1012,7 +1037,7 @@ private struct WorkbenchSettingsPage: View {
                                     )
                                     .labelsHidden()
                                     .toggleStyle(NeutralSwitchToggleStyle())
-                                    .accessibilityIdentifier("advanced-legacy-board-layers-toggle")
+                                    .accessibilityIdentifier(AccessibilityID.deviceLegacyBoardLayersToggle)
                                 }
                                 .padding(.vertical, 12)
 
@@ -1053,7 +1078,8 @@ private struct WorkbenchSettingsPage: View {
                         .tint(UITheme.textPrimary)
                         .padding(.horizontal, 20)
                         .padding(.vertical, 14)
-                        .accessibilityIdentifier("device-advanced-hardware-layers-disclosure")
+                        .accessibilityElement(children: .contain)
+                        .accessibilityIdentifier(AccessibilityID.deviceAdvancedLayersDisclosure)
                     }
                     .onAppear {
                         if navigation.expandAdvancedHardwareLayersOnDevice {
@@ -1086,6 +1112,7 @@ private struct WorkbenchSettingsPage: View {
                                     }
                                 }
                                 .surfaceButton(.secondary)
+                                .accessibilityIdentifier(AccessibilityID.deviceExportDiagnostics)
                             }
                         }
                     }
@@ -1115,6 +1142,7 @@ private struct WorkbenchSettingsPage: View {
                                 )
                                 .labelsHidden()
                                 .toggleStyle(NeutralSwitchToggleStyle())
+                                .accessibilityIdentifier(AccessibilityID.radialEnabledToggle)
                             }
                             ForEach(Array(slots.enumerated()), id: \.element.id) { idx, slot in
                                 let dirName = directions[max(0, min(7, slot.id))]
@@ -1140,7 +1168,7 @@ private struct WorkbenchSettingsPage: View {
                                     onSelectDestination(.device)
                                 }
                                 .surfaceButton(.secondary)
-                                .accessibilityIdentifier("general-open-mouse-speed")
+                                .accessibilityIdentifier(AccessibilityID.settingsOpenMouseSpeed)
                             }
                         }
                     }
@@ -1176,6 +1204,7 @@ private struct WorkbenchSettingsPage: View {
                                         store.dispatch("header", "OpenAccessibilitySettings")
                                     }
                                     .surfaceButton(.primary)
+                                    .accessibilityIdentifier(AccessibilityID.settingsOpenAccessibility)
                                 }
                             }
                         }
@@ -1244,7 +1273,7 @@ struct BoardLayerOverview: View {
                     }
                     .buttonStyle(.plain)
                     .focusEffectDisabled()
-                    .accessibilityIdentifier("layer-overview-\(layer.layer)")
+                    .accessibilityIdentifier(AccessibilityID.boardLayerOverview(layer.layer))
                     .accessibilityAddTraits(isCurrent ? .isSelected : [])
                 }
             }

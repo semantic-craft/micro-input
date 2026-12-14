@@ -192,3 +192,43 @@ mi-macos = { path = "../mi-macos" }
             ),
             [],
         )
+
+    def test_raw_accessibility_identifier_guard(self):
+        bad_swift = '\n'.join([
+            'Button("Connect") {}',
+            '    .accessibilityIdentifier("header-connect")',
+            'button.setAccessibilityIdentifier("status-bar")',
+            'Text("x").accessibilityIdentifier(#"raw-id"#)',
+            'Text("y").accessibilityIdentifier(',
+            '    "multiline-id"',
+            ')',
+        ])
+        hits = module.find_raw_accessibility_identifier(
+            "app/MicroInput/Sources/MicroInputUI/ClassicWorkbenchView.swift",
+            bad_swift,
+        )
+        self.assertEqual(len(hits), 4, hits)
+        self.assertIn("AccessibilityID", hits[0])
+
+        good_swift = '\n'.join([
+            '// .accessibilityIdentifier("commented-out")',
+            '/* button.setAccessibilityIdentifier("block-comment") */',
+            'Button("Connect") {}',
+            '    .accessibilityIdentifier(AccessibilityID.headerConnect)',
+            '    .accessibilityIdentifier(id)',
+            'button.setAccessibilityIdentifier(AccessibilityID.statusBarButton)',
+        ])
+        self.assertEqual(
+            module.find_raw_accessibility_identifier(
+                "app/MicroInput/Sources/MicroInputUI/ClassicWorkbenchView.swift",
+                good_swift,
+            ),
+            [],
+        )
+        self.assertEqual(
+            module.find_raw_accessibility_identifier(
+                "app/MicroInput/Sources/MicroInputUI/AccessibilityRegistry.swift",
+                bad_swift,
+            ),
+            [],
+        )
