@@ -1,3 +1,4 @@
+pub mod agent_gateway;
 pub mod canvas;
 pub mod editors;
 pub mod encoder_model_picker;

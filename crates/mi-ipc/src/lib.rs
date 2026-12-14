@@ -1,3 +1,5 @@
+pub mod agent_protocol;
+pub mod server;
 mod ws;
 
 use std::io::{Read, Write};
@@ -76,6 +78,37 @@ pub(crate) fn validate_socket_path(
     Ok(uid)
 }
 
+pub(crate) fn validate_private_socket_for_client(
+    path: &Path,
+) -> Result<libc::uid_t, UnixTransportError> {
+    let uid = unsafe { libc::getuid() };
+    let metadata = std::fs::symlink_metadata(path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            UnixTransportError::Unavailable
+        } else {
+            UnixTransportError::InvalidPeer
+        }
+    })?;
+    if metadata.file_type().is_symlink()
+        || !metadata.file_type().is_socket()
+        || metadata.uid() != uid
+        || metadata.mode() & 0o077 != 0
+    {
+        return Err(UnixTransportError::InvalidPeer);
+    }
+    let parent = path.parent().ok_or(UnixTransportError::InvalidPeer)?;
+    let parent_meta =
+        std::fs::symlink_metadata(parent).map_err(|_| UnixTransportError::InvalidPeer)?;
+    if parent_meta.file_type().is_symlink()
+        || !parent_meta.is_dir()
+        || parent_meta.uid() != uid
+        || parent_meta.mode() & 0o077 != 0
+    {
+        return Err(UnixTransportError::InvalidPeer);
+    }
+    Ok(uid)
+}
+
 pub(crate) fn connect_unix_with_peer_uid(
     path: &Path,
     timeout: Duration,
@@ -144,6 +177,11 @@ impl UnixJsonTransport {
         self.exchange(request_bytes, SocketPolicy::Private)
     }
 
+    pub fn exchange_concurrent(&self, request_bytes: &[u8]) -> Result<Vec<u8>, UnixTransportError> {
+        let uid = validate_private_socket_for_client(&self.path)?;
+        self.exchange_connected(request_bytes, uid)
+    }
+
     pub fn exchange_owner_writable_socket(
         &self,
         request_bytes: &[u8],
@@ -158,6 +196,14 @@ impl UnixJsonTransport {
     ) -> Result<Vec<u8>, UnixTransportError> {
         let _guard = self.lock_path();
         let uid = validate_socket_path(&self.path, policy)?;
+        self.exchange_connected(request_bytes, uid)
+    }
+
+    fn exchange_connected(
+        &self,
+        request_bytes: &[u8],
+        uid: libc::uid_t,
+    ) -> Result<Vec<u8>, UnixTransportError> {
         if request_bytes.len() > self.request_limit || request_bytes.contains(&b'\n') {
             return Err(UnixTransportError::InvalidReply);
         }

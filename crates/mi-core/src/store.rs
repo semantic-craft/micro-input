@@ -605,6 +605,8 @@ pub struct WorkbenchStore {
     input_lost_session: Option<u64>,
     projection_generation: u64,
     projection: WorkbenchProjection,
+    pub(crate) agent_confirm_tokens: crate::agent_gateway::ConfirmTokenStore,
+    agent_server: Option<mi_ipc::server::UnixJsonServer>,
 }
 
 impl WorkbenchStore {
@@ -775,6 +777,8 @@ impl WorkbenchStore {
             input_lost_session: None,
             projection_generation: 0,
             projection: WorkbenchProjection::default(),
+            agent_confirm_tokens: crate::agent_gateway::ConfirmTokenStore::default(),
+            agent_server: None,
         };
 
         store.sync_routing_snapshot();
@@ -816,6 +820,10 @@ impl WorkbenchStore {
             store.apply_locale_transition(initial_locale);
         }
         store.commit_runtime_update();
+        store.agent_server = crate::agent_gateway::start_agent_ipc_server(
+            &store.config.document_dir,
+            store.hardware_event_tx.clone(),
+        );
         Ok(store)
     }
 
@@ -1062,7 +1070,74 @@ impl WorkbenchStore {
         if dirty || self.external_runtime_dirty() {
             self.commit_runtime_update();
         }
+        self.drain_pending_agent_rpcs();
         self.projection_generation != before_gen
+    }
+
+    fn drain_pending_agent_rpcs(&mut self) {
+        let rpcs = self.hardware_event_tx.take_agent_rpcs();
+        if rpcs.is_empty() {
+            return;
+        }
+        for rpc in rpcs {
+            let response = crate::agent_gateway::handle_request(self, rpc.request);
+            rpc.reply.send(response);
+        }
+        if self.external_runtime_dirty() {
+            self.commit_runtime_update();
+        }
+    }
+
+    pub fn agent_socket_path(&self) -> Option<PathBuf> {
+        self.agent_server.as_ref().map(|s| s.path().to_path_buf())
+    }
+
+    pub fn handle_agent_rpc(
+        &mut self,
+        request: mi_ipc::agent_protocol::AgentRpcRequest,
+    ) -> mi_ipc::agent_protocol::AgentRpcResponse {
+        crate::agent_gateway::handle_request(self, request)
+    }
+
+    pub(crate) fn observed_firmware_version_for_agent(&self) -> Option<String> {
+        self.observed_firmware_version()
+    }
+
+    pub(crate) fn has_active_v070_device_for_agent(&self) -> bool {
+        self.has_active_v070_device()
+    }
+
+    pub(crate) fn resolved_active_profile_id_for_agent(&self) -> Option<String> {
+        self.resolved_active_profile_id()
+    }
+
+    pub(crate) fn active_profile_display_name_for_agent(&self) -> String {
+        self.active_profile_display_name()
+    }
+
+    pub(crate) fn device_session_connected_for_agent(&self) -> bool {
+        self.device_session_connected()
+    }
+
+    pub(crate) fn resolve_action_by_id_for_agent(
+        &self,
+        action_id: &str,
+    ) -> Result<Action, WorkbenchError> {
+        self.resolve_action_by_id(action_id)
+    }
+
+    pub(crate) fn is_protected_oai_profile_for_agent(&self, profile_id: &str) -> bool {
+        self.is_protected_oai_profile(profile_id)
+    }
+
+    pub(crate) fn preserve_modal_around<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        let had_modal = self.active_modal.is_some();
+        let out = f(self);
+        if !had_modal && self.active_modal.is_some() {
+            self.active_modal = None;
+            self.commit_runtime_update();
+        }
+        out
     }
 
     pub fn six_layer_state(&self) -> &crate::six_layer_runtime::SavedSixLayerState {
@@ -2127,6 +2202,9 @@ impl WorkbenchStore {
         self.end_lighting_preview_blocking(LightingPreviewStopReason::SystemTerminate);
         self.teardown_v070_session_sa_rgb();
         self.hardware_event_tx.close();
+        if let Some(mut server) = self.agent_server.take() {
+            server.shutdown();
+        }
         self.wake_live_session_poller();
         if let Some(session) = &self.device_session {
             session.disconnect();
@@ -2148,6 +2226,9 @@ impl Drop for WorkbenchStore {
         self.detach_lighting_preview_on_drop();
         self.teardown_v070_session_sa_rgb();
         self.hardware_event_tx.close();
+        if let Some(mut server) = self.agent_server.take() {
+            server.shutdown();
+        }
         self.wake_live_session_poller();
         if let Some(session) = &self.device_session {
             session.disconnect();

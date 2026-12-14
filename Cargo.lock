@@ -749,6 +749,7 @@ name = "mi-core"
 version = "0.2.0"
 dependencies = [
  "mi-bridge",
+ "mi-ipc",
  "mi-macos",
  "mi-model",
  "mi-proto",
@@ -777,6 +778,8 @@ name = "mi-ipc"
 version = "0.2.0"
 dependencies = [
  "libc",
+ "serde",
+ "serde_json",
  "tempfile",
  "thiserror",
 ]

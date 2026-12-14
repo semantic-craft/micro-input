@@ -11,6 +11,7 @@ qa-runner = ["dep:mi-bridge", "mi-bridge/qa-runner", "mi-macos/qa-runner"]
 
 [dependencies]
 mi-bridge = { path = "../mi-bridge", optional = true }
+mi-ipc = { path = "../mi-ipc" }
 mi-macos = { path = "../mi-macos" }
 mi-model = { path = "../mi-model" }
 mi-proto = { path = "../mi-proto" }
