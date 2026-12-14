@@ -2272,30 +2272,10 @@ fn prepare_intent(
             store
                 .require_awake_for_agent()
                 .map_err(map_workbench_error)?;
-            if changes.session_sa_rgb_sync.is_some() {
-                if store.is_firmware_update_reserved_for_agent() {
-                    return Err(AgentRpcResponse::err(
-                        AgentErrorCode::Conflict,
-                        "firmware update is reserving the device",
-                        None,
-                    ));
-                }
-                if store.is_document_store_blocked_for_agent() {
-                    return Err(AgentRpcResponse::err(
-                        AgentErrorCode::Conflict,
-                        "local document is blocked and read-only",
-                        None,
-                    ));
-                }
-            }
-            if matches!(
-                changes.preview,
-                Some(LightingPreviewArg::TestPhase(_) | LightingPreviewArg::ClearAll)
-            ) && store.is_active_lighting_protected_for_agent()
-            {
+            if store.is_firmware_update_reserved_for_agent() {
                 return Err(AgentRpcResponse::err(
                     AgentErrorCode::Conflict,
-                    "protected native OAI layer lighting is locked for preview",
+                    "firmware update is reserving the device",
                     None,
                 ));
             }
@@ -2306,6 +2286,15 @@ fn prepare_intent(
                 || changes.color_hex.is_some();
             let wants_layer_preview =
                 matches!(changes.preview, Some(LightingPreviewArg::BeginLayer));
+            if (changes.session_sa_rgb_sync.is_some() || has_layer_edit)
+                && store.is_document_store_blocked_for_agent()
+            {
+                return Err(AgentRpcResponse::err(
+                    AgentErrorCode::Conflict,
+                    "local document is blocked and read-only",
+                    None,
+                ));
+            }
             if (has_layer_edit || wants_layer_preview) && has_transactional_modal(store) {
                 return Err(AgentRpcResponse::err(
                     AgentErrorCode::Conflict,
@@ -2334,6 +2323,28 @@ fn prepare_intent(
                 }
                 changes.target_profile_id = Some(pid);
                 changes.target_layer_id = Some(lid);
+            }
+            if matches!(
+                changes.preview,
+                Some(LightingPreviewArg::TestPhase(_) | LightingPreviewArg::ClearAll)
+            ) {
+                let post_profile = changes
+                    .target_profile_id
+                    .as_deref()
+                    .or_else(|| store.selected_profile_id());
+                let post_layer = changes
+                    .target_layer_id
+                    .as_deref()
+                    .or_else(|| store.selected_layer_id());
+                if store
+                    .is_active_lighting_protected_with_selection_for_agent(post_profile, post_layer)
+                {
+                    return Err(AgentRpcResponse::err(
+                        AgentErrorCode::Conflict,
+                        "protected native OAI layer lighting is locked for preview",
+                        None,
+                    ));
+                }
             }
             Ok(PreparedIntent {
                 tier,

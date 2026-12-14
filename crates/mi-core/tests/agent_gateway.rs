@@ -2076,3 +2076,169 @@ fn name_length_preflight_rejects_oversized_and_blank_names_before_selection_chan
         }
     }
 }
+
+#[test]
+fn set_lighting_post_selection_protected_preview_and_blocked_layer_edit_fail_atomically() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut store = WorkbenchStore::open_isolated(dir.path()).expect("open isolated");
+    let doc = &store.document_store.draft.document;
+    let codex_pid = doc
+        .editable
+        .graph
+        .profiles
+        .iter()
+        .find(|(_, p)| {
+            p.layer_order
+                .first()
+                .is_some_and(|lid| doc.is_protected_oai_layer(lid))
+        })
+        .map(|(id, _)| id.clone())
+        .expect("protected Codex profile");
+
+    let custom_codex_layer = store
+        .handle_agent_rpc(AgentRpcRequest::new(act_req(
+            "create_layer",
+            json!({ "profile_id": codex_pid, "name": "Codex Unprotected Second Layer" }),
+            None,
+            false,
+            None,
+        )))
+        .result
+        .unwrap()["outcome"]["created_layer_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let other_created = store
+        .handle_agent_rpc(AgentRpcRequest::new(act_req(
+            "create_profile",
+            json!({ "name": "Other Lighting Target" }),
+            None,
+            false,
+            None,
+        )))
+        .result
+        .unwrap();
+    let other_pid = other_created["outcome"]["created_profile_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let other_lid = other_created["selected_layer_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    assert!(
+        store
+            .handle_agent_rpc(AgentRpcRequest::new(act_req(
+                "switch_profile",
+                json!({ "profile_id": codex_pid }),
+                None,
+                false,
+                None,
+            )))
+            .ok
+    );
+    assert!(
+        store
+            .handle_agent_rpc(AgentRpcRequest::new(act_req(
+                "select_layer",
+                json!({ "profile_id": codex_pid, "layer_id": custom_codex_layer }),
+                None,
+                false,
+                None,
+            )))
+            .ok
+    );
+
+    assert!(
+        store
+            .projection()
+            .session_strip
+            .lighting_popover
+            .lighting_enabled
+    );
+    let before_rev = store.document_store.draft.revision;
+    let before_other_lighting = store
+        .document_store
+        .draft
+        .document
+        .lighting(&other_lid)
+        .ok();
+
+    for dry_run in [true, false] {
+        let resp = store.handle_agent_rpc(AgentRpcRequest::new(act_req(
+            "set_lighting",
+            json!({
+                "profile_id": other_pid,
+                "layer_id": other_lid,
+                "lighting_enabled": false,
+                "zone": "backlight",
+                "effect": "solid",
+                "preview": "completed"
+            }),
+            None,
+            dry_run,
+            None,
+        )));
+        assert!(
+            !resp.ok,
+            "post-selection protected preview must fail (dry_run={dry_run})"
+        );
+        assert_eq!(resp.error.unwrap().code, AgentErrorCode::Conflict);
+        assert!(
+            store
+                .projection()
+                .session_strip
+                .lighting_popover
+                .lighting_enabled,
+            "lighting_enabled must remain untouched on post-selection protected preview failure"
+        );
+        assert_eq!(store.document_store.draft.revision, before_rev);
+        assert_eq!(
+            store
+                .document_store
+                .draft
+                .document
+                .lighting(&other_lid)
+                .ok(),
+            before_other_lighting
+        );
+        assert_eq!(store.selected_profile_id(), Some(codex_pid.as_str()));
+        assert_eq!(store.selected_layer_id(), Some(custom_codex_layer.as_str()));
+    }
+
+    let corrupt_path = dir.path().join("corrupt-layer-edit.json");
+    std::fs::write(&corrupt_path, b"{corrupt").unwrap();
+    assert!(store.document_store.open(corrupt_path).is_err());
+
+    for dry_run in [true, false] {
+        let resp = store.handle_agent_rpc(AgentRpcRequest::new(act_req(
+            "set_lighting",
+            json!({
+                "profile_id": other_pid,
+                "layer_id": other_lid,
+                "lighting_enabled": false,
+                "zone": "backlight",
+                "effect": "solid",
+                "color_hex": "#224466"
+            }),
+            None,
+            dry_run,
+            None,
+        )));
+        assert!(
+            !resp.ok,
+            "blocked document layer edit must fail (dry_run={dry_run})"
+        );
+        assert_eq!(resp.error.unwrap().code, AgentErrorCode::Conflict);
+        assert!(
+            store
+                .projection()
+                .session_strip
+                .lighting_popover
+                .lighting_enabled,
+            "lighting_enabled must remain untouched when document_store is blocked"
+        );
+    }
+}

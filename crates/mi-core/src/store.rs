@@ -1137,8 +1137,32 @@ impl WorkbenchStore {
         self.require_awake()
     }
 
-    pub(crate) fn is_active_lighting_protected_for_agent(&self) -> bool {
-        self.is_active_lighting_protected()
+    pub(crate) fn is_active_lighting_protected_with_selection_for_agent(
+        &self,
+        selected_profile_id: Option<&str>,
+        selected_layer_id: Option<&str>,
+    ) -> bool {
+        if self.six_layer_state.installation.is_some() || self.six_layer_running.is_some() {
+            return false;
+        }
+        let Some(active_pid) = self.resolved_active_profile_id() else {
+            return false;
+        };
+        let doc = &self.document_store.draft.document;
+        let Some(profile) = doc.editable.graph.profiles.get(&active_pid) else {
+            return false;
+        };
+        if selected_profile_id == Some(active_pid.as_str()) {
+            if let Some(lid) = selected_layer_id {
+                if profile.layer_order.iter().any(|id| id == lid) {
+                    return doc.is_protected_oai_layer(lid);
+                }
+            }
+        }
+        profile
+            .layer_order
+            .first()
+            .is_some_and(|lid| doc.is_protected_oai_layer(lid))
     }
 
     pub(crate) fn is_firmware_update_reserved_for_agent(&self) -> bool {
