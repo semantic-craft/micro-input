@@ -245,6 +245,21 @@ def assert_binary_free_of_user_paths(binary_path: Path) -> None:
         )
 
 
+def harden_staged_macho_binary(
+    binary_path: Path,
+    *,
+    cwd: Path,
+    runner=None,
+) -> None:
+    exec_runner = run_checked if runner is None else runner
+    scrub_macho_build_rpaths(binary_path)
+    exec_runner(['/usr/bin/strip', '-x', str(binary_path)], cwd=cwd)
+    archs = exec_runner(['lipo', '-archs', str(binary_path)], cwd=cwd).split()
+    if 'arm64' not in archs:
+        raise RuntimeError(f'Expected arm64 slice in staged binary {binary_path.name}, got {archs}')
+    assert_binary_free_of_user_paths(binary_path)
+
+
 def validate_appcast_xml(
     appcast_path: Path,
     expected_short_version: str,
@@ -374,7 +389,7 @@ def main(argv: list[str] | None = None) -> int:
     build_env['CARGO_ENCODED_RUSTFLAGS'] = '\x1f'.join([*existing_rustflags, *remap_flags])
 
     print('[1/6] Building release Rust kernel and Swift shell with path remapping...', flush=True)
-    run_checked(['cargo', 'build', '--locked', '--release', '-p', 'mi-model', '--bin', 'mi'], cwd=root, env=build_env)
+    run_checked(['cargo', 'build', '--locked', '--release', '-p', 'mi-cli', '--bin', 'mi'], cwd=root, env=build_env)
     run_checked(['cargo', 'build', '--locked', '--release', '-p', 'mi-ffi'], cwd=root, env=build_env)
     (root / 'target/release/libmi_ffi.dylib').unlink(missing_ok=True)
 
@@ -404,7 +419,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         print('[2/6] Staging Micro Input.app and verifying architecture and path hygiene...', flush=True)
-        for sub in ('Contents/MacOS', 'Contents/Resources', 'Contents/Frameworks'):
+        for sub in ('Contents/MacOS', 'Contents/Helpers', 'Contents/Resources', 'Contents/Frameworks'):
             (stage_app / sub).mkdir(parents=True, exist_ok=True)
 
         run_checked(['swift', 'scripts/generate-app-icon.swift'], cwd=root, env=build_env)
@@ -417,6 +432,9 @@ def main(argv: list[str] | None = None) -> int:
 
         staged_bin = stage_app / 'Contents/MacOS/MicroInput'
         shutil.copy2(swift_bin_dir / 'MicroInput', staged_bin)
+        staged_cli = stage_app / 'Contents/Helpers/mi'
+        shutil.copy2(root / 'target/release/mi', staged_cli)
+        staged_cli.chmod(0o755)
         shutil.copy2(root / 'app/MicroInput/Info.plist', stage_app / 'Contents/Info.plist')
         shutil.copy2(
             root / 'app/MicroInput/Resources/Firmware-Licenses.txt',
@@ -435,12 +453,8 @@ def main(argv: list[str] | None = None) -> int:
             cwd=root,
         )
 
-        scrub_macho_build_rpaths(staged_bin)
-        run_checked(['/usr/bin/strip', '-x', str(staged_bin)], cwd=root)
-        archs = run_checked(['lipo', '-archs', str(staged_bin)], cwd=root).split()
-        if 'arm64' not in archs:
-            raise RuntimeError(f'Expected arm64 slice in staged binary, got {archs}')
-        assert_binary_free_of_user_paths(staged_bin)
+        harden_staged_macho_binary(staged_bin, cwd=root)
+        harden_staged_macho_binary(staged_cli, cwd=root)
 
         print('[3/6] Signing Micro Input.app inside-out with Hardened Runtime...', flush=True)
         run_checked(

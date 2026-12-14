@@ -111,7 +111,7 @@ def collect_sign_targets(bundle_path: Path) -> list[Path]:
                 rel_to_contents = candidate.relative_to(contents_dir)
             except ValueError:
                 continue
-            if rel_to_contents.parts and rel_to_contents.parts[0] == 'Frameworks':
+            if rel_to_contents.parts and rel_to_contents.parts[0] in ('Frameworks', 'Helpers'):
                 if not _is_bundle_main_executable(candidate) and is_macho_file(candidate):
                     nested.append(candidate)
 

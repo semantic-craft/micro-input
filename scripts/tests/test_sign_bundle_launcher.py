@@ -182,6 +182,43 @@ class SignBundleTests(unittest.TestCase):
             subprocess.run(['codesign', '--force', '--sign', '-', '--timestamp=none', str(qa_app)], check=True)
             subprocess.run(['codesign', '--verify', '--deep', '--strict', str(qa_app)], check=True)
 
+    def test_helpers_cli_is_signed_before_outer_app_in_dev_and_release_modes(self):
+        with tempfile.TemporaryDirectory(prefix='mi-sign-helpers-') as tmp:
+            app = self._build_nested_bundle(Path(tmp).resolve())
+            helper_mi = app / 'Contents/Helpers/mi'
+            _copy_macho(helper_mi)
+            non_macho = app / 'Contents/Helpers/README.txt'
+            non_macho.write_text('non-macho\n', encoding='utf-8')
+
+            targets = sign_bundle_mod.collect_sign_targets(app)
+            rels = [str(p.relative_to(app)) for p in targets]
+            self.assertIn('Contents/Helpers/mi', rels)
+            self.assertNotIn('Contents/Helpers/README.txt', rels)
+            self.assertLess(rels.index('Contents/Helpers/mi'), rels.index('.'))
+            non_macho.unlink()
+
+            sign_bundle_mod.sign_bundle(app, mode='dev', identity='-')
+            subprocess.run(['codesign', '--verify', '--deep', '--strict', str(app)], check=True)
+            subprocess.run(['codesign', '--verify', '--strict', str(helper_mi)], check=True)
+
+            recorded_cmds: list[list[str]] = []
+
+            def fake_run(cmd, capture_output=True, text=True):
+                recorded_cmds.append(list(cmd))
+                return subprocess.CompletedProcess(cmd, 0, '', '')
+
+            fake_id = 'Developer ID Application: Example Corp (ABCDE12345)'
+            with patch('subprocess.run', side_effect=fake_run):
+                sign_bundle_mod.sign_bundle(app, mode='release', identity=fake_id)
+
+            signed_targets = [cmd[-1] for cmd in recorded_cmds]
+            self.assertIn(str(helper_mi), signed_targets)
+            self.assertLess(signed_targets.index(str(helper_mi)), signed_targets.index(str(app)))
+            helper_cmd = next(cmd for cmd in recorded_cmds if cmd[-1] == str(helper_mi))
+            self.assertIn('--options', helper_cmd)
+            self.assertIn('runtime', helper_cmd)
+            self.assertIn('--timestamp', helper_cmd)
+
 
 if __name__ == '__main__':
     unittest.main()

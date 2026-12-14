@@ -745,6 +745,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "mi-cli"
+version = "0.2.0"
+dependencies = [
+ "libc",
+ "mi-ipc",
+ "mi-macos",
+ "mi-model",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "mi-core"
 version = "0.2.0"
 dependencies = [

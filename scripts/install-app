@@ -10,6 +10,7 @@ import plistlib
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -34,6 +35,14 @@ class InstallerError(RuntimeError):
 
 
 @dataclass
+class CliLinkReport:
+    enabled: bool
+    path: str
+    target: str
+    status: str
+
+
+@dataclass
 class InstallReport:
     status: str
     source: str
@@ -50,6 +59,7 @@ class InstallReport:
     launched: bool
     incoming_designated_requirement: str
     existing_designated_requirement: str | None
+    cli_link: CliLinkReport
 
 
 def default_runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
@@ -62,7 +72,7 @@ def _format_proc_error(proc: subprocess.CompletedProcess[str]) -> str:
 
 
 def parse_designated_requirement(output: str) -> str | None:
-    match = re.search(r'^designated\s*=>\s*(.+)$', output, re.MULTILINE)
+    match = re.search(r'^(?:#\s*)?designated\s*=>\s*(.+)$', output, re.MULTILINE)
     if match is None:
         return None
     req = match.group(1).strip()
@@ -259,6 +269,89 @@ def atomic_replace_bundle(src_app: Path, dest_app: Path, runner: CommandRunner) 
             shutil.rmtree(staging_app, ignore_errors=True)
 
 
+def default_cli_link_dir() -> Path:
+    return Path.home() / '.local/bin'
+
+
+def _ensure_cli_link_slot_safe(link_path: Path) -> None:
+    try:
+        st = os.lstat(link_path)
+    except FileNotFoundError:
+        return
+    if not stat.S_ISLNK(st.st_mode):
+        raise InstallerError(
+            f'Refusing to overwrite non-symlink file or directory at {link_path}; '
+            'move or remove it, or pass --no-cli-link'
+        )
+
+
+def plan_cli_link(
+    src_app: Path,
+    dest_abs: Path,
+    *,
+    cli_link_dir: Path,
+    enabled: bool,
+) -> CliLinkReport:
+    link_dir = Path(os.path.abspath(cli_link_dir.expanduser()))
+    link_path = link_dir / 'mi'
+    dest_helper = dest_abs / 'Contents/Helpers/mi'
+    if not enabled:
+        return CliLinkReport(
+            enabled=False,
+            path=str(link_path),
+            target=str(dest_helper),
+            status='disabled',
+        )
+    src_helper = src_app / 'Contents/Helpers/mi'
+    if not src_helper.is_file():
+        return CliLinkReport(
+            enabled=True,
+            path=str(link_path),
+            target=str(dest_helper),
+            status='missing_helper',
+        )
+    _ensure_cli_link_slot_safe(link_path)
+    return CliLinkReport(
+        enabled=True,
+        path=str(link_path),
+        target=str(dest_helper),
+        status='planned',
+    )
+
+
+def apply_cli_link(plan: CliLinkReport, dest_abs: Path) -> CliLinkReport:
+    if not plan.enabled or plan.status == 'missing_helper':
+        return plan
+    dest_helper = dest_abs / 'Contents/Helpers/mi'
+    if not dest_helper.is_file():
+        return CliLinkReport(
+            enabled=True,
+            path=plan.path,
+            target=str(dest_helper),
+            status='missing_helper',
+        )
+    link_path = Path(plan.path)
+    link_dir = link_path.parent
+    _ensure_cli_link_slot_safe(link_path)
+    link_dir.mkdir(parents=True, exist_ok=True)
+    tmp_link = link_dir / f'.mi.link.{os.getpid()}.{uuid.uuid4().hex[:8]}'
+    try:
+        os.symlink(str(dest_helper), tmp_link)
+        os.replace(tmp_link, link_path)
+    finally:
+        if tmp_link.is_symlink():
+            try:
+                tmp_link.unlink()
+            except OSError:
+                pass
+    return CliLinkReport(
+        enabled=True,
+        path=str(link_path),
+        target=str(dest_helper),
+        status='linked',
+    )
+
+
 def install_app(
     *,
     source: Path | None = None,
@@ -269,6 +362,8 @@ def install_app(
     unregister_source: bool = False,
     dry_run: bool = False,
     launch: bool = False,
+    cli_link_dir: Path | None = None,
+    install_cli_link: bool = True,
     runner: CommandRunner | None = None,
     kill_fn: KillFn = os.kill,
     sleep_fn: SleepFn = time.sleep,
@@ -282,6 +377,7 @@ def install_app(
         raise InstallerError('Specify exactly one of source .app path or --zip archive')
 
     dest_abs = Path(os.path.abspath(dest))
+    resolved_cli_link_dir = default_cli_link_dir() if cli_link_dir is None else cli_link_dir
     temp_dir_ctx: tempfile.TemporaryDirectory[str] | None = None
     try:
         if zip_path is not None:
@@ -292,6 +388,12 @@ def install_app(
             src_app = source
 
         bundle_id, incoming_dr = validate_source_bundle(src_app, allow_dev=allow_dev, runner=runner)
+        cli_link_plan = plan_cli_link(
+            src_app,
+            dest_abs,
+            cli_link_dir=resolved_cli_link_dir,
+            enabled=install_cli_link,
+        )
 
         dest_existed = dest_abs.exists() or dest_abs.is_symlink()
         existing_dr: str | None = None
@@ -319,6 +421,7 @@ def install_app(
                 launched=False,
                 incoming_designated_requirement=incoming_dr,
                 existing_designated_requirement=existing_dr,
+                cli_link=cli_link_plan,
             )
 
         terminated_pids = terminate_running_dest(
@@ -363,6 +466,8 @@ def install_app(
                 f'Installed bundle failed codesign --verify --deep --strict: {_format_proc_error(post_verify)}'
             )
 
+        cli_link_result = apply_cli_link(cli_link_plan, dest_abs)
+
         launched = False
         if launch:
             open_proc = runner(['/usr/bin/open', str(dest_abs)])
@@ -386,6 +491,7 @@ def install_app(
             launched=launched,
             incoming_designated_requirement=incoming_dr,
             existing_designated_requirement=existing_dr,
+            cli_link=cli_link_result,
         )
     except OSError as exc:
         raise InstallerError(f'Filesystem error during installation: {exc}') from exc
@@ -424,6 +530,17 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help='Validate bundle and inspect Designated Requirement continuity without modifying disk or TCC',
     )
     parser.add_argument('--launch', action='store_true', help='Launch the installed app after verification')
+    parser.add_argument(
+        '--cli-link-dir',
+        type=Path,
+        default=None,
+        help='Directory where the mi CLI symlink is installed (default: ~/.local/bin)',
+    )
+    parser.add_argument(
+        '--no-cli-link',
+        action='store_true',
+        help='Skip installing or updating the mi CLI symlink',
+    )
     parser.add_argument('--json', action='store_true', help='Emit machine-readable JSON report to stdout')
     args = parser.parse_args(argv)
     if (args.source is None) == (args.zip_path is None):
@@ -443,6 +560,8 @@ def main(argv: list[str] | None = None) -> int:
             unregister_source=args.unregister_source,
             dry_run=args.dry_run,
             launch=args.launch,
+            cli_link_dir=args.cli_link_dir,
+            install_cli_link=not args.no_cli_link,
         )
     except InstallerError as exc:
         if args.json:
