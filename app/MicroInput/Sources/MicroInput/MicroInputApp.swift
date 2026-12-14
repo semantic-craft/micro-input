@@ -88,7 +88,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     private var instanceLock: OpaquePointer?
     private var statusItem: NSStatusItem?
     private let popover = NSPopover()
-    private let cautionHUD = HostCautionHUDController()
+    private let cautionHUD: HostCautionHUDController
     private var mainWindow: NSWindow?
     private var notificationObservers: [NSObjectProtocol] = []
     private var lastRenderedLocale: ResolvedLocale = .zhHans
@@ -123,6 +123,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         } else {
             self.store = CoreStore()
         }
+        self.cautionHUD = HostCautionHUDController()
         self.launchAtLogin = LaunchAtLoginController(
             driver: isIsolated ? IsolatedLaunchAtLoginDriver() : SMAppServiceLaunchAtLoginDriver()
         )

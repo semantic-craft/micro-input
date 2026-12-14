@@ -180,7 +180,7 @@ public final class NonActivatingCautionPanel: NSPanel {
 public final class HostCautionHUDController {
     public typealias AutoHideScheduler = @MainActor (_ delay: TimeInterval, _ workItem: DispatchWorkItem) -> Void
 
-    public static let defaultAutoHideDelay: TimeInterval = 2.5
+    nonisolated public static let defaultAutoHideDelay: TimeInterval = 2.5
     public static let defaultAutoHideScheduler: AutoHideScheduler = { delay, workItem in
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: workItem)
     }
@@ -198,6 +198,16 @@ public final class HostCautionHUDController {
     private let autoHideScheduler: AutoHideScheduler
     private var autoHideWorkItem: DispatchWorkItem?
     private var hideGeneration: UInt64 = 0
+
+    public convenience init() {
+        self.init(
+            initialNotice: nil,
+            autoHideDelay: Self.defaultAutoHideDelay,
+            screenFrameProvider: nil,
+            presentPanelInWindowServer: true,
+            autoHideScheduler: nil
+        )
+    }
 
     public init(
         initialNotice: String? = nil,

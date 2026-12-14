@@ -745,10 +745,12 @@ struct SimpleLightingControlCard: View {
         subtitle: String?,
         showsDivider: Bool,
         value: Bool,
-        onChange: @escaping (Bool) -> Void
+        onChange: @escaping @Sendable @MainActor (Bool) -> Void
     ) -> some View {
         SettingsRow(title, subtitle: subtitle, showsDivider: showsDivider) {
-            Toggle("", isOn: Binding(get: { value }, set: onChange))
+            Toggle("", isOn: Binding(get: { value }, set: { newValue in
+                MainActor.assumeIsolated { onChange(newValue) }
+            }))
                 .labelsHidden()
                 .toggleStyle(NeutralSwitchToggleStyle())
         }
