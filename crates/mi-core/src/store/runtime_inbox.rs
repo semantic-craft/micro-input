@@ -3,7 +3,7 @@ use mi_session::InputEventKind;
 use std::{
     collections::VecDeque,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
         Arc, Mutex,
     },
 };
@@ -34,9 +34,61 @@ pub(crate) fn agent_reply_channel() -> (
     (AgentReplySender(tx), rx)
 }
 
+const RPC_PENDING: u8 = 0;
+const RPC_CLAIMED: u8 = 1;
+const RPC_CANCELLED: u8 = 2;
+
+#[derive(Clone, Default)]
+pub(crate) struct AgentRpcClaim(Arc<AtomicU8>);
+
+impl AgentRpcClaim {
+    pub(crate) fn new() -> Self {
+        Self(Arc::new(AtomicU8::new(RPC_PENDING)))
+    }
+
+    pub(crate) fn try_claim(&self) -> bool {
+        self.0
+            .compare_exchange(
+                RPC_PENDING,
+                RPC_CLAIMED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    pub(crate) fn try_cancel(&self) -> bool {
+        self.0
+            .compare_exchange(
+                RPC_PENDING,
+                RPC_CANCELLED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Acquire) == RPC_CANCELLED
+    }
+}
+
 pub(crate) struct PendingAgentRpc {
     pub request: mi_ipc::agent_protocol::AgentRpcRequest,
     pub reply: AgentReplySender,
+    pub claim: AgentRpcClaim,
+}
+
+impl PendingAgentRpc {
+    pub(crate) fn try_claim(&self) -> bool {
+        self.claim.try_claim()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.claim.is_cancelled()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -800,6 +852,7 @@ mod tests {
                 .send_agent_rpc(PendingAgentRpc {
                     request: AgentRpcRequest::new(AgentRpcOp::Status),
                     reply: tx,
+                    claim: AgentRpcClaim::new(),
                 })
                 .unwrap();
             receivers.push(rx);
@@ -812,6 +865,7 @@ mod tests {
             inbox.send_agent_rpc(PendingAgentRpc {
                 request: AgentRpcRequest::new(AgentRpcOp::Status),
                 reply: overflow_tx,
+                claim: AgentRpcClaim::new(),
             }),
             Err(AgentRpcEnqueueError::Busy)
         );
@@ -821,6 +875,7 @@ mod tests {
         assert_eq!(drained.len(), AGENT_RPC_CAPACITY);
         assert!(!inbox.has_pending());
         for rpc in drained {
+            assert!(rpc.try_claim());
             rpc.reply
                 .send(AgentRpcResponse::ok(serde_json::json!({"ok": true})));
         }
@@ -828,11 +883,27 @@ mod tests {
             assert!(rx.recv().unwrap().ok);
         }
 
+        let (cancel_tx, _cancel_rx) = agent_reply_channel();
+        let cancel_claim = AgentRpcClaim::new();
+        inbox
+            .send_agent_rpc(PendingAgentRpc {
+                request: AgentRpcRequest::new(AgentRpcOp::Status),
+                reply: cancel_tx,
+                claim: cancel_claim.clone(),
+            })
+            .unwrap();
+        assert!(cancel_claim.try_cancel());
+        let cancelled_batch = inbox.take_agent_rpcs();
+        assert_eq!(cancelled_batch.len(), 1);
+        assert!(cancelled_batch[0].is_cancelled());
+        assert!(!cancelled_batch[0].try_claim());
+
         let (tx, rx) = agent_reply_channel();
         inbox
             .send_agent_rpc(PendingAgentRpc {
                 request: AgentRpcRequest::new(AgentRpcOp::Status),
                 reply: tx,
+                claim: AgentRpcClaim::new(),
             })
             .unwrap();
         inbox.close();
@@ -843,6 +914,7 @@ mod tests {
             inbox.send_agent_rpc(PendingAgentRpc {
                 request: AgentRpcRequest::new(AgentRpcOp::Status),
                 reply: closed_tx,
+                claim: AgentRpcClaim::new(),
             }),
             Err(AgentRpcEnqueueError::Closed)
         );

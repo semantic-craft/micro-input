@@ -1080,6 +1080,9 @@ impl WorkbenchStore {
             return;
         }
         for rpc in rpcs {
+            if !rpc.try_claim() {
+                continue;
+            }
             let response = crate::agent_gateway::handle_request(self, rpc.request);
             rpc.reply.send(response);
         }
@@ -1130,11 +1133,104 @@ impl WorkbenchStore {
         self.is_protected_oai_profile(profile_id)
     }
 
+    pub(crate) fn require_awake_for_agent(&self) -> Result<(), WorkbenchError> {
+        self.require_awake()
+    }
+
+    pub(crate) fn can_begin_lighting_preview_for_agent(
+        &self,
+        target_layer_id: &str,
+        will_have_layer_lighting: bool,
+    ) -> Result<(), WorkbenchError> {
+        self.require_awake()?;
+        if self
+            .document_store
+            .draft
+            .document
+            .is_protected_oai_layer(target_layer_id)
+        {
+            return Err(WorkbenchError::ProtectedLayerLocked);
+        }
+        if self.is_lighting_preview_busy() {
+            return Err(WorkbenchError::Routing(
+                "灯光预览已在进行中或正在切换".into(),
+            ));
+        }
+        if !will_have_layer_lighting
+            && self
+                .document_store
+                .draft
+                .document
+                .lighting(target_layer_id)
+                .is_err()
+        {
+            return Err(WorkbenchError::Routing(
+                "当前图层尚未配置双区灯效，请先初始化灯效后再预览".into(),
+            ));
+        }
+        if self
+            .config
+            .lighting_preview_starter
+            .requires_verified_session()
+        {
+            if self.firmware_update.reserved() {
+                return Err(WorkbenchError::Routing(
+                    "固件更新流程正在占用设备，请结束后再试".into(),
+                ));
+            }
+            if self.six_layer_job.is_some() {
+                return Err(WorkbenchError::Routing(
+                    "六层操作正在进行，请稍后重试灯光预览".into(),
+                ));
+            }
+            if let Some(running) = &self.six_layer_running {
+                if !running.readiness.configuration_observed
+                    || !running.readiness.keyboard_grabbed
+                    || running.receiver.failure().is_some()
+                {
+                    return Err(WorkbenchError::Routing(
+                        "六层 USB 独占会话尚未就绪，无法启动硬件灯光预览".into(),
+                    ));
+                }
+            } else {
+                let session = self.device_session.as_ref().ok_or_else(|| {
+                    WorkbenchError::Routing(
+                        "尚未连接已核验的 USB 专用独占键盘，无法启动硬件灯光预览".into(),
+                    )
+                })?;
+                if session.is_disconnected() || !session.has_exclusive_vendor_link() {
+                    return Err(WorkbenchError::Routing(
+                        "需要已连接的 USB 专用独占会话".into(),
+                    ));
+                }
+                if !self.hardware_rpc_verified {
+                    return Err(WorkbenchError::Routing(
+                        "正在核验 USB 键盘会话，请稍后再试".into(),
+                    ));
+                }
+                if session.request_count() >= 900 {
+                    return Err(WorkbenchError::Routing(
+                        "当前 USB 会话请求配额即将耗尽，请稍后重试预览".into(),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn preserve_modal_around<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
-        let had_modal = self.active_modal.is_some();
+        let prev_modal = self.active_modal.clone();
         let out = f(self);
-        if !had_modal && self.active_modal.is_some() {
-            self.active_modal = None;
+        let keep_updated_lighting = matches!(
+            (&prev_modal, &self.active_modal),
+            (
+                Some(EditorModalProjection::LightingEditor(_)),
+                Some(EditorModalProjection::LightingEditor(_))
+            )
+        );
+        if !keep_updated_lighting && self.active_modal != prev_modal {
+            self.active_modal = prev_modal;
+            self.projection.active_modal = self.active_modal.clone();
             self.commit_runtime_update();
         }
         out

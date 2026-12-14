@@ -1,4 +1,5 @@
 use std::io::{self, Read, Write};
+use std::net::Shutdown;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -6,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::agent_protocol::{
     AgentErrorCode, AgentRpcResponse, AGENT_REQUEST_LIMIT, AGENT_RESPONSE_LIMIT,
@@ -247,6 +248,11 @@ fn validate_and_prepare_bind_path(path: &Path, uid: libc::uid_t) -> Result<(), U
                     "existing socket is not owned by current user".into(),
                 ));
             }
+            if crate::is_unix_socket_live(path) {
+                return Err(UnixServerError::UnsafeExistingPath(
+                    "existing socket is active and owned by a live server".into(),
+                ));
+            }
             std::fs::remove_file(path).map_err(|e| UnixServerError::Io(e.to_string()))
         }
     }
@@ -342,6 +348,9 @@ fn run_accept_loop(
         }
 
         loop {
+            if shutdown.load(Ordering::Acquire) {
+                return;
+            }
             match listener.accept() {
                 Ok((stream, _)) => {
                     if !verify_peer_uid(&stream, expected_uid) {
@@ -362,15 +371,15 @@ fn run_accept_loop(
                     };
                     let conn_cfg = config.clone();
                     let conn_handler = Arc::clone(&handler);
-                    let spawn_res =
-                        thread::Builder::new()
-                            .name("mi-agent-conn".into())
-                            .spawn(move || {
-                                let _permit = permit;
-                                handle_connection(stream, &conn_cfg, &conn_handler);
-                            });
-                    if spawn_res.is_err() {
-                        break;
+                    if thread::Builder::new()
+                        .name("mi-agent-conn".into())
+                        .spawn(move || {
+                            let _permit = permit;
+                            handle_connection(stream, &conn_cfg, &conn_handler);
+                        })
+                        .is_err()
+                    {
+                        continue;
                     }
                 }
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
@@ -393,7 +402,7 @@ fn handle_connection(
         return;
     }
 
-    let request = match read_framed_request(&mut stream, config.request_limit) {
+    let request = match read_framed_request(&mut stream, config.request_limit, config.io_timeout) {
         Ok(bytes) => bytes,
         Err(FrameReadError::Oversized) => {
             let _ = write_error_response(
@@ -434,10 +443,21 @@ enum FrameReadError {
     ClosedOrIo,
 }
 
-fn read_framed_request(stream: &mut UnixStream, limit: usize) -> Result<Vec<u8>, FrameReadError> {
+fn read_framed_request(
+    stream: &mut UnixStream,
+    limit: usize,
+    timeout: Duration,
+) -> Result<Vec<u8>, FrameReadError> {
+    let deadline = Instant::now() + timeout;
     let mut request = Vec::new();
     let mut buf = [0u8; 4096];
     loop {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(FrameReadError::ClosedOrIo);
+        };
+        if remaining.is_zero() || stream.set_read_timeout(Some(remaining)).is_err() {
+            return Err(FrameReadError::ClosedOrIo);
+        }
         let n = match stream.read(&mut buf) {
             Ok(0) => return Err(FrameReadError::ClosedOrIo),
             Ok(n) => n,
@@ -485,7 +505,9 @@ fn write_error_and_close(
 ) -> io::Result<()> {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_write_timeout(Some(timeout));
-    write_error_response(&mut stream, code, message)
+    let res = write_error_response(&mut stream, code, message);
+    let _ = stream.shutdown(Shutdown::Write);
+    res
 }
 
 #[cfg(test)]
@@ -577,7 +599,7 @@ mod tests {
     }
 
     #[test]
-    fn drop_does_not_unlink_replacement_socket_with_different_inode() {
+    fn refuses_to_hijack_live_socket_and_drop_preserves_externally_replaced_inode() {
         let dir = private_tempdir();
         let sock = agent_socket_path(dir.path());
 
@@ -585,6 +607,15 @@ mod tests {
             b"{}".to_vec()
         })
         .unwrap();
+
+        assert!(matches!(
+            UnixJsonServer::bind(sock.clone(), UnixServerConfig::default(), |_| {
+                b"{\"v\":2}".to_vec()
+            }),
+            Err(UnixServerError::UnsafeExistingPath(_))
+        ));
+
+        std::fs::remove_file(&sock).unwrap();
         let server_two = UnixJsonServer::bind(sock.clone(), UnixServerConfig::default(), |_| {
             b"{\"v\":2}".to_vec()
         })
@@ -593,7 +624,7 @@ mod tests {
         drop(server_one);
         assert!(
             sock.exists(),
-            "dropping superseded server must not remove replacement socket"
+            "dropping replaced server must not remove replacement socket"
         );
         let reply = agent_client_transport(dir.path())
             .exchange_concurrent(b"{}")
@@ -602,6 +633,77 @@ mod tests {
 
         drop(server_two);
         assert!(!sock.exists());
+    }
+
+    #[test]
+    fn enforces_total_deadline_against_slowloris_trickle_and_delivers_busy_under_saturation() {
+        use crate::agent_protocol::{call_agent_rpc, AgentRpcOp, AgentRpcRequest};
+        use std::sync::Barrier;
+
+        let dir = private_tempdir();
+        let sock = agent_socket_path(dir.path());
+        let cfg = UnixServerConfig {
+            request_limit: 1024,
+            response_limit: 1024,
+            io_timeout: Duration::from_millis(180),
+            max_concurrent_connections: 1,
+        };
+        let release = Arc::new(Barrier::new(2));
+        let release_for_handler = Arc::clone(&release);
+        let first_call = Arc::new(AtomicBool::new(true));
+        let first_for_handler = Arc::clone(&first_call);
+        let _server = UnixJsonServer::bind(sock.clone(), cfg, move |_| {
+            if first_for_handler.swap(false, Ordering::AcqRel) {
+                release_for_handler.wait();
+            }
+            serde_json::to_vec(&AgentRpcResponse::ok(serde_json::json!({"ok": true}))).unwrap()
+        })
+        .unwrap();
+
+        let started = Instant::now();
+        {
+            let mut trickle = UnixStream::connect(&sock).unwrap();
+            trickle
+                .set_read_timeout(Some(Duration::from_secs(1)))
+                .unwrap();
+            for _ in 0..10 {
+                if trickle.write_all(b"{").is_err() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(45));
+                if started.elapsed() > Duration::from_millis(350) {
+                    break;
+                }
+            }
+            let mut buf = [0u8; 64];
+            let read_res = trickle.read(&mut buf);
+            assert!(
+                matches!(read_res, Ok(0) | Err(_)),
+                "slowloris connection must be closed after total deadline, got {read_res:?}"
+            );
+        }
+        assert!(
+            started.elapsed() < Duration::from_millis(700),
+            "slowloris deadline exceeded expected wall bound: {:?}",
+            started.elapsed()
+        );
+
+        let dir_busy = dir.path().to_path_buf();
+        let holder = thread::spawn(move || {
+            let transport = agent_client_transport(&dir_busy);
+            call_agent_rpc(&transport, &AgentRpcRequest::new(AgentRpcOp::Status)).unwrap()
+        });
+        thread::sleep(Duration::from_millis(40));
+
+        let busy_transport = agent_client_transport(dir.path());
+        let busy_resp =
+            call_agent_rpc(&busy_transport, &AgentRpcRequest::new(AgentRpcOp::Status)).unwrap();
+        assert!(!busy_resp.ok);
+        assert_eq!(busy_resp.error.unwrap().code, AgentErrorCode::Busy);
+
+        release.wait();
+        let held_resp = holder.join().unwrap();
+        assert!(held_resp.ok);
     }
 
     #[test]

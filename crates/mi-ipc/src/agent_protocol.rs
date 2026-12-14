@@ -9,7 +9,8 @@ pub const AGENT_API_VERSION: u32 = 2;
 pub const AGENT_SOCKET_FILENAME: &str = "agent.sock";
 pub const AGENT_REQUEST_LIMIT: usize = 64 * 1024;
 pub const AGENT_RESPONSE_LIMIT: usize = 1024 * 1024;
-pub const AGENT_SOCKET_TIMEOUT: Duration = Duration::from_secs(2);
+pub const AGENT_POLL_TIMEOUT: Duration = Duration::from_millis(1_500);
+pub const AGENT_SOCKET_TIMEOUT: Duration = Duration::from_millis(3_500);
 
 pub fn agent_socket_path(doc_dir: &Path) -> PathBuf {
     doc_dir.join(AGENT_SOCKET_FILENAME)
