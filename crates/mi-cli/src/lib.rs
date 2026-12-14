@@ -17,6 +17,11 @@ use serde_json::json;
 use crate::doctor::{run_doctor, DoctorOptions};
 use crate::sanitize::redact_user_paths;
 
+pub fn live_instance_lock_owner_pid(doc_dir: &Path) -> Option<i32> {
+    mi_macos::DocumentInstanceLock::owner_pid(doc_dir)
+        .filter(|&pid| pid > 0 && mi_macos::is_process_alive(pid))
+}
+
 pub fn default_doc_dir() -> PathBuf {
     if let Ok(raw) = std::env::var("MI_DOCUMENT_DIR") {
         let trimmed = raw.trim();
@@ -170,14 +175,29 @@ pub fn execute_act(doc_dir: &Path, act: AgentActRequest) -> AgentRpcResponse {
     let transport = agent_client_transport(doc_dir);
     match call_agent_rpc(&transport, &AgentRpcRequest::new(AgentRpcOp::Act(act))) {
         Ok(resp) => resp,
-        Err(UnixTransportError::Unavailable) => AgentRpcResponse::err(
-            AgentErrorCode::AppNotRunning,
-            "Micro Input is not running; open \"Micro Input\" and retry",
-            Some(json!({
-                "socket_path": redact_user_paths(&agent_socket_path(doc_dir).display().to_string()),
-                "hint": "Launch \"Micro Input\" (e.g. `open -a \"Micro Input\"`) to enable live mutations.",
-            })),
-        ),
+        Err(UnixTransportError::Unavailable) => {
+            let sock = redact_user_paths(&agent_socket_path(doc_dir).display().to_string());
+            if let Some(owner_pid) = live_instance_lock_owner_pid(doc_dir) {
+                AgentRpcResponse::err(
+                    AgentErrorCode::SocketUnavailable,
+                    "Micro Input is running, but its local agent socket is unavailable or timed out",
+                    Some(json!({
+                        "owner_pid": owner_pid,
+                        "socket_path": sock,
+                        "hint": "Run `mi doctor` to inspect agent.sock permissions, path length, or restart Micro Input.",
+                    })),
+                )
+            } else {
+                AgentRpcResponse::err(
+                    AgentErrorCode::AppNotRunning,
+                    "Micro Input is not running; open \"Micro Input\" and retry",
+                    Some(json!({
+                        "socket_path": sock,
+                        "hint": "Launch \"Micro Input\" (e.g. `open -a \"Micro Input\"`) to enable live mutations.",
+                    })),
+                )
+            }
+        }
         Err(UnixTransportError::InvalidPeer) => socket_peer_error(doc_dir),
         Err(UnixTransportError::InvalidReply) => invalid_reply_error(),
     }

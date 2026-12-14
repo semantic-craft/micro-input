@@ -272,6 +272,10 @@ pub fn run_doctor(options: &DoctorOptions) -> AgentRpcResponse {
     let ping_res = call_agent_rpc(&transport, &AgentRpcRequest::new(AgentRpcOp::Status));
     let elapsed_ms = started.elapsed().as_millis() as u64;
 
+    let lock_owner_alive = lock_info["owner_alive"].as_bool() == Some(true);
+    let doc_dir_exists = doc_dir_info["exists"].as_bool() == Some(true);
+    let doc_dir_private_ok = doc_dir_info["private_ok"].as_bool() == Some(true);
+
     let (mode, live_ping, latency_ms, live_error, live_status) = match ping_res {
         Ok(resp) if resp.ok => ("live", "ok", Some(elapsed_ms), None, resp.result),
         Ok(resp) => {
@@ -281,12 +285,25 @@ pub fn run_doctor(options: &DoctorOptions) -> AgentRpcResponse {
                 .unwrap_or_else(|| "live status returned error".to_string());
             ("offline", "error", Some(elapsed_ms), Some(msg), None)
         }
+        Err(UnixTransportError::Unavailable) if lock_owner_alive => (
+            "offline",
+            "socket_unavailable",
+            None,
+            Some(
+                "Micro Input holds instance.lock, but local agent.sock is unavailable or timed out"
+                    .to_string(),
+            ),
+            None,
+        ),
         Err(UnixTransportError::Unavailable) => ("offline", "app_not_running", None, None, None),
         Err(UnixTransportError::InvalidPeer) => (
             "offline",
             "socket_unavailable",
             None,
-            Some("agent.sock failed owner/mode (0600 in 0700 dir) security check".to_string()),
+            Some(
+                "agent.sock or document directory failed owner/mode (0600 socket in 0700 dir) security check"
+                    .to_string(),
+            ),
             None,
         ),
         Err(UnixTransportError::InvalidReply) => (
@@ -322,11 +339,28 @@ pub fn run_doctor(options: &DoctorOptions) -> AgentRpcResponse {
     let cli_link_info = inspect_cli_link(&options.cli_link, &options.app_path);
 
     let mut issues: Vec<String> = Vec::new();
-    if mode != "live" {
-        issues.push(
+    match live_ping {
+        "app_not_running" => issues.push(
             "Micro Input app is not running (live IPC unavailable; read-only offline mode active)"
                 .to_string(),
-        );
+        ),
+        "socket_unavailable" => issues.push(
+            live_error
+                .clone()
+                .unwrap_or_else(|| "Local agent.sock is unavailable".to_string()),
+        ),
+        "error" => issues.push(
+            live_error
+                .clone()
+                .unwrap_or_else(|| "Live agent.sock status ping failed".to_string()),
+        ),
+        _ => {}
+    }
+    if doc_dir_exists && !doc_dir_private_ok {
+        let mode_str = doc_dir_info["mode"].as_str().unwrap_or("unknown");
+        issues.push(format!(
+            "Document directory permissions failed 0700 owner-only security check (mode={mode_str})"
+        ));
     }
     if sock_exists && !sock_mode_ok {
         issues.push("agent.sock permissions or ownership failed 0600 security check".to_string());
@@ -342,6 +376,13 @@ pub fn run_doctor(options: &DoctorOptions) -> AgentRpcResponse {
     if accessibility_trusted == Some(false) {
         issues.push("Accessibility permission is not granted to Micro Input".to_string());
     }
+    if let Some(live_ver) = live_app_version.as_deref() {
+        if live_ver != CLI_VERSION {
+            issues.push(format!(
+                "CLI version ({CLI_VERSION}) differs from live Micro Input engine version ({live_ver})"
+            ));
+        }
+    }
     if !cli_link_info["exists"].as_bool().unwrap_or(false) {
         issues.push(format!(
             "CLI symlink missing at {}",
@@ -351,9 +392,20 @@ pub fn run_doctor(options: &DoctorOptions) -> AgentRpcResponse {
         && !cli_link_info["target_exists"].as_bool().unwrap_or(false)
     {
         issues.push("CLI symlink target does not exist".to_string());
+    } else if helper_cli_exists
+        && !cli_link_info["matches_app_helper"]
+            .as_bool()
+            .unwrap_or(false)
+    {
+        issues.push(format!(
+            "CLI symlink at {} does not point to {}/Contents/Helpers/mi",
+            cli_link_info["path"].as_str().unwrap_or("~/.local/bin/mi"),
+            redact_user_paths(&options.app_path.display().to_string()),
+        ));
     }
 
     let healthy = mode == "live"
+        && doc_dir_private_ok
         && sock_mode_ok
         && !competing_running
         && accessibility_trusted != Some(false)
@@ -396,12 +448,14 @@ mod tests {
     use super::*;
     use mi_ipc::server::{UnixJsonServer, UnixServerConfig};
     use std::os::unix::fs::PermissionsExt;
-    use tempfile::TempDir;
 
     #[test]
     fn doctor_reports_offline_and_live_socket_lock_symlink_and_versions() {
-        let dir = TempDir::new().unwrap();
-        let doc_dir = dir.path().join("doc");
+        let dir = tempfile::Builder::new()
+            .prefix("mi")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let doc_dir = dir.path().join("d");
         std::fs::create_dir(&doc_dir).unwrap();
         std::fs::set_permissions(&doc_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
 
@@ -448,7 +502,7 @@ mod tests {
             |_raw| {
                 serde_json::to_vec(&AgentRpcResponse::ok(json!({
                     "mode": "live",
-                    "app_version": "0.13.0",
+                    "app_version": CLI_VERSION,
                     "accessibility_trusted": true,
                     "competing_input_app_running": false,
                 })))
@@ -468,6 +522,25 @@ mod tests {
         assert_eq!(lv["agent_socket"]["mode_ok"], true);
         assert_eq!(lv["agent_socket"]["live_ping"], "ok");
         assert_eq!(lv["accessibility_trusted"], true);
-        assert_eq!(lv["app_version"], "0.13.0");
+        assert_eq!(lv["app_version"], CLI_VERSION);
+        assert_eq!(lv["issues"], json!([]));
+
+        let other_target = dir.path().join("other-mi");
+        std::fs::write(&other_target, b"other").unwrap();
+        std::fs::remove_file(&cli_link).unwrap();
+        std::os::unix::fs::symlink(&other_target, &cli_link).unwrap();
+        let mismatch = run_doctor(&opts).result.unwrap();
+        let mismatch_issues: Vec<&str> = mismatch["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(
+            mismatch_issues
+                .iter()
+                .any(|m| m.contains("does not point to")),
+            "expected symlink target mismatch issue: {mismatch_issues:?}"
+        );
     }
 }

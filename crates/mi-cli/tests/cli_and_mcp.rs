@@ -30,8 +30,15 @@ fn run_mi_with_stdin(args: &[&str], stdin_bytes: &[u8]) -> Output {
     child.wait_with_output().unwrap()
 }
 
+fn make_short_tempdir() -> TempDir {
+    tempfile::Builder::new()
+        .prefix("mi")
+        .tempdir_in("/tmp")
+        .unwrap()
+}
+
 fn make_private_doc_dir(root: &TempDir) -> std::path::PathBuf {
-    let doc_dir = root.path().join("doc");
+    let doc_dir = root.path().join("d");
     std::fs::create_dir(&doc_dir).unwrap();
     std::fs::set_permissions(&doc_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     doc_dir
@@ -160,7 +167,7 @@ fn offline_status_snapshot_query_and_act_exit_codes_are_deterministic() {
 
 #[test]
 fn live_ipc_roundtrips_status_act_error_exit_codes_doctor_and_mcp() {
-    let tmp = TempDir::new().unwrap();
+    let tmp = make_short_tempdir();
     let doc_dir = make_private_doc_dir(&tmp);
     let doc_str = doc_dir.to_str().unwrap();
 
@@ -327,4 +334,88 @@ fn live_ipc_roundtrips_status_act_error_exit_codes_doctor_and_mcp() {
         replies[3]["result"]["structuredContent"]["result"]["dry_run"],
         true
     );
+}
+
+#[test]
+fn held_instance_lock_without_socket_and_non_private_doc_dir_report_socket_unavailable() {
+    let tmp = make_short_tempdir();
+    let doc_dir = make_private_doc_dir(&tmp);
+    let doc_str = doc_dir.to_str().unwrap();
+
+    let _lock = DocumentInstanceLock::acquire_with_pid(&doc_dir, std::process::id() as i32)
+        .unwrap()
+        .unwrap();
+
+    let act_out = run_mi(&["act", "undo", "--doc-dir", doc_str, "--json"]);
+    assert_eq!(act_out.status.code(), Some(3));
+    let act_json: Value = serde_json::from_slice(&act_out.stdout).unwrap();
+    assert_eq!(act_json["ok"], false);
+    assert_eq!(act_json["error"]["code"], "socket_unavailable");
+    assert_eq!(
+        act_json["error"]["details"]["owner_pid"],
+        json!(std::process::id() as i32)
+    );
+
+    let doctor_out = run_mi(&["doctor", "--doc-dir", doc_str, "--json"]);
+    assert_eq!(doctor_out.status.code(), Some(0));
+    let doctor_json: Value = serde_json::from_slice(&doctor_out.stdout).unwrap();
+    assert_eq!(doctor_json["result"]["instance_lock"]["state"], "held");
+    assert_eq!(doctor_json["result"]["instance_lock"]["owner_alive"], true);
+    assert_eq!(
+        doctor_json["result"]["agent_socket"]["live_ping"],
+        "socket_unavailable"
+    );
+    let issues: Vec<&str> = doctor_json["result"]["issues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        !issues.iter().any(|msg| msg.contains("not running")),
+        "held instance.lock must not claim app is not running: {issues:?}"
+    );
+    assert!(
+        issues.iter().any(|msg| msg.contains("agent.sock")),
+        "expected socket issue in {issues:?}"
+    );
+
+    let wide_dir = tmp.path().join("w");
+    std::fs::create_dir(&wide_dir).unwrap();
+    std::fs::set_permissions(&wide_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let sock_path = agent_socket_path(&wide_dir);
+    let _listener = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
+    std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let wide_doc_str = wide_dir.to_str().unwrap();
+    let wide_doctor = run_mi(&["doctor", "--doc-dir", wide_doc_str, "--json"]);
+    assert_eq!(wide_doctor.status.code(), Some(0));
+    let wide_json: Value = serde_json::from_slice(&wide_doctor.stdout).unwrap();
+    assert_eq!(wide_json["result"]["doc_dir"]["private_ok"], false);
+    assert_eq!(wide_json["result"]["doc_dir"]["mode"], "0755");
+    assert_eq!(
+        wide_json["result"]["agent_socket"]["live_ping"],
+        "socket_unavailable"
+    );
+    let wide_issues: Vec<&str> = wide_json["result"]["issues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        !wide_issues.iter().any(|msg| msg.contains("not running")),
+        "0755 doc_dir must not claim app is not running: {wide_issues:?}"
+    );
+    assert!(
+        wide_issues.iter().any(|msg| msg.contains("0700")),
+        "expected 0700 doc_dir permission issue in {wide_issues:?}"
+    );
+
+    let bad_json_flag = run_mi(&["status", "--json=false"]);
+    assert_eq!(bad_json_flag.status.code(), Some(2));
+    let empty_doc_dir = run_mi(&["--doc-dir", "", "status", "--json"]);
+    assert_eq!(empty_doc_dir.status.code(), Some(2));
+    let empty_json: Value = serde_json::from_slice(&empty_doc_dir.stdout).unwrap();
+    assert_eq!(empty_json["error"]["code"], "invalid_request");
 }

@@ -65,8 +65,23 @@ fn next_flag_value(args: &[String], idx: &mut usize, flag: &str) -> Result<Strin
         .ok_or_else(|| format!("missing value for {flag}"))
 }
 
+fn next_non_empty_path(args: &[String], idx: &mut usize, flag: &str) -> Result<PathBuf, String> {
+    let val = next_flag_value(args, idx, flag)?;
+    if val.trim().is_empty() {
+        return Err(format!("value for {flag} must not be empty"));
+    }
+    Ok(PathBuf::from(val))
+}
+
 fn flag_name(arg: &str) -> &str {
     arg.split_once('=').map_or(arg, |(name, _)| name)
+}
+
+fn reject_boolean_flag_value(arg: &str, name: &str) -> Result<(), String> {
+    if arg.starts_with(name) && arg.as_bytes().get(name.len()) == Some(&b'=') {
+        return Err(format!("flag '{name}' does not accept a value"));
+    }
+    Ok(())
 }
 
 pub fn parse_args(args: &[String]) -> Result<Command, (String, bool)> {
@@ -90,23 +105,28 @@ pub fn parse_args(args: &[String]) -> Result<Command, (String, bool)> {
     while i < args.len() {
         let arg = &args[i];
         if subcmd.is_none() {
+            if let Err(err) = reject_boolean_flag_value(arg, "--json") {
+                return Err((err, wants_json));
+            }
             match flag_name(arg) {
-                "-h" | "--help" => return Ok(Command::Help),
-                "-V" | "--version" => return Ok(Command::Version { json: wants_json }),
+                "-h" | "--help" if arg == "-h" || arg == "--help" => return Ok(Command::Help),
+                "-V" | "--version" if arg == "-V" || arg == "--version" => {
+                    return Ok(Command::Version { json: wants_json });
+                }
                 "--json" => {
                     json_flag = true;
                     i += 1;
                     continue;
                 }
                 "--doc-dir" => {
-                    let val =
-                        next_flag_value(args, &mut i, "--doc-dir").map_err(|e| (e, wants_json))?;
-                    doc_dir = Some(PathBuf::from(val));
+                    let path = next_non_empty_path(args, &mut i, "--doc-dir")
+                        .map_err(|e| (e, wants_json))?;
+                    doc_dir = Some(path);
                     i += 1;
                     continue;
                 }
                 other if other.starts_with('-') => {
-                    return Err((format!("unknown global flag '{other}'"), wants_json));
+                    return Err((format!("unknown global flag '{arg}'"), wants_json));
                 }
                 _ => {
                     subcmd = Some(arg.clone());
@@ -132,12 +152,15 @@ pub fn parse_args(args: &[String]) -> Result<Command, (String, bool)> {
         "status" => {
             let mut idx = 0usize;
             while idx < rest.len() {
+                if let Err(err) = reject_boolean_flag_value(&rest[idx], "--json") {
+                    return Err((err, wants_json));
+                }
                 match flag_name(&rest[idx]) {
                     "--json" => json_flag = true,
                     "--doc-dir" => {
-                        let val = next_flag_value(&rest, &mut idx, "--doc-dir")
+                        let path = next_non_empty_path(&rest, &mut idx, "--doc-dir")
                             .map_err(|e| (e, wants_json))?;
-                        doc_dir = Some(PathBuf::from(val));
+                        doc_dir = Some(path);
                     }
                     other => {
                         return Err((
@@ -158,12 +181,15 @@ pub fn parse_args(args: &[String]) -> Result<Command, (String, bool)> {
             let mut has_sections = false;
             let mut idx = 0usize;
             while idx < rest.len() {
+                if let Err(err) = reject_boolean_flag_value(&rest[idx], "--json") {
+                    return Err((err, wants_json));
+                }
                 match flag_name(&rest[idx]) {
                     "--json" => json_flag = true,
                     "--doc-dir" => {
-                        let val = next_flag_value(&rest, &mut idx, "--doc-dir")
+                        let path = next_non_empty_path(&rest, &mut idx, "--doc-dir")
                             .map_err(|e| (e, wants_json))?;
-                        doc_dir = Some(PathBuf::from(val));
+                        doc_dir = Some(path);
                     }
                     "--sections" => {
                         let raw = next_flag_value(&rest, &mut idx, "--sections")
@@ -208,12 +234,15 @@ pub fn parse_args(args: &[String]) -> Result<Command, (String, bool)> {
             let mut limit: Option<usize> = None;
             let mut idx = 0usize;
             while idx < rest.len() {
+                if let Err(err) = reject_boolean_flag_value(&rest[idx], "--json") {
+                    return Err((err, wants_json));
+                }
                 match flag_name(&rest[idx]) {
                     "--json" => json_flag = true,
                     "--doc-dir" => {
-                        let val = next_flag_value(&rest, &mut idx, "--doc-dir")
+                        let path = next_non_empty_path(&rest, &mut idx, "--doc-dir")
                             .map_err(|e| (e, wants_json))?;
-                        doc_dir = Some(PathBuf::from(val));
+                        doc_dir = Some(path);
                     }
                     "--profile" | "--profile-id" => {
                         let val = next_flag_value(&rest, &mut idx, "--profile")
@@ -289,12 +318,18 @@ pub fn parse_args(args: &[String]) -> Result<Command, (String, bool)> {
             let mut expected_revision: Option<u64> = None;
             let mut idx = 0usize;
             while idx < rest.len() {
+                if let Err(err) = reject_boolean_flag_value(&rest[idx], "--json") {
+                    return Err((err, wants_json));
+                }
+                if let Err(err) = reject_boolean_flag_value(&rest[idx], "--dry-run") {
+                    return Err((err, wants_json));
+                }
                 match flag_name(&rest[idx]) {
                     "--json" => json_flag = true,
                     "--doc-dir" => {
-                        let val = next_flag_value(&rest, &mut idx, "--doc-dir")
+                        let path = next_non_empty_path(&rest, &mut idx, "--doc-dir")
                             .map_err(|e| (e, wants_json))?;
-                        doc_dir = Some(PathBuf::from(val));
+                        doc_dir = Some(path);
                     }
                     "--args-json" | "--params-json" => {
                         if args_raw.is_some() {
@@ -375,22 +410,25 @@ pub fn parse_args(args: &[String]) -> Result<Command, (String, bool)> {
             let mut cli_link: Option<PathBuf> = None;
             let mut idx = 0usize;
             while idx < rest.len() {
+                if let Err(err) = reject_boolean_flag_value(&rest[idx], "--json") {
+                    return Err((err, wants_json));
+                }
                 match flag_name(&rest[idx]) {
                     "--json" => json_flag = true,
                     "--doc-dir" => {
-                        let val = next_flag_value(&rest, &mut idx, "--doc-dir")
+                        let path = next_non_empty_path(&rest, &mut idx, "--doc-dir")
                             .map_err(|e| (e, wants_json))?;
-                        doc_dir = Some(PathBuf::from(val));
+                        doc_dir = Some(path);
                     }
                     "--app-path" => {
-                        let val = next_flag_value(&rest, &mut idx, "--app-path")
+                        let path = next_non_empty_path(&rest, &mut idx, "--app-path")
                             .map_err(|e| (e, wants_json))?;
-                        app_path = Some(PathBuf::from(val));
+                        app_path = Some(path);
                     }
                     "--cli-link" => {
-                        let val = next_flag_value(&rest, &mut idx, "--cli-link")
+                        let path = next_non_empty_path(&rest, &mut idx, "--cli-link")
                             .map_err(|e| (e, wants_json))?;
-                        cli_link = Some(PathBuf::from(val));
+                        cli_link = Some(path);
                     }
                     other => {
                         return Err((
@@ -412,6 +450,9 @@ pub fn parse_args(args: &[String]) -> Result<Command, (String, bool)> {
         }
         "manifest" => {
             for arg in &rest {
+                if let Err(err) = reject_boolean_flag_value(arg, "--json") {
+                    return Err((err, wants_json));
+                }
                 match arg.as_str() {
                     "--json" => json_flag = true,
                     other => {
@@ -429,9 +470,9 @@ pub fn parse_args(args: &[String]) -> Result<Command, (String, bool)> {
             while idx < rest.len() {
                 match flag_name(&rest[idx]) {
                     "--doc-dir" => {
-                        let val = next_flag_value(&rest, &mut idx, "--doc-dir")
+                        let path = next_non_empty_path(&rest, &mut idx, "--doc-dir")
                             .map_err(|e| (e, wants_json))?;
-                        doc_dir = Some(PathBuf::from(val));
+                        doc_dir = Some(path);
                     }
                     other => {
                         return Err((format!("unexpected argument '{other}' for mcp"), wants_json));
@@ -710,5 +751,42 @@ mod tests {
         .unwrap_err();
         assert!(err.1);
         assert!(err.0.contains("only one"));
+    }
+
+    #[test]
+    fn rejects_json_equals_value_and_empty_doc_dir() {
+        for bad in [
+            vec_s(&["--json=true", "status"]),
+            vec_s(&["status", "--json=false"]),
+            vec_s(&["snapshot", "--json=1"]),
+            vec_s(&["query", "profile", "--json=yes"]),
+            vec_s(&["act", "undo", "--json=no"]),
+            vec_s(&["act", "undo", "--dry-run=true"]),
+            vec_s(&["doctor", "--json=0"]),
+            vec_s(&["manifest", "--json=true"]),
+        ] {
+            let err = parse_args(&bad).unwrap_err();
+            assert!(
+                err.0.contains("does not accept a value"),
+                "unexpected err for {bad:?}: {err:?}"
+            );
+        }
+
+        for bad in [
+            vec_s(&["--doc-dir", "", "status"]),
+            vec_s(&["--doc-dir=", "status"]),
+            vec_s(&["status", "--doc-dir", "   "]),
+            vec_s(&["snapshot", "--doc-dir="]),
+            vec_s(&["query", "profile", "--doc-dir", ""]),
+            vec_s(&["act", "undo", "--doc-dir", ""]),
+            vec_s(&["doctor", "--doc-dir", ""]),
+            vec_s(&["mcp", "--doc-dir="]),
+        ] {
+            let err = parse_args(&bad).unwrap_err();
+            assert!(
+                err.0.contains("must not be empty"),
+                "unexpected err for {bad:?}: {err:?}"
+            );
+        }
     }
 }
