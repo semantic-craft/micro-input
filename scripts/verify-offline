@@ -9,6 +9,15 @@ import sys
 import time
 
 ROOT = Path(__file__).resolve().parent.parent
+SCENARIOS = (
+    "host-execution",
+    "dsh-navigation",
+    "antigravity-status",
+    "config-write",
+    "lighting-control",
+    "diagnostic-export",
+    "agent-gateway",
+)
 
 
 def verify_evidence(run, scenario, started, process_alive):
@@ -239,6 +248,43 @@ def verify_evidence(run, scenario, started, process_alive):
         if diagnostics != expected:
             raise ValueError("diagnostic export evidence incomplete or overclaimed")
         result.update(diagnostic_export="PASS", failure_stage="config_read")
+    elif scenario == "agent-gateway":
+        gateway = json.loads((evidence / "agent-gateway.json").read_text())
+        expected = {
+            "socket_permissions_0600",
+            "cli_status_live",
+            "cli_snapshot_sanitized",
+            "cli_query_actions",
+            "cli_act_reversible_and_undo",
+            "cli_act_confirm_two_step",
+            "cli_act_policy_denied",
+            "cli_doctor_and_manifest",
+            "mcp_four_tools_roundtrip",
+            "offline_readonly_and_act_refused",
+            "legacy_draft_compat",
+            "shutdown_unlinks_socket",
+        }
+        checks = gateway.get("checks")
+        mcp_tool_count = gateway.get("mcp_tool_count")
+        mcp_tools_list_bytes = gateway.get("mcp_tools_list_bytes")
+        if (
+            gateway.get("status") != "PASS"
+            or not isinstance(checks, dict)
+            or set(checks) != expected
+            or not all(value is True for value in checks.values())
+            or type(mcp_tool_count) is not int
+            or mcp_tool_count != 4
+            or type(mcp_tools_list_bytes) is not int
+            or not (0 < mcp_tools_list_bytes < 6144)
+            or gateway.get("physical_key") != "NOT_RUN"
+            or gateway.get("lighting_visual") != "NOT_RUN"
+        ):
+            raise ValueError("agent-gateway evidence incomplete or overclaimed")
+        result.update(
+            agent_gateway="PASS",
+            mcp_tool_count=mcp_tool_count,
+            mcp_tools_list_bytes=mcp_tools_list_bytes,
+        )
     else:
         rows = [json.loads(line) for line in (evidence / "device-operations.jsonl").read_text().splitlines()]
         if len(rows) != 2 or any(r["phase"] != "Verified" or r["config_readback"] != "PASS" or r["physical_key"] != "NOT_RUN" or r["lighting_visual"] != "NOT_RUN" for r in rows):
@@ -284,7 +330,7 @@ def main():
     try:
         subprocess.run(["scripts/build", "--qa"], cwd=ROOT, env=env, check=True)
         qa_built = True
-        for scenario in ("host-execution", "dsh-navigation", "antigravity-status", "config-write", "lighting-control", "diagnostic-export"):
+        for scenario in SCENARIOS:
             started = int(time.time() * 1000)
             scenario_env = dict(env, MI_SYNTHETIC_SCENARIO=scenario)
             if scenario == "diagnostic-export":

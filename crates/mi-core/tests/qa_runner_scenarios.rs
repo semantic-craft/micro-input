@@ -15,8 +15,9 @@ fn synthetic_scenario_9_parses_all_canonical_names_and_rejects_unknown() {
         ("config-write", SyntheticScenario9::ConfigWrite),
         ("lighting-control", SyntheticScenario9::LightingControl),
         ("diagnostic-export", SyntheticScenario9::DiagnosticExport),
+        ("agent-gateway", SyntheticScenario9::AgentGateway),
     ];
-    assert_eq!(SyntheticScenario9::ALL.len(), 6);
+    assert_eq!(SyntheticScenario9::ALL.len(), 7);
     for (raw, variant) in expected {
         let parsed = SyntheticScenario9::parse(raw).expect("canonical scenario must parse");
         assert_eq!(parsed, variant);
@@ -48,7 +49,7 @@ fn document_instance_lock_rejects_duplicate_owner_until_released() {
 }
 
 #[test]
-fn qa_runner_executes_all_six_synthetic_scenarios_with_isolated_evidence() {
+fn qa_runner_executes_all_seven_synthetic_scenarios_with_isolated_evidence() {
     for scenario in SyntheticScenario9::ALL {
         let temp = TempDir::new().expect("tempdir");
         let run_dir = temp.path().join(scenario.as_str());
@@ -67,6 +68,16 @@ fn qa_runner_executes_all_six_synthetic_scenarios_with_isolated_evidence() {
         .expect("valid QaLaunchEnv");
         assert_eq!(env.scenario, Some(scenario));
         assert_eq!(env.resolved_run_dir().unwrap(), run_dir);
+
+        if scenario == SyntheticScenario9::AgentGateway {
+            let err = run_synthetic_scenario(&env, scenario)
+                .expect_err("agent-gateway must fail closed without bundled Contents/Helpers/mi");
+            assert!(
+                err.contains("Helpers/mi"),
+                "expected missing bundled helper error, got: {err}"
+            );
+            continue;
+        }
 
         run_synthetic_scenario(&env, scenario)
             .unwrap_or_else(|e| panic!("scenario {} failed: {e}", scenario.as_str()));
@@ -115,6 +126,7 @@ fn qa_runner_executes_all_six_synthetic_scenarios_with_isolated_evidence() {
                 assert_eq!(doc["status"], "PASS");
                 assert!(diag_report_path.is_file());
             }
+            SyntheticScenario9::AgentGateway => unreachable!("handled above"),
         }
     }
 }
