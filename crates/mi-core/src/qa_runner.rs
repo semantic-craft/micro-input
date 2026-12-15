@@ -1,15 +1,15 @@
 use std::{
     collections::BTreeMap,
     env, fs,
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
-    process::{Command, Output, Stdio},
+    process::{Child, Command, ExitStatus, Output, Stdio},
     sync::{
         atomic::{AtomicU64, Ordering},
         mpsc, Arc, Condvar, Mutex,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use mi_ipc::agent_protocol::agent_socket_path;
@@ -400,6 +400,7 @@ pub fn run_synthetic_scenario(
 
 const MAX_SHORT_SOCKET_PATH_BYTES: usize = 85;
 const MAX_MCP_TOOLS_LIST_BYTES: usize = 6144;
+const MI_CHILD_TIMEOUT: Duration = Duration::from_secs(10);
 static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
 struct PrivateTempDir {
@@ -616,8 +617,53 @@ fn resolve_bundled_mi_helper() -> Result<PathBuf, String> {
     Ok(helper)
 }
 
-fn run_mi(helper: &Path, args: &[&str], stdin_bytes: Option<&[u8]>) -> Result<Output, String> {
-    let mut cmd = Command::new(helper);
+struct ChildGuard(Option<Child>);
+
+impl ChildGuard {
+    fn new(child: Child) -> Self {
+        Self(Some(child))
+    }
+
+    fn pid(&self) -> Option<u32> {
+        self.0.as_ref().map(Child::id)
+    }
+
+    fn child_mut(&mut self) -> Option<&mut Child> {
+        self.0.as_mut()
+    }
+
+    fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+        let Some(child) = self.0.as_mut() else {
+            return Ok(None);
+        };
+        let status = child.try_wait()?;
+        if status.is_some() {
+            self.0 = None;
+        }
+        Ok(status)
+    }
+
+    fn kill_and_wait(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        self.kill_and_wait();
+    }
+}
+
+fn run_command_bounded(
+    exe: &Path,
+    args: &[&str],
+    stdin_bytes: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<Output, String> {
+    let mut cmd = Command::new(exe);
     cmd.args(args)
         .env_remove("MI_DOCUMENT_DIR")
         .stdout(Stdio::piped())
@@ -627,22 +673,97 @@ fn run_mi(helper: &Path, args: &[&str], stdin_bytes: Option<&[u8]>) -> Result<Ou
     } else {
         cmd.stdin(Stdio::null());
     }
-    let mut child = cmd
+    let child = cmd
         .spawn()
-        .map_err(|e| format!("failed to spawn {}: {e}", helper.display()))?;
+        .map_err(|e| format!("failed to spawn {}: {e}", exe.display()))?;
+    let mut guard = ChildGuard::new(child);
+    let pid = guard.pid().unwrap_or(0);
+
+    let mut stdout_pipe = guard
+        .child_mut()
+        .and_then(|c| c.stdout.take())
+        .ok_or_else(|| "failed to open child stdout pipe".to_string())?;
+    let mut stderr_pipe = guard
+        .child_mut()
+        .and_then(|c| c.stderr.take())
+        .ok_or_else(|| "failed to open child stderr pipe".to_string())?;
+
+    let stdout_reader = thread::spawn(move || -> Result<Vec<u8>, String> {
+        let mut buf = Vec::new();
+        stdout_pipe
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("failed reading child stdout: {e}"))?;
+        Ok(buf)
+    });
+    let stderr_reader = thread::spawn(move || -> Result<Vec<u8>, String> {
+        let mut buf = Vec::new();
+        stderr_pipe
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("failed reading child stderr: {e}"))?;
+        Ok(buf)
+    });
+
     if let Some(bytes) = stdin_bytes {
-        let mut stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| "failed to open mi stdin pipe".to_string())?;
-        stdin
-            .write_all(bytes)
-            .map_err(|e| format!("failed to write mi stdin: {e}"))?;
+        let Some(mut stdin) = guard.child_mut().and_then(|c| c.stdin.take()) else {
+            guard.kill_and_wait();
+            let _ = stdout_reader.join();
+            let _ = stderr_reader.join();
+            return Err("failed to open child stdin pipe".to_string());
+        };
+        if let Err(err) = stdin.write_all(bytes) {
+            drop(stdin);
+            guard.kill_and_wait();
+            let _ = stdout_reader.join();
+            let _ = stderr_reader.join();
+            return Err(format!("failed to write child stdin: {err}"));
+        }
         drop(stdin);
     }
-    child
-        .wait_with_output()
-        .map_err(|e| format!("failed waiting for mi child: {e}"))
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match guard.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    guard.kill_and_wait();
+                    let _ = stdout_reader.join();
+                    let _ = stderr_reader.join();
+                    return Err(format!(
+                        "{} (pid={pid}) timed out after {}ms",
+                        exe.display(),
+                        timeout.as_millis()
+                    ));
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => {
+                guard.kill_and_wait();
+                let _ = stdout_reader.join();
+                let _ = stderr_reader.join();
+                return Err(format!(
+                    "failed polling child {} (pid={pid}): {err}",
+                    exe.display()
+                ));
+            }
+        }
+    };
+
+    let stdout = stdout_reader
+        .join()
+        .map_err(|_| "child stdout reader thread panicked".to_string())??;
+    let stderr = stderr_reader
+        .join()
+        .map_err(|_| "child stderr reader thread panicked".to_string())??;
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+fn run_mi(helper: &Path, args: &[&str], stdin_bytes: Option<&[u8]>) -> Result<Output, String> {
+    run_command_bounded(helper, args, stdin_bytes, MI_CHILD_TIMEOUT)
 }
 
 fn run_mi_json(
@@ -1447,5 +1568,55 @@ mod tests {
         assert!(!contains_raw_user_home_path(
             r#"{"path":"~/Library/Application Support/MicroInput"}"#
         ));
+    }
+
+    #[test]
+    fn run_command_bounded_kills_and_reaps_timed_out_child() {
+        let started = Instant::now();
+        let err = run_command_bounded(
+            Path::new("/bin/sleep"),
+            &["30"],
+            None,
+            Duration::from_millis(150),
+        )
+        .expect_err("long-running child must time out");
+        let elapsed = started.elapsed();
+        assert!(
+            err.contains("timed out"),
+            "expected timeout error, got: {err}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "timeout should abort quickly, elapsed={elapsed:?}"
+        );
+        let pid: i32 = err
+            .split("pid=")
+            .nth(1)
+            .and_then(|rest| rest.split(')').next())
+            .and_then(|digits| digits.parse().ok())
+            .expect("timeout error must include child pid");
+        assert!(
+            !mi_macos::is_process_alive(pid),
+            "timed-out child pid {pid} must be terminated and reaped"
+        );
+    }
+
+    #[test]
+    fn child_guard_drop_kills_and_reaps_unawaited_child() {
+        let child = Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn /bin/sleep");
+        let pid = i32::try_from(child.id()).expect("pid fits i32");
+        let guard = ChildGuard::new(child);
+        assert!(mi_macos::is_process_alive(pid));
+        drop(guard);
+        assert!(
+            !mi_macos::is_process_alive(pid),
+            "ChildGuard drop must kill and reap pid {pid}"
+        );
     }
 }

@@ -49,7 +49,7 @@ fn document_instance_lock_rejects_duplicate_owner_until_released() {
 }
 
 #[test]
-fn qa_runner_executes_all_six_synthetic_scenarios_with_isolated_evidence() {
+fn qa_runner_executes_all_seven_synthetic_scenarios_with_isolated_evidence() {
     for scenario in SyntheticScenario9::ALL {
         let temp = TempDir::new().expect("tempdir");
         let run_dir = temp.path().join(scenario.as_str());
