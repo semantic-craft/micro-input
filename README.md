@@ -61,7 +61,7 @@ Micro Input 一方面在 macOS 上完整接管日常配置、通用快捷键映�
 
 除了补足通用键位工具在多 Agent 场景上的短板，项目从一开始确立了三条工程边界。
 
-- **原生链路与最小接口。** 协议分帧、配置模型、本地文档、设备会话与 macOS 宿主执行全部收拢在 Rust 内核。本地 Unix socket 连接统一由 `mi-ipc` 管理。`crates/mi-ffi` 通过 9 个 `extern "C"` 导出函数驱动由 13 个 Swift 源文件构成的原生长驻界面。
+- **原生链路与最小接口。** 协议分帧、配置模型、本地文档、设备会话与 macOS 宿主执行全部收拢在 Rust 内核。本地 Unix socket 服务端与客户端传输统一由 `mi-ipc` 管理。`crates/mi-ffi` 通过 11 个 `extern "C"` 导出函数驱动原生长驻 SwiftUI 和 AppKit 界面，并通过同包内置的 `Contents/Helpers/mi` 提供统一 CLI 与 4 工具 stdio MCP 接口。
 - **把未知和边界写到台面上。** 未穷尽的固件行为和待实机验证项全部登记在 `crates/mi-proto/`。`scripts/check-boundaries.py` 在每次检查时强制核验 `R-C01` 至 `R-C16` 静态门禁与公证路径卫生检查，确保生产只读退出路径、安全文件权限与防误触约束不被绕过，合成测试通过绝不冒充实体按键通过。
 - **宁可拒绝写入，绝不静默毁坏配置。** 设备读取、本地草稿、基线快照与真实写入严格分离。本地私有配置与恢复备份经 `private_fs` 以 `O_NOFOLLOW` 文件描述符核验属主与 `0700`/`0600` 权限，配置应用和固件刷写前必须保存完整原字节备份与 `fsync` 操作记录，写入后逐字节读回核对一致才标记完成。
 
@@ -98,7 +98,24 @@ Micro Input 针对每个关键子系统吸收了同类开源项目的成熟结�
 - **不打断肌肉记忆的路由规则。** 项目依据 `R-C11` 退役了容易误触发的「跟随前台应用自动切方案」，改由六层板载路由、菜单栏手动选择和「锁定当前方案」决定当前生效目标，浏览和编辑本地草稿都不会更改运行中的键位归属。
 - **状态可核验且防漂移锁死的语音听写。** 区分「按住说话，松开停止」与 Codex「点击听写」两种手势。`DictationLeaseRegistry` 按窗口容器身份（`bundle_id + pid + window_id + scope_id`）追踪听写租约，在 Antigravity 切换对话导致窗口标题变化后，若只读核验已回落 `Idle` 即零按压自动核销，且旋钮选模型、内置浏览器、侧栏与 Subagent 选择等非听写控件完全与听写护栏解耦。按住模式具备 120 秒安全上限与原目标锁，点击听写等待转写完成后提交；若宿主清理无法确认，菜单栏常驻图标与弹层立即展示本地化警示卡并提供一键「重试清理」。
 - **多窗口焦点隔离与 50 步往返导航。** 在 Antigravity 零弹窗跳转之外，Codex 等多窗口桌面应用也会锁定当前焦点窗口执行命令，防止误发给背景项目；工作台同时维护最多 50 条跨 Agent 打开历史栈，可用导航前进与后退动作快速回到上一个处理中的窗口或会话。
-- **三态常驻菜单栏、防误触开关与双语工作台。** 菜单栏图标按 `.caution`、`.paused`、`.active` 三态呈现，暂停映射时以半透明键体配双竖线暂停徽标与双语悬浮提示即时提醒；主工作台与 `⇧⌘M` 弹层中的全局「按键映射」开关经 `R-C15` 脱离默认键盘焦点链，杜绝窗口切到前台后按空格误关整盘映射。关闭主窗口保留菜单栏运行，支持 macOS `SMAppService` 静默开机驻留、简体中文与英文即时切换、基于 Ed25519 签名的 Sparkle 自动更新、离线结构差异与撤销，以及受限的 `mi draft` CLI 提案审阅。
+- **三态常驻菜单栏、防误触开关与双语工作台。** 菜单栏图标按 `.caution`、`.paused`、`.active` 三态呈现，暂停映射时以半透明键体配双竖线暂停徽标与双语悬浮提示即时提醒；主工作台与 `⇧⌘M` 弹层中的全局「按键映射」开关经 `R-C15` 脱离默认键盘焦点链，杜绝窗口切到前台后按空格误关整盘映射。关闭主窗口保留菜单栏运行，支持 macOS `SMAppService` 静默开机驻留、简体中文与英文即时切换、基于 Ed25519 签名的 Sparkle 自动更新、离线结构差异与撤销，以及统一的 `mi` CLI 与 4 工具 stdio MCP 自动化入口。
+
+### Agent 自动化：统一 `mi` CLI、4 工具 MCP 与原生 AX 契约
+
+Micro Input 将面向本地 AI Agent 与脚本的控制面收敛为应用内置可执行文件 `Contents/Helpers/mi`，通过私有本机 Unix socket（`<doc_dir>/agent.sock`，`0600` 权限位于 `0700` 目录并经 `getpeereid` 校验同 UID，不监听任何 TCP 端口）与运行中的应用通信。
+
+- **安装 `$PATH` 符号链接。** 使用 `scripts/install-app` 安装 `/Applications/Micro Input.app` 时会自动在 `~/.local/bin/mi` 创建指向 `/Applications/Micro Input.app/Contents/Helpers/mi` 的符号链接，并支持 `--cli-link-dir <dir>` 自定义目录或 `--no-cli-link` 跳过链接；也可直接执行包内 `Contents/Helpers/mi`。
+- **统一 CLI 子命令、离线只读回退与确定性退出码。** 所有 `v2` 命令支持 `--json`（统一 `api_version: 2` 封装）与 `--doc-dir <path>`（默认 `$MI_DOCUMENT_DIR` 或 `~/Library/Application Support/MicroInput`）：
+  - `mi status` / `mi snapshot [--sections status,profiles,board,sessions,lighting,device,capabilities]` / `mi query <profile|layer|slot|actions|sessions|device|diagnostics_summary|capabilities>`：应用运行时返回 `mode: "live"`，应用未运行时自动回退为只读 `mode: "offline"` 且不创建任何 `.lock` 文件。
+  - `mi act <intent> [--args-json <json>] [--dry-run] [--confirm-token <token>] [--expected-revision <u64>]`：在运行中的应用上执行高层意图，离线时直接以退出码 `3`（`app_not_running`）拒绝。
+  - `mi doctor` / `mi manifest` / `mi mcp` / `mi draft <read|validate|patch>`：分别用于诊断 `instance.lock`、`agent.sock`、`~/.local/bin/mi` 链接与冲突的 `com.worklouder.input` 进程，输出机器可读能力清单，启动 stdio MCP 服务，以及兼容旧版 `api_version: 1` stdin JSON 草稿提案。
+  - 确定性退出码：`0` 成功；`2` 请求或参数无效 / 不支持的版本；`3` 应用未运行或 `agent.sock` 不可用；`4` 安全策略拒绝 / 需二步确认 / 确认令牌无效；`5` 冲突 / `stale_revision` / 队列繁忙；`6` 未找到目标 / 运行时或硬件错误。
+- **4 工具 stdio MCP 服务与三档安全门禁。** 运行 `mi mcp` 启动符合 JSON-RPC 2.0 的 stdio MCP 服务，仅暴露 4 个工具（`mi_snapshot`、`mi_query`、`mi_act`、`mi_doctor`），完整 `tools/list` schema 小于 6 KB。Agent Gateway 按三档策略执行门禁：
+  - **Safe**：可逆或只读配置变更（如 `switch_profile`、`create_profile`、绑定安全动作、`set_lighting`、`undo`/`redo`、`export_diagnostics`）直接执行并支持 `--dry-run` 与 `--expected-revision`。
+  - **ConfirmRequired**：删除或重置类意图（`delete_profile`、`delete_layer`、`delete_macro`、`delete_multi`、`reset_board_layer_plan`、`restore_default_layout`、`reset_layer_lighting`、`confirm_staged_preset_import`）强制二步确认，须先经 `--dry-run` 获取 60 秒单次有效且绑定文档版本与当前方案的 `cfm-*` `confirm_token`，复用或状态变化即失效。
+  - **Denied（硬拒绝 `policy_denied`，退出码 `4`）**：禁止任何固件操作（`firmware_*`）、启用或执行 Shell 命令（含将 `shell_command` / `text` / `open_url` 或提示词粘贴动作绑定到键位）、原始按键/粘贴/提示词注入（`paste_text`、`simulate_key_press`、`send_agent_prompt`）以及持久化硬件写入（`v070_*`、`provision_board_layers`、`restore_board_layers`、`import_preset`）。
+  - **提示词注入净化与脱敏**：来自外部窗口标题、会话详情或设备信息的非可信文本统一剥离 ANSI/控制字符、截断至 120 字符、将宿主家目录脱敏为 `~` 并标注 `untrusted_external_text: true`；Shell、文本与网址类动作正文不回传明文（`has_redacted_body: true`）。
+- **集中式 `AccessibilityID` 注册表与原生 AX 语义。** 所有可交互 SwiftUI / AppKit 控件统一引用 `app/MicroInput/Sources/MicroInputUI/AccessibilityRegistry.swift` 中的 `AccessibilityID`（`mi.*` 命名空间），补充语义化 `.accessibilityValue(...)` 状态，并以原生 `Slider`（`AXSlider`）驱动 `NeutralTrackSlider`，便于 `cua-driver`、`Peekaboo` 等 macOS AX 工具稳定定位；`scripts/check-boundaries.py` 通过 `find_raw_accessibility_identifier` 静态禁止在注册表外硬编码原始 `.accessibilityIdentifier("...")` 字面量。
 
 ### 工程架构与仓库索引
 
@@ -108,25 +125,26 @@ Work Louder Creator Micro 2 (USB 303A:8298, HID Report 0x06)
         ├──► mi-transport / mi-proto / mi-session  HID 独占读写、分帧、队列与固件刷写
         ├──► mi-model                              v2 本地文档、六层编译、备份与提案校验
         ├──► mi-bridge / mi-macos                  Agent 桥接、AX 定点核验与宿主执行
-        └──► mi-core                               WorkbenchStore 状态机、轮盘与域投影
+        ├──► mi-ipc / mi-cli (Contents/Helpers/mi) 私有 agent.sock、统一 CLI 与 4 工具 stdio MCP
+        └──► mi-core                               WorkbenchStore 状态机、Agent Gateway、轮盘与域投影
                    │
-                   ▼  crates/mi-ffi (9 个 extern "C" 函数静态库，generation 短路门禁)
-        app/MicroInput (SwiftUI + AppKit 单色薄壳、菜单栏与被动浮层)
+                   ▼  crates/mi-ffi (11 个 extern "C" 函数静态库，generation 短路门禁与唤醒回调)
+        app/MicroInput (SwiftUI + AppKit 单色薄壳、AccessibilityID 注册表与被动浮层)
 ```
 
 更多设计与验证记录留在仓库内供独立查阅。
 
 - 当前开发进度、历史验收记录与原始调研入口见 仓库发布说明。
 - 产品规格与未决项见 `crates/` 与 `crates/mi-proto/`。
-- 模块边界、架构决策、视觉规范与设备契约见 `crates/`、`crates/` 与 `scripts/check-boundaries.py`、`app/MicroInput/Sources/MicroInputUI/UITheme.swift`、`crates/mi-macos/`、`crates/mi-session/src/firmware_flash.rs` 与 `crates/mi-proto/src/v070_capabilities.rs`。
+- 模块边界、架构决策、视觉规范与设备契约见 `crates/` 与 `scripts/check-boundaries.py`、`app/MicroInput/Sources/MicroInputUI/UITheme.swift`、`app/MicroInput/Sources/MicroInputUI/AccessibilityRegistry.swift`、`crates/mi-macos/`、`crates/mi-session/src/firmware_flash.rs` 与 `crates/mi-proto/src/v070_capabilities.rs`。
 
 ### 本地构建与离线验证
 
 构建需要 macOS 14+、Rust stable 与 Swift 工具链。
 
 ```sh
-scripts/check           # 静态与边界门禁 R-C01 至 R-C16、Rust 与 Swift 单测、C-ABI 静态库与开发包构建
-scripts/verify-offline  # 全量检查加 6 个隔离合成 QA 场景及自动清理核对，不连接真实设备
+scripts/check           # 静态与边界门禁（含无原始 AX ID 检查）、Rust 与 Swift 单测、C-ABI 静态库与开发包构建
+scripts/verify-offline  # 全量检查加 7 个隔离合成 QA 场景（含 agent-gateway）及自动清理核对，不连接真实设备
 scripts/run             # 启动当前 checkout 构建的 target/MicroInput.app，带单实例排他锁
 ```
 
@@ -160,7 +178,7 @@ Micro Input bundles USB HID device transport strictly for Creator Micro 2, while
 - **Local daemon discovery and `Connect` summary polling for peripheral screens and LEDs.** `find_freshest_antigravity_hub` in [antigravity_daemon.rs](crates/mi-core/src/store/antigravity_daemon.rs) scans `~/.gemini/antigravity/daemon` for the latest `hub_*.json` file, reads `httpPort`, `httpsPort`, and `csrfToken`, and queries local `127.0.0.1` via `POST /exa.language_server_pb.LanguageServerService/GetAllCascadeTrajectories` with `Connect-Protocol-Version: 1` and `x-codeium-csrf-token` in `poll_antigravity_daemon_candidates_with_frontmost`. It reads `trajectorySummaries` with zero reads of `transcriptPath` files or credentials.
 - **Accurate main-session filtering and subagent attention rollup to prevent false key lighting.** `classify_antigravity_trajectory_summaries` excludes `archived`, `antigravity.isSubagent`, `parentConversationId`, `subagentSpec`, `isBattleModeFork`, `nestingDepth` above zero, `hideFromConversationList`, `SIDE_QUESTION`, and `COMMIT_MESSAGE_GENERATION`, while rolling active subagent `waitingSteps` up to their parent conversation so approval prompts stay pinned to jumpable main sessions.
 - **Zero-flicker `/c/<id>` session jumping via `AXDocument` and sidebar `AXLink`.** [session_navigation.rs](crates/mi-macos/src/session_navigation.rs) inspects window `AXDocument` URLs under `https://127.0.0.1` for `/c/<id>` and `project` parameters to acknowledge when a conversation is opened frontmost. [native_ax.rs](crates/mi-macos/src/native_ax.rs) matches sidebar `AXLink` nodes through `ObservationPurpose::Sessions` and expands collapsed project groups in place instead of flashing search popups, with protocol contracts documented in `crates/mi-bridge/src/antigravity.rs` and [antigravity.rs](crates/mi-bridge/src/antigravity.rs).
-- **Bounded AX verification and direct Gemini Live controls for macro keys and pedals.** `validate_control_membership` bounds tree walks with `MAX_NODES = 16384` and `MAX_DEPTH = 48` and replaces repeated full-tree scans with batched attributes and directional `AXChildren` path re-verification, cutting median `focus_agent_input` latency by 39.7% as documented in `crates/` 与 `scripts/check-boundaries.py`. Gemini Live presses Start Voice and End Voice buttons directly via `AXPress` rather than fragile keystrokes.
+- **Bounded AX verification and direct Gemini Live controls for macro keys and pedals.** `validate_control_membership` bounds tree walks with `MAX_NODES = 16384` and `MAX_DEPTH = 48` and replaces repeated full-tree scans with batched attributes and directional `AXChildren` path re-verification, cutting median `focus_agent_input` latency by 39.7% as documented in `crates/` and `scripts/check-boundaries.py`. Gemini Live presses Start Voice and End Voice buttons directly via `AXPress` rather than fragile keystrokes.
 
 ### What This Means for Creator Micro 2 Owners
 
@@ -194,7 +212,7 @@ Micro Input handles daily macOS key configuration and official firmware updates 
 
 Micro Input enforces three engineering boundaries from the ground up.
 
-- **Pure Rust core behind a thin C-ABI shell.** Framing, document models, local drafts, device sessions, agent bridges, and macOS execution live in the Rust core. The `mi-ipc` crate manages local Unix socket connections. Nine `extern "C"` functions in `crates/mi-ffi` drive the SwiftUI and AppKit shell.
+- **Pure Rust core behind a thin C-ABI shell.** Framing, document models, local drafts, device sessions, agent bridges, and macOS execution live in the Rust core. The `mi-ipc` crate manages local Unix socket server and client transport. Eleven `extern "C"` functions in `crates/mi-ffi` drive the SwiftUI and AppKit shell, while the bundled `Contents/Helpers/mi` helper exposes the unified CLI and 4-tool stdio MCP server.
 - **Explicit unknowns and static gates.** Unverified firmware edges stay logged in `crates/mi-proto/`. `scripts/check-boundaries.py` enforces static rules `R-C01` through `R-C16` and notarization path hygiene on every run so read-only safety checks, private file permissions, and UI focus guards stay intact and synthetic runs never impersonate physical hardware sign-off.
 - **Refuse writes before risking device state.** Device snapshots, local drafts, and baselines remain strictly isolated. Private local files and recovery backups are verified via `private_fs` `O_NOFOLLOW` descriptor ownership and `0700`/`0600` checks, with full pre-write backups, `fsync` operation logs, and byte-for-byte readback checks required before marking any apply or Flash operation complete.
 
@@ -209,7 +227,7 @@ Micro Input borrows proven designs across subsystems while closing gaps specific
 | [Karabiner-Elements](https://karabiner-elements.pqrs.org/) | Decoupling physical interception from active owner lifetime | Consumes managed layer inputs over `to.send_user_command`; held dictation or key presses still release cleanly against their original target after layer changes |
 | [Kanata `keyberon`](https://github.com/jtroo/kanata) | Explicit monotonic timestamps and bounded event queues | Injects `Instant` at consumption boundaries and isolates overflows with `InputStreamGap` so dropped packets never block disconnects or guess key releases |
 | [Paseo `mattt/paseo-creator-micro`](https://github.com/mattt/paseo-creator-micro) | Separate threads for input consumption, polling, and LEDs | Keeps dedicated worker threads while replacing blind global shortcuts with verified window and control identities |
-| [Hammerspoon AX](https://www.hammerspoon.org/docs/hs.axuielement.html) and [`agent-desktop`](https://github.com/vercel-labs/agent-desktop) | Batched Accessibility reads and post-write verification | Batches `AXLink.AXURL`, `AXButton.AXExpanded`, and `AXStaticText.AXValue` and uses directional `AXChildren` checks instead of 4 full-tree scans, cutting `focus_agent_input` median time from 483.7 ms to 291.7 ms debug and 486.9 ms to 284.3 ms release in Antigravity 2.31.0; see `crates/` 与 `scripts/check-boundaries.py` |
+| [Hammerspoon AX](https://www.hammerspoon.org/docs/hs.axuielement.html) and [`agent-desktop`](https://github.com/vercel-labs/agent-desktop) | Batched Accessibility reads and post-write verification | Batches `AXLink.AXURL`, `AXButton.AXExpanded`, and `AXStaticText.AXValue` and uses directional `AXChildren` checks instead of 4 full-tree scans, cutting `focus_agent_input` median time from 483.7 ms to 291.7 ms debug and 486.9 ms to 284.3 ms release in Antigravity 2.31.0; see `crates/` and `scripts/check-boundaries.py` |
 | [Lagrange](https://github.com/varungupta3009/Lagrange) | Workspace and summary cross-indexing | Filters session lists by workspace URI and project ID without touching conversation transcripts or auth secrets |
 | [`openai/apps-sdk-ui`](https://github.com/openai/apps-sdk-ui) and [`shadcn/ui`](https://github.com/shadcn-ui/ui) | Monochrome neutral interface hierarchy | `app/MicroInput/Sources/MicroInputUI/UITheme.swift` and gate `R-C09` ban bright accent controls and mini widgets so color signals only real device, session, and backlight state |
 
@@ -231,7 +249,24 @@ Micro Input opens an exclusive macOS Vendor HID link to `303A:8298` over 267-byt
 - **Muscle-memory-safe routing.** Gate `R-C11` retired error-prone foreground-app auto-switching in favor of six-layer onboard routing, manual menu-bar selection, and a hard profile lock toggle.
 - **Verified, title-drift-resilient dictation state machine.** Separates hold-to-talk with a 120-second limit and original target lock from Codex click-to-dictate with automatic wait-for-transcription submission. `DictationLeaseRegistry` tracks leases by window container identity (`bundle_id + pid + window_id + scope_id`), reconciles `Idle` containers with zero presses when Antigravity conversation switches mutate `AXTitle`, decouples non-dictation controls (knobs, model picker, browser, side panel, subagent picker) from dictation cleanup fences, and surfaces localized menu-bar caution cards with one-click cleanup retry whenever cleanup cannot be confirmed.
 - **Multi-window focus locking and 50-step navigation stack.** Pins Codex actions to the currently focused window across multiple open projects and maintains a 50-entry cross-agent back and forward navigation stack.
-- **Three-state menu bar, Spacebar-safe mapping switches, and bilingual workbench.** `StatusItemIcon.Presentation` renders distinct `.active`, `.paused` (dimmed keypad with pause bars and bilingual tooltip), and `.caution` icons; global Key Mapping switches opt out of macOS keyboard focus under `R-C15` so Spacebar can never silently disable mapping when a window becomes key. Pressing `⇧⌘M` reveals a 2×2 quick switcher and physical 4×4 cheatsheet, backed by `SMAppService` silent login launch, live Simplified Chinese and English switching, Ed25519-signed Sparkle updates, offline diff and undo, and reviewable `mi draft` CLI proposals supporting `read`, `validate`, and `patch`.
+- **Three-state menu bar, Spacebar-safe mapping switches, and bilingual workbench.** `StatusItemIcon.Presentation` renders distinct `.active`, `.paused` (dimmed keypad with pause bars and bilingual tooltip), and `.caution` icons; global Key Mapping switches opt out of macOS keyboard focus under `R-C15` so Spacebar can never silently disable mapping when a window becomes key. Pressing `⇧⌘M` reveals a 2×2 quick switcher and physical 4×4 cheatsheet, backed by `SMAppService` silent login launch, live Simplified Chinese and English switching, Ed25519-signed Sparkle updates, offline diff and undo, and the unified `mi` CLI plus 4-tool stdio MCP server.
+
+### Agent Automation: Unified `mi` CLI, 4-Tool MCP, and Native AX Contract
+
+Micro Input bundles its agent and scripting surface as `Contents/Helpers/mi` inside the app bundle, communicating with the running app over an authenticated local Unix domain socket (`<doc_dir>/agent.sock`, mode `0600` in a `0700` directory, peer UID verified via `getpeereid`, zero TCP listeners).
+
+- **`$PATH` symlink installation.** `scripts/install-app` automatically creates or updates `~/.local/bin/mi` pointing to `/Applications/Micro Input.app/Contents/Helpers/mi` (customizable via `--cli-link-dir <dir>` or opt-out via `--no-cli-link`), or you can invoke `Contents/Helpers/mi` directly.
+- **Unified CLI subcommands, offline read-only fallback, and deterministic exit codes.** All `v2` subcommands accept `--json` (`api_version: 2` envelope) and `--doc-dir <path>` (defaults to `$MI_DOCUMENT_DIR` or `~/Library/Application Support/MicroInput`):
+  - `mi status` / `mi snapshot [--sections status,profiles,board,sessions,lighting,device,capabilities]` / `mi query <profile|layer|slot|actions|sessions|device|diagnostics_summary|capabilities>`: returns `mode: "live"` over `agent.sock` when the app is running, and seamlessly falls back to read-only `mode: "offline"` without creating `.lock` files when the app is closed.
+  - `mi act <intent> [--args-json <json>] [--dry-run] [--confirm-token <token>] [--expected-revision <u64>]`: executes high-level intents against the live app; refuses offline with exit code `3` (`app_not_running`).
+  - `mi doctor` / `mi manifest` / `mi mcp` / `mi draft <read|validate|patch>`: inspects `instance.lock`, `agent.sock`, `~/.local/bin/mi`, competing `com.worklouder.input` app, and versions; emits the machine-readable CLI/MCP manifest; serves stdio MCP; and preserves legacy `api_version: 1` stdin JSON draft proposals.
+  - Deterministic exit codes: `0` ok; `2` `invalid_request` / `unsupported_version` / CLI argument error; `3` `app_not_running` / `socket_unavailable`; `4` `policy_denied` / `confirm_required` / `invalid_confirm_token`; `5` `conflict` / `stale_revision` / `busy`; `6` `not_found` / `runtime_error` / `hardware_error`.
+- **4-tool stdio MCP server and 3-tier policy gate.** `mi mcp` runs a newline-delimited JSON-RPC 2.0 stdio MCP server exposing exactly four tools (`mi_snapshot`, `mi_query`, `mi_act`, `mi_doctor`) with a `< 6 KB` serialized `tools/list` schema. The Agent Gateway enforces three policy tiers:
+  - **Safe**: reversible or read-only mutations (`switch_profile`, `create_profile`, binding safe actions, `set_lighting`, `undo`/`redo`, `export_diagnostics`, etc.) execute directly and support `--dry-run` and `--expected-revision`.
+  - **ConfirmRequired**: destructive or reset intents (`delete_profile`, `delete_layer`, `delete_macro`, `delete_multi`, `reset_board_layer_plan`, `restore_default_layout`, `reset_layer_lighting`, `confirm_staged_preset_import`) require a 2-step flow where `--dry-run` issues a 60-second single-use `cfm-*` `confirm_token` bound to `(intent, target_fingerprint, document_revision, active_profile_id)`; replays or state drift fail with `invalid_confirm_token` or `stale_revision`.
+  - **Denied (hard `policy_denied`, exit `4`)**: blocks firmware actions (`firmware_*`), enabling or binding shell/text/URL/prompt-paste execution (`enable_shell_execution`, `set_command_execution_enabled`, `raw_shell_command`, `bind_slot_action` with `shell-command`), raw paste/keystroke/prompt injection (`paste_text`, `assign_custom_text`, `simulate_key_press`, `send_agent_prompt`), and persistent hardware writes (`v070_*`, `provision_board_layers`, `restore_board_layers`, `import_preset`, `stage_preset_import`).
+  - **Prompt-injection sanitization and redaction**: untrusted external strings (window titles, session details, device labels/errors) are stripped of ANSI/control bytes, capped at 120 chars, home-path redacted to `~`, and tagged `untrusted_external_text: true`; shell, text, URL, and prompt action bodies are redacted (`has_redacted_body: true`).
+- **Centralized `AccessibilityID` registry and native AX controls.** Interactive SwiftUI and AppKit views use typed `AccessibilityID` (`mi.*`) constants in `app/MicroInput/Sources/MicroInputUI/AccessibilityRegistry.swift` paired with semantic `.accessibilityValue(...)` states and native `Slider` (`AXSlider` inside `NeutralTrackSlider`) for macOS AX automation (`cua-driver`, `Peekaboo`). `scripts/check-boundaries.py` statically enforces `find_raw_accessibility_identifier` to reject inline `.accessibilityIdentifier("...")` literals outside `AccessibilityRegistry.swift`.
 
 ### Architecture and Repository Index
 
@@ -241,27 +276,28 @@ Work Louder Creator Micro 2 (USB 303A:8298, HID Report 0x06)
         ├──► mi-transport / mi-proto / mi-session  Exclusive HID I/O, framing, queues, firmware flashing
         ├──► mi-model                              v2 documents, six-layer compiler, backups, proposals
         ├──► mi-bridge / mi-macos                  Agent bridges, targeted AX validation, host execution
-        └──► mi-core                               WorkbenchStore state machine, wheel menu, domain slices
+        ├──► mi-ipc / mi-cli (Contents/Helpers/mi) Private agent.sock, unified CLI, 4-tool stdio MCP
+        └──► mi-core                               WorkbenchStore state machine, Agent Gateway, domain slices
                    │
-                   ▼  crates/mi-ffi (9 extern "C" exports, generation short-circuit gate)
-        app/MicroInput (Monochrome SwiftUI + AppKit shell, menu bar, passive overlays)
+                   ▼  crates/mi-ffi (11 extern "C" exports, generation short-circuit gate, wake callback)
+        app/MicroInput (Monochrome SwiftUI + AppKit shell, AccessibilityID registry, passive overlays)
 ```
 
 Further design specifications, research logs, and verification ledgers live inside the repository.
 
 - Development progress, historical verification notes, and original research links live in repository release notes.
 - Product specification and unknowns live in `crates/` and `crates/mi-proto/`.
-- Module boundaries, architectural decisions, design rules, and protocol contracts live in `crates/`, `crates/` 与 `scripts/check-boundaries.py`, `app/MicroInput/Sources/MicroInputUI/UITheme.swift`, `crates/mi-macos/`, `crates/mi-session/src/firmware_flash.rs`, and `crates/mi-proto/src/v070_capabilities.rs`.
+- Module boundaries, architectural decisions, design rules, and protocol contracts live in `crates/` and `scripts/check-boundaries.py`, `app/MicroInput/Sources/MicroInputUI/UITheme.swift`, `app/MicroInput/Sources/MicroInputUI/AccessibilityRegistry.swift`, `crates/mi-macos/`, `crates/mi-session/src/firmware_flash.rs`, and `crates/mi-proto/src/v070_capabilities.rs`.
 
 ### Local Build and Offline Verification
 
 Building requires macOS 14+, Rust stable, and the Swift toolchain.
 
 ```sh
-scripts/check           # Static boundary gates R-C01 to R-C16, Rust + Swift tests, C-ABI static lib, and app build
-scripts/verify-offline  # Full checks plus 6 isolated synthetic QA scenarios and cleanup checks without real hardware
+scripts/check           # Static boundary gates (including raw AX ID check), Rust + Swift tests, C-ABI static lib, and app build
+scripts/verify-offline  # Full checks plus 7 isolated synthetic QA scenarios (including agent-gateway) and cleanup checks without real hardware
 scripts/run             # Launches target/MicroInput.app from the current checkout under a single-instance lock
 ```
 
-Default verification scripts never connect to or write physical devices; real-hardware backup and acceptance scripts are documented in `scripts/` and `crates/` 与 `scripts/check-boundaries.py`.
+Default verification scripts never connect to or write physical devices; real-hardware backup and acceptance scripts are documented in `scripts/` and `scripts/check-boundaries.py`.
 

@@ -1,9 +1,13 @@
+import contextlib
 import importlib.machinery
 import importlib.util
+import io
 import json
 from pathlib import Path
+import sys
 import tempfile
 import unittest
+from unittest import mock
 
 loader = importlib.machinery.SourceFileLoader("offline_verifier", str(Path(__file__).parents[1] / "verify-offline"))
 spec = importlib.util.spec_from_loader(loader.name, loader)
@@ -232,3 +236,123 @@ class OfflineEvidenceTests(unittest.TestCase):
         audit.write_text(json.dumps(dict(action_type="antigravity_open", outcome="confirmed", target="antigravity")))
         with self.assertRaises(ValueError):
             module.verify_evidence(self.run, "antigravity-status", 99, lambda _: False)
+
+    def test_agent_gateway_requires_all_twelve_checks_and_bounded_mcp_surface(self):
+        names = [
+            "socket_permissions_0600",
+            "cli_status_live",
+            "cli_snapshot_sanitized",
+            "cli_query_actions",
+            "cli_act_reversible_and_undo",
+            "cli_act_confirm_two_step",
+            "cli_act_policy_denied",
+            "cli_doctor_and_manifest",
+            "mcp_four_tools_roundtrip",
+            "offline_readonly_and_act_refused",
+            "legacy_draft_compat",
+            "shutdown_unlinks_socket",
+        ]
+        path = self.evidence / "agent-gateway.json"
+        with self.assertRaises(FileNotFoundError):
+            module.verify_evidence(self.run, "agent-gateway", 99, lambda _: False)
+
+        payload = dict(
+            status="PASS",
+            checks=dict.fromkeys(names, True),
+            mcp_tool_count=4,
+            mcp_tools_list_bytes=2048,
+            physical_key="NOT_RUN",
+            lighting_visual="NOT_RUN",
+        )
+        path.write_text(json.dumps(payload))
+        verified = module.verify_evidence(self.run, "agent-gateway", 99, lambda _: False)
+        self.assertEqual(verified["status"], "PASS")
+        self.assertEqual(verified["agent_gateway"], "PASS")
+        self.assertEqual(verified["mcp_tool_count"], 4)
+        self.assertEqual(verified["mcp_tools_list_bytes"], 2048)
+        self.assertEqual(verified["physical_key"], "NOT_RUN")
+        self.assertEqual(verified["lighting_visual"], "NOT_RUN")
+
+        for name in names:
+            payload["checks"][name] = False
+            path.write_text(json.dumps(payload))
+            with self.assertRaises(ValueError):
+                module.verify_evidence(self.run, "agent-gateway", 99, lambda _: False)
+            payload["checks"][name] = True
+
+        incomplete = dict(payload, checks={k: True for k in names[:-1]})
+        path.write_text(json.dumps(incomplete))
+        with self.assertRaises(ValueError):
+            module.verify_evidence(self.run, "agent-gateway", 99, lambda _: False)
+
+        extra = dict(payload, checks={**payload["checks"], "unexpected_check": True})
+        path.write_text(json.dumps(extra))
+        with self.assertRaises(ValueError):
+            module.verify_evidence(self.run, "agent-gateway", 99, lambda _: False)
+
+        for field, wrong in [
+            ("status", "FAIL"),
+            ("mcp_tool_count", 3),
+            ("mcp_tool_count", 5),
+            ("mcp_tool_count", True),
+            ("mcp_tools_list_bytes", 0),
+            ("mcp_tools_list_bytes", 6144),
+            ("mcp_tools_list_bytes", True),
+            ("physical_key", "PASS"),
+            ("lighting_visual", "PASS"),
+        ]:
+            prior = payload[field]
+            payload[field] = wrong
+            path.write_text(json.dumps(payload))
+            with self.assertRaises(ValueError):
+                module.verify_evidence(self.run, "agent-gateway", 99, lambda _: False)
+            payload[field] = prior
+
+    def test_verify_offline_runs_all_seven_scenarios_including_agent_gateway(self):
+        expected_scenarios = (
+            "host-execution",
+            "dsh-navigation",
+            "antigravity-status",
+            "config-write",
+            "lighting-control",
+            "diagnostic-export",
+            "agent-gateway",
+        )
+        self.assertEqual(module.SCENARIOS, expected_scenarios)
+
+        seen = []
+        qa_root = self.run / ".scratch/qa-runs"
+        qa_root.mkdir(parents=True)
+
+        class FakeProc:
+            returncode = 0
+
+            def __init__(self, run_dir):
+                self._run_dir = run_dir
+
+            def communicate(self, timeout=None):
+                return (f"QA_RUN_DIR={self._run_dir}\n", "")
+
+        def fake_popen(cmd, cwd=None, env=None, stdout=None, stderr=None, text=None):
+            scenario = env["MI_SYNTHETIC_SCENARIO"]
+            seen.append(scenario)
+            run_dir = Path(env["MI_QA_RUN_DIR"]) if "MI_QA_RUN_DIR" in env else (qa_root / f"run-{len(seen)}")
+            (run_dir / "evidence").mkdir(parents=True, exist_ok=True)
+            return FakeProc(run_dir)
+
+        with (
+            contextlib.redirect_stdout(io.StringIO()),
+            mock.patch.object(module, "ROOT", self.run),
+            mock.patch.object(sys, "argv", ["verify-offline", "--qa-only"]),
+            mock.patch.object(module.subprocess, "run"),
+            mock.patch.object(module.subprocess, "Popen", side_effect=fake_popen),
+            mock.patch.object(module.subprocess, "check_output", side_effect=["abc123\n", ""] * 7),
+            mock.patch.object(
+                module,
+                "verify_evidence",
+                side_effect=lambda run, sc, started, alive_fn: {"status": "PASS", "scenario": sc},
+            ),
+        ):
+            module.main()
+
+        self.assertEqual(tuple(seen), expected_scenarios)
