@@ -111,13 +111,72 @@ fn resolve_root_thread_id<'a>(
     current
 }
 
-struct CodexDbs {
+type LatestTurnRow = (String, String, Option<String>);
+
+struct CodexCoreDbs {
     codex: SqliteDb,
     state: SqliteDb,
-    history: SqliteDb,
 }
 
-impl CodexDbs {
+struct HistoryDb {
+    db: SqliteDb,
+    latest_turn_stmt: Option<sqlite_ro::SqliteStmt<'static>>,
+}
+
+impl Drop for HistoryDb {
+    fn drop(&mut self) {
+        // Drop prepared statement before closing the owning SqliteDb handle.
+        self.latest_turn_stmt = None;
+    }
+}
+
+impl HistoryDb {
+    fn open(codex_home: &Path) -> Result<Self, String> {
+        Ok(Self {
+            db: SqliteDb::open_readonly(&codex_home.join("thread_history_1.sqlite"))?,
+            latest_turn_stmt: None,
+        })
+    }
+
+    fn load_raw_priority_turn_ids(&self) -> Result<BTreeSet<String>, String> {
+        let mut ids = self.db.query_text_set(
+            "SELECT thread_id FROM thread_turns WHERE status = 'inProgress' GROUP BY thread_id ORDER BY MAX(rowid) DESC LIMIT 256",
+        )?;
+        ids.extend(self.db.query_text_set(
+            "SELECT thread_id FROM thread_turns WHERE status = 'failed' GROUP BY thread_id ORDER BY MAX(rowid) DESC LIMIT 64",
+        )?);
+        Ok(ids)
+    }
+
+    fn latest_turn(&mut self, thread_id: &str) -> Result<Option<LatestTurnRow>, String> {
+        if self.latest_turn_stmt.is_none() {
+            let stmt = self.db.prepare(
+                "SELECT turn_id, status, error_json FROM thread_turns WHERE thread_id = ?1 ORDER BY rollout_ordinal DESC LIMIT 1",
+            )?;
+            // SAFETY: `latest_turn_stmt` is always dropped before `self.db` in `Drop`
+            // and never escapes `HistoryDb`.
+            let static_stmt: sqlite_ro::SqliteStmt<'static> = unsafe { std::mem::transmute(stmt) };
+            self.latest_turn_stmt = Some(static_stmt);
+        }
+        let stmt = self.latest_turn_stmt.as_mut().unwrap();
+        stmt.reset()?;
+        stmt.bind_text(1, thread_id)?;
+        let row = if stmt.step()? {
+            Some((stmt.col_text(0)?, stmt.col_text(1)?, stmt.col_opt_text(2)?))
+        } else {
+            None
+        };
+        let _ = stmt.reset();
+        Ok(row)
+    }
+}
+
+struct CodexDbs {
+    core: CodexCoreDbs,
+    history: HistoryDb,
+}
+
+impl CodexCoreDbs {
     fn open(codex_home: &Path) -> Result<Self, String> {
         validate_codex_dir(codex_home)?;
         let sqlite_dir = codex_home.join("sqlite");
@@ -125,16 +184,7 @@ impl CodexDbs {
         Ok(Self {
             codex: SqliteDb::open_readonly(&sqlite_dir.join("codex.db"))?,
             state: SqliteDb::open_readonly(&codex_home.join("state_5.sqlite"))?,
-            history: SqliteDb::open_readonly(&codex_home.join("thread_history_1.sqlite"))?,
         })
-    }
-
-    fn is_thread_archived(&self, thread_id: &str) -> Result<bool, String> {
-        let mut stmt = self
-            .state
-            .prepare("SELECT archived FROM threads WHERE id = ?1 LIMIT 1")?;
-        stmt.bind_text(1, thread_id)?;
-        Ok(stmt.step()? && stmt.col_int64(0) != 0)
     }
 
     fn load_parent_hierarchy(
@@ -174,41 +224,29 @@ impl CodexDbs {
         }
         Ok(map)
     }
+}
 
-    fn load_raw_priority_turn_ids(&self) -> Result<BTreeSet<String>, String> {
-        let mut ids = self.history.query_text_set(
-            "SELECT thread_id FROM thread_turns WHERE status = 'inProgress' GROUP BY thread_id ORDER BY MAX(rowid) DESC LIMIT 256",
-        )?;
-        ids.extend(self.history.query_text_set(
-            "SELECT thread_id FROM thread_turns WHERE status = 'failed' GROUP BY thread_id ORDER BY MAX(rowid) DESC LIMIT 64",
-        )?);
-        Ok(ids)
+impl CodexDbs {
+    fn open(codex_home: &Path) -> Result<Self, String> {
+        let core = CodexCoreDbs::open(codex_home)?;
+        let history = HistoryDb::open(codex_home)?;
+        Ok(Self { core, history })
+    }
+
+    fn is_thread_archived(&self, thread_id: &str) -> Result<bool, String> {
+        let mut stmt = self
+            .core
+            .state
+            .prepare("SELECT archived FROM threads WHERE id = ?1 LIMIT 1")?;
+        stmt.bind_text(1, thread_id)?;
+        Ok(stmt.step()? && stmt.col_int64(0) != 0)
     }
 
     #[cfg(test)]
     fn load_priority_turn_ids(&self) -> Result<BTreeSet<String>, String> {
-        let (_, parent_map) = self.load_parent_hierarchy()?;
-        let raw = self.load_raw_priority_turn_ids()?;
+        let (_, parent_map) = self.core.load_parent_hierarchy()?;
+        let raw = self.history.load_raw_priority_turn_ids()?;
         Ok(expand_priority_ids_with_roots(&raw, &parent_map))
-    }
-
-    fn latest_turn(
-        &self,
-        thread_id: &str,
-    ) -> Result<Option<(String, String, Option<String>)>, String> {
-        let mut stmt = self.history.prepare(
-            "SELECT turn_id, status, error_json FROM thread_turns WHERE thread_id = ?1 ORDER BY rollout_ordinal DESC LIMIT 1",
-        )?;
-        stmt.bind_text(1, thread_id)?;
-        if stmt.step()? {
-            Ok(Some((
-                stmt.col_text(0)?,
-                stmt.col_text(1)?,
-                stmt.col_opt_text(2)?,
-            )))
-        } else {
-            Ok(None)
-        }
     }
 }
 
@@ -423,23 +461,79 @@ pub fn observe_codex_threads(
     codex_home: &Path,
     limit: usize,
 ) -> Result<Vec<CodexThreadObservation>, String> {
-    let dbs = CodexDbs::open(codex_home)?;
+    let mut history_cache = None;
+    observe_codex_threads_with_history_cache(codex_home, limit, &mut history_cache, None)
+}
+
+#[derive(Debug, Clone)]
+struct CachedHistorySlice {
+    codex_home: PathBuf,
+    stamp: Vec<PathMetaStamp>,
+    raw_priority_turn_ids: BTreeSet<String>,
+    latest_turns: BTreeMap<String, Option<LatestTurnRow>>,
+}
+
+fn observe_codex_threads_with_history_cache(
+    codex_home: &Path,
+    limit: usize,
+    history_cache: &mut Option<CachedHistorySlice>,
+    history_stamp_before: Option<&[PathMetaStamp]>,
+) -> Result<Vec<CodexThreadObservation>, String> {
+    let core = CodexCoreDbs::open(codex_home)?;
+    let mut opened_history: Option<HistoryDb> = None;
+    let can_reuse_history = history_stamp_before.is_some_and(|stamp| {
+        history_cache
+            .as_ref()
+            .is_some_and(|cached| cached.codex_home == codex_home && cached.stamp == stamp)
+    });
+    if !can_reuse_history {
+        opened_history = Some(HistoryDb::open(codex_home)?);
+    }
     if limit == 0 {
         return Ok(Vec::new());
     }
-    let archived_ids = dbs.state.query_text_set(
+    let archived_ids = core.state.query_text_set(
         "SELECT id FROM threads WHERE archived != 0 ORDER BY rowid DESC LIMIT 4096",
     )?;
-    let (child_thread_ids, parent_map) = dbs.load_parent_hierarchy()?;
-    let active_turn_ids = dbs.codex.query_text_set(
+    let (child_thread_ids, parent_map) = core.load_parent_hierarchy()?;
+    let active_turn_ids = core.codex.query_text_set(
         "SELECT thread_id FROM active_chat_turns GROUP BY thread_id ORDER BY MAX(observed_at_ms) DESC LIMIT 256",
     )?;
-    let pending_automation_ids = dbs.codex.query_text_set(
+    let pending_automation_ids = core.codex.query_text_set(
         "SELECT thread_id FROM automation_runs WHERE status = 'PENDING_REVIEW' AND read_at IS NULL GROUP BY thread_id ORDER BY MAX(rowid) DESC LIMIT 256",
     )?;
-    let unread_receipts = dbs.load_unread_receipts()?;
-    let raw_priority_turn_ids = dbs.load_raw_priority_turn_ids()?;
+    let unread_receipts = core.load_unread_receipts()?;
+    let raw_priority_turn_ids = if can_reuse_history {
+        history_cache
+            .as_ref()
+            .unwrap()
+            .raw_priority_turn_ids
+            .clone()
+    } else {
+        opened_history
+            .as_ref()
+            .unwrap()
+            .load_raw_priority_turn_ids()?
+    };
     let priority_turn_ids = expand_priority_ids_with_roots(&raw_priority_turn_ids, &parent_map);
+
+    let mut latest_turns_map = if can_reuse_history {
+        history_cache.as_ref().unwrap().latest_turns.clone()
+    } else {
+        BTreeMap::new()
+    };
+
+    let mut lookup_latest_turn = |thread_id: &str| -> Result<Option<LatestTurnRow>, String> {
+        if let Some(cached) = latest_turns_map.get(thread_id) {
+            return Ok(cached.clone());
+        }
+        if opened_history.is_none() {
+            opened_history = Some(HistoryDb::open(codex_home)?);
+        }
+        let row = opened_history.as_mut().unwrap().latest_turn(thread_id)?;
+        latest_turns_map.insert(thread_id.to_owned(), row.clone());
+        Ok(row)
+    };
 
     let mut child_rollups: BTreeMap<String, (CodexObservedStatus, String)> = BTreeMap::new();
     for cid in &child_thread_ids {
@@ -453,7 +547,7 @@ pub fn observe_codex_threads(
         if root_id == cid || child_thread_ids.contains(root_id) || archived_ids.contains(root_id) {
             continue;
         }
-        let latest_turn = dbs.latest_turn(cid)?;
+        let latest_turn = lookup_latest_turn(cid)?;
         let child_status = map_codex_status(
             active_turn_ids.contains(cid),
             latest_turn.as_ref(),
@@ -484,7 +578,7 @@ pub fn observe_codex_threads(
         }
     }
 
-    let mut catalog = dbs.codex.prepare(
+    let mut catalog = core.codex.prepare(
         "SELECT c.thread_id, c.host_id, c.display_title, COALESCE(c.cwd, ''), \
          COALESCE(c.source_updated_at, c.source_recency_at, 0) \
          FROM local_thread_catalog c \
@@ -521,7 +615,7 @@ pub fn observe_codex_threads(
         let workspace_path = catalog.col_text(3)?;
         let updated_at_ms = timestamp_to_ms(catalog.col_double(4));
 
-        let latest_turn = dbs.latest_turn(&thread_id)?;
+        let latest_turn = lookup_latest_turn(&thread_id)?;
         let mut status = map_codex_status(
             in_active_turns,
             latest_turn.as_ref(),
@@ -550,6 +644,21 @@ pub fn observe_codex_threads(
             updated_at_ms,
             watermark,
         });
+    }
+    drop(lookup_latest_turn);
+    drop(opened_history);
+    if let Some(before_slice) = history_stamp_before {
+        let after_slice = capture_history_files_stamp(codex_home);
+        if stamps_stable_for_cache(before_slice, &after_slice, &HISTORY_STAMP_MODES) {
+            *history_cache = Some(CachedHistorySlice {
+                codex_home: codex_home.to_path_buf(),
+                stamp: after_slice,
+                raw_priority_turn_ids,
+                latest_turns: latest_turns_map,
+            });
+        } else {
+            *history_cache = None;
+        }
     }
     sort_codex_observations(&mut observations);
     observations.truncate(limit);
@@ -682,6 +791,85 @@ fn capture_path_stamp(path: &Path, mode: StampMode) -> PathMetaStamp {
     }
 }
 
+const CODEX_STAMP_MODES: [StampMode; 11] = [
+    StampMode::Directory,
+    StampMode::Directory,
+    StampMode::MainDb,
+    StampMode::WalFile,
+    StampMode::ShmFile,
+    StampMode::MainDb,
+    StampMode::WalFile,
+    StampMode::ShmFile,
+    StampMode::MainDb,
+    StampMode::WalFile,
+    StampMode::ShmFile,
+];
+const HISTORY_STAMP_MODES: [StampMode; 3] =
+    [StampMode::MainDb, StampMode::WalFile, StampMode::ShmFile];
+
+fn capture_history_files_stamp(codex_home: &Path) -> Vec<PathMetaStamp> {
+    let paths: [(PathBuf, StampMode); 3] = [
+        (
+            codex_home.join("thread_history_1.sqlite"),
+            StampMode::MainDb,
+        ),
+        (
+            codex_home.join("thread_history_1.sqlite-wal"),
+            StampMode::WalFile,
+        ),
+        (
+            codex_home.join("thread_history_1.sqlite-shm"),
+            StampMode::ShmFile,
+        ),
+    ];
+    paths
+        .iter()
+        .map(|(path, mode)| capture_path_stamp(path, *mode))
+        .collect()
+}
+
+fn is_uninitialized_shm(stamp: &PathMetaStamp) -> bool {
+    !stamp.exists
+        || stamp.len == 0
+        || stamp
+            .header_prefix
+            .as_ref()
+            .is_none_or(|bytes| bytes.iter().all(|&b| b == 0))
+}
+
+fn stamps_stable_for_cache(
+    before: &[PathMetaStamp],
+    after: &[PathMetaStamp],
+    modes: &[StampMode],
+) -> bool {
+    if before.len() != after.len() || before.len() != modes.len() {
+        return false;
+    }
+    for (idx, ((b, a), mode)) in before
+        .iter()
+        .zip(after.iter())
+        .zip(modes.iter())
+        .enumerate()
+    {
+        if b == a {
+            continue;
+        }
+        // Opening a read-only SQLite WAL DB can bootstrap or reset an empty-WAL `-shm`
+        // index file without any concurrent writer modifying the main DB or WAL.
+        let wal_empty_and_unchanged = idx > 0
+            && matches!(modes[idx - 1], StampMode::WalFile)
+            && before[idx - 1] == after[idx - 1]
+            && (!before[idx - 1].exists || before[idx - 1].len == 0);
+        let shm_self_bootstrap = matches!(mode, StampMode::ShmFile)
+            && (is_uninitialized_shm(b) || wal_empty_and_unchanged)
+            && (!a.exists || (a.is_file && !a.is_symlink));
+        if !shm_self_bootstrap {
+            return false;
+        }
+    }
+    true
+}
+
 fn capture_codex_files_stamp(codex_home: &Path) -> CodexFilesStamp {
     let sqlite_dir = codex_home.join("sqlite");
     let paths: [(PathBuf, StampMode); 11] = [
@@ -729,6 +917,7 @@ struct CachedCodexObservations {
 #[derive(Debug, Default)]
 pub struct CodexObservationCache {
     cached: Option<CachedCodexObservations>,
+    history_cache: Option<CachedHistorySlice>,
     cache_hits: u64,
     db_reads: u64,
 }
@@ -754,13 +943,25 @@ impl CodexObservationCache {
             }
         }
         self.db_reads = self.db_reads.saturating_add(1);
-        let result = observe_codex_threads(codex_home, limit);
+        let history_before = &stamp_before.entries[8..11];
+        let result = observe_codex_threads_with_history_cache(
+            codex_home,
+            limit,
+            &mut self.history_cache,
+            Some(history_before),
+        );
         let stamp_after = capture_codex_files_stamp(codex_home);
         let cacheable = match &result {
             Ok(_) => true,
             Err(err) => !is_transient_sqlite_error(err),
         };
-        if cacheable && stamp_before == stamp_after {
+        if cacheable
+            && stamps_stable_for_cache(
+                &stamp_before.entries,
+                &stamp_after.entries,
+                &CODEX_STAMP_MODES,
+            )
+        {
             self.cached = Some(CachedCodexObservations {
                 codex_home: codex_home.to_path_buf(),
                 limit,
@@ -775,6 +976,7 @@ impl CodexObservationCache {
 
     pub fn clear(&mut self) {
         self.cached = None;
+        self.history_cache = None;
     }
 
     pub fn stats(&self) -> (u64, u64) {

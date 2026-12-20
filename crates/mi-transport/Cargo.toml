@@ -15,6 +15,5 @@ serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 async-trait = "0.1"
-hidapi = { version = "2.6.7", features = ["macos-shared-device"] }
 [build-dependencies]
 cc = "1"

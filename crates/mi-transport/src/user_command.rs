@@ -5,6 +5,7 @@ use std::{
     io::{self, Read},
     os::unix::{
         fs::{DirBuilderExt, MetadataExt, PermissionsExt},
+        io::{AsRawFd, RawFd},
         net::UnixDatagram,
     },
     path::{Path, PathBuf},
@@ -19,6 +20,84 @@ use std::{
 const MAX_DATAGRAM: usize = 256;
 const MAX_PENDING: usize = 32;
 const MAX_AGE: Duration = Duration::from_secs(2);
+
+#[repr(C)]
+struct PollFd {
+    fd: i32,
+    events: i16,
+    revents: i16,
+}
+
+const POLLIN: i16 = 0x0001;
+const F_GETFD: i32 = 1;
+const F_SETFD: i32 = 2;
+const FD_CLOEXEC: i32 = 1;
+const F_GETFL: i32 = 3;
+const F_SETFL: i32 = 4;
+#[cfg(target_os = "macos")]
+const O_NONBLOCK: i32 = 0x0004;
+#[cfg(not(target_os = "macos"))]
+const O_NONBLOCK: i32 = 0x0800;
+
+extern "C" {
+    fn pipe(fds: *mut i32) -> i32;
+    fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+    fn poll(fds: *mut PollFd, nfds: u32, timeout: i32) -> i32;
+    fn read(fd: i32, buf: *mut std::ffi::c_void, count: usize) -> isize;
+    fn write(fd: i32, buf: *const std::ffi::c_void, count: usize) -> isize;
+    fn close(fd: i32) -> i32;
+}
+
+struct WakePipe {
+    read_fd: RawFd,
+    write_fd: RawFd,
+}
+
+impl WakePipe {
+    fn new() -> io::Result<Self> {
+        let mut fds = [-1i32; 2];
+        if unsafe { pipe(fds.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        for &fd in &fds {
+            let flags = unsafe { fcntl(fd, F_GETFD) };
+            if flags >= 0 {
+                let _ = unsafe { fcntl(fd, F_SETFD, flags | FD_CLOEXEC) };
+            }
+            let status = unsafe { fcntl(fd, F_GETFL) };
+            if status >= 0 {
+                let _ = unsafe { fcntl(fd, F_SETFL, status | O_NONBLOCK) };
+            }
+        }
+        Ok(Self {
+            read_fd: fds[0],
+            write_fd: fds[1],
+        })
+    }
+
+    fn read_fd(&self) -> RawFd {
+        self.read_fd
+    }
+
+    fn signal(&self) {
+        let byte = 1u8;
+        let _ = unsafe { write(self.write_fd, (&byte as *const u8).cast(), 1) };
+    }
+
+    fn drain(&self) {
+        let mut buf = [0u8; 64];
+        while unsafe { read(self.read_fd, buf.as_mut_ptr().cast(), buf.len()) } > 0 {}
+    }
+}
+
+impl Drop for WakePipe {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = close(self.read_fd);
+            let _ = close(self.write_fd);
+        }
+    }
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -88,6 +167,7 @@ pub struct UserCommandReceiver {
     queue: Arc<Mutex<Queue>>,
     wake: Arc<Condvar>,
     stop: Arc<AtomicBool>,
+    wake_pipe: Arc<WakePipe>,
     worker: Option<JoinHandle<()>>,
     arm_requests: std::sync::mpsc::Sender<std::sync::mpsc::SyncSender<Result<(), String>>>,
 }
@@ -118,7 +198,15 @@ impl UserCommandReceiver {
             }
         };
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
-        socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+        socket.set_nonblocking(true)?;
+        let wake_pipe = match WakePipe::new() {
+            Ok(pipe) => Arc::new(pipe),
+            Err(error) => {
+                let _ = fs::remove_file(&path);
+                let _ = fs::remove_dir(&directory);
+                return Err(error);
+            }
+        };
         let queue = Arc::new(Mutex::new(Queue::default()));
         let wake = Arc::new(Condvar::new());
         let stop = Arc::new(AtomicBool::new(false));
@@ -130,15 +218,14 @@ impl UserCommandReceiver {
             let queue = Arc::clone(&queue);
             let wake = Arc::clone(&wake);
             let stop = Arc::clone(&stop);
+            let wake_pipe = Arc::clone(&wake_pipe);
             thread::spawn(move || {
                 let _ = started_tx.send(());
                 let mut bytes = [0; MAX_DATAGRAM + 1];
                 while !stop.load(Ordering::Acquire) {
-                    if let Ok(reply) = arm_rx.try_recv() {
+                    while let Ok(reply) = arm_rx.try_recv() {
                         let result = (|| {
-                            socket.set_nonblocking(true).map_err(|e| e.to_string())?;
                             while socket.recv(&mut bytes).is_ok() {}
-                            socket.set_nonblocking(false).map_err(|e| e.to_string())?;
                             let mut pending = queue.lock().unwrap();
                             if let Some(error) = &pending.failure {
                                 return Err(error.clone());
@@ -149,58 +236,89 @@ impl UserCommandReceiver {
                         })();
                         let _ = reply.send(result);
                     }
-                    let size = match socket.recv(&mut bytes) {
-                        Ok(size) => size,
-                        Err(error)
-                            if matches!(
-                                error.kind(),
-                                io::ErrorKind::WouldBlock
-                                    | io::ErrorKind::TimedOut
-                                    | io::ErrorKind::Interrupted
-                            ) =>
+                    let mut fds = [
+                        PollFd {
+                            fd: socket.as_raw_fd(),
+                            events: POLLIN,
+                            revents: 0,
+                        },
+                        PollFd {
+                            fd: wake_pipe.read_fd(),
+                            events: POLLIN,
+                            revents: 0,
+                        },
+                    ];
+                    let rc = unsafe { poll(fds.as_mut_ptr(), fds.len() as u32, -1) };
+                    if rc < 0 {
+                        let err = io::Error::last_os_error();
+                        if err.kind() == io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        invalidate(&queue, &wake, "输入接收器已断开");
+                        break;
+                    }
+                    if (fds[1].revents & POLLIN) != 0 {
+                        wake_pipe.drain();
+                        continue;
+                    }
+                    if (fds[0].revents & POLLIN) == 0 {
+                        continue;
+                    }
+                    loop {
+                        let size = match socket.recv(&mut bytes) {
+                            Ok(size) => size,
+                            Err(error)
+                                if matches!(
+                                    error.kind(),
+                                    io::ErrorKind::WouldBlock
+                                        | io::ErrorKind::TimedOut
+                                        | io::ErrorKind::Interrupted
+                                ) =>
+                            {
+                                break
+                            }
+                            Err(_) => {
+                                invalidate(&queue, &wake, "输入接收器已断开");
+                                return;
+                            }
+                        };
+                        if size > MAX_DATAGRAM {
+                            continue;
+                        }
+                        let Ok(payload) =
+                            serde_json::from_slice::<ActivationPayload>(&bytes[..size])
+                        else {
+                            continue;
+                        };
+                        if payload.version != 1
+                            || payload.generation != generation
+                            || payload.control >= 60
                         {
-                            continue
+                            continue;
                         }
-                        Err(_) => {
-                            invalidate(&queue, &wake, "输入接收器已断开");
-                            break;
+                        let mut pending = queue.lock().unwrap();
+                        if !pending.armed || pending.failure.is_some() {
+                            continue;
                         }
-                    };
-                    if size > MAX_DATAGRAM {
-                        continue;
+                        if pending.events.len() == MAX_PENDING {
+                            pending.events.clear();
+                            pending.armed = false;
+                            pending.failure = Some("输入积压，已暂停；请重新连接".into());
+                            wake.notify_all();
+                            continue;
+                        }
+                        pending.sequence += 1;
+                        let received_sequence = pending.sequence;
+                        pending.events.push_back(Activation {
+                            control: payload.control,
+                            layer_override: None,
+                            released: payload.released,
+                            generation: generation.clone(),
+                            received_sequence,
+                            received_at: Instant::now(),
+                        });
+                        wake.notify_one();
                     }
-                    let Ok(payload) = serde_json::from_slice::<ActivationPayload>(&bytes[..size])
-                    else {
-                        continue;
-                    };
-                    if payload.version != 1
-                        || payload.generation != generation
-                        || payload.control >= 60
-                    {
-                        continue;
-                    }
-                    let mut pending = queue.lock().unwrap();
-                    if !pending.armed || pending.failure.is_some() {
-                        continue;
-                    }
-                    if pending.events.len() == MAX_PENDING {
-                        pending.events.clear();
-                        pending.armed = false;
-                        pending.failure = Some("输入积压，已暂停；请重新连接".into());
-                        wake.notify_all();
-                        continue;
-                    }
-                    pending.sequence += 1;
-                    let received_sequence = pending.sequence;
-                    pending.events.push_back(Activation {
-                        control: payload.control,
-                        layer_override: None,
-                        released: payload.released,
-                        generation: generation.clone(),
-                        received_sequence,
-                        received_at: Instant::now(),
-                    });
-                    wake.notify_one();
                 }
             })
         };
@@ -213,6 +331,7 @@ impl UserCommandReceiver {
             queue,
             wake,
             stop,
+            wake_pipe,
             worker: Some(worker),
             arm_requests,
         })
@@ -228,7 +347,7 @@ impl UserCommandReceiver {
     pub fn arm(&self) -> Result<(), String> {
         let (tx, rx) = std::sync::mpsc::sync_channel(0);
         self.arm_requests.send(tx).map_err(|_| "输入线程已退出")?;
-        let _ = UnixDatagram::unbound().and_then(|socket| socket.send_to(&[], &self.path));
+        self.wake_pipe.signal();
         rx.recv_timeout(Duration::from_secs(1))
             .map_err(|_| "输入启动屏障超时")?
     }
@@ -310,15 +429,30 @@ impl UserCommandReceiver {
     }
 
     pub fn next_timeout(&self, timeout: Duration) -> Result<Option<Activation>, String> {
+        self.next_wait(Some(timeout))
+    }
+
+    pub fn next_wait(&self, timeout: Option<Duration>) -> Result<Option<Activation>, String> {
         let mut queue = self.queue.lock().unwrap();
         if let Some(event) = Self::pop_next_locked(&mut queue)? {
             return Ok(Some(event));
         }
-        if timeout.is_zero() || self.stop.load(Ordering::Acquire) {
+        if self.stop.load(Ordering::Acquire) {
             return Ok(None);
         }
-        let (mut queue, _) = self.wake.wait_timeout(queue, timeout).unwrap();
-        Self::pop_next_locked(&mut queue)
+        match timeout {
+            Some(duration) => {
+                if duration.is_zero() {
+                    return Ok(None);
+                }
+                let (mut queue, _) = self.wake.wait_timeout(queue, duration).unwrap();
+                Self::pop_next_locked(&mut queue)
+            }
+            None => {
+                let mut queue = self.wake.wait(queue).unwrap();
+                Self::pop_next_locked(&mut queue)
+            }
+        }
     }
 
     fn pop_next_locked(queue: &mut Queue) -> Result<Option<Activation>, String> {
@@ -409,7 +543,7 @@ impl Drop for UserCommandReceiver {
     fn drop(&mut self) {
         self.invalidate("接收器已关闭");
         self.stop.store(true, Ordering::Release);
-        let _ = UnixDatagram::unbound().and_then(|socket| socket.send_to(&[], &self.path));
+        self.wake_pipe.signal();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }

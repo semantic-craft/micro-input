@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+import ctypes
 import json
 import math
 import os
@@ -27,6 +28,46 @@ def parse_ps_cpu_time(value):
     return days * 86400 + seconds
 
 
+class _ProcTaskInfo(ctypes.Structure):
+    _fields_ = [
+        ("pti_virtual_size", ctypes.c_uint64),
+        ("pti_resident_size", ctypes.c_uint64),
+        ("pti_total_user", ctypes.c_uint64),
+        ("pti_total_system", ctypes.c_uint64),
+        ("pti_threads_user", ctypes.c_uint64),
+        ("pti_threads_system", ctypes.c_uint64),
+        ("pti_policy", ctypes.c_int32),
+        ("pti_faults", ctypes.c_int32),
+        ("pti_pageins", ctypes.c_int32),
+        ("pti_cow_faults", ctypes.c_int32),
+        ("pti_messages_sent", ctypes.c_int32),
+        ("pti_messages_received", ctypes.c_int32),
+        ("pti_syscalls_mach", ctypes.c_int32),
+        ("pti_syscalls_unix", ctypes.c_int32),
+        ("pti_csw", ctypes.c_int32),
+        ("pti_threadnum", ctypes.c_int32),
+        ("pti_numrunning", ctypes.c_int32),
+        ("pti_priority", ctypes.c_int32),
+    ]
+
+
+def read_process_csw(pid):
+    libproc = ctypes.CDLL("/usr/lib/libproc.dylib")
+    libproc.proc_pidinfo.argtypes = [
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_uint64,
+        ctypes.c_void_p,
+        ctypes.c_int,
+    ]
+    libproc.proc_pidinfo.restype = ctypes.c_int
+    info = _ProcTaskInfo()
+    rc = libproc.proc_pidinfo(pid, 4, 0, ctypes.byref(info), ctypes.sizeof(info))
+    if rc != ctypes.sizeof(info):
+        return None
+    return info.pti_csw
+
+
 def read_process(pid):
     raw = subprocess.run(
         ["ps", "-o", "cputime=", "-o", "rss=", "-p", str(pid)],
@@ -35,7 +76,7 @@ def read_process(pid):
         capture_output=True,
     ).stdout.strip()
     cpu_time, rss_kb = raw.split(None, 1)
-    return parse_ps_cpu_time(cpu_time), int(rss_kb)
+    return parse_ps_cpu_time(cpu_time), int(rss_kb), read_process_csw(pid)
 
 
 def machine_metadata():
@@ -84,7 +125,7 @@ def qa_timeout_for(seconds):
 def summary(samples):
     rss = [sample["rss_kb"] for sample in samples]
     cpu_percent = [sample["cpu_percent"] for sample in samples]
-    return {
+    result = {
         "sample_count": len(samples),
         "rss_kb_min": min(rss),
         "rss_kb_max": max(rss),
@@ -93,6 +134,12 @@ def summary(samples):
         "cpu_percent_max": max(cpu_percent),
         "cpu_percent_avg": sum(cpu_percent) / len(cpu_percent),
     }
+    csw_rates = [sample["csw_per_sec"] for sample in samples if sample.get("csw_per_sec") is not None]
+    if csw_rates:
+        result["csw_per_sec_min"] = min(csw_rates)
+        result["csw_per_sec_max"] = max(csw_rates)
+        result["csw_per_sec_avg"] = sum(csw_rates) / len(csw_rates)
+    return result
 
 
 def baseline(process, run_dir, seconds, interval):
@@ -120,16 +167,21 @@ def baseline(process, run_dir, seconds, interval):
         raise RuntimeError("unexpected QA bundle identity")
 
     samples = []
-    previous_cpu_time, _ = read_process(launcher["pid"])
+    previous_cpu_time, _, previous_csw = read_process(launcher["pid"])
     for _ in range(round(seconds / interval)):
         time.sleep(interval)
-        cpu_time, rss_kb = read_process(launcher["pid"])
-        samples.append({
+        cpu_time, rss_kb, csw = read_process(launcher["pid"])
+        sample = {
             "at_unix_ms": int(time.time() * 1000),
             "rss_kb": rss_kb,
             "cpu_percent": (cpu_time - previous_cpu_time) / interval * 100,
-        })
+        }
+        if csw is not None and previous_csw is not None:
+            sample["csw_delta"] = max(0, csw - previous_csw)
+            sample["csw_per_sec"] = sample["csw_delta"] / interval
+        samples.append(sample)
         previous_cpu_time = cpu_time
+        previous_csw = csw
 
     stop_launcher(process)
     if process.returncode not in (0, -signal.SIGTERM, 128 + signal.SIGTERM):

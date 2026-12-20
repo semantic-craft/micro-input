@@ -21,7 +21,7 @@ impl CodexDbs {
         thread_id: &str,
         max_items: usize,
     ) -> Result<ThreadTextIndex, String> {
-        let mut stmt = self.history.prepare(
+        let mut stmt = self.history.db.prepare(
             "SELECT item_json FROM thread_items WHERE thread_id = ?1 AND item_type IN ('agentMessage', 'userMessage') ORDER BY rollout_ordinal DESC LIMIT ?2",
         )?;
         stmt.bind_text(1, thread_id)?;
@@ -201,7 +201,7 @@ pub fn read_codex_thread_fingerprint(
     }
     let dbs = CodexDbs::open(codex_home)?;
 
-    let mut target_stmt = dbs.codex.prepare(
+    let mut target_stmt = dbs.core.codex.prepare(
         "SELECT c.display_title, COALESCE(c.cwd, '') \
          FROM local_thread_catalog c \
          LEFT JOIN local_thread_catalog_hosts h ON c.host_id = h.host_id \
@@ -233,7 +233,7 @@ pub fn read_codex_thread_fingerprint(
         .map(str::to_owned);
 
     let target_index = dbs.thread_snippets(thread_id, 256)?;
-    let mut sibling_stmt = dbs.codex.prepare(
+    let mut sibling_stmt = dbs.core.codex.prepare(
         "SELECT c.thread_id \
          FROM local_thread_catalog c \
          LEFT JOIN local_thread_catalog_hosts h ON c.host_id = h.host_id \

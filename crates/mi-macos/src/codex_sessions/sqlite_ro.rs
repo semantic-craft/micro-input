@@ -40,6 +40,8 @@ unsafe extern "C" {
         pz_tail: *mut *const c_char,
     ) -> c_int;
     fn sqlite3_finalize(stmt: *mut sqlite3_stmt) -> c_int;
+    fn sqlite3_reset(stmt: *mut sqlite3_stmt) -> c_int;
+    fn sqlite3_clear_bindings(stmt: *mut sqlite3_stmt) -> c_int;
     fn sqlite3_step(stmt: *mut sqlite3_stmt) -> c_int;
     fn sqlite3_bind_text(
         stmt: *mut sqlite3_stmt,
@@ -232,6 +234,13 @@ pub(super) fn checked_sqlite_text_len(len: usize) -> Result<c_int, String> {
 }
 
 impl SqliteStmt<'_> {
+    pub(super) fn reset(&mut self) -> Result<(), String> {
+        let rc = unsafe { sqlite3_reset(self.ptr) };
+        self.db.check_rc("reset", rc)?;
+        let rc = unsafe { sqlite3_clear_bindings(self.ptr) };
+        self.db.check_rc("clear_bindings", rc)
+    }
+
     pub(super) fn bind_text(&mut self, index: c_int, value: &str) -> Result<(), String> {
         let len = checked_sqlite_text_len(value.len())?;
         let rc = unsafe {

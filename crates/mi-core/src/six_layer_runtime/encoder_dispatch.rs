@@ -317,7 +317,11 @@ pub(super) fn execute_clicks_with_encoder_picker(
         |timeout| match next() {
             Ok(Some(event)) => Ok(Some(event)),
             Ok(None) => {
-                thread::sleep(timeout.min(Duration::from_millis(5)));
+                thread::sleep(
+                    timeout
+                        .unwrap_or(Duration::from_millis(5))
+                        .min(Duration::from_millis(5)),
+                );
                 Ok(None)
             }
             Err(err) => Err(err),
@@ -341,7 +345,7 @@ pub(super) fn execute_clicks_with_encoder_picker_wait(
     routing: &Mutex<RoutingContext>,
     receipts: &std::sync::mpsc::SyncSender<mi_macos::HostActionReceipt>,
     navigation: Option<&NavigationDispatch>,
-    mut next_timeout: impl FnMut(Duration) -> Result<Option<mi_transport::Activation>, String>,
+    mut next_timeout: impl FnMut(Option<Duration>) -> Result<Option<mi_transport::Activation>, String>,
     mut check_connection: impl FnMut() -> Result<(), String>,
     mut set_mouse_capture: impl FnMut(bool),
     mut drain_mouse_deltas: impl FnMut() -> Vec<(f64, f64)>,
@@ -582,11 +586,7 @@ pub(super) fn execute_clicks_with_encoder_picker_wait(
             || picker.hold_state().is_some()
             || picker.active_session().is_some()
             || mouse_capture_enabled;
-        let wait_timeout = if has_active_timers {
-            Duration::from_millis(5)
-        } else {
-            Duration::from_secs(5)
-        };
+        let wait_timeout = has_active_timers.then_some(Duration::from_millis(5));
         let event = match next_timeout(wait_timeout) {
             Ok(Some(event)) => event,
             Ok(None) => continue,

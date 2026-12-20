@@ -3,13 +3,20 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 typedef void (*change_callback)(void *);
 typedef struct { change_callback notify; void *context; } watch_context;
 typedef struct {
     pthread_mutex_t lock;
     bool stop;
     CFRunLoopRef run_loop;
+    CFRunLoopSourceRef stop_source;
 } mi_watch_state;
+
+static void watch_stop_perform(void *info) {
+    (void)info;
+    CFRunLoopStop(CFRunLoopGetCurrent());
+}
 
 mi_watch_state *mi_watch_state_new(void) {
     mi_watch_state *state = (mi_watch_state *)calloc(1, sizeof(mi_watch_state));
@@ -27,8 +34,15 @@ void mi_watch_stop(mi_watch_state *state) {
     state->stop = true;
     CFRunLoopRef rl = state->run_loop;
     if (rl) CFRetain(rl);
+    CFRunLoopSourceRef src = state->stop_source;
+    if (src) CFRetain(src);
     pthread_mutex_unlock(&state->lock);
+    if (src) {
+        CFRunLoopSourceSignal(src);
+        CFRelease(src);
+    }
     if (rl) {
+        CFRunLoopWakeUp(rl);
         CFRunLoopStop(rl);
         CFRelease(rl);
     }
@@ -39,7 +53,10 @@ void mi_watch_state_free(mi_watch_state *state) {
     pthread_mutex_lock(&state->lock);
     CFRunLoopRef rl = state->run_loop;
     state->run_loop = NULL;
+    CFRunLoopSourceRef src = state->stop_source;
+    state->stop_source = NULL;
     pthread_mutex_unlock(&state->lock);
+    if (src) CFRelease(src);
     if (rl) CFRelease(rl);
     pthread_mutex_destroy(&state->lock);
     free(state);
@@ -66,15 +83,25 @@ void mi_watch(mi_watch_state *state, change_callback notify, void *context) {
     IOHIDManagerRegisterDeviceMatchingCallback(manager, changed, &watch);
     IOHIDManagerRegisterDeviceRemovalCallback(manager, changed, &watch);
     CFRunLoopRef current = CFRunLoopGetCurrent();
+    CFRunLoopSourceContext src_ctx;
+    memset(&src_ctx, 0, sizeof(src_ctx));
+    src_ctx.perform = watch_stop_perform;
+    CFRunLoopSourceRef stop_src = CFRunLoopSourceCreate(kCFAllocatorDefault, 0, &src_ctx);
+    if (stop_src) {
+        CFRunLoopAddSource(current, stop_src, kCFRunLoopDefaultMode);
+    }
     IOHIDManagerScheduleWithRunLoop(manager, current, kCFRunLoopDefaultMode);
     pthread_mutex_lock(&state->lock);
     if (!state->stop) {
         state->run_loop = (CFRunLoopRef)CFRetain(current);
+        if (stop_src) {
+            state->stop_source = (CFRunLoopSourceRef)CFRetain(stop_src);
+        }
     }
     bool should_run = !state->stop;
     pthread_mutex_unlock(&state->lock);
     while (should_run) {
-        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 60.0, true);
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 3600.0, true);
         pthread_mutex_lock(&state->lock);
         should_run = !state->stop;
         pthread_mutex_unlock(&state->lock);
@@ -82,9 +109,16 @@ void mi_watch(mi_watch_state *state, change_callback notify, void *context) {
     pthread_mutex_lock(&state->lock);
     CFRunLoopRef rl = state->run_loop;
     state->run_loop = NULL;
+    CFRunLoopSourceRef src = state->stop_source;
+    state->stop_source = NULL;
     pthread_mutex_unlock(&state->lock);
+    if (src) CFRelease(src);
     if (rl) CFRelease(rl);
     IOHIDManagerUnscheduleFromRunLoop(manager, current, kCFRunLoopDefaultMode);
+    if (stop_src) {
+        CFRunLoopRemoveSource(current, stop_src, kCFRunLoopDefaultMode);
+        CFRelease(stop_src);
+    }
     CFRelease(manager);
 }
 

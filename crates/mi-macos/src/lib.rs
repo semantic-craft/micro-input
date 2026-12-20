@@ -30,9 +30,10 @@ pub use executor::{
     is_antigravity_new_conversation_control, is_bundle_frontmost, is_bundle_running,
     parse_pid_from_lsappinfo_output, redact_home_path, select_antigravity_new_conversation_target,
     submit_modifiers_for_adapter, AntigravityNewConversationTarget, AntigravitySidebarAxNode,
-    ClipboardItemSnapshot, ClipboardSnapshot, DialScrollRequest, HeldInputId, HostActionReceipt,
-    HostOsDriver, LiveHostActionExecutor, MacOsSystemDriver, MouseButtonKind, RecordedOsEvent,
-    RecordingOsDriver, SimulatedHostActionExecutor,
+    ClipboardItemSnapshot, ClipboardSnapshot, DialScrollRequest, EventMaskError, HeldInputId,
+    HostActionReceipt, HostOsDriver, LiveHostActionExecutor, MacOsSystemDriver, MouseButtonKind,
+    RecordedOsEvent, RecordingOsDriver, SafeEventMask, SimulatedHostActionExecutor,
+    CG_EVENT_MASK_FOR_ALL_EVENTS, CG_EVENT_TYPE_MOUSE_MOVED,
 };
 pub use instance_lock::DocumentInstanceLock;
 pub use managed_controls::{

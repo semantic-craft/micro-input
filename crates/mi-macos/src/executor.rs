@@ -301,6 +301,89 @@ const K_AX_ERROR_SUCCESS: AXError = 0;
 const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
 
 #[cfg(target_os = "macos")]
+#[repr(C)]
+struct CFRunLoopSourceContext {
+    version: CFIndex,
+    info: *mut std::ffi::c_void,
+    retain: Option<unsafe extern "C" fn(*const std::ffi::c_void) -> *const std::ffi::c_void>,
+    release: Option<unsafe extern "C" fn(*const std::ffi::c_void)>,
+    copy_description: Option<unsafe extern "C" fn(*const std::ffi::c_void) -> CFTypeRef>,
+    equal: Option<unsafe extern "C" fn(*const std::ffi::c_void, *const std::ffi::c_void) -> u8>,
+    hash: Option<unsafe extern "C" fn(*const std::ffi::c_void) -> usize>,
+    schedule: Option<unsafe extern "C" fn(*mut std::ffi::c_void, CFRunLoopRef, CFStringRef)>,
+    cancel: Option<unsafe extern "C" fn(*mut std::ffi::c_void, CFRunLoopRef, CFStringRef)>,
+    perform: Option<unsafe extern "C" fn(*mut std::ffi::c_void)>,
+}
+
+/// CoreGraphics wildcard mask (`kCGEventMaskForAllEvents`).
+pub const CG_EVENT_MASK_FOR_ALL_EVENTS: u64 = !0u64;
+/// CoreGraphics mouse-moved event type (`kCGEventMouseMoved`).
+pub const CG_EVENT_TYPE_MOUSE_MOVED: u32 = 5;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventMaskError {
+    Empty,
+    AllEventsForbidden,
+    MouseMovedForbidden,
+}
+
+impl std::fmt::Display for EventMaskError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Empty => write!(f, "CGEventTap mask must not be empty"),
+            Self::AllEventsForbidden => {
+                write!(f, "CGEventTap wildcard all-events mask is forbidden")
+            }
+            Self::MouseMovedForbidden => {
+                write!(
+                    f,
+                    "unconditional CGEventTap MouseMoved subscription is forbidden"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for EventMaskError {}
+
+/// Type-level guard for `CGEventTapCreate` event masks.
+///
+/// Public construction statically forbids `kCGEventMaskForAllEvents` and unconditional
+/// `kCGEventMouseMoved` subscriptions so background taps cannot trigger high-frequency
+/// mouse-move context switch storms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SafeEventMask(u64);
+
+impl SafeEventMask {
+    pub const fn new(bits: u64) -> Result<Self, EventMaskError> {
+        if bits == 0 {
+            return Err(EventMaskError::Empty);
+        }
+        if bits == CG_EVENT_MASK_FOR_ALL_EVENTS {
+            return Err(EventMaskError::AllEventsForbidden);
+        }
+        if (bits & (1u64 << CG_EVENT_TYPE_MOUSE_MOVED)) != 0 {
+            return Err(EventMaskError::MouseMovedForbidden);
+        }
+        Ok(Self(bits))
+    }
+
+    pub const fn bits(self) -> u64 {
+        self.0
+    }
+
+    #[cfg(target_os = "macos")]
+    const fn ephemeral_model_picker_mouse_moved() -> Self {
+        Self(1u64 << CG_EVENT_TYPE_MOUSE_MOVED)
+    }
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" fn tap_stop_source_perform(_info: *mut std::ffi::c_void) {
+    CFRunLoopStop(CFRunLoopGetCurrent());
+}
+
+#[cfg(target_os = "macos")]
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {}
 
@@ -351,9 +434,16 @@ unsafe extern "C" {
     ) -> CFRunLoopSourceRef;
     fn CFMachPortInvalidate(port: CFMachPortRef);
     fn CFRunLoopGetCurrent() -> CFRunLoopRef;
+    fn CFRunLoopSourceCreate(
+        allocator: CFTypeRef,
+        order: CFIndex,
+        context: *mut CFRunLoopSourceContext,
+    ) -> CFRunLoopSourceRef;
+    fn CFRunLoopSourceSignal(source: CFRunLoopSourceRef);
     fn CFRunLoopAddSource(rl: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFStringRef);
     fn CFRunLoopRemoveSource(rl: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFStringRef);
     fn CFRunLoopRunInMode(mode: CFStringRef, seconds: f64, return_after_source_handled: u8) -> i32;
+    fn CFRunLoopWakeUp(rl: CFRunLoopRef);
     fn CFRunLoopStop(rl: CFRunLoopRef);
     fn CGEventCreateMouseEvent(
         source: CGEventSourceRef,
@@ -1032,6 +1122,7 @@ struct TapCallbackContext {
     suppress_mouse_moved: AtomicBool,
     tap_port: AtomicUsize,
     run_loop_addr: AtomicUsize,
+    stop_source_addr: AtomicUsize,
     deltas: Arc<Mutex<Vec<(f64, f64)>>>,
 }
 
@@ -1080,15 +1171,21 @@ unsafe extern "C" fn model_picker_mouse_tap_callback(
 
 #[cfg(target_os = "macos")]
 trait TapRuntime: Send + Sync + 'static {
-    unsafe fn create_tap(&self, options: u32, ctx: *mut std::ffi::c_void) -> CFMachPortRef;
+    unsafe fn create_tap(
+        &self,
+        options: u32,
+        mask: SafeEventMask,
+        ctx: *mut std::ffi::c_void,
+    ) -> CFMachPortRef;
     unsafe fn create_source(&self, tap: CFMachPortRef) -> CFRunLoopSourceRef;
+    unsafe fn create_stop_source(&self) -> CFRunLoopSourceRef;
     unsafe fn invalidate_port(&self, tap: CFMachPortRef);
     unsafe fn current_run_loop(&self) -> CFRunLoopRef;
     unsafe fn add_source(&self, rl: CFRunLoopRef, source: CFRunLoopSourceRef);
     unsafe fn remove_source(&self, rl: CFRunLoopRef, source: CFRunLoopSourceRef);
     unsafe fn enable_tap(&self, tap: CFMachPortRef, enable: bool);
     unsafe fn run_loop_once(&self);
-    unsafe fn stop_run_loop(&self, rl: CFRunLoopRef);
+    unsafe fn stop_run_loop(&self, rl: CFRunLoopRef, stop_source: CFRunLoopSourceRef);
     unsafe fn retain_cf(&self, cf: CFTypeRef) -> CFTypeRef;
     unsafe fn release_cf(&self, cf: CFTypeRef);
 }
@@ -1098,18 +1195,38 @@ struct LiveTapRuntime;
 
 #[cfg(target_os = "macos")]
 impl TapRuntime for LiveTapRuntime {
-    unsafe fn create_tap(&self, options: u32, ctx: *mut std::ffi::c_void) -> CFMachPortRef {
+    unsafe fn create_tap(
+        &self,
+        options: u32,
+        mask: SafeEventMask,
+        ctx: *mut std::ffi::c_void,
+    ) -> CFMachPortRef {
         CGEventTapCreate(
             CG_SESSION_EVENT_TAP,
             CG_HEAD_INSERT_EVENT_TAP,
             options,
-            1u64 << CG_EVENT_MOUSE_MOVED,
+            mask.bits(),
             model_picker_mouse_tap_callback,
             ctx,
         )
     }
     unsafe fn create_source(&self, tap: CFMachPortRef) -> CFRunLoopSourceRef {
         CFMachPortCreateRunLoopSource(std::ptr::null(), tap, 0)
+    }
+    unsafe fn create_stop_source(&self) -> CFRunLoopSourceRef {
+        let mut ctx = CFRunLoopSourceContext {
+            version: 0,
+            info: std::ptr::null_mut(),
+            retain: None,
+            release: None,
+            copy_description: None,
+            equal: None,
+            hash: None,
+            schedule: None,
+            cancel: None,
+            perform: Some(tap_stop_source_perform),
+        };
+        CFRunLoopSourceCreate(std::ptr::null(), 0, &mut ctx)
     }
     unsafe fn invalidate_port(&self, tap: CFMachPortRef) {
         CFMachPortInvalidate(tap);
@@ -1127,9 +1244,13 @@ impl TapRuntime for LiveTapRuntime {
         CGEventTapEnable(tap, enable);
     }
     unsafe fn run_loop_once(&self) {
-        let _ = CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, 0);
+        let _ = CFRunLoopRunInMode(kCFRunLoopDefaultMode, 3600.0, 0);
     }
-    unsafe fn stop_run_loop(&self, rl: CFRunLoopRef) {
+    unsafe fn stop_run_loop(&self, rl: CFRunLoopRef, stop_source: CFRunLoopSourceRef) {
+        if !stop_source.is_null() {
+            CFRunLoopSourceSignal(stop_source);
+        }
+        CFRunLoopWakeUp(rl);
         CFRunLoopStop(rl);
     }
     unsafe fn retain_cf(&self, cf: CFTypeRef) -> CFTypeRef {
@@ -1149,11 +1270,16 @@ fn cleanup_mouse_tap(
     unsafe {
         (*ctx_ptr).active.store(false, Ordering::SeqCst);
         let rl_addr = (*ctx_ptr).run_loop_addr.load(Ordering::SeqCst);
+        let stop_src_addr = (*ctx_ptr).stop_source_addr.load(Ordering::SeqCst);
         if rl_addr != 0 {
-            runtime.stop_run_loop(rl_addr as CFRunLoopRef);
+            runtime.stop_run_loop(rl_addr as CFRunLoopRef, stop_src_addr as CFRunLoopSourceRef);
         }
         if let Some(handle) = join_handle {
             let _ = handle.join();
+        }
+        let retained_stop_src = (*ctx_ptr).stop_source_addr.swap(0, Ordering::AcqRel);
+        if retained_stop_src != 0 {
+            runtime.release_cf(retained_stop_src as CFTypeRef);
         }
         let retained_rl = (*ctx_ptr).run_loop_addr.swap(0, Ordering::AcqRel);
         if retained_rl != 0 {
@@ -1192,6 +1318,7 @@ impl ModelPickerMouseTap {
             suppress_mouse_moved: AtomicBool::new(true),
             tap_port: AtomicUsize::new(0),
             run_loop_addr: AtomicUsize::new(0),
+            stop_source_addr: AtomicUsize::new(0),
             deltas,
         }));
         let ctx_addr = ctx_ptr as usize;
@@ -1205,14 +1332,17 @@ impl ModelPickerMouseTap {
                     let _ = ready_tx.send(false);
                     return;
                 }
+                let mask = SafeEventMask::ephemeral_model_picker_mouse_moved();
                 let mut tap = worker_runtime.create_tap(
                     CG_EVENT_TAP_OPTION_DEFAULT,
+                    mask,
                     ctx_addr as *mut std::ffi::c_void,
                 );
                 if tap.is_null() {
                     ctx.suppress_mouse_moved.store(false, Ordering::Release);
                     tap = worker_runtime.create_tap(
                         CG_EVENT_TAP_OPTION_LISTEN_ONLY,
+                        mask,
                         ctx_addr as *mut std::ffi::c_void,
                     );
                 }
@@ -1236,9 +1366,20 @@ impl ModelPickerMouseTap {
                     let _ = ready_tx.send(false);
                     return;
                 }
+                let stop_source = worker_runtime.create_stop_source();
+                if !stop_source.is_null() {
+                    worker_runtime.add_source(rl, stop_source);
+                    worker_runtime.retain_cf(stop_source as CFTypeRef);
+                    ctx.stop_source_addr
+                        .store(stop_source as usize, Ordering::SeqCst);
+                }
                 worker_runtime.retain_cf(rl as CFTypeRef);
                 ctx.run_loop_addr.store(rl as usize, Ordering::SeqCst);
                 if !ctx.active.load(Ordering::SeqCst) {
+                    if !stop_source.is_null() {
+                        worker_runtime.remove_source(rl, stop_source);
+                        worker_runtime.release_cf(stop_source as CFTypeRef);
+                    }
                     worker_runtime.invalidate_port(tap);
                     worker_runtime.release_cf(source as CFTypeRef);
                     worker_runtime.release_cf(tap as CFTypeRef);
@@ -1254,6 +1395,10 @@ impl ModelPickerMouseTap {
                 }
                 worker_runtime.enable_tap(tap, false);
                 worker_runtime.remove_source(rl, source);
+                if !stop_source.is_null() {
+                    worker_runtime.remove_source(rl, stop_source);
+                    worker_runtime.release_cf(stop_source as CFTypeRef);
+                }
                 worker_runtime.invalidate_port(tap);
                 worker_runtime.release_cf(source as CFTypeRef);
                 worker_runtime.release_cf(tap as CFTypeRef);
@@ -5709,12 +5854,16 @@ mod serialized_effect_tests {
             unsafe fn create_tap(
                 &self,
                 _options: u32,
+                _mask: SafeEventMask,
                 _ctx: *mut std::ffi::c_void,
             ) -> CFMachPortRef {
                 0x1001 as CFMachPortRef
             }
             unsafe fn create_source(&self, _tap: CFMachPortRef) -> CFRunLoopSourceRef {
                 0x2002 as CFRunLoopSourceRef
+            }
+            unsafe fn create_stop_source(&self) -> CFRunLoopSourceRef {
+                0x4004 as CFRunLoopSourceRef
             }
             unsafe fn invalidate_port(&self, _tap: CFMachPortRef) {}
             unsafe fn current_run_loop(&self) -> CFRunLoopRef {
@@ -5729,11 +5878,13 @@ mod serialized_effect_tests {
             unsafe fn run_loop_once(&self) {
                 std::thread::sleep(Duration::from_millis(5));
             }
-            unsafe fn stop_run_loop(&self, _rl: CFRunLoopRef) {
+            unsafe fn stop_run_loop(&self, _rl: CFRunLoopRef, _stop_source: CFRunLoopSourceRef) {
                 self.stops.fetch_add(1, Ordering::SeqCst);
             }
             unsafe fn retain_cf(&self, cf: CFTypeRef) -> CFTypeRef {
-                self.retains.fetch_add(1, Ordering::SeqCst);
+                if cf as usize == 0x3003 {
+                    self.retains.fetch_add(1, Ordering::SeqCst);
+                }
                 cf
             }
             unsafe fn release_cf(&self, cf: CFTypeRef) {

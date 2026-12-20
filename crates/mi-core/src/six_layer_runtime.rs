@@ -746,7 +746,7 @@ impl RunningSixLayer {
                 &routing,
                 &tx,
                 navigation.as_ref(),
-                |timeout| receiver.next_timeout(timeout),
+                |timeout| receiver.next_wait(timeout),
                 || {
                     if transport
                         .as_ref()
@@ -842,11 +842,38 @@ impl RunningSixLayer {
         let stop = Arc::clone(&self.stop);
         let stop_signal = Arc::clone(&self.stop_signal);
         let v070_inbox = Arc::clone(&self.vendor_bridge.v070_inbox);
+        let transport = self.transport.clone();
         let patch_path = self.installation.config.path.clone();
         let endpoint_marker = self.receiver.path().to_string_lossy().into_owned();
         let target = self.installation.target.clone();
         let preferred_serial = self.candidate.serial_number.clone();
         self.monitor = Some(thread::spawn(move || {
+            struct HotplugWakerGuard {
+                transport: Option<Arc<MacTransport>>,
+                id: Option<u64>,
+            }
+            impl Drop for HotplugWakerGuard {
+                fn drop(&mut self) {
+                    if let (Some(transport), Some(id)) = (&self.transport, self.id.take()) {
+                        transport.unregister_hotplug_waker(id);
+                    }
+                }
+            }
+            let waker_signal = Arc::clone(&stop_signal);
+            let waker_id = transport.as_ref().map(|t| {
+                t.register_hotplug_waker(Arc::new(move || {
+                    let (lock, cvar) = &*waker_signal;
+                    let _guard = lock.lock().unwrap();
+                    cvar.notify_all();
+                }))
+            });
+            let _waker_guard = HotplugWakerGuard {
+                transport: transport.clone(),
+                id: waker_id,
+            };
+
+            const MONITOR_HEARTBEAT: Duration = Duration::from_secs(30);
+            let mut last_hotplug_gen = transport.as_ref().map_or(0, |t| t.hotplug_generation());
             let mut wall = SystemTime::now();
             let mut monotonic = Instant::now();
             let mut last_patch_stamp: Option<(Option<SystemTime>, u64)> = None;
@@ -857,7 +884,7 @@ impl RunningSixLayer {
                     if *guard || stop.load(Ordering::Acquire) {
                         return;
                     }
-                    let (guard, _) = cvar.wait_timeout(guard, Duration::from_secs(5)).unwrap();
+                    let (guard, _) = cvar.wait_timeout(guard, MONITOR_HEARTBEAT).unwrap();
                     if *guard || stop.load(Ordering::Acquire) {
                         return;
                     }
@@ -871,6 +898,15 @@ impl RunningSixLayer {
                     > Duration::from_secs(5);
                 wall = now_wall;
                 monotonic = now_monotonic;
+                let (verify_hid_identity, next_hotplug_gen) = match transport.as_ref() {
+                    Some(t) => {
+                        let current_gen = t.hotplug_generation();
+                        let needs_hid = current_gen != last_hotplug_gen || !t.has_vendor_lease();
+                        (needs_hid, current_gen)
+                    }
+                    None => (true, last_hotplug_gen),
+                };
+                last_hotplug_gen = next_hotplug_gen;
                 if !check_input_connection(&receiver, slept, || {
                     steady_state_recheck(
                         &target,
@@ -879,6 +915,7 @@ impl RunningSixLayer {
                         &patch_path,
                         &endpoint_marker,
                         &mut last_patch_stamp,
+                        verify_hid_identity,
                     )
                 }) {
                     if let Some(inbox) = v070_inbox.lock().unwrap().as_ref().cloned() {
@@ -898,17 +935,20 @@ fn steady_state_recheck(
     patch_path: &Path,
     endpoint_marker: &str,
     last_patch_stamp: &mut Option<(Option<SystemTime>, u64)>,
+    verify_hid_identity: bool,
 ) -> Result<(), String> {
-    match mi_transport::discover_target_keyboard_preferred(preferred_serial) {
-        Ok(found) => {
-            if found.location_id != target.location_id {
-                return Err("键盘 USB 端口位置已变更，等待自动重连".into());
+    if verify_hid_identity {
+        match mi_transport::discover_target_keyboard_preferred(preferred_serial) {
+            Ok(found) => {
+                if found.location_id != target.location_id {
+                    return Err("键盘 USB 端口位置已变更，等待自动重连".into());
+                }
+                if found != *target {
+                    return Err("目标 USB 设备已变化".into());
+                }
             }
-            if found != *target {
-                return Err("目标 USB 设备已变化".into());
-            }
+            Err(_) => return Err("目标 USB 设备已变化".into()),
         }
-        Err(_) => return Err("目标 USB 设备已变化".into()),
     }
     if !receiver_path.exists() {
         return Err("输入接收器已断开".into());
