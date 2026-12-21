@@ -488,7 +488,7 @@ final class FirmwareUpdateTests: XCTestCase {
 
     @MainActor
     func testV070HardwareAndFirmwareSlicesRemainIndependent() throws {
-        let parsed = CoreStore.parseProjection([
+        let parsed = decodeProjection([
             "firmware": ["channel": "prerelease", "current_version": "0.7.0-rc.16"],
             "v070_hardware": ["supported": true, "active_layer": 3, "active_joystick_mode": "mouse"],
         ])

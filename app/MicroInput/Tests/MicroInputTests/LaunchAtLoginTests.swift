@@ -373,7 +373,7 @@ final class LaunchAtLoginTests: XCTestCase {
             let seed = CoreStore(isolatedDirectory: dir.path)
             seed.dispatch("status_menu", ["RequestPresetExport": "Document"])
             seed.dispatch("status_menu", "ConfirmPresetExport")
-            let presetText = try XCTUnwrap(seed.model.lastExportedPreset)
+            let presetText = try XCTUnwrap(seed.sidebar.lastExportedPreset)
             let presetObj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(presetText.utf8)) as? [String: Any])
             let docObj = try XCTUnwrap(presetObj["document"] as? [String: Any])
             try JSONSerialization.data(withJSONObject: docObj).write(to: wbURL)

@@ -1082,9 +1082,10 @@ final class DesignSystemVerificationTests: XCTestCase {
         defer { store.stopEventLoops() }
 
         store.dispatch("header", ["SetExecutionEnabled": true])
-        var connectedModel = store.model
-        connectedModel.showConnectButton = false
-        connectedModel.deviceConnected = true
+        var connectedModel = WorkbenchSlicesPayload(store: store)
+        connectedModel.header.showConnectButton = false
+        connectedModel.header.deviceConnected = true
+        connectedModel.canvas.deviceConnected = true
         store.commitDomainSlices(from: connectedModel)
         XCTAssertFalse(store.header.showConnectButton)
         XCTAssertTrue(store.header.hostExecutionEnabled)
@@ -1354,29 +1355,35 @@ final class DesignSystemVerificationTests: XCTestCase {
         }
 
         for unifiedMode in [true, false] {
-            var projection = store.model
-            projection.unifiedProfileMode = unifiedMode
-            projection.statusMenuUnifiedProfileMode = unifiedMode
-            projection.quickSwitchProfileIds = [agId, codexId]
-            projection.activeProfileDisplayName = "Antigravity"
-            projection.sideButtonBehavior = "cycle_quick_profiles"
-            projection.scrollChannelAvailable = false
-            projection.deviceConnected = true
-            projection.hostExecutionEnabled = true
+            var projection = WorkbenchSlicesPayload(store: store)
+            projection.sidebar.unifiedProfileMode = unifiedMode
+            projection.statusMenu.unifiedProfileMode = unifiedMode
+            projection.sidebar.quickSwitchProfileIds = [agId, codexId]
+            projection.sidebar.activeProfileDisplayName = "Antigravity"
+            projection.sidebar.sideButtonBehavior = "cycle_quick_profiles"
+            projection.sidebar.scrollChannelAvailable = false
+            projection.header.deviceConnected = true
+            projection.canvas.deviceConnected = true
+            projection.header.hostExecutionEnabled = true
+            projection.canvas.hostExecutionEnabled = true
+            projection.statusMenu.hostExecutionEnabled = true
             projection.v070Hardware.supported = true
             projection.v070Hardware.synced = true
             store.commitDomainSlices(from: projection)
 
             for locale in [UiLanguagePreference.zhHans, UiLanguagePreference.en] {
                 store.setUiLanguage(locale)
-                var updated = store.model
-                updated.unifiedProfileMode = unifiedMode
-                updated.statusMenuUnifiedProfileMode = unifiedMode
-                updated.quickSwitchProfileIds = [agId, codexId]
-                updated.activeProfileDisplayName = "Antigravity"
-                updated.scrollChannelAvailable = false
-                updated.deviceConnected = true
-                updated.hostExecutionEnabled = true
+                var updated = WorkbenchSlicesPayload(store: store)
+                updated.sidebar.unifiedProfileMode = unifiedMode
+                updated.statusMenu.unifiedProfileMode = unifiedMode
+                updated.sidebar.quickSwitchProfileIds = [agId, codexId]
+                updated.sidebar.activeProfileDisplayName = "Antigravity"
+                updated.sidebar.scrollChannelAvailable = false
+                updated.header.deviceConnected = true
+                updated.canvas.deviceConnected = true
+                updated.header.hostExecutionEnabled = true
+                updated.canvas.hostExecutionEnabled = true
+                updated.statusMenu.hostExecutionEnabled = true
                 updated.v070Hardware.supported = true
                 updated.v070Hardware.synced = true
                 store.commitDomainSlices(from: updated)
@@ -1451,8 +1458,8 @@ final class DesignSystemVerificationTests: XCTestCase {
 
                     store.dispatch("canvas", ["SelectSurface": "Joystick"])
                     store.dispatch("inspector", ["SetJoystickMode": "mouse"])
-                    var mouseProj = store.model
-                    mouseProj.unifiedProfileMode = true
+                    var mouseProj = WorkbenchSlicesPayload(store: store)
+                    mouseProj.sidebar.unifiedProfileMode = true
                     mouseProj.v070Hardware.supported = true
                     mouseProj.v070Hardware.synced = true
                     store.commitDomainSlices(from: mouseProj)
@@ -1472,9 +1479,9 @@ final class DesignSystemVerificationTests: XCTestCase {
                     )
 
                     store.dispatch("inspector", ["SetJoystickMode": "scroll"])
-                    var scrollProj = store.model
-                    scrollProj.unifiedProfileMode = true
-                    scrollProj.scrollChannelAvailable = false
+                    var scrollProj = WorkbenchSlicesPayload(store: store)
+                    scrollProj.sidebar.unifiedProfileMode = true
+                    scrollProj.sidebar.scrollChannelAvailable = false
                     scrollProj.v070Hardware.supported = true
                     scrollProj.v070Hardware.synced = true
                     store.commitDomainSlices(from: scrollProj)
@@ -1521,4 +1528,22 @@ private final class SnapshotReadyUpdateDriver: SoftwareUpdateDriver {
     var lastUpdateCheckDate: Date? = Date(timeIntervalSince1970: 1_762_900_800)
     func startUpdater() {}
     func checkForUpdates() {}
+}
+
+private extension WorkbenchSlicesPayload {
+    @MainActor
+    init(store: CoreStore) {
+        self.init()
+        header = store.header
+        sidebar = store.sidebar
+        canvas = store.canvas
+        sessionStrip = store.sessionStrip
+        inspector = store.inspector
+        statusMenu = store.statusMenu
+        overlay = store.overlay
+        footer = store.footer
+        firmware = store.firmware
+        v070Hardware = store.v070Hardware
+        activeModal = store.activeModal
+    }
 }

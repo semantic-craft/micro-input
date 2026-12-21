@@ -47,6 +47,39 @@ func trackSliceInvalidations(on store: CoreStore, during action: () -> Void) -> 
 }
 
 final class MicroInputTests: XCTestCase {
+    @MainActor
+    func testMalformedProjectionFieldsPreserveSiblings() {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = CoreStore(isolatedDirectory: dir.path)
+        defer { store.stopEventLoops() }
+        store.commitDomainSlices(from: decodeProjection([
+            "header": ["busy": "invalid", "can_undo": true, "ready_state": ["ModeNotice": ["text": "ok"]]],
+            "sidebar": ["rows": [["display_name": "Codex", "is_selected": 42]]],
+            "canvas": ["selected_logical_slot": 3, "touch_led_states": [false],
+                       "layer_tabs": [["layer_id": "custom", "is_selected": true]],
+                       "keycap_cells": [["primary_slot": 3, "slot_role": "ActionKey", "row": "bad"]]],
+            "inspector": ["body": ["Editable": ["bound_action_name": "Build", "macros": false]]],
+            "session_strip": ["slots": [["place": [:], "status_detail": 1]]],
+            "status_menu": ["favorites_2x2": [["title": "First"], ["title": "Second"]], "lighting_enabled": 1],
+            "overlay": ["content": "Hidden"],
+            "status_message": "still here",
+        ]))
+        XCTAssertFalse(store.header.busy)
+        XCTAssertTrue(store.header.canUndo)
+        XCTAssertEqual(store.header.readyText, "ok")
+        XCTAssertEqual(store.sidebar.sidebarRows.first?.displayName, "Codex")
+        XCTAssertEqual(store.sidebar.layerTabs.first?.layerId, "custom")
+        XCTAssertEqual(store.canvas.touchLedStates, [true, true, true])
+        XCTAssertEqual(store.inspector.selectedSlotRole, "ActionKey")
+        XCTAssertEqual(store.inspector.editableInspector?.boundActionName, "Build")
+        XCTAssertEqual(store.sessionStrip.sessionSlots.first?.hasAssignedPlace, true)
+        XCTAssertEqual(store.statusMenu.favorites2x2.last?.slotIndex, 1)
+        XCTAssertTrue(store.statusMenu.lightingEnabled)
+        XCTAssertNil(store.overlay.cheatSheet)
+        XCTAssertEqual(store.footer.statusMessage, "still here")
+    }
+
     private func makeIsolatedTempDir(_ name: String) throws -> URL {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("mi-swift-test-\(name)-\(UUID().uuidString)")
@@ -60,28 +93,28 @@ final class MicroInputTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: dir) }
 
         let store = CoreStore(isolatedDirectory: dir.path)
-        XCTAssertEqual(store.model.sidebarRows.count, 6)
-        XCTAssertEqual(store.model.selectedDisplayName, "Antigravity")
-        XCTAssertEqual(store.model.keycapCells.count, 13)
-        XCTAssertNil(store.model.protectedLock)
+        XCTAssertEqual(store.sidebar.sidebarRows.count, 6)
+        XCTAssertEqual(store.sidebar.selectedDisplayName, "Antigravity")
+        XCTAssertEqual(store.canvas.keycapCells.count, 13)
+        XCTAssertNil(store.canvas.protectedLock)
 
-        let localCodex = try XCTUnwrap(store.model.sidebarRows.first(where: { $0.displayName == "Codex" }))
+        let localCodex = try XCTUnwrap(store.sidebar.sidebarRows.first(where: { $0.displayName == "Codex" }))
         XCTAssertFalse(localCodex.isProtectedOai)
         store.dispatch("sidebar", ["SelectProfile": localCodex.profileId])
-        XCTAssertEqual(store.model.selectedDisplayName, "Codex")
-        XCTAssertFalse(store.model.isProtectedLayer)
+        XCTAssertEqual(store.sidebar.selectedDisplayName, "Codex")
+        XCTAssertFalse(store.inspector.isProtectedLayer)
 
         store.dispatch("sidebar", ["SetShowOtherProfiles": true])
-        let codexRow = try XCTUnwrap(store.model.sidebarRows.first(where: { $0.rawName == "Codex" }))
+        let codexRow = try XCTUnwrap(store.sidebar.sidebarRows.first(where: { $0.rawName == "Codex" }))
         XCTAssertTrue(codexRow.isProtectedOai)
         store.dispatch("sidebar", ["SelectProfile": codexRow.profileId])
-        XCTAssertEqual(store.model.selectedDisplayName, codexRow.displayName)
-        XCTAssertTrue(store.model.isProtectedLayer)
-        XCTAssertEqual(store.model.protectedLock?.isLocked, true)
+        XCTAssertEqual(store.sidebar.selectedDisplayName, codexRow.displayName)
+        XCTAssertTrue(store.inspector.isProtectedLayer)
+        XCTAssertEqual(store.canvas.protectedLock?.isLocked, true)
 
         store.dispatch("canvas", "UnlockBySwitchingOrCreatingCustomLayer")
-        XCTAssertFalse(store.model.isProtectedLayer)
-        XCTAssertNil(store.model.protectedLock)
+        XCTAssertFalse(store.inspector.isProtectedLayer)
+        XCTAssertNil(store.canvas.protectedLock)
     }
 
     @MainActor
@@ -91,18 +124,18 @@ final class MicroInputTests: XCTestCase {
 
         let store = CoreStore(isolatedDirectory: dir.path)
         store.dispatch("canvas", ["SelectLogicalSlot": 10])
-        XCTAssertEqual(store.model.selectedLogicalSlot, 10)
-        XCTAssertEqual(store.model.bottomRowLayout, "split")
-        XCTAssertEqual(store.model.keycapCells.count, 13)
+        XCTAssertEqual(store.canvas.selectedLogicalSlot, 10)
+        XCTAssertEqual(store.canvas.bottomRowLayout, "split")
+        XCTAssertEqual(store.canvas.keycapCells.count, 13)
 
         store.dispatch("canvas", ["SetBottomRowLayout": "merged"])
-        XCTAssertEqual(store.model.bottomRowLayout, "merged")
-        XCTAssertEqual(store.model.keycapCells.count, 12)
+        XCTAssertEqual(store.canvas.bottomRowLayout, "merged")
+        XCTAssertEqual(store.canvas.keycapCells.count, 12)
 
         store.dispatch("canvas", ["SetBottomRowLayout": "split"])
         store.dispatch("canvas", ["SelectLogicalSlot": 11])
         store.dispatch("inspector", "BindAppleFnKey")
-        XCTAssertEqual(store.model.editableInspector?.isAppleFnBound, true)
+        XCTAssertEqual(store.inspector.editableInspector?.isAppleFnBound, true)
 
         store.dispatch("inspector", [
             "ApplyKeycapIcon": [
@@ -110,10 +143,10 @@ final class MicroInputTests: XCTestCase {
                 "bind_default_action": false
             ]
         ])
-        XCTAssertEqual(store.model.editableInspector?.selectedKeycap, "Mic")
+        XCTAssertEqual(store.inspector.editableInspector?.selectedKeycap, "Mic")
 
         store.dispatch("inspector", "UnassignSelectedSlot")
-        XCTAssertEqual(store.model.editableInspector?.boundActionName, "未绑定")
+        XCTAssertEqual(store.inspector.editableInspector?.boundActionName, "未绑定")
     }
 
     @MainActor
@@ -125,30 +158,30 @@ final class MicroInputTests: XCTestCase {
         store.dispatch("canvas", ["SelectLogicalSlot": 6])
 
         store.dispatch("editor", ["OpenMacroEditor": ["macro_id": NSNull()]])
-        guard case .macroEditor(let draftMacro) = store.model.activeModal else {
+        guard case .macroEditor(let draftMacro) = store.activeModal else {
             return XCTFail("Expected macro editor modal to open")
         }
         XCTAssertEqual(draftMacro.steps.count, 0)
 
         store.dispatch("editor", ["MacroSetName": "构建并测试"])
         store.dispatch("editor", ["MacroAddTapKey": ["key": "b", "delay_ms": 20]])
-        guard case .macroEditor(let updatedMacro) = store.model.activeModal else {
+        guard case .macroEditor(let updatedMacro) = store.activeModal else {
             return XCTFail("Expected macro editor modal to remain open")
         }
         XCTAssertEqual(updatedMacro.name, "构建并测试")
         XCTAssertEqual(updatedMacro.steps.count, 3)
 
         store.dispatch("editor", ["MacroSave": ["bind_to_selected_slot": true]])
-        XCTAssertNil(store.model.activeModal)
-        XCTAssertEqual(store.model.editableInspector?.boundActionName, "构建并测试")
-        XCTAssertEqual(store.model.editableInspector?.macros.count, 1)
+        XCTAssertNil(store.activeModal)
+        XCTAssertEqual(store.inspector.editableInspector?.boundActionName, "构建并测试")
+        XCTAssertEqual(store.inspector.editableInspector?.macros.count, 1)
 
         store.dispatch("editor", "OpenLightingEditor")
-        guard case .lightingEditor = store.model.activeModal else {
+        guard case .lightingEditor = store.activeModal else {
             return XCTFail("Expected lighting editor modal to open")
         }
         store.dispatch("editor", "CloseModal")
-        XCTAssertNil(store.model.activeModal)
+        XCTAssertNil(store.activeModal)
 
         store.dispatch("editor", ["OpenMultiEditor": ["multi_id": NSNull()]])
         guard case .multiEditor(let multiDraft) = store.activeModal else {
@@ -214,14 +247,14 @@ final class MicroInputTests: XCTestCase {
             "domain": "foreground_app_changed",
             "action": ["bundle_id": NSNull()]
         ])
-        XCTAssertEqual(store.model.sidebarRows.count, 6)
+        XCTAssertEqual(store.sidebar.sidebarRows.count, 6)
 
         store.dispatch("device", "OpenReconnectComparison")
-        guard case .reconnectComparison = store.model.activeModal else {
+        guard case .reconnectComparison = store.activeModal else {
             return XCTFail("Expected reconnect comparison modal to open")
         }
         store.dispatch("device", ["ResolveComparison": "KeepLocal"])
-        XCTAssertNil(store.model.activeModal)
+        XCTAssertNil(store.activeModal)
     }
 
     @MainActor
@@ -962,7 +995,7 @@ final class MicroInputTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: dir) }
 
         let store = CoreStore(isolatedDirectory: dir.path)
-        let row = try XCTUnwrap(store.model.sidebarRows.first(where: { $0.displayName == "Rex" }))
+        let row = try XCTUnwrap(store.sidebar.sidebarRows.first(where: { $0.displayName == "Rex" }))
         XCTAssertEqual(row.badgeMonogram, "RX")
         store.dispatch("sidebar", ["SelectProfile": row.profileId])
 
@@ -981,7 +1014,7 @@ final class MicroInputTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: dir) }
 
         let store = CoreStore(isolatedDirectory: dir.path)
-        let codexRow = try XCTUnwrap(store.model.sidebarRows.first(where: { $0.displayName == "Codex" }))
+        let codexRow = try XCTUnwrap(store.sidebar.sidebarRows.first(where: { $0.displayName == "Codex" }))
         store.dispatch("sidebar", ["SelectProfile": codexRow.profileId])
         store.dispatch("canvas", "UnlockBySwitchingOrCreatingCustomLayer")
 
@@ -1012,7 +1045,7 @@ final class MicroInputTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: dir) }
 
         let store = CoreStore(isolatedDirectory: dir.path)
-        let agRow = try XCTUnwrap(store.model.sidebarRows.first(where: { $0.displayName == "Antigravity" }))
+        let agRow = try XCTUnwrap(store.sidebar.sidebarRows.first(where: { $0.displayName == "Antigravity" }))
         store.dispatch("sidebar", ["SelectProfile": agRow.profileId])
         store.dispatch("canvas", ["SelectSurface": "Joystick"])
 
@@ -1105,9 +1138,9 @@ final class MicroInputTests: XCTestCase {
                 "preferred_device_serial": "SN-ALPHA",
             ],
         ]
-        let parsed = CoreStore.parseProjection(rootJson)
-        let headerSlice = HeaderSliceModel(from: parsed)
-        let statusSlice = StatusMenuSliceModel(from: parsed)
+        let parsed = decodeProjection(rootJson)
+        let headerSlice = parsed.header
+        let statusSlice = parsed.statusMenu
         XCTAssertEqual(headerSlice.powerStatus?.summaryLabel, "88% 充电中 · usb.host 保持 · 待机")
         XCTAssertEqual(statusSlice.powerStatus, headerSlice.powerStatus)
         XCTAssertEqual(headerSlice.candidateDevices.count, 2)
@@ -1115,25 +1148,29 @@ final class MicroInputTests: XCTestCase {
         XCTAssertEqual(headerSlice.preferredDeviceSerial, "SN-ALPHA")
         XCTAssertEqual(statusSlice.preferredDeviceSerial, "SN-ALPHA")
 
-        let baseSidebar = SidebarSliceModel(from: parsed)
-        let baseCanvas = CanvasSliceModel(from: parsed)
-        let baseOverlay = OverlaySliceModel(from: parsed)
-        let baseFooter = FooterSliceModel(from: parsed)
+        let baseSidebar = parsed.sidebar
+        let baseCanvas = parsed.canvas
+        let baseOverlay = parsed.overlay
+        let baseFooter = parsed.footer
 
-        var mutated = parsed
-        mutated.powerStatus?.summaryLabel = "92% · 跟随宿主"
-        mutated.preferredDeviceSerial = "SN-BETA"
-        XCTAssertNotEqual(HeaderSliceModel(from: mutated), headerSlice)
-        XCTAssertNotEqual(StatusMenuSliceModel(from: mutated), statusSlice)
-        XCTAssertEqual(SidebarSliceModel(from: mutated), baseSidebar)
-        XCTAssertEqual(CanvasSliceModel(from: mutated), baseCanvas)
-        XCTAssertEqual(OverlaySliceModel(from: mutated), baseOverlay)
-        XCTAssertEqual(FooterSliceModel(from: mutated), baseFooter)
+        var changed = rootJson
+        changed["header"] = [
+            "power_status": ["summary_label": "92% · 跟随宿主"],
+            "preferred_device_serial": "SN-BETA",
+            "candidate_devices": candidatesJson,
+        ]
+        let mutated = decodeProjection(changed)
+        XCTAssertNotEqual(mutated.header, headerSlice)
+        XCTAssertNotEqual(mutated.statusMenu, statusSlice)
+        XCTAssertEqual(mutated.sidebar, baseSidebar)
+        XCTAssertEqual(mutated.canvas, baseCanvas)
+        XCTAssertEqual(mutated.overlay, baseOverlay)
+        XCTAssertEqual(mutated.footer, baseFooter)
 
         let stripHost = NSHostingView(
             rootView: StatusMenuHardwareStrip(
-                powerStatus: parsed.powerStatus,
-                candidates: parsed.candidateDevices,
+                powerStatus: parsed.header.powerStatus,
+                candidates: parsed.header.candidateDevices,
                 onSelect: { _ in }
             )
             .frame(width: 320)
@@ -1144,8 +1181,8 @@ final class MicroInputTests: XCTestCase {
 
         let narrowStripHost = NSHostingView(
             rootView: StatusMenuHardwareStrip(
-                powerStatus: parsed.powerStatus,
-                candidates: parsed.candidateDevices,
+                powerStatus: parsed.header.powerStatus,
+                candidates: parsed.header.candidateDevices,
                 onSelect: { _ in }
             )
             .frame(width: 240)
@@ -1156,7 +1193,7 @@ final class MicroInputTests: XCTestCase {
     }
 
     @MainActor
-    func testHonestEquatableMultiTargetDtoAndHeaderAuthority() throws {
+    func testHonestEquatableMultiTargetAndHeaderAuthority() throws {
         let dir = try makeIsolatedTempDir("honest-equatable")
         defer { try? FileManager.default.removeItem(at: dir) }
 
@@ -1327,7 +1364,7 @@ final class MicroInputTests: XCTestCase {
             ]
         }
 
-        store.commitDomainSlices(from: CoreStore.parseProjection(makeMultiRoot([
+        store.commitDomainSlices(from: decodeProjection(makeMultiRoot([
             ["id": "act-1", "label": "复制"]
         ])))
         guard case let .multiEditor(firstModal)? = store.activeModal else {
@@ -1335,7 +1372,7 @@ final class MicroInputTests: XCTestCase {
         }
         XCTAssertEqual(firstModal.availableActions, [MultiTargetOptionModel(id: "act-1", label: "复制")])
 
-        store.commitDomainSlices(from: CoreStore.parseProjection(makeMultiRoot([
+        store.commitDomainSlices(from: decodeProjection(makeMultiRoot([
             ["id": "act-1", "label": "复制"],
             ["id": "act-2", "label": "粘贴"],
         ])))
@@ -1370,7 +1407,7 @@ final class MicroInputTests: XCTestCase {
             "host_sleep_status": "sleep",
             "summary_label": "12% · status_menu",
         ]
-        let parsed = CoreStore.parseProjection([
+        let parsed = decodeProjection([
             "header": [
                 "engine_version": "0.2.0",
                 "accessibility_trusted": true,
@@ -1414,14 +1451,14 @@ final class MicroInputTests: XCTestCase {
             ],
         ])
 
-        XCTAssertEqual(parsed.editableInspector?.bottomRowLayout, "split")
-        XCTAssertEqual(parsed.candidateDevices.first?.selectorKey, "override-key")
-        XCTAssertEqual(parsed.accessibilityTrusted, true)
-        XCTAssertEqual(parsed.powerStatus?.summaryLabel, "91% · header")
-        XCTAssertEqual(parsed.preferredDeviceSerial, "override-key")
+        XCTAssertEqual(parsed.inspector.editableInspector?.bottomRowLayout, "split")
+        XCTAssertEqual(parsed.header.candidateDevices.first?.selectorKey, "override-key")
+        XCTAssertEqual(parsed.header.accessibilityTrusted, true)
+        XCTAssertEqual(parsed.header.powerStatus?.summaryLabel, "91% · header")
+        XCTAssertEqual(parsed.header.preferredDeviceSerial, "override-key")
 
-        let headerSlice = HeaderSliceModel(from: parsed)
-        let statusSlice = StatusMenuSliceModel(from: parsed)
+        let headerSlice = parsed.header
+        let statusSlice = parsed.statusMenu
         XCTAssertEqual(headerSlice.accessibilityTrusted, true)
         XCTAssertEqual(headerSlice.powerStatus?.summaryLabel, "91% · header")
         XCTAssertEqual(headerSlice.preferredDeviceSerial, "override-key")
@@ -1462,7 +1499,7 @@ final class MicroInputTests: XCTestCase {
 
     @MainActor
     func testSecurityDefaultsFailClosedAndPresetImportStagesPreview() throws {
-        let fallbackParsed = CoreStore.parseProjection([
+        let fallbackParsed = decodeProjection([
             "inspector": [
                 "body": [
                     "Editable": [:],
@@ -1482,19 +1519,19 @@ final class MicroInputTests: XCTestCase {
             ],
         ])
         XCTAssertEqual(
-            fallbackParsed.editableInspector?.commandExecutionEnabled,
+            fallbackParsed.inspector.editableInspector?.commandExecutionEnabled,
             false,
             "missing command_execution_enabled must fail closed to false"
         )
-        XCTAssertEqual(fallbackParsed.pendingImport?.name, "Scoped Profile")
-        XCTAssertEqual(fallbackParsed.pendingImport?.scope, "profile")
-        XCTAssertEqual(fallbackParsed.pendingImport?.containsCompleteArchive, true)
-        XCTAssertEqual(fallbackParsed.pendingImport?.profileCount, 1)
-        XCTAssertEqual(fallbackParsed.pendingImport?.layerCount, 2)
-        XCTAssertEqual(fallbackParsed.pendingImport?.actionCount, 5)
-        XCTAssertEqual(fallbackParsed.presetError, "invalid preset")
+        XCTAssertEqual(fallbackParsed.statusMenu.pendingImport?.name, "Scoped Profile")
+        XCTAssertEqual(fallbackParsed.statusMenu.pendingImport?.scope, "profile")
+        XCTAssertEqual(fallbackParsed.statusMenu.pendingImport?.containsCompleteArchive, true)
+        XCTAssertEqual(fallbackParsed.statusMenu.pendingImport?.profileCount, 1)
+        XCTAssertEqual(fallbackParsed.statusMenu.pendingImport?.layerCount, 2)
+        XCTAssertEqual(fallbackParsed.statusMenu.pendingImport?.actionCount, 5)
+        XCTAssertEqual(fallbackParsed.statusMenu.presetError, "invalid preset")
 
-        let statusSlice = StatusMenuSliceModel(from: fallbackParsed)
+        let statusSlice = fallbackParsed.statusMenu
         XCTAssertEqual(statusSlice.pendingImport?.scope, "profile")
         XCTAssertEqual(statusSlice.presetError, "invalid preset")
 
@@ -1539,7 +1576,7 @@ final class MicroInputTests: XCTestCase {
 
     @MainActor
     func testStatusItemIconCautionCachingAndHostCautionSliceIsolation() throws {
-        let baseParsed = CoreStore.parseProjection([
+        let baseParsed = decodeProjection([
             "header": [
                 "engine_version": "0.2.0",
                 "can_retry_host_cleanup": false,
@@ -1549,16 +1586,16 @@ final class MicroInputTests: XCTestCase {
                 "can_retry_host_cleanup": false,
             ],
         ])
-        let baseHeader = HeaderSliceModel(from: baseParsed)
-        let baseSidebar = SidebarSliceModel(from: baseParsed)
-        let baseCanvas = CanvasSliceModel(from: baseParsed)
-        let baseSession = SessionStripSliceModel(from: baseParsed)
-        let baseInspector = InspectorSliceModel(from: baseParsed)
-        let baseStatusMenu = StatusMenuSliceModel(from: baseParsed)
-        let baseOverlay = OverlaySliceModel(from: baseParsed)
-        let baseFooter = FooterSliceModel(from: baseParsed)
+        let baseHeader = baseParsed.header
+        let baseSidebar = baseParsed.sidebar
+        let baseCanvas = baseParsed.canvas
+        let baseSession = baseParsed.sessionStrip
+        let baseInspector = baseParsed.inspector
+        let baseStatusMenu = baseParsed.statusMenu
+        let baseOverlay = baseParsed.overlay
+        let baseFooter = baseParsed.footer
 
-        let transientParsed = CoreStore.parseProjection([
+        let transientParsed = decodeProjection([
             "header": [
                 "engine_version": "0.2.0",
                 "can_retry_host_cleanup": false,
@@ -1569,19 +1606,19 @@ final class MicroInputTests: XCTestCase {
                 "can_retry_host_cleanup": false,
             ],
         ])
-        let transientStatusMenu = StatusMenuSliceModel(from: transientParsed)
+        let transientStatusMenu = transientParsed.statusMenu
         XCTAssertEqual(transientStatusMenu.hostCautionNotice, "上次听写所在窗口或对话已切换，请先确认原录音已停止")
         XCTAssertFalse(transientStatusMenu.canRetryHostCleanup)
         XCTAssertNotEqual(transientStatusMenu, baseStatusMenu)
-        XCTAssertEqual(HeaderSliceModel(from: transientParsed), baseHeader)
-        XCTAssertEqual(SidebarSliceModel(from: transientParsed), baseSidebar)
-        XCTAssertEqual(CanvasSliceModel(from: transientParsed), baseCanvas)
-        XCTAssertEqual(SessionStripSliceModel(from: transientParsed), baseSession)
-        XCTAssertEqual(InspectorSliceModel(from: transientParsed), baseInspector)
-        XCTAssertEqual(OverlaySliceModel(from: transientParsed), baseOverlay)
-        XCTAssertEqual(FooterSliceModel(from: transientParsed), baseFooter)
+        XCTAssertEqual(transientParsed.header, baseHeader)
+        XCTAssertEqual(transientParsed.sidebar, baseSidebar)
+        XCTAssertEqual(transientParsed.canvas, baseCanvas)
+        XCTAssertEqual(transientParsed.sessionStrip, baseSession)
+        XCTAssertEqual(transientParsed.inspector, baseInspector)
+        XCTAssertEqual(transientParsed.overlay, baseOverlay)
+        XCTAssertEqual(transientParsed.footer, baseFooter)
 
-        let stickyParsed = CoreStore.parseProjection([
+        let stickyParsed = decodeProjection([
             "header": [
                 "engine_version": "0.2.0",
                 "can_retry_host_cleanup": true,
@@ -1592,28 +1629,28 @@ final class MicroInputTests: XCTestCase {
                 "can_retry_host_cleanup": true,
             ],
         ])
-        XCTAssertTrue(HeaderSliceModel(from: stickyParsed).canRetryHostCleanup)
-        XCTAssertTrue(StatusMenuSliceModel(from: stickyParsed).canRetryHostCleanup)
+        XCTAssertTrue(stickyParsed.header.canRetryHostCleanup)
+        XCTAssertTrue(stickyParsed.statusMenu.canRetryHostCleanup)
         XCTAssertEqual(
-            StatusMenuSliceModel(from: stickyParsed).hostCautionNotice,
+            stickyParsed.statusMenu.hostCautionNotice,
             "Previous dictation window or chat changed; confirm recording stopped"
         )
-        XCTAssertEqual(SidebarSliceModel(from: stickyParsed), baseSidebar)
-        XCTAssertEqual(CanvasSliceModel(from: stickyParsed), baseCanvas)
-        XCTAssertEqual(SessionStripSliceModel(from: stickyParsed), baseSession)
-        XCTAssertEqual(InspectorSliceModel(from: stickyParsed), baseInspector)
-        XCTAssertEqual(OverlaySliceModel(from: stickyParsed), baseOverlay)
-        XCTAssertEqual(FooterSliceModel(from: stickyParsed), baseFooter)
+        XCTAssertEqual(stickyParsed.sidebar, baseSidebar)
+        XCTAssertEqual(stickyParsed.canvas, baseCanvas)
+        XCTAssertEqual(stickyParsed.sessionStrip, baseSession)
+        XCTAssertEqual(stickyParsed.inspector, baseInspector)
+        XCTAssertEqual(stickyParsed.overlay, baseOverlay)
+        XCTAssertEqual(stickyParsed.footer, baseFooter)
 
-        let statusOnlyParsed = CoreStore.parseProjection([
+        let statusOnlyParsed = decodeProjection([
             "status_menu": [
                 "host_caution_notice": "听写状态回读未确认，请检查原窗口是否仍在录音",
                 "can_retry_host_cleanup": true,
             ],
         ])
-        XCTAssertTrue(StatusMenuSliceModel(from: statusOnlyParsed).canRetryHostCleanup)
+        XCTAssertTrue(statusOnlyParsed.statusMenu.canRetryHostCleanup)
         XCTAssertEqual(
-            StatusMenuSliceModel(from: statusOnlyParsed).hostCautionNotice,
+            statusOnlyParsed.statusMenu.hostCautionNotice,
             "听写状态回读未确认，请检查原窗口是否仍在录音"
         )
 
@@ -1716,7 +1753,7 @@ final class MicroInputTests: XCTestCase {
             "led_color_hex": "#FFAA00",
             "status_detail": "模型自动重试（第 2 次）：unexpected EOF · 4s"
         ]
-        let parsed1 = CoreStore.parseProjection([
+        let parsed1 = decodeProjection([
             "session_strip": [
                 "slots": [baseSlotJSON],
                 "attention_count": 1,
@@ -1724,15 +1761,15 @@ final class MicroInputTests: XCTestCase {
                 "working_count": 0
             ]
         ])
-        XCTAssertEqual(parsed1.sessionSlots.count, 1)
+        XCTAssertEqual(parsed1.sessionStrip.sessionSlots.count, 1)
         XCTAssertEqual(
-            parsed1.sessionSlots[0].statusDetail,
+            parsed1.sessionStrip.sessionSlots[0].statusDetail,
             "模型自动重试（第 2 次）：unexpected EOF · 4s"
         )
 
         var updatedSlotJSON = baseSlotJSON
         updatedSlotJSON["status_detail"] = "等待模型响应已 1m05s（超 60s 无进展）"
-        let parsed2 = CoreStore.parseProjection([
+        let parsed2 = decodeProjection([
             "session_strip": [
                 "slots": [updatedSlotJSON],
                 "attention_count": 1,
@@ -1741,14 +1778,14 @@ final class MicroInputTests: XCTestCase {
             ]
         ])
         XCTAssertEqual(
-            parsed2.sessionSlots[0].statusDetail,
+            parsed2.sessionStrip.sessionSlots[0].statusDetail,
             "等待模型响应已 1m05s（超 60s 无进展）"
         )
-        XCTAssertNotEqual(parsed1.sessionSlots[0], parsed2.sessionSlots[0])
+        XCTAssertNotEqual(parsed1.sessionStrip.sessionSlots[0], parsed2.sessionStrip.sessionSlots[0])
 
         var clearedSlotJSON = baseSlotJSON
         clearedSlotJSON.removeValue(forKey: "status_detail")
-        let parsed3 = CoreStore.parseProjection([
+        let parsed3 = decodeProjection([
             "session_strip": [
                 "slots": [clearedSlotJSON],
                 "attention_count": 0,
@@ -1756,8 +1793,8 @@ final class MicroInputTests: XCTestCase {
                 "working_count": 0
             ]
         ])
-        XCTAssertNil(parsed3.sessionSlots[0].statusDetail)
-        XCTAssertNotEqual(parsed2.sessionSlots[0], parsed3.sessionSlots[0])
+        XCTAssertNil(parsed3.sessionStrip.sessionSlots[0].statusDetail)
+        XCTAssertNotEqual(parsed2.sessionStrip.sessionSlots[0], parsed3.sessionStrip.sessionSlots[0])
     }
 
     @MainActor
@@ -1785,8 +1822,8 @@ final class MicroInputTests: XCTestCase {
         )
     }
 
-    func testUnifiedProfileDtoDecodingAndLegacyFallbackDefaults() {
-        let legacyParsed = CoreStore.parseProjection([
+    func testUnifiedProfileDecodingAndLegacyFallbackDefaults() {
+        let legacyParsed = decodeProjection([
             "sidebar": [
                 "selected_display_name": "Antigravity",
             ],
@@ -1794,8 +1831,8 @@ final class MicroInputTests: XCTestCase {
                 "active_profile_name": "Antigravity",
             ],
         ])
-        let legacySidebar = SidebarSliceModel(from: legacyParsed)
-        let legacyStatusMenu = StatusMenuSliceModel(from: legacyParsed)
+        let legacySidebar = legacyParsed.sidebar
+        let legacyStatusMenu = legacyParsed.statusMenu
         XCTAssertTrue(legacySidebar.unifiedProfileMode)
         XCTAssertEqual(legacySidebar.sideButtonBehavior, "cycle_quick_profiles")
         XCTAssertEqual(legacySidebar.quickSwitchProfileIds, [])
@@ -1804,7 +1841,7 @@ final class MicroInputTests: XCTestCase {
         XCTAssertTrue(legacyStatusMenu.unifiedProfileMode)
         XCTAssertEqual(legacySidebar.effectiveActiveProfileDisplayName, "Antigravity")
 
-        let explicitParsed = CoreStore.parseProjection([
+        let explicitParsed = decodeProjection([
             "sidebar": [
                 "unified_profile_mode": false,
                 "side_button_behavior": "ignore",
@@ -1817,8 +1854,8 @@ final class MicroInputTests: XCTestCase {
                 "unified_profile_mode": false,
             ],
         ])
-        let explicitSidebar = SidebarSliceModel(from: explicitParsed)
-        let explicitStatusMenu = StatusMenuSliceModel(from: explicitParsed)
+        let explicitSidebar = explicitParsed.sidebar
+        let explicitStatusMenu = explicitParsed.statusMenu
         XCTAssertFalse(explicitSidebar.unifiedProfileMode)
         XCTAssertEqual(explicitSidebar.sideButtonBehavior, "ignore")
         XCTAssertEqual(explicitSidebar.quickSwitchProfileIds, ["p-ag", "p-codex"])
@@ -1827,21 +1864,21 @@ final class MicroInputTests: XCTestCase {
         XCTAssertFalse(explicitStatusMenu.unifiedProfileMode)
         XCTAssertEqual(explicitSidebar.effectiveActiveProfileDisplayName, "Codex")
 
-        let statusOnlyFallback = CoreStore.parseProjection([
+        let statusOnlyFallback = decodeProjection([
             "status_menu": [
                 "active_profile_name": "Antigravity",
             ],
         ])
-        XCTAssertTrue(StatusMenuSliceModel(from: statusOnlyFallback).unifiedProfileMode)
+        XCTAssertTrue(statusOnlyFallback.statusMenu.unifiedProfileMode)
 
-        let statusOnlyFalse = CoreStore.parseProjection([
+        let statusOnlyFalse = decodeProjection([
             "status_menu": [
                 "active_profile_name": "Antigravity",
                 "unified_profile_mode": false,
             ],
         ])
-        XCTAssertFalse(StatusMenuSliceModel(from: statusOnlyFalse).unifiedProfileMode)
-        XCTAssertTrue(SidebarSliceModel(from: statusOnlyFalse).unifiedProfileMode)
+        XCTAssertFalse(statusOnlyFalse.statusMenu.unifiedProfileMode)
+        XCTAssertTrue(statusOnlyFalse.sidebar.unifiedProfileMode)
     }
 
     func testQuickSwitchStripOrderingPreservesOrderDeduplicatesAndAppendsActiveProfile() {
@@ -1957,5 +1994,15 @@ private final class FakeSoftwareUpdateDriver: SoftwareUpdateDriver {
 
     func checkForUpdates() {
         checkCalls += 1
+    }
+}
+
+func decodeProjection(_ json: [String: Any], file: StaticString = #filePath, line: UInt = #line) -> WorkbenchSlicesPayload {
+    do {
+        let data = try JSONSerialization.data(withJSONObject: json)
+        return try JSONDecoder().decode(WorkbenchSlicesPayload.self, from: data)
+    } catch {
+        XCTFail("Projection decode failed: \(error)", file: file, line: line)
+        return WorkbenchSlicesPayload()
     }
 }

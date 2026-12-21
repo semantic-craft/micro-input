@@ -14,6 +14,18 @@ public struct FirmwarePortModel: Equatable, Identifiable {
     }
 }
 
+extension FirmwarePortModel: Decodable {
+    private enum CodingKeys: String, CodingKey { case path, product, manufacturer }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            path: try c.decode(String.self, forKey: .path),
+            product: c.lossyOpt(.product) ?? c.lossy(.manufacturer, "USB 设备")
+        )
+    }
+}
+
 public struct FirmwareSliceModel: Equatable, Decodable {
     public var channel = "stable"
     public var currentVersion: String?
@@ -43,18 +55,21 @@ public struct FirmwareSliceModel: Equatable, Decodable {
         deviceReserved = c.lossy(.deviceReserved, false); selectedPort = c.lossyOpt(.selectedPort)
         backupPath = c.lossyOpt(.backupPath)
         progress = (c.lossyOpt(.progress) as Double?).flatMap { $0.isFinite ? $0 : nil }
-        if let rel: FirmwareReleaseDTO = c.lossyOpt(.release) {
-            releaseTag = rel.tag; releaseNotes = rel.notes ?? ""; prerelease = rel.prerelease ?? false
+        if let release = try? c.nestedContainer(keyedBy: ReleaseKeys.self, forKey: .release) {
+            releaseTag = release.lossyOpt(.tag)
+            releaseNotes = release.lossy(.notes, "")
+            prerelease = release.lossy(.prerelease, false)
         }
-        ports = (c.lossy(.ports, [FirmwarePortDTO]())).compactMap {
-            guard let path = $0.path else { return nil }
-            let product = $0.product ?? $0.manufacturer ?? "USB 设备"
-            return FirmwarePortModel(path: path, product: product, label: "\(product) · \(path)")
-        }
+        ports = c.lossyArray(.ports)
     }
 
+    private enum ReleaseKeys: String, CodingKey { case tag, notes, prerelease }
+
     private enum CodingKeys: String, CodingKey {
-        case channel, currentVersion, versionStatus, phase, message, selectedPort, backupPath, busy, downloaded, digestVerified, deviceReserved, release, ports, progress
+        case channel, currentVersion = "current_version", versionStatus = "version_status", phase
+        case message, selectedPort = "selected_port", backupPath = "backup_path", busy, downloaded
+        case digestVerified = "digest_verified", deviceReserved = "device_reserved", release, ports
+        case progress
     }
 
     public init(json: [String: Any]) {
@@ -279,33 +294,6 @@ public struct FirmwareUpdateSettingsSection: View {
     }
 }
 
-private extension KeyedDecodingContainer {
-    func lossy<T: Decodable>(_ key: Key, _ fallback: T) -> T {
-        ((try? decodeIfPresent(T.self, forKey: key)) ?? nil) ?? fallback
-    }
-    func lossyOpt<T: Decodable>(_ key: Key) -> T? {
-        (try? decodeIfPresent(T.self, forKey: key)) ?? nil
-    }
-}
-
-private struct FirmwareReleaseDTO: Decodable {
-    let tag, notes: String?; let prerelease: Bool?
-    private enum CodingKeys: String, CodingKey { case tag, notes, prerelease }
-    init(from d: Decoder) throws {
-        let c = try d.container(keyedBy: CodingKeys.self)
-        tag = c.lossyOpt(.tag); notes = c.lossyOpt(.notes); prerelease = c.lossyOpt(.prerelease)
-    }
-}
-
-private struct FirmwarePortDTO: Decodable {
-    let path, product, manufacturer: String?
-    private enum CodingKeys: String, CodingKey { case path, product, manufacturer }
-    init(from d: Decoder) throws {
-        let c = try d.container(keyedBy: CodingKeys.self)
-        path = c.lossyOpt(.path); product = c.lossyOpt(.product); manufacturer = c.lossyOpt(.manufacturer)
-    }
-}
-
 public struct V070MouseConfigModel: Equatable, Decodable {
     public var preset = "standard"
     public var delayMs = 70, intervalMs = 14, moveDelta = 14, maxSpeed = 22, timeToMax = 22
@@ -314,9 +302,12 @@ public struct V070MouseConfigModel: Equatable, Decodable {
     public var deadzone = 0.15
 
     private enum CodingKeys: String, CodingKey {
-        case preset, delayMs, intervalMs, moveDelta, maxSpeed, timeToMax
-        case wheelDelayMs, wheelIntervalMs, wheelDelta, wheelMaxSpeed, wheelTimeToMax
-        case stickSpeed, stickRegulator, stickScroll, deadzone
+        case preset, delayMs = "delay_ms", intervalMs = "interval_ms", moveDelta = "move_delta"
+        case maxSpeed = "max_speed", timeToMax = "time_to_max", wheelDelayMs = "wheel_delay_ms"
+        case wheelIntervalMs = "wheel_interval_ms", wheelDelta = "wheel_delta"
+        case wheelMaxSpeed = "wheel_max_speed", wheelTimeToMax = "wheel_time_to_max"
+        case stickSpeed = "stick_speed", stickRegulator = "stick_regulator"
+        case stickScroll = "stick_scroll", deadzone
     }
     public init() {}
     public init(from decoder: Decoder) throws {
@@ -336,7 +327,9 @@ public struct V070PmConfigModel: Equatable, Decodable {
     public var autoSleep = true, hostSleep = true
     public var sleepAfterMin = 15
 
-    private enum CodingKeys: String, CodingKey { case autoSleep, hostSleep, sleepAfterMin }
+    private enum CodingKeys: String, CodingKey {
+        case autoSleep = "auto_sleep", hostSleep = "host_sleep", sleepAfterMin = "sleep_after_min"
+    }
     public init() {}
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -351,7 +344,9 @@ public struct V070PmHoldModel: Equatable, Identifiable, Decodable {
     public var owner = "", floor = ""
     public var ageMs = 0
 
-    private enum CodingKeys: String, CodingKey { case owner, floor, ageMs }
+    private enum CodingKeys: String, CodingKey {
+        case owner, floor, ageMs = "age_ms"
+    }
     public init() {}
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -367,7 +362,9 @@ public struct V070PmStateModel: Equatable, Decodable {
     public var holds: [V070PmHoldModel] = []
 
     private enum CodingKeys: String, CodingKey {
-        case state, floor, baseFloor, linePowered, autoSleep, usbHostHold, sleepAfterS, idleS, standbyS, creditS, holds
+        case state, floor, baseFloor = "base_floor", linePowered = "line_powered"
+        case autoSleep = "auto_sleep", usbHostHold = "usb_host_hold", sleepAfterS = "sleep_after_s"
+        case idleS = "idle_s", standbyS = "standby_s", creditS = "credit_s", holds
     }
     public init() {}
     public init(from decoder: Decoder) throws {
@@ -375,7 +372,7 @@ public struct V070PmStateModel: Equatable, Decodable {
         state = c.lossy(.state, ""); floor = c.lossy(.floor, ""); baseFloor = c.lossy(.baseFloor, "")
         linePowered = c.lossy(.linePowered, false); autoSleep = c.lossy(.autoSleep, false); usbHostHold = c.lossy(.usbHostHold, false)
         sleepAfterS = c.lossy(.sleepAfterS, 0); idleS = c.lossy(.idleS, 0); standbyS = c.lossy(.standbyS, 0); creditS = c.lossy(.creditS, 0)
-        holds = c.lossy(.holds, [])
+        holds = c.lossyArray(.holds)
     }
     public init(json: [String: Any]) { self = CoreStore.decodeJSONSlice(Self.self, from: json) ?? Self() }
 }
@@ -384,7 +381,9 @@ public struct V070DeviceNameModel: Equatable, Decodable {
     public var name = "", factoryName = ""
     public var maxLength = 15
 
-    private enum CodingKeys: String, CodingKey { case name, factoryName, maxLength }
+    private enum CodingKeys: String, CodingKey {
+        case name, factoryName = "factory_name", maxLength = "max_length"
+    }
     public init() {}
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -399,7 +398,9 @@ public struct V070SaRgbModel: Equatable, Decodable {
     public var brightness = 1.0, speed = 0.5
     public var effect = 1
 
-    private enum CodingKeys: String, CodingKey { case sa, colorHex, brightness, speed, effect }
+    private enum CodingKeys: String, CodingKey {
+        case sa, colorHex = "color_hex", brightness, speed, effect
+    }
     public init() {}
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -427,9 +428,14 @@ public struct V070HardwareSliceModel: Equatable, Decodable {
     public var saRgb = V070SaRgbModel()
 
     private enum CodingKeys: String, CodingKey {
-        case supported, busy, synced, activeProfile, activeLayer, activeJoystickMode, batteryPercent, isCharging
-        case hostSleepStatus, statusMessage, lastError, autoLayerSyncEnabled, sessionSaRgbSyncEnabled
-        case preferredDeviceSerial, mouse, pmConfig, pmState, deviceName, saRgb
+        case supported, busy, synced, activeProfile = "active_profile", activeLayer = "active_layer"
+        case activeJoystickMode = "active_joystick_mode", batteryPercent = "battery_percent"
+        case isCharging = "is_charging", hostSleepStatus = "host_sleep_status"
+        case statusMessage = "status_message", lastError = "last_error"
+        case autoLayerSyncEnabled = "auto_layer_sync_enabled"
+        case sessionSaRgbSyncEnabled = "session_sa_rgb_sync_enabled"
+        case preferredDeviceSerial = "preferred_device_serial", mouse, pmConfig = "pm_config"
+        case pmState = "pm_state", deviceName = "device_name", saRgb = "sa_rgb"
     }
     public init() {}
     public init(from decoder: Decoder) throws {
