@@ -42,11 +42,9 @@ pub use managed_controls::{
 };
 pub use native_ax::{observe_codex_live_window_signals, observe_codex_window_state};
 pub use passive_panel::{
-    NoopPassivePanelHost, PassivePanelEvent, PassivePanelFrameSpec, PassivePanelHost,
-    PassivePanelRole, PassivePanelStyleSpec, ScreenGeometry, ScreenPoint, ScreenRect, ScreenSize,
+    PassivePanelFrameSpec, PassivePanelRole, PassivePanelStyleSpec, ScreenGeometry, ScreenPoint,
+    ScreenRect, ScreenSize,
 };
-#[cfg(any(test, feature = "test-util"))]
-pub use passive_panel::{RecordingPassivePanelHost, RecordingPassivePanelState};
 pub use private_fs::{
     ensure_private_dir, open_private_file, open_verified_readonly_file,
     verify_existing_private_dir, PrivateDirError, PrivateOpenMode,
@@ -61,11 +59,9 @@ pub use session_navigation::{
     observe_antigravity_sidebar_conversations, observe_codex_threads_live,
     SidebarConversationObservation, SidebarRowVisualState,
 };
-#[cfg(any(test, feature = "test-util"))]
-pub use status_item::RecordingStatusItemHost;
 pub use status_item::{
-    NoopStatusItemHost, PresetFileEnvelope, StatusIconPrimitive, StatusItemHost,
-    StatusItemIconSpec, StatusItemSnapshot, MAX_PRESET_FILE_BYTES,
+    PresetFileEnvelope, StatusIconPrimitive, StatusItemIconSpec, StatusItemSnapshot,
+    MAX_PRESET_FILE_BYTES,
 };
 
 #[cfg(unix)]

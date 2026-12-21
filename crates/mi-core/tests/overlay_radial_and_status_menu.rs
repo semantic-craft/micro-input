@@ -7,35 +7,25 @@ use mi_core::{
     ESCAPE_KEY_CODE, PASSIVE_NOTICE_DURATION,
 };
 use mi_macos::{
-    PassivePanelFrameSpec, PassivePanelHost, PassivePanelRole, PresetFileEnvelope,
-    RecordingPassivePanelHost, RecordingStatusItemHost, ScreenGeometry, ScreenPoint, ScreenRect,
-    StatusIconPrimitive, StatusItemHost, StatusItemIconSpec, MAX_PRESET_FILE_BYTES,
+    PassivePanelFrameSpec, PassivePanelRole, PresetFileEnvelope, ScreenGeometry, ScreenPoint,
+    ScreenRect, StatusIconPrimitive, StatusItemIconSpec, MAX_PRESET_FILE_BYTES,
 };
 use mi_model::navigation_history::NavigationPlace;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tempfile::tempdir;
 
-fn open_test_store() -> (
-    tempfile::TempDir,
-    WorkbenchStore,
-    Arc<RecordingPassivePanelHost>,
-    Arc<RecordingStatusItemHost>,
-) {
+fn open_test_store() -> (tempfile::TempDir, WorkbenchStore) {
     let dir = tempdir().expect("tempdir");
     let mut store = WorkbenchStore::open_isolated(dir.path()).expect("open isolated store");
     store
         .set_host_execution_enabled(true)
         .expect("enable host execution");
-    let panel_host = Arc::new(RecordingPassivePanelHost::new());
-    let status_item_host = Arc::new(RecordingStatusItemHost::new());
-    store.set_hosts(panel_host.clone(), status_item_host.clone());
-    (dir, store, panel_host, status_item_host)
+    (dir, store)
 }
 
 #[test]
 fn radial_8_way_selection_and_four_app_prompt_preview() {
-    let (_dir, mut store, panel_host, _status_item_host) = open_test_store();
+    let (_dir, mut store) = open_test_store();
     let now = Instant::now();
     let screen = ScreenGeometry::single(ScreenRect::new(0.0, 0.0, 1440.0, 900.0));
     store.update_screen_context(screen, ScreenPoint::new(100.0, 120.0), false, now);
@@ -170,19 +160,14 @@ fn radial_8_way_selection_and_four_app_prompt_preview() {
         .expect("radial menu is showing");
     assert_eq!(active_session.selected, Some(SectorIndex::SOUTH_EAST));
 
-    let radial_panel = panel_host
-        .visible_panel(PassivePanelRole::RadialMenu)
-        .expect("radial panel presented on host");
+    let radial_panel = store
+        .projection()
+        .radial
+        .panel_spec
+        .as_ref()
+        .expect("radial panel visible");
+    assert_eq!(radial_panel.role, PassivePanelRole::RadialMenu);
     assert_eq!(radial_panel.title, "Micro Input 轮盘菜单");
-    assert_eq!(
-        store
-            .projection()
-            .radial
-            .panel_spec
-            .as_ref()
-            .map(|p| p.title.as_str()),
-        Some("Micro Input 轮盘菜单")
-    );
     assert_eq!(radial_panel.frame, ScreenRect::new(0.0, 0.0, 500.0, 500.0));
     assert!(radial_panel.style.nonactivating_panel);
     assert!(radial_panel.style.can_join_all_spaces);
@@ -211,9 +196,7 @@ fn radial_8_way_selection_and_four_app_prompt_preview() {
     let receipt = confirmed.dispatched_receipt.expect("receipt emitted");
     assert_eq!(receipt.action_type, "paste_text");
     assert_eq!(receipt.binding_id, "radial-menu");
-    assert!(panel_host
-        .visible_panel(PassivePanelRole::RadialMenu)
-        .is_none());
+    assert!(store.projection().radial.panel_spec.is_none());
 
     store.set_radial_confirm_mode(RadialConfirmMode::SpringBack);
     let t0 = now + Duration::from_millis(200);
@@ -269,7 +252,7 @@ fn radial_8_way_selection_and_four_app_prompt_preview() {
 
 #[test]
 fn radial_center_cancel_zero_side_effects_and_enc_clk_confirm_capture() {
-    let (_dir, mut store, panel_host, _status_item_host) = open_test_store();
+    let (_dir, mut store) = open_test_store();
     let now = Instant::now();
     let antigravity_id = store
         .find_canonical_profile_id(CanonicalAgent::Antigravity)
@@ -319,9 +302,7 @@ fn radial_center_cancel_zero_side_effects_and_enc_clk_confirm_capture() {
     assert!(center_cancel.dispatched_receipt.is_none());
     assert!(store.dispatched_receipts().is_empty());
     assert!(matches!(store.radial_state().phase(), RadialPhase::Idle));
-    assert!(panel_host
-        .visible_panel(PassivePanelRole::RadialMenu)
-        .is_none());
+    assert!(store.projection().radial.panel_spec.is_none());
 
     store.set_radial_confirm_mode(RadialConfirmMode::SpringBack);
     let t_slow = now + Duration::from_millis(300);
@@ -442,7 +423,7 @@ fn radial_center_cancel_zero_side_effects_and_enc_clk_confirm_capture() {
 
 #[test]
 fn passive_hud_suppressed_when_main_workbench_active_and_cheat_sheet_refreshes_in_place() {
-    let (_dir, mut store, panel_host, _status_item_host) = open_test_store();
+    let (_dir, mut store) = open_test_store();
     let now = Instant::now();
     let screen = ScreenGeometry::single(ScreenRect::new(0.0, 0.0, 1440.0, 900.0));
     let cursor = ScreenPoint::new(720.0, 450.0);
@@ -467,9 +448,7 @@ fn passive_hud_suppressed_when_main_workbench_active_and_cheat_sheet_refreshes_i
         store.projection().overlay.content,
         ActiveHudContent::SuppressedByActiveWorkbench
     );
-    assert!(panel_host
-        .visible_panel(PassivePanelRole::PassiveNotice)
-        .is_none());
+    assert!(store.projection().overlay.panel_spec.is_none());
 
     let t_bg = now + Duration::from_millis(100);
     store.update_screen_context(screen.clone(), cursor, false, t_bg);
@@ -491,9 +470,13 @@ fn passive_hud_suppressed_when_main_workbench_active_and_cheat_sheet_refreshes_i
         }
         other => panic!("expected PassiveToast, got {other:?}"),
     }
-    let toast_panel = panel_host
-        .visible_panel(PassivePanelRole::PassiveNotice)
-        .expect("passive toast panel visible");
+    let toast_panel = store
+        .projection()
+        .overlay
+        .panel_spec
+        .as_ref()
+        .expect("PassiveNotice panel visible");
+    assert_eq!(toast_panel.role, PassivePanelRole::PassiveNotice);
     assert_eq!(toast_panel.frame.width, 280.0);
     assert_eq!(toast_panel.frame.height, 76.0);
     assert!(toast_panel.style.ignores_mouse_events);
@@ -502,16 +485,18 @@ fn passive_hud_suppressed_when_main_workbench_active_and_cheat_sheet_refreshes_i
     assert!(!store.expire_overlay_if_due(t_bg + Duration::from_millis(1400)));
     assert!(store.expire_overlay_if_due(t_bg + PASSIVE_NOTICE_DURATION));
     assert!(matches!(store.hud_visibility(), HudVisibilityState::Hidden));
-    assert!(panel_host
-        .visible_panel(PassivePanelRole::PassiveNotice)
-        .is_none());
+    assert!(store.projection().overlay.panel_spec.is_none());
 
     store
         .dispatch_overlay_action(HostOverlayAction::ToggleCheatSheet)
         .expect("open cheat sheet");
-    let cheat_panel = panel_host
-        .visible_panel(PassivePanelRole::CheatSheet)
-        .expect("cheat sheet panel visible");
+    let cheat_panel = store
+        .projection()
+        .overlay
+        .panel_spec
+        .as_ref()
+        .expect("CheatSheet panel visible");
+    assert_eq!(cheat_panel.role, PassivePanelRole::CheatSheet);
     assert_eq!(
         cheat_panel.frame,
         PassivePanelFrameSpec::top_right_hud_frame(
@@ -536,14 +521,17 @@ fn passive_hud_suppressed_when_main_workbench_active_and_cheat_sheet_refreshes_i
         }
         other => panic!("expected InteractiveCheatSheet refreshed in-place, got {other:?}"),
     }
-    assert!(panel_host
-        .visible_panel(PassivePanelRole::CheatSheet)
-        .is_some());
+    assert!(store
+        .projection()
+        .overlay
+        .panel_spec
+        .as_ref()
+        .is_some_and(|panel| panel.role == PassivePanelRole::CheatSheet));
 }
 
 #[test]
 fn status_menu_quick_switch_2x2_favorites_swap_and_icon_and_preset_bounds() {
-    let (_dir, mut store, panel_host, status_item_host) = open_test_store();
+    let (_dir, mut store) = open_test_store();
     let now = Instant::now();
     store.update_screen_context(
         ScreenGeometry::single(ScreenRect::new(0.0, 0.0, 1440.0, 900.0)),
@@ -618,9 +606,12 @@ fn status_menu_quick_switch_2x2_favorites_swap_and_icon_and_preset_bounds() {
         ))
         .expect("activate favorite slot 1");
     assert_eq!(store.selected_profile_id(), Some(deepseek_id.as_str()));
-    assert!(panel_host
-        .visible_panel(PassivePanelRole::PassiveNotice)
-        .is_some());
+    assert!(store
+        .projection()
+        .overlay
+        .panel_spec
+        .as_ref()
+        .is_some_and(|panel| panel.role == PassivePanelRole::PassiveNotice));
 
     store
         .dispatch_status_menu_action(StatusMenuAction::SetHostExecutionEnabled(false))
@@ -657,13 +648,9 @@ fn status_menu_quick_switch_2x2_favorites_swap_and_icon_and_preset_bounds() {
     store
         .dispatch_status_menu_action(StatusMenuAction::SetRadialMenuEnabled(true))
         .expect("enable radial menu from status bar");
-    assert!(store.projection().status_menu.radial_menu_enabled);
-
-    let snapshot = status_item_host
-        .latest_snapshot()
-        .expect("status item host synced");
-    assert!(snapshot.radial_menu_enabled);
-    assert!(!snapshot.host_execution_enabled);
+    let menu = &store.projection().status_menu;
+    assert!(menu.radial_menu_enabled);
+    assert!(!menu.host_execution_enabled);
 
     let oversized = vec![b' '; MAX_PRESET_FILE_BYTES + 1];
     assert!(PresetFileEnvelope::from_bytes(&oversized).is_err());
@@ -901,7 +888,7 @@ fn popover_cheat_sheet_preview_tracks_active_profile_merges_wide_key_and_isolate
 #[test]
 fn overlay_hide_cheat_sheet_only_closes_active_cheat_sheet_without_clobbering_toast_or_suppression()
 {
-    let (_dir, mut store, _panel_host, _status_item_host) = open_test_store();
+    let (_dir, mut store) = open_test_store();
     let now = Instant::now();
     let screen = ScreenGeometry::single(ScreenRect::new(0.0, 0.0, 1440.0, 900.0));
     let cursor = ScreenPoint::new(500.0, 400.0);

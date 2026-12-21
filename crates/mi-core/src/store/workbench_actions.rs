@@ -1790,19 +1790,6 @@ impl WorkbenchStore {
         self.projection_inputs().derive_live_lighting_phase(acks)
     }
 
-    pub fn set_hosts(
-        &mut self,
-        panel_host: Arc<dyn PassivePanelHost>,
-        status_item_host: Arc<dyn StatusItemHost>,
-    ) {
-        self.panel_host = panel_host;
-        self.status_item_host = status_item_host;
-        self.last_status_item_snapshot = None;
-        self.last_hud_panel = None;
-        self.last_radial_panel = None;
-        self.commit_runtime_update();
-    }
-
     pub fn update_screen_context(
         &mut self,
         screen: ScreenGeometry,

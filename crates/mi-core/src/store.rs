@@ -53,9 +53,8 @@ use crate::{
 };
 use mi_macos::{
     executor::APPLE_FN_KEY_CODE, AppBundleCache, AppBundleInfo, HeldInputId, HostActionReceipt,
-    LiveHostActionExecutor, MacOsSystemDriver, NoopPassivePanelHost, NoopStatusItemHost,
-    PassivePanelFrameSpec, PassivePanelHost, PassivePanelRole, PresetFileEnvelope, ScreenGeometry,
-    ScreenPoint, StatusItemHost, StatusItemIconSpec, StatusItemSnapshot,
+    LiveHostActionExecutor, MacOsSystemDriver, PassivePanelFrameSpec, PresetFileEnvelope,
+    ScreenGeometry, ScreenPoint, StatusItemIconSpec,
 };
 use mi_model::{
     action_library,
@@ -262,8 +261,6 @@ pub struct WorkbenchStoreConfig {
     pub isolated: bool,
     pub system_locale: mi_model::ResolvedLocale,
     pub app_cache: Arc<AppBundleCache>,
-    pub panel_host: Arc<dyn PassivePanelHost>,
-    pub status_item_host: Arc<dyn StatusItemHost>,
     pub lighting_preview_starter: Arc<dyn LightingPreviewStarter>,
 }
 
@@ -289,8 +286,6 @@ impl WorkbenchStoreConfig {
             isolated: false,
             system_locale: mi_model::ResolvedLocale::ZhHans,
             app_cache: Arc::new(AppBundleCache::new()),
-            panel_host: Arc::new(NoopPassivePanelHost::new()),
-            status_item_host: Arc::new(NoopStatusItemHost::new()),
             lighting_preview_starter: Arc::new(NativeLightingPreviewStarter),
         }
     }
@@ -314,8 +309,6 @@ impl WorkbenchStoreConfig {
             isolated: true,
             system_locale: mi_model::ResolvedLocale::ZhHans,
             app_cache,
-            panel_host: Arc::new(NoopPassivePanelHost::new()),
-            status_item_host: Arc::new(NoopStatusItemHost::new()),
             lighting_preview_starter: Arc::new(NativeLightingPreviewStarter),
         }
     }
@@ -530,8 +523,6 @@ pub struct WorkbenchStore {
     pub slot_table: FourAppSlotTable,
     pub codex_slot_table: FourAppSlotTable,
     pub app_cache: Arc<AppBundleCache>,
-    pub panel_host: Arc<dyn PassivePanelHost>,
-    pub status_item_host: Arc<dyn StatusItemHost>,
     pub device_session: Option<Arc<DeviceSession>>,
     pub connected_candidate: Option<mi_transport::HidCandidate>,
     pub available_usb_candidates: Vec<mi_transport::HidCandidate>,
@@ -628,9 +619,6 @@ pub struct WorkbenchStore {
     lighting_preview_generation: u64,
     status_menu_open: bool,
     active_modal: Option<EditorModalProjection>,
-    last_status_item_snapshot: Option<StatusItemSnapshot>,
-    last_hud_panel: Option<Option<PassivePanelFrameSpec>>,
-    last_radial_panel: Option<Option<PassivePanelFrameSpec>>,
     applications: BTreeMap<String, bool>,
     radial_installations: Option<BTreeMap<String, bool>>,
     six_layer_view: Option<SixLayerView>,
@@ -662,8 +650,6 @@ impl WorkbenchStore {
             crate::six_layer_runtime::load(&config.document_dir.join("six-layer-runtime.json"))
                 .map_err(WorkbenchError::Storage)?;
         let app_cache = config.app_cache.clone();
-        let panel_host = config.panel_host.clone();
-        let status_item_host = config.status_item_host.clone();
         let tokio_runtime = if config.isolated {
             static ISOLATED_RUNTIME: std::sync::OnceLock<Arc<tokio::runtime::Runtime>> =
                 std::sync::OnceLock::new();
@@ -698,8 +684,6 @@ impl WorkbenchStore {
             slot_table: FourAppSlotTable::new(),
             codex_slot_table: FourAppSlotTable::new(),
             app_cache,
-            panel_host,
-            status_item_host,
             device_session: None,
             connected_candidate: None,
             available_usb_candidates: Vec::new(),
@@ -802,9 +786,6 @@ impl WorkbenchStore {
             lighting_preview_generation: 0,
             status_menu_open: false,
             active_modal: None,
-            last_status_item_snapshot: None,
-            last_hud_panel: None,
-            last_radial_panel: None,
             applications: BTreeMap::new(),
             radial_installations: None,
             six_layer_view: None,
@@ -1795,7 +1776,6 @@ impl WorkbenchStore {
         mi_macos::perf::inc_store_commits();
         self.capture_runtime_view();
         self.commit_local_update();
-        self.reconcile_presentation();
         self.last_committed_stamp = Some(self.current_runtime_stamp());
     }
 
@@ -2115,33 +2095,6 @@ impl WorkbenchStore {
             .is_some_and(|session| !session.is_disconnected())
     }
 
-    fn reconcile_presentation(&mut self) {
-        let overlay = &self.projection.overlay;
-        if self.last_hud_panel.as_ref() != Some(&overlay.panel_spec) {
-            self.reconcile_hud_panel(overlay);
-            self.last_hud_panel = Some(overlay.panel_spec.clone());
-        }
-        let radial = &self.projection.radial;
-        if self.last_radial_panel.as_ref() != Some(&radial.panel_spec) {
-            self.reconcile_radial_panel(radial);
-            self.last_radial_panel = Some(radial.panel_spec.clone());
-        }
-        let menu = &self.projection.status_menu;
-        let next = StatusItemSnapshot {
-            icon: menu.icon.clone(),
-            active_profile_name: menu.active_profile_name.clone(),
-            routing_mode_label: menu.routing_mode_summary.clone(),
-            host_execution_enabled: menu.host_execution_enabled,
-            radial_menu_enabled: menu.radial_menu_enabled,
-            cheat_sheet_visible: menu.cheat_sheet_visible,
-            pinned_favorite_ids: self.pinned_favorites.slots.clone(),
-        };
-        if self.last_status_item_snapshot.as_ref() != Some(&next) {
-            self.status_item_host.sync_status_item(next.clone());
-            self.last_status_item_snapshot = Some(next);
-        }
-    }
-
     fn normalize_view_state(&mut self) {
         self.refresh_navigation_revision();
         self.sync_modal_for_layer_protection();
@@ -2153,33 +2106,6 @@ impl WorkbenchStore {
                 &self.screen_geometry,
                 self.last_cursor_position,
             );
-        }
-    }
-
-    fn reconcile_hud_panel(&self, overlay: &HostOverlayProjection) {
-        if let Some(spec) = &overlay.panel_spec {
-            match spec.role {
-                PassivePanelRole::PassiveNotice => {
-                    self.panel_host.hide_panel(PassivePanelRole::CheatSheet);
-                    self.panel_host.present_panel(spec.clone());
-                }
-                PassivePanelRole::CheatSheet => {
-                    self.panel_host.hide_panel(PassivePanelRole::PassiveNotice);
-                    self.panel_host.present_panel(spec.clone());
-                }
-                PassivePanelRole::RadialMenu => {}
-            }
-        } else {
-            self.panel_host.hide_panel(PassivePanelRole::PassiveNotice);
-            self.panel_host.hide_panel(PassivePanelRole::CheatSheet);
-        }
-    }
-
-    fn reconcile_radial_panel(&self, radial: &RadialOverlayProjection) {
-        if let Some(spec) = &radial.panel_spec {
-            self.panel_host.present_panel(spec.clone());
-        } else {
-            self.panel_host.hide_panel(PassivePanelRole::RadialMenu);
         }
     }
 

@@ -35,46 +35,9 @@ fn active_store() -> (tempfile::TempDir, WorkbenchStore, Instant) {
     (dir, store, now)
 }
 
-#[derive(Default)]
-struct PanelSpy {
-    calls: AtomicUsize,
-}
-impl PassivePanelHost for PanelSpy {
-    fn present_panel(&self, _: PassivePanelFrameSpec) {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-    }
-    fn hide_panel(&self, _: PassivePanelRole) {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-    }
-    fn visible_panel(&self, _: PassivePanelRole) -> Option<PassivePanelFrameSpec> {
-        None
-    }
-    fn events(&self) -> Vec<mi_macos::PassivePanelEvent> {
-        Vec::new()
-    }
-}
-#[derive(Default)]
-struct StatusSpy {
-    calls: AtomicUsize,
-}
-impl StatusItemHost for StatusSpy {
-    fn sync_status_item(&self, _: StatusItemSnapshot) {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-    }
-    fn latest_snapshot(&self) -> Option<StatusItemSnapshot> {
-        None
-    }
-    fn snapshots(&self) -> Vec<StatusItemSnapshot> {
-        Vec::new()
-    }
-}
-
 #[test]
-fn projector_reads_only_captured_facts_and_never_presents_or_normalizes() {
+fn projector_reads_only_captured_facts_and_browsing_preserves_presentation() {
     let (_dir, mut store, now) = active_store();
-    let panels = Arc::new(PanelSpy::default());
-    let status = Arc::new(StatusSpy::default());
-    store.set_hosts(panels.clone(), status.clone());
     let calls = Arc::new(AtomicUsize::new(0));
     let observed = calls.clone();
     store.app_cache = Arc::new(AppBundleCache::with_resolver(Arc::new(move |id| {
@@ -89,16 +52,12 @@ fn projector_reads_only_captured_facts_and_never_presents_or_normalizes() {
     })));
     let before = store.projection().clone();
     let generation = store.projection_generation();
-    let panel_calls = panels.calls.load(Ordering::SeqCst);
-    let status_calls = status.calls.load(Ordering::SeqCst);
     store.update_now = now + Duration::from_secs(10000);
     for _ in 0..5 {
         assert_eq!(store.projection_inputs().project(), before);
         assert_eq!(store.projection(), &before);
     }
     assert_eq!(calls.load(Ordering::SeqCst), 0);
-    assert_eq!(panels.calls.load(Ordering::SeqCst), panel_calls);
-    assert_eq!(status.calls.load(Ordering::SeqCst), status_calls);
     assert_eq!(store.projection_generation(), generation);
     let rex = store
         .find_canonical_profile_id(CanonicalAgent::Rex)
@@ -109,32 +68,36 @@ fn projector_reads_only_captured_facts_and_never_presents_or_normalizes() {
         0,
         "browsing uses captured application facts"
     );
-    assert_eq!(panels.calls.load(Ordering::SeqCst), panel_calls);
-    assert_eq!(status.calls.load(Ordering::SeqCst), status_calls);
+    assert_eq!(
+        store.projection().overlay.panel_spec,
+        before.overlay.panel_spec
+    );
+    assert_eq!(
+        store.projection().radial.panel_spec,
+        before.radial.panel_spec
+    );
+    assert_eq!(store.projection().status_menu, before.status_menu);
 }
 
 #[test]
-fn presentation_is_explicit_deduplicated_and_notice_time_is_consumption_time() {
+fn notice_projection_stays_stable_until_expiry_from_consumption_time() {
     let (_dir, mut store, now) = active_store();
-    let panels = Arc::new(PanelSpy::default());
-    let status = Arc::new(StatusSpy::default());
-    store.set_hosts(panels.clone(), status.clone());
     let profile = store.active_host_profile_id().unwrap();
     store
         .select_and_activate_profile_at(&profile, now, true)
         .unwrap();
     assert!(store.projection().overlay.panel_spec.is_some());
-    let calls = panels.calls.load(Ordering::SeqCst);
-    let menus = status.calls.load(Ordering::SeqCst);
+    let notice = store.projection().overlay.panel_spec.clone();
+    let menu = store.projection().status_menu.clone();
     store.poll_at(now + Duration::from_millis(100));
-    assert_eq!(panels.calls.load(Ordering::SeqCst), calls);
-    assert_eq!(status.calls.load(Ordering::SeqCst), menus);
+    assert_eq!(store.projection().overlay.panel_spec, notice);
+    assert_eq!(store.projection().status_menu, menu);
     let deadline = now + crate::PASSIVE_NOTICE_DURATION;
     store.poll_at(deadline - Duration::from_nanos(1));
     assert!(store.projection().overlay.panel_spec.is_some());
     store.poll_at(deadline);
     assert!(store.projection().overlay.panel_spec.is_none());
-    assert_eq!(panels.calls.load(Ordering::SeqCst), calls + 2);
+    assert_eq!(store.projection().status_menu, menu);
 }
 
 #[test]

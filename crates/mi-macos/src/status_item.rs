@@ -2,9 +2,6 @@ use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
-use std::sync::Arc;
-#[cfg(any(test, feature = "test-util"))]
-use std::sync::Mutex;
 
 pub const MAX_PRESET_FILE_BYTES: usize = 4 * 1024 * 1024;
 
@@ -206,69 +203,6 @@ pub struct StatusItemSnapshot {
     pub radial_menu_enabled: bool,
     pub cheat_sheet_visible: bool,
     pub pinned_favorite_ids: [Option<String>; 4],
-}
-
-pub trait StatusItemHost: Send + Sync {
-    fn sync_status_item(&self, snapshot: StatusItemSnapshot);
-    fn latest_snapshot(&self) -> Option<StatusItemSnapshot>;
-    fn snapshots(&self) -> Vec<StatusItemSnapshot>;
-}
-
-impl dyn StatusItemHost {
-    pub fn new_default() -> Arc<dyn StatusItemHost> {
-        Arc::new(NoopStatusItemHost::new())
-    }
-}
-
-#[derive(Debug, Default, Clone, Copy)]
-pub struct NoopStatusItemHost;
-
-impl NoopStatusItemHost {
-    pub fn new() -> Self {
-        Self
-    }
-}
-
-impl StatusItemHost for NoopStatusItemHost {
-    fn sync_status_item(&self, _snapshot: StatusItemSnapshot) {}
-    fn latest_snapshot(&self) -> Option<StatusItemSnapshot> {
-        None
-    }
-    fn snapshots(&self) -> Vec<StatusItemSnapshot> {
-        Vec::new()
-    }
-}
-
-#[cfg(any(test, feature = "test-util"))]
-#[derive(Debug, Default, Clone)]
-pub struct RecordingStatusItemHost {
-    snapshots: Arc<Mutex<Vec<StatusItemSnapshot>>>,
-}
-
-#[cfg(any(test, feature = "test-util"))]
-impl RecordingStatusItemHost {
-    pub fn new() -> Self {
-        Self::default()
-    }
-}
-
-#[cfg(any(test, feature = "test-util"))]
-impl StatusItemHost for RecordingStatusItemHost {
-    fn sync_status_item(&self, snapshot: StatusItemSnapshot) {
-        if let Ok(mut guard) = self.snapshots.lock() {
-            if guard.last() != Some(&snapshot) {
-                guard.push(snapshot);
-            }
-        }
-    }
-
-    fn latest_snapshot(&self) -> Option<StatusItemSnapshot> {
-        self.snapshots.lock().ok().and_then(|s| s.last().cloned())
-    }
-
-    fn snapshots(&self) -> Vec<StatusItemSnapshot> {
-        self.snapshots.lock().map(|s| s.clone()).unwrap_or_default()
-    }
 }
 
 #[cfg(test)]
