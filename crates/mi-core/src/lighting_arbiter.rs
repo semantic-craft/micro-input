@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
@@ -96,6 +97,21 @@ pub enum LightingUpdateResult {
     NoDevice,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FrameMode {
+    Active,
+    Disabled,
+    Protected,
+    ZeroBrightness,
+    Released,
+}
+
+struct DesiredFrame {
+    mode: FrameMode,
+    entries: Arc<[OaiKeyStatusEntry]>,
+    digest: Arc<str>,
+}
+
 pub struct FourAppLightingArbiter {
     pub active_phase: FourAppAgentPhase,
     pub dual_zone_feedback: Option<DualZoneLightingFeedback>,
@@ -117,7 +133,8 @@ pub struct FourAppLightingArbiter {
     pub last_synced_device_id: Option<String>,
     pub hardware_write_count: usize,
     last_recomputed_slots: Vec<FourAppSlotSnapshot>,
-    last_six_layer_entries: Option<Vec<OaiKeyStatusEntry>>,
+    last_six_layer_entries: Option<Arc<[OaiKeyStatusEntry]>>,
+    desired_frame: Option<DesiredFrame>,
 }
 
 impl Default for FourAppLightingArbiter {
@@ -150,6 +167,7 @@ impl FourAppLightingArbiter {
             hardware_write_count: 0,
             last_recomputed_slots: Vec::new(),
             last_six_layer_entries: None,
+            desired_frame: None,
         }
     }
 
@@ -1007,37 +1025,78 @@ impl FourAppLightingArbiter {
             layer3_slots,
             preferred_layer,
         );
-        self.last_six_layer_entries = Some(entries.clone());
-        let digest = sha256_hex(&serde_json::to_vec(&entries).unwrap_or_default());
-        let confirmed = queue_and_read_confirmed(&digest, &entries).ok().flatten();
-        self.apply_six_layer_confirmation(&digest, confirmed.as_deref());
-        self.hardware_synced
+        self.queue_six_layer_frame(entries, queue_and_read_confirmed)
     }
 
     pub fn sync_six_layer_hardware<F>(&mut self, queue_and_read_confirmed: F) -> bool
     where
         F: FnOnce(&str, &[OaiKeyStatusEntry]) -> Result<Option<String>, String>,
     {
-        let entries = self.six_layer_thstatus_entries();
-        self.last_six_layer_entries = Some(entries.clone());
-        let digest = sha256_hex(&serde_json::to_vec(&entries).unwrap_or_default());
-        let confirmed = queue_and_read_confirmed(&digest, &entries).ok().flatten();
+        self.queue_six_layer_frame(self.six_layer_thstatus_entries(), queue_and_read_confirmed)
+    }
+
+    fn queue_six_layer_frame<F>(&mut self, entries: Vec<OaiKeyStatusEntry>, queue: F) -> bool
+    where
+        F: FnOnce(&str, &[OaiKeyStatusEntry]) -> Result<Option<String>, String>,
+    {
+        let entries = Arc::from(entries);
+        self.last_six_layer_entries = Some(Arc::clone(&entries));
+        let digest = self.frame_digest(self.frame_mode(), entries.clone());
+        let confirmed = queue(&digest, &entries).ok().flatten();
         self.apply_six_layer_confirmation(&digest, confirmed.as_deref());
         self.hardware_synced
     }
 
-    pub fn reconcile_six_layer_confirmed(&mut self, confirmed_digest: Option<&str>) -> bool {
-        let entries = if !self.lighting_enabled
-            || self.last_update_result == LightingUpdateResult::SuspendedByProtectedLayer
-            || self.brightness_scale <= 0.0
+    fn frame_mode(&self) -> FrameMode {
+        if self.last_update_result == LightingUpdateResult::SuspendedByProtectedLayer {
+            FrameMode::Protected
+        } else if !self.lighting_enabled {
+            FrameMode::Disabled
+        } else if self.brightness_scale <= 0.0 {
+            FrameMode::ZeroBrightness
+        } else if self.last_update_result == LightingUpdateResult::Released
+            && self.last_six_layer_entries.is_none()
         {
-            Self::six_layer_off_entries()
+            FrameMode::Released
         } else {
-            self.last_six_layer_entries
+            FrameMode::Active
+        }
+    }
+
+    fn frame_digest(&mut self, mode: FrameMode, entries: Arc<[OaiKeyStatusEntry]>) -> Arc<str> {
+        if let Some(frame) = &self.desired_frame {
+            if frame.mode == mode
+                && (Arc::ptr_eq(&frame.entries, &entries) || frame.entries == entries)
+            {
+                return frame.digest.clone();
+            }
+        }
+        mi_macos::perf::inc_lighting_reconcile_hashes();
+        let digest: Arc<str> =
+            sha256_hex(&serde_json::to_vec(&*entries).unwrap_or_default()).into();
+        self.desired_frame = Some(DesiredFrame {
+            mode,
+            entries,
+            digest: digest.clone(),
+        });
+        digest
+    }
+
+    pub fn reconcile_six_layer_confirmed(&mut self, confirmed_digest: Option<&str>) -> bool {
+        let mode = self.frame_mode();
+        // A forced-off frame can override a still queued lit frame. Only sync replaces
+        // the queued entries, so returning to active must recheck their digest.
+        let digest = if mode == FrameMode::Active {
+            let entries = self
+                .last_six_layer_entries
                 .clone()
-                .unwrap_or_else(|| self.six_layer_thstatus_entries())
+                .unwrap_or_else(|| self.six_layer_thstatus_entries().into());
+            self.frame_digest(mode, entries)
+        } else if let Some(frame) = self.desired_frame.as_ref().filter(|f| f.mode == mode) {
+            frame.digest.clone()
+        } else {
+            self.frame_digest(mode, Self::six_layer_off_entries().into())
         };
-        let digest = sha256_hex(&serde_json::to_vec(&entries).unwrap_or_default());
         self.apply_six_layer_confirmation(&digest, confirmed_digest)
     }
 

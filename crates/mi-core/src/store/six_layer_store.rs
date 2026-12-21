@@ -2,6 +2,72 @@ use super::*;
 use crate::six_layer_runtime::{self, InstallationStatus};
 use mi_model::apply::AppliedSixLayerPlan;
 
+#[derive(PartialEq)]
+struct SixLayerInputs {
+    editor: (String, u64),
+    host: (String, u64),
+    host_revision: u64,
+    board: Option<mi_model::board_layers::BoardLayerPlan>,
+    installed_hosts: Vec<String>,
+    locked: Option<String>,
+    active: Option<String>,
+    unified: bool,
+    pinned: bool,
+    layout: BottomRowLayout,
+    commands: bool,
+    connected: bool,
+    candidate: Option<mi_transport::HidCandidate>,
+    firmware: Option<String>,
+    connected_firmware: Option<String>,
+    v070: bool,
+}
+
+#[derive(Default)]
+pub(super) struct SixLayerCache {
+    inputs: Option<SixLayerInputs>,
+    pub(super) plan: Option<Result<AppliedSixLayerPlan, String>>,
+    routing: Option<six_layer_runtime::SixLayerRoutingMode>,
+}
+
+impl ProjectionInputs<'_> {
+    pub(super) fn six_layer_derivations(&self) -> std::cell::RefMut<'_, SixLayerCache> {
+        // Canonical fallback searches the editor, while action resolution uses the host.
+        let editor = &self.document_store.draft;
+        let host = &self.document_store.host_store().draft;
+        let inputs = SixLayerInputs {
+            editor: (editor.document_id.clone(), editor.revision),
+            host: (host.document_id.clone(), host.revision),
+            host_revision: self.document_store.host_revision(),
+            board: self.document_store.board_layer_plan().cloned(),
+            installed_hosts: self
+                .six_layer_state
+                .installation
+                .iter()
+                .flat_map(|inst| inst.plan.hosts.iter().map(|h| h.profile_id.clone()))
+                .collect(),
+            locked: self.document_store.locked_profile_id(),
+            active: self.document_store.host_active_profile_id(),
+            unified: self.unified_profile_mode,
+            pinned: self.six_layer_user_pinned,
+            layout: self.bottom_row_layout,
+            commands: self.command_execution_enabled,
+            connected: self.device_connected,
+            candidate: self.connected_candidate.clone(),
+            firmware: self.observed_firmware.clone(),
+            connected_firmware: self.connected_firmware.clone(),
+            v070: self.v070_projection.supported,
+        };
+        let mut cache = self.six_layer_cache.borrow_mut();
+        if cache.inputs.as_ref() != Some(&inputs) {
+            *cache = SixLayerCache {
+                inputs: Some(inputs),
+                ..Default::default()
+            };
+        }
+        cache
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct BackupFileStamp {
     exists: bool,
@@ -55,12 +121,59 @@ impl BackupFileStamp {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct SixLayerHealthCacheKey {
+struct SixLayerHealthCacheKey {
     backup_dir: PathBuf,
     profile_index: u32,
     firmware: String,
     planned_stamp: BackupFileStamp,
     smart_stamp: BackupFileStamp,
+}
+
+pub(super) struct ValidatedSixLayerHealth {
+    key: SixLayerHealthCacheKey,
+    receiver: std::sync::Weak<mi_transport::UserCommandReceiver>,
+    checked_at: Instant,
+}
+
+impl ValidatedSixLayerHealth {
+    fn refresh(
+        cached: &mut Option<Self>,
+        running: &six_layer_runtime::RunningSixLayer,
+        firmware: &str,
+        now: Instant,
+    ) {
+        let inst = &running.installation;
+        let previous = cached.as_mut().filter(|health| {
+            health.receiver.as_ptr() == Arc::as_ptr(&running.receiver)
+                && inst.status == InstallationStatus::Applied
+                && health.key.backup_dir == inst.backup
+                && health.key.profile_index == inst.profile_index
+                && health.key.firmware == firmware
+        });
+        if previous.as_ref().is_some_and(|health| {
+            now.saturating_duration_since(health.checked_at) < Duration::from_secs(30)
+        }) {
+            return;
+        }
+        let key = SixLayerHealthCacheKey::capture(inst, firmware);
+        if let Some(health) = previous.filter(|health| health.key == key) {
+            health.checked_at = now;
+            return;
+        }
+        match WorkbenchStore::validate_six_layer_installation_health(inst, Some(firmware)) {
+            Ok(()) => {
+                *cached = Some(Self {
+                    key,
+                    receiver: Arc::downgrade(&running.receiver),
+                    checked_at: now,
+                })
+            }
+            Err(err) => {
+                *cached = None;
+                running.receiver.invalidate(&err);
+            }
+        }
+    }
 }
 
 impl SixLayerHealthCacheKey {
@@ -171,6 +284,7 @@ impl WorkbenchStore {
     ) -> Option<six_layer_runtime::PinnedProfilePlan> {
         let doc = &self.document_store.host_store().draft.document;
         let profile = doc.editable.graph.profiles.get(profile_id)?;
+        mi_macos::perf::inc_six_layer_plan_compiles();
         let canonical = CanonicalAgent::from_profile_name(&profile.name);
         let bundle_id = canonical
             .map(CanonicalAgent::bundle_id)
@@ -185,7 +299,7 @@ impl WorkbenchStore {
             _ => None,
         };
         let action_profile_id = self.runtime_action_profile_id(profile_id);
-        let layout = self.current_bottom_row_layout();
+        let layout = self.bottom_row_layout;
         let command_execution = self.command_execution_enabled;
         let normalize_action = |mut action: ResolvedHostAction| -> Option<ResolvedHostAction> {
             if matches!(
@@ -258,6 +372,15 @@ impl WorkbenchStore {
     }
 
     pub(crate) fn build_six_layer_routing_mode(&self) -> six_layer_runtime::SixLayerRoutingMode {
+        let inputs = self.projection_inputs();
+        let mut cache = inputs.six_layer_derivations();
+        cache
+            .routing
+            .get_or_insert_with(|| self.derive_six_layer_routing_mode())
+            .clone()
+    }
+
+    fn derive_six_layer_routing_mode(&self) -> six_layer_runtime::SixLayerRoutingMode {
         if self.document_store.unified_profile_mode() {
             if let Some(active_id) = self
                 .document_store
@@ -447,6 +570,7 @@ impl WorkbenchStore {
         resume: Option<AppliedSixLayerPlan>,
     ) -> Result<(), WorkbenchError> {
         self.require_awake()?;
+        self.last_validated_six_layer_health = None;
         if self.firmware_update.reserved() {
             return Err(WorkbenchError::Routing(
                 "固件更新期间不能恢复六层控制".into(),
@@ -515,6 +639,7 @@ impl WorkbenchStore {
 
     pub(super) fn start_six_layer_restore(&mut self) -> Result<(), WorkbenchError> {
         self.require_awake()?;
+        self.last_validated_six_layer_health = None;
         if self.firmware_update.reserved() {
             return Err(WorkbenchError::Routing(
                 "固件更新期间不能写入六层配置".into(),
@@ -670,6 +795,7 @@ impl WorkbenchStore {
             self.commit_runtime_update();
         }
         if self.six_layer_running.is_none() {
+            self.last_validated_six_layer_health = None;
             self.try_auto_resume_six_layer(self.update_now);
             return;
         }
@@ -688,23 +814,12 @@ impl WorkbenchStore {
         };
         let mut v070_changed = false;
         if let Some(version) = v070_ver {
-            if let Some(running) = self.six_layer_running.as_ref() {
-                let cache_key = SixLayerHealthCacheKey::capture(&running.installation, &version);
-                if self.last_validated_six_layer_health.as_ref() != Some(&cache_key) {
-                    match Self::validate_six_layer_installation_health(
-                        &running.installation,
-                        Some(&version),
-                    ) {
-                        Ok(()) => {
-                            self.last_validated_six_layer_health = Some(cache_key);
-                        }
-                        Err(err) => {
-                            self.last_validated_six_layer_health = None;
-                            running.receiver.invalidate(&err);
-                        }
-                    }
-                }
-            }
+            ValidatedSixLayerHealth::refresh(
+                &mut self.last_validated_six_layer_health,
+                self.six_layer_running.as_ref().unwrap(),
+                &version,
+                self.update_now,
+            );
             if mi_model::supports_v070_hardware_capabilities(&version)
                 && !self.v070_hardware.projection.supported
             {
@@ -717,6 +832,8 @@ impl WorkbenchStore {
                 );
                 v070_changed = true;
             }
+        } else {
+            self.last_validated_six_layer_health = None;
         }
         if need_lighting_resync {
             let prev_synced = self.lighting_arbiter.hardware_synced;
@@ -776,6 +893,7 @@ impl WorkbenchStore {
             self.apply_host_action_receipt(receipt, None, now);
         }
         if let Some(failure) = failure {
+            self.last_validated_six_layer_health = None;
             if !preserve_specific_cleanup_status {
                 self.status_message = failure;
             }
@@ -1062,6 +1180,210 @@ mod tests {
             .unwrap()
             .shutdown(&store.tokio_runtime)
             .unwrap();
+    }
+
+    fn make_mock_firmware_session(
+        rt: &tokio::runtime::Runtime,
+        version: &str,
+    ) -> Arc<DeviceSession> {
+        rt.block_on(async {
+            use mi_proto::Framer;
+            let (link, mut requests) = mi_transport::MockLink::new();
+            let inject = link.inject.clone();
+            let session = DeviceSession::new(
+                Arc::new(MacMockLink {
+                    inner: link,
+                    exclusive: true,
+                }),
+                Box::new(mi_proto::NativeFramer::default()),
+                Arc::new(mi_session::ReadOnlySchema),
+                mi_session::SessionConfig {
+                    timeout: Duration::from_secs(1),
+                    interval: Duration::ZERO,
+                },
+            );
+            let v = version.to_string();
+            let worker = tokio::spawn(async move {
+                let mut incoming = mi_proto::NativeFramer::default();
+                let outbound = mi_proto::NativeFramer::default();
+                while let Some(frame) = requests.recv().await {
+                    for bytes in incoming.feed(&frame).unwrap() {
+                        let req: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                        let result = match req["method"].as_str().unwrap() {
+                            "device.status" => serde_json::json!({
+                                "version": v,
+                                "profile_index": 1,
+                                "layer_index": 2
+                            }),
+                            _ => serde_json::json!({}),
+                        };
+                        let reply = serde_json::json!({"id": req["id"], "result": result});
+                        let mut wire = reply.to_string();
+                        wire.push('\n');
+                        for out in outbound.encode(wire.as_bytes()).unwrap() {
+                            let _ = inject.send(out);
+                        }
+                    }
+                }
+            });
+            session.read_identity_info().await.unwrap();
+            worker.abort();
+            session
+        })
+    }
+
+    #[test]
+    fn six_layer_steady_state_and_invalidation() {
+        // Isolate process-wide perf counters from parallel libtest workers.
+        if std::env::var_os("MI_SIX_LAYER_COUNTER_CHILD").is_none() {
+            assert!(std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env("MI_SIX_LAYER_COUNTER_CHILD", "1")
+                .status()
+                .unwrap()
+                .success());
+            return;
+        }
+        use mi_macos::perf::snapshot_counters;
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = WorkbenchStore::open_isolated(dir.path()).unwrap();
+        store
+            .document_store
+            .set_unified_profile_mode(false)
+            .unwrap();
+        let session = mock_session(&store.tokio_runtime);
+        let mut running = six_layer_runtime::RunningSixLayer::isolated(session.clone(), dir.path());
+        running.readiness.configuration_observed = true;
+        running.readiness.keyboard_grabbed = true;
+        store.connected_candidate = Some(running.candidate.clone());
+        store.six_layer_running = Some(running);
+        let tick = |store: &mut WorkbenchStore, time| {
+            store.ingest_four_app_candidates(vec![FourAppLiveCandidate {
+                place: NavigationPlace::antigravity("test", "/workspace"),
+                title: format!("session {time}"),
+                phase: FourAppSessionKind::BlueDotCompleted,
+                watermark: "done".into(),
+                last_modified_ms: 5000,
+                last_user_view_ms: 0,
+                updated_at_ms: 5000,
+                status_detail: None,
+            }]);
+            store.poll_at(store.update_now + Duration::from_millis(10));
+            store.compiled_six_layer_plan().unwrap();
+        };
+        tick(&mut store, 0);
+        assert!(store.device_session_connected());
+        let before = snapshot_counters();
+        for i in 1..5 {
+            tick(&mut store, i);
+        }
+        let delta = snapshot_counters().saturating_delta_since(&before);
+        assert_eq!(
+            (
+                delta.six_layer_plan_compiles,
+                delta.lighting_reconcile_hashes
+            ),
+            (0, 0)
+        );
+
+        let mut previous = snapshot_counters();
+        let mut check = |store: &WorkbenchStore| {
+            store.projection_inputs().compiled_six_layer_plan().unwrap();
+            store.build_six_layer_routing_mode();
+            let current = snapshot_counters();
+            assert!(current.six_layer_plan_compiles >= previous.six_layer_plan_compiles + 2);
+            previous = current;
+        };
+        store.six_layer_user_pinned = true;
+        check(&store);
+        let dsh = store
+            .find_canonical_profile_id(CanonicalAgent::DeepseekHarness)
+            .unwrap();
+        store
+            .document_store
+            .set_host_active_profile(Some(dsh))
+            .unwrap();
+        check(&store);
+        store
+            .dispatch_sidebar_action(crate::sidebar::SidebarAction::SetProfileLocked(true))
+            .unwrap();
+        check(&store);
+        store.document_store.draft.revision += 1;
+        check(&store);
+        store.device_session = Some(make_mock_firmware_session(&store.tokio_runtime, "0.6.3"));
+        check(&store);
+        assert!(store.compiled_six_layer_plan().is_err());
+
+        let arbiter = &mut store.lighting_arbiter;
+        arbiter.manual_preview_phase = Some(FourAppAgentPhase::Error);
+        let mut lit = String::new();
+        arbiter.sync_six_layer_hardware(|digest, _| {
+            lit = digest.to_owned();
+            Ok(None)
+        });
+        let mut hashes = snapshot_counters().lighting_reconcile_hashes;
+        for (enabled, brightness, result) in [
+            (false, 1., LightingUpdateResult::Applied),
+            (true, 1., LightingUpdateResult::SuspendedByProtectedLayer),
+            (true, 0., LightingUpdateResult::Applied),
+            (true, 1., LightingUpdateResult::Applied),
+            (true, 1., LightingUpdateResult::Released),
+        ] {
+            arbiter.lighting_enabled = enabled;
+            arbiter.brightness_scale = brightness;
+            arbiter.last_update_result = result;
+            if result == LightingUpdateResult::Released {
+                arbiter.release();
+            }
+            arbiter.reconcile_six_layer_confirmed(Some(&lit));
+            assert_eq!(
+                arbiter.hardware_synced,
+                enabled && brightness > 0. && result == LightingUpdateResult::Applied
+            );
+            arbiter.reconcile_six_layer_confirmed(None);
+            hashes += 1;
+            assert_eq!(snapshot_counters().lighting_reconcile_hashes, hashes);
+        }
+    }
+
+    #[test]
+    fn six_layer_health_probe_waits_thirty_seconds_and_resets_on_reconnect_and_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = WorkbenchStore::open_isolated(dir.path()).unwrap();
+        let runtime = store.tokio_runtime.clone();
+        let connect = || {
+            six_layer_runtime::RunningSixLayer::isolated(
+                make_mock_firmware_session(&runtime, "0.7.0"),
+                dir.path(),
+            )
+        };
+        store.six_layer_running = Some(connect());
+        store.poll_six_layer_runtime();
+        assert!(store.last_validated_six_layer_health.is_some());
+        let backup = dir.path().join("backup");
+        std::fs::create_dir_all(&backup).unwrap();
+        std::fs::write(backup.join("planned-keymap.json"), b"invalid").unwrap();
+        store.update_now += Duration::from_secs(29);
+        store.poll_six_layer_runtime();
+        assert!(store.last_validated_six_layer_health.is_some());
+        store.update_now += Duration::from_secs(1);
+        store.poll_six_layer_runtime();
+        assert!(store.last_validated_six_layer_health.is_none());
+        assert!(store
+            .six_layer_running
+            .as_ref()
+            .unwrap()
+            .receiver
+            .failure()
+            .is_some());
+        std::fs::remove_file(backup.join("planned-keymap.json")).unwrap();
+        store.six_layer_running = Some(connect());
+        store.poll_six_layer_runtime();
+        assert!(store.last_validated_six_layer_health.is_some());
+        std::fs::write(backup.join("planned-keymap.json"), b"invalid").unwrap();
+        store.six_layer_running = Some(connect());
+        store.poll_six_layer_runtime();
+        assert!(store.last_validated_six_layer_health.is_none());
     }
 
     fn mock_session(runtime: &tokio::runtime::Runtime) -> Arc<DeviceSession> {
@@ -2370,53 +2692,6 @@ mod tests {
         )
         .unwrap();
         fs::write(backup_poll.join("smart_actions.json"), SMART).unwrap();
-
-        let make_mock_firmware_session = |rt: &tokio::runtime::Runtime, version: &str| {
-            rt.block_on(async {
-                use mi_proto::Framer;
-                let (link, mut requests) = mi_transport::MockLink::new();
-                let inject = link.inject.clone();
-                let session = DeviceSession::new(
-                    Arc::new(MacMockLink {
-                        inner: link,
-                        exclusive: true,
-                    }),
-                    Box::new(mi_proto::NativeFramer::default()),
-                    Arc::new(mi_session::ReadOnlySchema),
-                    mi_session::SessionConfig {
-                        timeout: Duration::from_secs(1),
-                        interval: Duration::ZERO,
-                    },
-                );
-                let v = version.to_string();
-                let worker = tokio::spawn(async move {
-                    let mut incoming = mi_proto::NativeFramer::default();
-                    let outbound = mi_proto::NativeFramer::default();
-                    while let Some(frame) = requests.recv().await {
-                        for bytes in incoming.feed(&frame).unwrap() {
-                            let req: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-                            let result = match req["method"].as_str().unwrap() {
-                                "device.status" => serde_json::json!({
-                                    "version": v,
-                                    "profile_index": 1,
-                                    "layer_index": 2
-                                }),
-                                _ => serde_json::json!({}),
-                            };
-                            let reply = serde_json::json!({"id": req["id"], "result": result});
-                            let mut wire = reply.to_string();
-                            wire.push('\n');
-                            for out in outbound.encode(wire.as_bytes()).unwrap() {
-                                let _ = inject.send(out);
-                            }
-                        }
-                    }
-                });
-                session.read_identity_info().await.unwrap();
-                worker.abort();
-                session
-            })
-        };
 
         let s_v063 = make_mock_firmware_session(&store.tokio_runtime, "0.6.3");
         let mut r_v063 = six_layer_runtime::RunningSixLayer::isolated(s_v063.clone(), dir.path());

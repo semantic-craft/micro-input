@@ -24,6 +24,9 @@ pub(super) struct ReusableInspectorCatalogs {
 }
 
 pub(super) struct ProjectionInputs<'a> {
+    pub six_layer_cache: &'a std::cell::RefCell<six_layer_store::SixLayerCache>,
+    pub observed_firmware: Option<String>,
+    pub connected_firmware: Option<String>,
     pub accessibility_trusted: bool,
     pub reusable_catalogs: ReusableInspectorCatalogs,
     pub action_category_filter: &'a String,
@@ -2432,14 +2435,23 @@ impl ProjectionInputs<'_> {
     }
 
     pub(super) fn compiled_six_layer_plan(&self) -> Result<AppliedSixLayerPlan, String> {
-        AppliedSixLayerPlan::compile(
-            self.document_store
-                .board_layer_plan()
-                .ok_or("六层方案尚未建立")?,
-            &self.document_store.host_store().draft.document,
-            self.current_bottom_row_layout(),
-            self.command_execution_enabled,
-        )
+        let board = self
+            .document_store
+            .board_layer_plan()
+            .ok_or("六层方案尚未建立")?;
+        let mut cache = self.six_layer_derivations();
+        cache
+            .plan
+            .get_or_insert_with(|| {
+                mi_macos::perf::inc_six_layer_plan_compiles();
+                AppliedSixLayerPlan::compile(
+                    board,
+                    &self.document_store.host_store().draft.document,
+                    self.current_bottom_row_layout(),
+                    self.command_execution_enabled,
+                )
+            })
+            .clone()
     }
 }
 

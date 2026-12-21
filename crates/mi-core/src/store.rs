@@ -521,7 +521,8 @@ pub struct WorkbenchStore {
     six_layer_next_auto_resume_at: Option<Instant>,
     six_layer_user_pinned: bool,
     last_synced_six_layer_revs: (u64, u64),
-    last_validated_six_layer_health: Option<six_layer_store::SixLayerHealthCacheKey>,
+    six_layer_cache: std::cell::RefCell<six_layer_store::SixLayerCache>,
+    last_validated_six_layer_health: Option<six_layer_store::ValidatedSixLayerHealth>,
     v070_hardware: v070_hardware_store::V070HardwareController,
     sa_rgb_coordinator: crate::v070_session_sa_rgb::SaRgbRuntimeCoordinator,
     accessibility_trusted: bool,
@@ -735,6 +736,7 @@ impl WorkbenchStore {
             six_layer_next_auto_resume_at: None,
             six_layer_user_pinned: false,
             last_synced_six_layer_revs: (0, 0),
+            six_layer_cache: Default::default(),
             last_validated_six_layer_health: None,
             v070_hardware: v070_hardware_store::V070HardwareController::default(),
             sa_rgb_coordinator: crate::v070_session_sa_rgb::SaRgbRuntimeCoordinator::new(),
@@ -1465,6 +1467,18 @@ impl WorkbenchStore {
                 "固件更新期间设备控制已暂停；请先结束固件更新流程".into(),
             ));
         }
+        if matches!(
+            command,
+            WorkbenchCommand::V070Hardware(_)
+                | WorkbenchCommand::Device(
+                    DeviceWorkflowAction::ReadIdentity | DeviceWorkflowAction::ReadSnapshot
+                )
+                | WorkbenchCommand::Header(
+                    HeaderAction::ConnectKeyboard | HeaderAction::SelectCandidateDevice { .. }
+                )
+        ) {
+            self.last_validated_six_layer_health = None;
+        }
         match command {
             WorkbenchCommand::Firmware(action) => self.dispatch_firmware(action),
             WorkbenchCommand::V070Hardware(action) => self.dispatch_v070_hardware(action),
@@ -2148,7 +2162,17 @@ impl WorkbenchStore {
         &self,
         reusable_catalogs: ReusableInspectorCatalogs,
     ) -> ProjectionInputs<'_> {
+        let observed_firmware = self.observed_firmware_version();
         ProjectionInputs {
+            six_layer_cache: &self.six_layer_cache,
+            // A verified RPC receipt can mask a newer live firmware observation.
+            connected_firmware: if self.hardware_rpc_verified
+                && self.last_hardware_auto_acceptance.is_some()
+            {
+                self.observed_connected_firmware()
+            } else {
+                None
+            },
             accessibility_trusted: self.accessibility_trusted,
             reusable_catalogs,
             action_category_filter: &self.action_category_filter,
@@ -2229,10 +2253,10 @@ impl WorkbenchStore {
             scroll_channel_available: self.v070_hardware.scroll_channel_available,
             v070_layer_sync_in_flight: self.v070_hardware.has_layer_sync_in_flight(self.update_now),
             v070_auto_layer_sync_enabled: self.document_store.v070_auto_layer_sync_enabled(),
-            v070_hardware_mouse_supported: self
-                .observed_firmware_version()
+            v070_hardware_mouse_supported: observed_firmware
                 .as_deref()
                 .is_none_or(mi_model::supports_v070_mouse_tokens),
+            observed_firmware,
             v070_projection: &self.v070_hardware.projection,
             v070_session_sa_rgb_sync_enabled: self
                 .document_store
