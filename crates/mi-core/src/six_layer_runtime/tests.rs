@@ -2828,8 +2828,7 @@ fn enc_clk_press_and_release_edges_emit_input_events_across_l1_vendor_and_l2_l3_
 }
 
 #[test]
-fn six_layer_encoder_hold_opens_model_picker_navigates_flicks_and_confirms_without_short_press_leak(
-) {
+fn six_layer_encoder_hold_opens_model_picker_navigates_and_confirms_without_short_press_leak() {
     let receiver = UserCommandReceiver::bind().unwrap();
     let mut plan = test_plan();
     plan.hosts[0].actions[15] = Some(ResolvedHostAction::AgentCommand {
@@ -2874,9 +2873,6 @@ fn six_layer_encoder_hold_opens_model_picker_navigates_flicks_and_confirms_witho
         Some(mk_ev(8, 15, true, base + Duration::from_millis(620))),
     ]);
 
-    let mut capture_transitions = Vec::new();
-    let ready_for_flick = AtomicBool::new(false);
-    let mut injected_flick = false;
     let mut dispatched = Vec::new();
 
     execute_clicks_with_encoder_picker(
@@ -2891,25 +2887,13 @@ fn six_layer_encoder_hold_opens_model_picker_navigates_flicks_and_confirms_witho
         None,
         || match steps.pop_front() {
             Some(Some(ev)) => Ok(Some(ev)),
-            Some(None) => {
-                ready_for_flick.store(true, Ordering::Release);
-                Ok(None)
-            }
+            Some(None) => Ok(None),
             None => {
                 stop.store(true, Ordering::Release);
                 Ok(None)
             }
         },
         || Ok(()),
-        |enabled| capture_transitions.push(enabled),
-        || {
-            if ready_for_flick.load(Ordering::Acquire) && !injected_flick {
-                injected_flick = true;
-                vec![(-34.0, 2.0)]
-            } else {
-                Vec::new()
-            }
-        },
         |profile, binding, action, _admission| {
             let cmd = match action {
                 ResolvedHostAction::AgentCommand { adapter, command } => {
@@ -2952,7 +2936,6 @@ fn six_layer_encoder_hold_opens_model_picker_navigates_flicks_and_confirms_witho
             (ag_profile_id, "ENC_CLK".into(), "antigravity:submit".into(),),
         ]
     );
-    assert!(capture_transitions.is_empty());
 }
 
 #[test]
@@ -3006,7 +2989,6 @@ fn six_layer_custom_and_unassigned_encoder_hold_and_live_board_layer_override() 
     let stop = AtomicBool::new(false);
     let (tx, _rx) = std::sync::mpsc::sync_channel(16);
     let mut dispatched = Vec::new();
-    let mut capture_transitions = Vec::new();
     execute_clicks_with_encoder_picker(
         &receiver,
         &stale_plan,
@@ -3025,8 +3007,6 @@ fn six_layer_custom_and_unassigned_encoder_hold_and_live_board_layer_override() 
             }
         },
         || Ok(()),
-        |enabled| capture_transitions.push(enabled),
-        Vec::new,
         |profile, binding, action, _| {
             dispatched.push((profile.to_owned(), binding.to_owned(), action.clone()));
             mi_macos::HostActionReceipt {
@@ -3051,7 +3031,6 @@ fn six_layer_custom_and_unassigned_encoder_hold_and_live_board_layer_override() 
             },
         )]
     );
-    assert!(capture_transitions.is_empty());
 
     let mut custom_actions: [Option<ResolvedHostAction>; SLOTS_PER_LAYER] =
         std::array::from_fn(|_| None);
@@ -3081,7 +3060,6 @@ fn six_layer_custom_and_unassigned_encoder_hold_and_live_board_layer_override() 
     ]);
     let stop2 = AtomicBool::new(false);
     let mut dispatched2 = Vec::new();
-    let mut capture2 = Vec::new();
     execute_clicks_with_encoder_picker(
         &receiver,
         &stale_plan,
@@ -3100,8 +3078,6 @@ fn six_layer_custom_and_unassigned_encoder_hold_and_live_board_layer_override() 
             }
         },
         || Ok(()),
-        |enabled| capture2.push(enabled),
-        Vec::new,
         |profile, binding, action, _| {
             dispatched2.push((profile.to_owned(), binding.to_owned(), action.clone()));
             mi_macos::HostActionReceipt {
@@ -3135,7 +3111,6 @@ fn six_layer_custom_and_unassigned_encoder_hold_and_live_board_layer_override() 
             ),
         ]
     );
-    assert!(capture2.is_empty());
 }
 
 #[test]
@@ -3171,7 +3146,6 @@ fn six_layer_v090_short_press_enc_clk_opens_model_picker_and_second_short_press_
         Some(mk_ev(5, 15, true, base + Duration::from_millis(200))),
     ]);
 
-    let mut capture_transitions = Vec::new();
     let mut dispatched = Vec::new();
 
     execute_clicks_with_encoder_picker(
@@ -3193,8 +3167,6 @@ fn six_layer_v090_short_press_enc_clk_opens_model_picker_and_second_short_press_
             }
         },
         || Ok(()),
-        |enabled| capture_transitions.push(enabled),
-        Vec::new,
         |profile, binding, action, _admission| {
             let cmd = match action {
                 ResolvedHostAction::AgentCommand { adapter, command } => {
@@ -3236,7 +3208,6 @@ fn six_layer_v090_short_press_enc_clk_opens_model_picker_and_second_short_press_
             ),
         ]
     );
-    assert!(!capture_transitions.contains(&true));
 }
 
 #[test]
@@ -3272,7 +3243,6 @@ fn six_layer_v090_long_hold_enc_clk_opens_search_and_second_short_press_confirms
         Some(mk_ev(5, 15, true, base + Duration::from_millis(500))),
     ]);
 
-    let mut capture_transitions = Vec::new();
     let mut dispatched = Vec::new();
 
     execute_clicks_with_encoder_picker(
@@ -3294,8 +3264,6 @@ fn six_layer_v090_long_hold_enc_clk_opens_search_and_second_short_press_confirms
             }
         },
         || Ok(()),
-        |enabled| capture_transitions.push(enabled),
-        Vec::new,
         |profile, binding, action, _admission| {
             let cmd = match action {
                 ResolvedHostAction::AgentCommand { adapter, command } => {
@@ -3337,7 +3305,6 @@ fn six_layer_v090_long_hold_enc_clk_opens_search_and_second_short_press_confirms
             ),
         ]
     );
-    assert!(!capture_transitions.contains(&true));
 }
 
 #[test]
@@ -3371,7 +3338,6 @@ fn six_layer_v090_holding_search_while_model_picker_active_sends_esc_then_search
         Some(mk_ev(3, 15, true, base + Duration::from_millis(480))),
     ]);
 
-    let mut capture_transitions = Vec::new();
     let mut dispatched = Vec::new();
 
     execute_clicks_with_encoder_picker(
@@ -3393,8 +3359,6 @@ fn six_layer_v090_holding_search_while_model_picker_active_sends_esc_then_search
             }
         },
         || Ok(()),
-        |enabled| capture_transitions.push(enabled),
-        Vec::new,
         |profile, binding, action, _admission| {
             let cmd = match action {
                 ResolvedHostAction::AgentCommand { adapter, command } => {
@@ -3432,7 +3396,6 @@ fn six_layer_v090_holding_search_while_model_picker_active_sends_esc_then_search
             (ag_profile_id, "ENC_CLK".into(), "antigravity:search".into(),),
         ]
     );
-    assert!(capture_transitions.is_empty());
 }
 
 #[test]
@@ -3461,7 +3424,6 @@ fn six_layer_foreground_app_switch_cancels_model_picker_on_idle_tick() {
     };
 
     let mut step = 0;
-    let mut capture_transitions = Vec::new();
     let mut dispatched = Vec::new();
 
     execute_clicks_with_encoder_picker(
@@ -3489,8 +3451,6 @@ fn six_layer_foreground_app_switch_cancels_model_picker_on_idle_tick() {
             }
         },
         || Ok(()),
-        |enabled| capture_transitions.push(enabled),
-        Vec::new,
         |profile, binding, action, _admission| {
             let cmd = match action {
                 ResolvedHostAction::AgentCommand { adapter, command } => {
@@ -3511,8 +3471,6 @@ fn six_layer_foreground_app_switch_cancels_model_picker_on_idle_tick() {
             }
         },
     );
-
-    assert!(capture_transitions.is_empty());
 }
 
 #[test]
@@ -3548,7 +3506,6 @@ fn six_layer_due_hold_timer_fires_search_and_transitions_from_model_picker() {
         Some(mk_ev(3, 15, true, now)),
     ]);
 
-    let mut capture_transitions = Vec::new();
     let mut dispatched = Vec::new();
     let mut slept_for_hold = false;
 
@@ -3581,8 +3538,6 @@ fn six_layer_due_hold_timer_fires_search_and_transitions_from_model_picker() {
             }
         },
         || Ok(()),
-        |enabled| capture_transitions.push(enabled),
-        Vec::new,
         |profile, binding, action, _admission| {
             let cmd = match action {
                 ResolvedHostAction::AgentCommand { adapter, command } => {
@@ -3620,7 +3575,6 @@ fn six_layer_due_hold_timer_fires_search_and_transitions_from_model_picker() {
             (ag_profile_id, "ENC_CLK".into(), "antigravity:search".into()),
         ]
     );
-    assert!(capture_transitions.is_empty());
 }
 
 #[test]
@@ -3663,9 +3617,7 @@ fn six_layer_sector_press_during_search_overlay_cancels_overlay() {
         Some(mk_ev(4, 14, false, base + Duration::from_millis(550))),
     ]);
 
-    let mut capture_transitions = Vec::new();
     let mut dispatched = Vec::new();
-    let mut injected_drag = false;
 
     execute_clicks_with_encoder_picker(
         &receiver,
@@ -3686,15 +3638,6 @@ fn six_layer_sector_press_during_search_overlay_cancels_overlay() {
             }
         },
         || Ok(()),
-        |enabled| capture_transitions.push(enabled),
-        || {
-            if !injected_drag {
-                injected_drag = true;
-                vec![(-45.0, 0.0)]
-            } else {
-                Vec::new()
-            }
-        },
         |profile, binding, action, _admission| {
             let cmd = match action {
                 ResolvedHostAction::AgentCommand { adapter, command } => {
@@ -3736,7 +3679,6 @@ fn six_layer_sector_press_during_search_overlay_cancels_overlay() {
                 ),
             ]
         );
-    assert!(capture_transitions.is_empty());
 }
 
 #[test]
@@ -3778,9 +3720,7 @@ fn six_layer_idle_turn_activates_model_picker_and_reopened_confirm_preserves_ses
         Some(mk_ev(9, 15, true, base + Duration::from_millis(340))),
     ]);
 
-    let mut capture_transitions = Vec::new();
     let mut dispatched = Vec::new();
-    let mut injected_flick = false;
     let mut already_closed_first_confirm = true;
 
     execute_clicks_with_encoder_picker(
@@ -3802,15 +3742,6 @@ fn six_layer_idle_turn_activates_model_picker_and_reopened_confirm_preserves_ses
             }
         },
         || Ok(()),
-        |enabled| capture_transitions.push(enabled),
-        || {
-            if !injected_flick {
-                injected_flick = true;
-                vec![(34.0, 1.0)]
-            } else {
-                Vec::new()
-            }
-        },
         |profile, binding, action, _admission| {
             let (cmd, detail) = match action {
                 ResolvedHostAction::AgentCommand { adapter, command } => {
@@ -3878,7 +3809,6 @@ fn six_layer_idle_turn_activates_model_picker_and_reopened_confirm_preserves_ses
             ),
         ]
     );
-    assert!(capture_transitions.is_empty());
 }
 
 #[cfg(test)]
@@ -4796,8 +4726,6 @@ fn cursor_merged_vendor_dictation_releases_after_both_switches_or_pause() {
             }))
         },
         || Ok(()),
-        |_| {},
-        Vec::new,
         |profile, binding, action, _| {
             let ResolvedHostAction::AgentCommand { command, .. } = action else {
                 panic!("unexpected action: {action:?}");

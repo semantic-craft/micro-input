@@ -175,6 +175,7 @@ impl WorkbenchStore {
                 if tx.is_closed() {
                     break;
                 }
+                mi_macos::perf::inc_poller_ticks();
                 let source_gen = {
                     let (lock, _) = &*live_source;
                     lock.lock().unwrap().generation
@@ -340,7 +341,7 @@ impl LiveCatalogEmitter {
                 source,
                 catalog,
             })?;
-            if emission == CatalogEmission::Republish {
+            if source == LiveSessionSource::Antigravity && emission == CatalogEmission::Republish {
                 mi_macos::perf::inc_ag_keepalive_emits();
             }
         }
@@ -2160,6 +2161,26 @@ mod liveness_tests {
             by_title["Parent With Subagent"].status_detail.as_deref(),
             Some("子代理等待审批或用户输入")
         );
+    }
+
+    #[test]
+    fn keepalive_counter_only_counts_antigravity_republishes() {
+        let tx = RuntimeInbox::default();
+        let beats = session_navigation::LiveHeartbeats::new(Instant::now());
+        let count = || mi_macos::perf::snapshot_counters().ag_keepalive_emits;
+        for (source, expected) in [
+            (LiveSessionSource::Codex, 0),
+            (LiveSessionSource::Antigravity, 1),
+        ] {
+            let mut emitter = LiveCatalogEmitter::default();
+            let before = count();
+            for epoch in [0, 0, 1] {
+                emitter
+                    .publish(&tx, &beats, source, epoch, None, true)
+                    .unwrap();
+            }
+            assert_eq!(count() - before, expected, "{source:?}");
+        }
     }
 
     #[test]

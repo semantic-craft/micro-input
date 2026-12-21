@@ -547,7 +547,6 @@ impl WorkbenchStore {
     ) {
         match transition {
             crate::encoder_model_picker::OverlayTransition::Entered(kind) => {
-                self.set_model_picker_mouse_capture(kind.captures_mouse());
                 if let Some(r) = receipt {
                     self.status_message = Self::format_overlay_status_message(kind, &r.detail);
                 }
@@ -555,9 +554,7 @@ impl WorkbenchStore {
             crate::encoder_model_picker::OverlayTransition::Cancelled => {
                 self.cancel_encoder_model_picker();
             }
-            crate::encoder_model_picker::OverlayTransition::None => {
-                self.set_model_picker_mouse_capture(false);
-            }
+            crate::encoder_model_picker::OverlayTransition::None => {}
         }
         if commit {
             self.commit_runtime_update();
@@ -572,7 +569,6 @@ impl WorkbenchStore {
             receipt.is_some_and(|r| r.succeeded()),
             receipt.map_or("", |r| r.detail.as_str()),
         );
-        self.set_model_picker_mouse_capture(false);
         self.commit_runtime_update();
         disposition
     }
@@ -668,9 +664,6 @@ impl WorkbenchStore {
                     false,
                 );
             }
-        }
-        if overlay_kind != Some(crate::encoder_model_picker::EncoderOverlayKind::ModelPicker) {
-            self.set_model_picker_mouse_capture(false);
         }
         let Some(mut action) = hold_action else {
             if commit {
@@ -925,9 +918,7 @@ impl WorkbenchStore {
                     return None;
                 }
 
-                if self.encoder_model_picker.expire_if_idle(now).is_some() {
-                    self.set_model_picker_mouse_capture(false);
-                }
+                self.encoder_model_picker.expire_if_idle(now);
 
                 if binding_id == "ENC_CLK" {
                     self.dial_pressed = true;

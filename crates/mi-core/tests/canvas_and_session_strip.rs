@@ -960,7 +960,7 @@ fn host_mouse_commands_preserve_host_adapter_and_execute_cleanly_in_physical_dis
 }
 
 #[test]
-fn encoder_hold_model_picker_flick_effort_presets_and_inspector_roundtrip() {
+fn encoder_hold_model_picker_effort_presets_and_inspector_roundtrip() {
     use mi_core::{InspectorAction, JoystickControlMode};
     use mi_session::{InputEvent, InputEventKind};
     use std::time::{Duration, Instant};
@@ -1031,7 +1031,6 @@ fn encoder_hold_model_picker_flick_effort_presets_and_inspector_roundtrip() {
         .consume_physical_input_event(mk_ev(1, "AG14", InputEventKind::Pressed), t0)
         .expect("idle turn opens model picker");
     assert_eq!(open_receipt.detail, "antigravity/model-picker-next");
-    assert!(!store.is_model_picker_mouse_capture_enabled());
 
     let next_receipt = store
         .consume_physical_input_event(
@@ -1047,13 +1046,6 @@ fn encoder_hold_model_picker_flick_effort_presets_and_inspector_roundtrip() {
         )
         .expect("CCW in active picker");
     assert_eq!(prev_receipt.detail, "antigravity/model-picker-prev");
-
-    let before_mouse_count = store.dispatched_receipts().len();
-    store.inject_model_picker_mouse_delta_for_test(34.0, 2.0);
-    store.poll_at(t0 + Duration::from_millis(200));
-    store.inject_model_picker_mouse_delta_for_test(-34.0, -1.0);
-    store.poll_at(t0 + Duration::from_millis(450));
-    assert_eq!(store.dispatched_receipts().len(), before_mouse_count);
 
     assert!(store
         .consume_physical_input_event(
@@ -1075,7 +1067,6 @@ fn encoder_hold_model_picker_flick_effort_presets_and_inspector_roundtrip() {
         )
         .expect("short tap confirms model picker");
     assert_eq!(confirm_receipt.detail, "antigravity/model-picker-confirm");
-    assert!(!store.is_model_picker_mouse_capture_enabled());
 
     let before_count = store.dispatched_receipts().len();
     assert!(store
@@ -1092,7 +1083,6 @@ fn encoder_hold_model_picker_flick_effort_presets_and_inspector_roundtrip() {
         .expect("press+turn emits fast scroll action");
     assert_eq!(turn_while_held.detail, "antigravity/scroll-down-fast");
     store.poll_at(t0 + Duration::from_millis(1200));
-    assert!(!store.is_model_picker_mouse_capture_enabled());
     assert!(store
         .consume_physical_input_event(
             mk_ev(10, "ENC_CLK", InputEventKind::Released),
@@ -1107,9 +1097,7 @@ fn encoder_hold_model_picker_flick_effort_presets_and_inspector_roundtrip() {
             t0 + Duration::from_millis(1300),
         )
         .is_some());
-    assert!(!store.is_model_picker_mouse_capture_enabled());
     store.system_will_sleep();
-    assert!(!store.is_model_picker_mouse_capture_enabled());
     store.system_did_wake();
     for _ in 0..50 {
         store.poll_at(t0 + Duration::from_millis(1400));
@@ -1133,7 +1121,6 @@ fn encoder_hold_model_picker_flick_effort_presets_and_inspector_roundtrip() {
             .map(|r| r.detail.as_str()),
         Some("antigravity/search")
     );
-    assert!(!store.is_model_picker_mouse_capture_enabled());
     assert!(store
         .consume_physical_input_event(
             mk_ev(14, "ENC_CLK", InputEventKind::Released),
@@ -1170,7 +1157,6 @@ fn encoder_hold_model_picker_flick_effort_presets_and_inspector_roundtrip() {
         )
         .expect("idle turn opens model picker");
     assert_eq!(picker_open.detail, "antigravity/model-picker-next");
-    assert!(!store.is_model_picker_mouse_capture_enabled());
 
     assert!(store
         .consume_physical_input_event(
@@ -1190,7 +1176,6 @@ fn encoder_hold_model_picker_flick_effort_presets_and_inspector_roundtrip() {
         last_two,
         vec!["antigravity/search", "antigravity/model-picker-cancel"]
     );
-    assert!(!store.is_model_picker_mouse_capture_enabled());
     assert!(store
         .consume_physical_input_event(
             mk_ev(21, "ENC_CLK", InputEventKind::Released),
@@ -1213,10 +1198,6 @@ fn encoder_hold_model_picker_flick_effort_presets_and_inspector_roundtrip() {
             JoystickControlMode::LogicalSectors,
         ))
         .unwrap();
-    let before_mouse_receipts = store.dispatched_receipts().len();
-    store.inject_model_picker_mouse_delta_for_test(30.0, 1.0);
-    store.poll_at(t0 + Duration::from_millis(2750));
-    assert_eq!(store.dispatched_receipts().len(), before_mouse_receipts);
 
     let sector_press = store
         .consume_physical_input_event(
@@ -1233,7 +1214,6 @@ fn encoder_hold_model_picker_flick_effort_presets_and_inspector_roundtrip() {
         )
         .expect("CW after search cancelled");
     assert_eq!(normal_turn.detail, "antigravity/model-picker-next");
-    assert!(!store.is_model_picker_mouse_capture_enabled());
 
     assert!(store
         .consume_physical_input_event(
@@ -1251,7 +1231,6 @@ fn encoder_hold_model_picker_flick_effort_presets_and_inspector_roundtrip() {
         direct_turn_confirm.detail,
         "antigravity/model-picker-confirm"
     );
-    assert!(!store.is_model_picker_mouse_capture_enabled());
 
     assert!(store
         .consume_physical_input_event(
@@ -1266,7 +1245,6 @@ fn encoder_hold_model_picker_flick_effort_presets_and_inspector_roundtrip() {
         )
         .expect("idle short tap opens search");
     assert_eq!(idle_short_search.detail, "antigravity/search");
-    assert!(!store.is_model_picker_mouse_capture_enabled());
     store.foreground_changed(Some("com.google.antigravity"));
 
     let reopen_by_turn = store
@@ -1276,10 +1254,8 @@ fn encoder_hold_model_picker_flick_effort_presets_and_inspector_roundtrip() {
         )
         .expect("CCW from idle activates model picker");
     assert_eq!(reopen_by_turn.detail, "antigravity/model-picker-prev");
-    assert!(!store.is_model_picker_mouse_capture_enabled());
 
     store.foreground_changed(Some("com.apple.Safari"));
-    assert!(!store.is_model_picker_mouse_capture_enabled());
 
     store
         .dispatch_canvas_action(CanvasAction::ApplyKnobJoystickPreset(

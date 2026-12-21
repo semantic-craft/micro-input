@@ -756,8 +756,6 @@ impl RunningSixLayer {
                     }
                     receiver.failure().map_or(Ok(()), Err)
                 },
-                |enabled| executor.set_model_picker_mouse_capture(enabled),
-                || executor.drain_model_picker_mouse_deltas(),
                 |profile, binding, action, admission| {
                     if matches!(action, ResolvedHostAction::AgentCommand { adapter, command }
                         if adapter == "cursor" && command == "finish-owned-dictation")

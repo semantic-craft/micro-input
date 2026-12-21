@@ -1019,16 +1019,13 @@ fn poll_at_triggers_encoder_model_picker_hold_and_idle_expiry() {
         ..input(11, InputEventKind::Pressed)
     };
     assert!(store.consume_physical_input_event(turn, t_turn).is_some());
-    assert!(!store.is_model_picker_mouse_capture_enabled());
     assert!(store.encoder_model_picker.active_session().is_some());
 
     let mid_gen = store.projection_generation();
     assert!(!store.poll_at(t_turn + Duration::from_secs(5)));
     assert_eq!(store.projection_generation(), mid_gen);
-    assert!(!store.is_model_picker_mouse_capture_enabled());
 
     let _ = store.poll_at(t_turn + crate::MODEL_PICKER_IDLE_TIMEOUT + Duration::from_millis(1));
-    assert!(!store.is_model_picker_mouse_capture_enabled());
     assert!(store.encoder_model_picker.active_session().is_none());
 
     let post_expiry_gen = store.projection_generation();

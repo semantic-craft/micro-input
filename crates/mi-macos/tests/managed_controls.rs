@@ -2349,37 +2349,6 @@ fn model_picker_open_supports_antigravity_codex_and_dsh_with_ax_fallbacks() {
 }
 
 #[test]
-fn model_picker_mouse_capture_bridge_is_noop_in_isolated_mode_and_drains_cleanly() {
-    use mi_macos::executor::{MacHostExecutor, MacOsSystemDriver, RecordingOsDriver};
-
-    let isolated_exec = MacHostExecutor::new(MacOsSystemDriver::new_isolated());
-    isolated_exec.set_model_picker_mouse_capture(true);
-    assert!(isolated_exec.drain_model_picker_mouse_deltas().is_empty());
-    isolated_exec.set_model_picker_mouse_capture(false);
-    assert!(isolated_exec.drain_model_picker_mouse_deltas().is_empty());
-
-    let rec_driver = RecordingOsDriver::new(true);
-    let rec_exec = LiveHostActionExecutor::new(rec_driver.clone());
-    rec_driver.push_model_picker_mouse_delta(16.0, 2.0);
-    assert!(rec_exec.drain_model_picker_mouse_deltas().is_empty());
-
-    rec_exec.set_model_picker_mouse_capture(true);
-    assert!(rec_driver.is_model_picker_mouse_capture_enabled());
-    rec_driver.push_model_picker_mouse_delta(18.0, 1.0);
-    rec_driver.push_model_picker_mouse_delta(14.0, -2.0);
-    assert_eq!(
-        rec_exec.drain_model_picker_mouse_deltas(),
-        vec![(18.0, 1.0), (14.0, -2.0)]
-    );
-    assert!(rec_exec.drain_model_picker_mouse_deltas().is_empty());
-
-    rec_driver.push_model_picker_mouse_delta(-30.0, 0.0);
-    rec_exec.stop_owned_actions().unwrap();
-    assert!(!rec_driver.is_model_picker_mouse_capture_enabled());
-    assert!(rec_exec.drain_model_picker_mouse_deltas().is_empty());
-}
-
-#[test]
 fn host_search_command_resolves_to_active_agent_and_posts_cmd_k() {
     use mi_macos::executor::{RecordedOsEvent, RecordingOsDriver};
 

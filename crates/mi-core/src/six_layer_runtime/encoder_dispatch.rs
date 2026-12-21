@@ -214,8 +214,6 @@ fn dispatch_hold_action(
     receipts: &std::sync::mpsc::SyncSender<mi_macos::HostActionReceipt>,
     receiver: &UserCommandReceiver,
     active_picker_context: &mut Option<(u8, String, Option<String>)>,
-    mouse_capture_enabled: &mut bool,
-    set_mouse_capture: &mut dyn FnMut(bool),
     execute: &mut dyn FnMut(
         &str,
         &str,
@@ -231,41 +229,22 @@ fn dispatch_hold_action(
             let _ = execute(profile_id, "ENC_CLK", &cancel_action, admission);
         }
     }
-    if overlay_kind != Some(crate::encoder_model_picker::EncoderOverlayKind::ModelPicker)
-        && *mouse_capture_enabled
-    {
-        *mouse_capture_enabled = false;
-        set_mouse_capture(false);
-    }
     let receipt = execute(profile_id, "ENC_CLK", hold_action, admission);
     let executed_ok = receipt.outcome == "executed";
     if receipts.try_send(receipt).is_err() {
-        if *mouse_capture_enabled {
-            *mouse_capture_enabled = false;
-            set_mouse_capture(false);
-        }
         receiver.invalidate("执行回执积压，输入已暂停");
         return false;
     }
     let adapter = action_adapter.unwrap_or_else(|| "antigravity".to_string());
     let transition = picker.apply_hold_execution_outcome(adapter, overlay_kind, executed_ok, at);
     match transition {
-        crate::encoder_model_picker::OverlayTransition::Entered(kind) => {
+        crate::encoder_model_picker::OverlayTransition::Entered(_) => {
             let current_bundle = routing.lock().unwrap().bundle_id.clone();
             *active_picker_context = Some((control_layer, profile_id.to_string(), current_bundle));
-            let captures = kind.captures_mouse();
-            if *mouse_capture_enabled != captures {
-                *mouse_capture_enabled = captures;
-                set_mouse_capture(captures);
-            }
         }
         crate::encoder_model_picker::OverlayTransition::Cancelled
         | crate::encoder_model_picker::OverlayTransition::None => {
             *active_picker_context = None;
-            if *mouse_capture_enabled {
-                *mouse_capture_enabled = false;
-                set_mouse_capture(false);
-            }
         }
     }
     true
@@ -295,8 +274,6 @@ pub(super) fn execute_clicks_with_encoder_picker(
     navigation: Option<&NavigationDispatch>,
     mut next: impl FnMut() -> Result<Option<mi_transport::Activation>, String>,
     check_connection: impl FnMut() -> Result<(), String>,
-    set_mouse_capture: impl FnMut(bool),
-    drain_mouse_deltas: impl FnMut() -> Vec<(f64, f64)>,
     execute: impl FnMut(
         &str,
         &str,
@@ -327,8 +304,6 @@ pub(super) fn execute_clicks_with_encoder_picker(
             Err(err) => Err(err),
         },
         check_connection,
-        set_mouse_capture,
-        drain_mouse_deltas,
         execute,
         || {},
     );
@@ -347,8 +322,6 @@ pub(super) fn execute_clicks_with_encoder_picker_wait(
     navigation: Option<&NavigationDispatch>,
     mut next_timeout: impl FnMut(Option<Duration>) -> Result<Option<mi_transport::Activation>, String>,
     mut check_connection: impl FnMut() -> Result<(), String>,
-    mut set_mouse_capture: impl FnMut(bool),
-    mut drain_mouse_deltas: impl FnMut() -> Vec<(f64, f64)>,
     mut execute: impl FnMut(
         &str,
         &str,
@@ -373,17 +346,8 @@ pub(super) fn execute_clicks_with_encoder_picker_wait(
         adapter: "cursor".into(),
         command: "push-to-talk".into(),
     };
-    let mut mouse_capture_enabled = false;
     let mut pending_hold: Option<PendingSixLayerEncoderHold> = None;
     let mut active_picker_context: Option<(u8, String, Option<String>)> = None;
-
-    let set_capture_state =
-        |enabled: bool, flag: &mut bool, set_mouse_capture: &mut dyn FnMut(bool)| {
-            if *flag != enabled {
-                *flag = enabled;
-                set_mouse_capture(enabled);
-            }
-        };
 
     let mut needs_wake = false;
     while !stop.load(Ordering::Acquire) {
@@ -418,12 +382,10 @@ pub(super) fn execute_clicks_with_encoder_picker_wait(
             if picker.hold_state().is_some()
                 || picker.active_session().is_some()
                 || pending_hold.is_some()
-                || mouse_capture_enabled
             {
                 picker.cancel();
                 pending_hold = None;
                 active_picker_context = None;
-                set_capture_state(false, &mut mouse_capture_enabled, &mut set_mouse_capture);
             }
         } else {
             if let Some((active_layer, ref active_profile, ref active_bundle)) =
@@ -442,12 +404,10 @@ pub(super) fn execute_clicks_with_encoder_picker_wait(
                     picker.cancel();
                     pending_hold = None;
                     active_picker_context = None;
-                    set_capture_state(false, &mut mouse_capture_enabled, &mut set_mouse_capture);
                 }
             }
             if picker.expire_if_idle(loop_now).is_some() {
                 active_picker_context = None;
-                set_capture_state(false, &mut mouse_capture_enabled, &mut set_mouse_capture);
             }
             let due_hold = pending_hold.as_ref().is_some_and(|ctx| {
                 picker.hold_state().is_some_and(|hold| {
@@ -473,20 +433,10 @@ pub(super) fn execute_clicks_with_encoder_picker_wait(
                         let hold_action = hold_ctx.hold_action;
                         if policy.admits(hold_ctx.admission, &hold_action) {
                             if let Err(error) = check_connection() {
-                                set_capture_state(
-                                    false,
-                                    &mut mouse_capture_enabled,
-                                    &mut set_mouse_capture,
-                                );
                                 receiver.invalidate(&error);
                                 return;
                             }
                             if stop.load(Ordering::Acquire) || receiver.failure().is_some() {
-                                set_capture_state(
-                                    false,
-                                    &mut mouse_capture_enabled,
-                                    &mut set_mouse_capture,
-                                );
                                 return;
                             }
                             if !dispatch_hold_action(
@@ -502,8 +452,6 @@ pub(super) fn execute_clicks_with_encoder_picker_wait(
                                 receipts,
                                 receiver,
                                 &mut active_picker_context,
-                                &mut mouse_capture_enabled,
-                                &mut set_mouse_capture,
                                 &mut execute,
                             ) {
                                 wake();
@@ -513,65 +461,11 @@ pub(super) fn execute_clicks_with_encoder_picker_wait(
                         } else {
                             picker.cancel();
                             active_picker_context = None;
-                            set_capture_state(
-                                false,
-                                &mut mouse_capture_enabled,
-                                &mut set_mouse_capture,
-                            );
                         }
                     }
                 } else {
                     picker.cancel();
                     active_picker_context = None;
-                    set_capture_state(false, &mut mouse_capture_enabled, &mut set_mouse_capture);
-                }
-            }
-
-            if picker.is_active(loop_now) {
-                for (dx, dy) in drain_mouse_deltas() {
-                    if let Some(cmd) = picker.on_mouse_delta(dx, dy, loop_now) {
-                        let Some(adapter) = picker.active_adapter(loop_now).map(str::to_owned)
-                        else {
-                            continue;
-                        };
-                        let Some((_, ref profile_id, _)) = active_picker_context else {
-                            continue;
-                        };
-                        let flick_admission = policy.capture(loop_now);
-                        let action = cmd.into_host_action(adapter);
-                        if !policy.admits(flick_admission, &action) {
-                            continue;
-                        }
-                        if let Err(error) = check_connection() {
-                            set_capture_state(
-                                false,
-                                &mut mouse_capture_enabled,
-                                &mut set_mouse_capture,
-                            );
-                            receiver.invalidate(&error);
-                            return;
-                        }
-                        if stop.load(Ordering::Acquire) || receiver.failure().is_some() {
-                            set_capture_state(
-                                false,
-                                &mut mouse_capture_enabled,
-                                &mut set_mouse_capture,
-                            );
-                            return;
-                        }
-                        let receipt = execute(profile_id, "ENC_CLK", &action, flick_admission);
-                        if receipts.try_send(receipt).is_err() {
-                            set_capture_state(
-                                false,
-                                &mut mouse_capture_enabled,
-                                &mut set_mouse_capture,
-                            );
-                            receiver.invalidate("执行回执积压，输入已暂停");
-                            wake();
-                            return;
-                        }
-                        needs_wake = true;
-                    }
                 }
             }
         }
@@ -584,14 +478,12 @@ pub(super) fn execute_clicks_with_encoder_picker_wait(
         let has_active_timers = cursor_hold.is_some()
             || pending_hold.is_some()
             || picker.hold_state().is_some()
-            || picker.active_session().is_some()
-            || mouse_capture_enabled;
+            || picker.active_session().is_some();
         let wait_timeout = has_active_timers.then_some(Duration::from_millis(5));
         let event = match next_timeout(wait_timeout) {
             Ok(Some(event)) => event,
             Ok(None) => continue,
             Err(_) => {
-                set_capture_state(false, &mut mouse_capture_enabled, &mut set_mouse_capture);
                 wake();
                 return;
             }
@@ -680,7 +572,6 @@ pub(super) fn execute_clicks_with_encoder_picker_wait(
                 picker.cancel();
                 pending_hold = None;
                 active_picker_context = None;
-                set_capture_state(false, &mut mouse_capture_enabled, &mut set_mouse_capture);
             }
         }
 
@@ -776,28 +667,13 @@ pub(super) fn execute_clicks_with_encoder_picker_wait(
                             if !policy.admits(admission, &hold_action) {
                                 picker.cancel();
                                 active_picker_context = None;
-                                set_capture_state(
-                                    false,
-                                    &mut mouse_capture_enabled,
-                                    &mut set_mouse_capture,
-                                );
                                 continue;
                             }
                             if let Err(error) = check_connection() {
-                                set_capture_state(
-                                    false,
-                                    &mut mouse_capture_enabled,
-                                    &mut set_mouse_capture,
-                                );
                                 receiver.invalidate(&error);
                                 return;
                             }
                             if stop.load(Ordering::Acquire) || receiver.failure().is_some() {
-                                set_capture_state(
-                                    false,
-                                    &mut mouse_capture_enabled,
-                                    &mut set_mouse_capture,
-                                );
                                 return;
                             }
                             if !dispatch_hold_action(
@@ -813,8 +689,6 @@ pub(super) fn execute_clicks_with_encoder_picker_wait(
                                 receipts,
                                 receiver,
                                 &mut active_picker_context,
-                                &mut mouse_capture_enabled,
-                                &mut set_mouse_capture,
                                 &mut execute,
                             ) {
                                 return;
@@ -828,46 +702,21 @@ pub(super) fn execute_clicks_with_encoder_picker_wait(
                                 .or_else(|| layer_adapter.map(|(p, _)| p.to_owned()))
                                 .or_else(|| current_eff_profile.clone());
                             let Some(profile_id) = profile_id else {
-                                set_capture_state(
-                                    false,
-                                    &mut mouse_capture_enabled,
-                                    &mut set_mouse_capture,
-                                );
                                 continue;
                             };
                             let confirm_action = command.into_host_action(adapter);
                             if !policy.admits(admission, &confirm_action) {
-                                set_capture_state(
-                                    false,
-                                    &mut mouse_capture_enabled,
-                                    &mut set_mouse_capture,
-                                );
                                 continue;
                             }
                             if let Err(error) = check_connection() {
-                                set_capture_state(
-                                    false,
-                                    &mut mouse_capture_enabled,
-                                    &mut set_mouse_capture,
-                                );
                                 receiver.invalidate(&error);
                                 return;
                             }
                             if stop.load(Ordering::Acquire) || receiver.failure().is_some() {
-                                set_capture_state(
-                                    false,
-                                    &mut mouse_capture_enabled,
-                                    &mut set_mouse_capture,
-                                );
                                 return;
                             }
                             let receipt =
                                 execute(&profile_id, "ENC_CLK", &confirm_action, admission);
-                            set_capture_state(
-                                false,
-                                &mut mouse_capture_enabled,
-                                &mut set_mouse_capture,
-                            );
                             let disposition = picker.apply_confirm_execution_outcome(
                                 receipt.succeeded(),
                                 &receipt.detail,
@@ -914,29 +763,14 @@ pub(super) fn execute_clicks_with_encoder_picker_wait(
                         continue;
                     }
                     if let Err(error) = check_connection() {
-                        set_capture_state(
-                            false,
-                            &mut mouse_capture_enabled,
-                            &mut set_mouse_capture,
-                        );
                         receiver.invalidate(&error);
                         return;
                     }
                     if stop.load(Ordering::Acquire) || receiver.failure().is_some() {
-                        set_capture_state(
-                            false,
-                            &mut mouse_capture_enabled,
-                            &mut set_mouse_capture,
-                        );
                         return;
                     }
                     let receipt = execute(&profile_id, binding, &scroll_action, admission);
                     if receipts.try_send(receipt).is_err() {
-                        set_capture_state(
-                            false,
-                            &mut mouse_capture_enabled,
-                            &mut set_mouse_capture,
-                        );
                         receiver.invalidate("执行回执积压，输入已暂停");
                         return;
                     }
@@ -959,68 +793,19 @@ pub(super) fn execute_clicks_with_encoder_picker_wait(
                         continue;
                     }
                     if let Err(error) = check_connection() {
-                        set_capture_state(
-                            false,
-                            &mut mouse_capture_enabled,
-                            &mut set_mouse_capture,
-                        );
                         receiver.invalidate(&error);
                         return;
                     }
                     if stop.load(Ordering::Acquire) || receiver.failure().is_some() {
-                        set_capture_state(
-                            false,
-                            &mut mouse_capture_enabled,
-                            &mut set_mouse_capture,
-                        );
                         return;
                     }
                     let receipt = execute(&profile_id, binding, &nav_action, admission);
                     if receipts.try_send(receipt).is_err() {
-                        set_capture_state(
-                            false,
-                            &mut mouse_capture_enabled,
-                            &mut set_mouse_capture,
-                        );
                         receiver.invalidate("执行回执积压，输入已暂停");
                         return;
                     }
                     continue;
                 }
-            }
-        } else if matches!(binding, "AG15" | "AG16" | "AG17" | "AG18") {
-            if let Some(cmd) = picker.on_sector_direction_while_active(binding, event.received_at) {
-                let Some(adapter) = picker.active_adapter(event.received_at).map(str::to_owned)
-                else {
-                    continue;
-                };
-                let Some(profile_id) = active_picker_context
-                    .as_ref()
-                    .map(|(_, p, _)| p.clone())
-                    .or_else(|| layer_adapter.map(|(p, _)| p.to_owned()))
-                else {
-                    continue;
-                };
-                let sector_action = cmd.into_host_action(adapter);
-                if !policy.admits(admission, &sector_action) {
-                    continue;
-                }
-                if let Err(error) = check_connection() {
-                    set_capture_state(false, &mut mouse_capture_enabled, &mut set_mouse_capture);
-                    receiver.invalidate(&error);
-                    return;
-                }
-                if stop.load(Ordering::Acquire) || receiver.failure().is_some() {
-                    set_capture_state(false, &mut mouse_capture_enabled, &mut set_mouse_capture);
-                    return;
-                }
-                let receipt = execute(&profile_id, binding, &sector_action, admission);
-                if receipts.try_send(receipt).is_err() {
-                    set_capture_state(false, &mut mouse_capture_enabled, &mut set_mouse_capture);
-                    receiver.invalidate("执行回执积压，输入已暂停");
-                    return;
-                }
-                continue;
             }
         }
 
@@ -1033,18 +818,15 @@ pub(super) fn execute_clicks_with_encoder_picker_wait(
             picker.cancel();
             pending_hold = None;
             active_picker_context = None;
-            set_capture_state(false, &mut mouse_capture_enabled, &mut set_mouse_capture);
         }
         if !policy.admits(admission, action) {
             continue;
         }
         if let Err(error) = check_connection() {
-            set_capture_state(false, &mut mouse_capture_enabled, &mut set_mouse_capture);
             receiver.invalidate(&error);
             return;
         }
         if stop.load(Ordering::Acquire) || receiver.failure().is_some() {
-            set_capture_state(false, &mut mouse_capture_enabled, &mut set_mouse_capture);
             return;
         }
         if event.is_expired_at(Instant::now()) && binding != "ENC_CLK" {
@@ -1077,7 +859,6 @@ pub(super) fn execute_clicks_with_encoder_picker_wait(
                 })
                 .is_err()
             {
-                set_capture_state(false, &mut mouse_capture_enabled, &mut set_mouse_capture);
                 receiver.invalidate("会话导航积压，输入已暂停");
                 return;
             }
@@ -1101,30 +882,22 @@ pub(super) fn execute_clicks_with_encoder_picker_wait(
                 event.received_at,
             );
             match transition {
-                OverlayTransition::Entered(kind) => {
+                OverlayTransition::Entered(_) => {
                     let current_bundle = routing.lock().unwrap().bundle_id.clone();
                     active_picker_context =
                         Some((control_layer, profile_id.to_owned(), current_bundle));
-                    set_capture_state(
-                        kind.captures_mouse(),
-                        &mut mouse_capture_enabled,
-                        &mut set_mouse_capture,
-                    );
                 }
                 OverlayTransition::Cancelled => {
                     active_picker_context = None;
-                    set_capture_state(false, &mut mouse_capture_enabled, &mut set_mouse_capture);
                 }
                 OverlayTransition::None => {}
             }
         }
         if receipts.try_send(receipt).is_err() {
-            set_capture_state(false, &mut mouse_capture_enabled, &mut set_mouse_capture);
             receiver.invalidate("执行回执积压，输入已暂停");
             wake();
             return;
         }
     }
-    set_capture_state(false, &mut mouse_capture_enabled, &mut set_mouse_capture);
     wake();
 }

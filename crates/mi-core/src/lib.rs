@@ -39,8 +39,7 @@ pub use editors::{
 pub use encoder_model_picker::{
     ActiveModelPickerSession, EncoderHoldState, EncoderHoldTimerOutcome, EncoderModelPicker,
     EncoderModelPickerState, EncoderReleaseOutcome, EncoderTurnOutcome, ModelPickerCommand,
-    ENCODER_HOLD_THRESHOLD, MODEL_PICKER_IDLE_TIMEOUT, MOUSE_FLICK_COOLDOWN,
-    MOUSE_FLICK_DX_THRESHOLD, MOUSE_FLICK_HORIZONTAL_DOMINANCE, MOUSE_FLICK_IDLE_RESET,
+    ENCODER_HOLD_THRESHOLD, MODEL_PICKER_IDLE_TIMEOUT,
 };
 pub use firmware_update::{FirmwareAction, FirmwareProjection};
 pub use header::{

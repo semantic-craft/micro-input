@@ -3,10 +3,6 @@ use std::time::{Duration, Instant};
 
 pub const ENCODER_HOLD_THRESHOLD: Duration = Duration::from_millis(350);
 pub const MODEL_PICKER_IDLE_TIMEOUT: Duration = Duration::from_secs(12);
-pub const MOUSE_FLICK_DX_THRESHOLD: f64 = 28.0;
-pub const MOUSE_FLICK_COOLDOWN: Duration = Duration::from_millis(220);
-pub const MOUSE_FLICK_IDLE_RESET: Duration = Duration::from_millis(180);
-pub const MOUSE_FLICK_HORIZONTAL_DOMINANCE: f64 = 1.5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EncoderOverlayKind {
@@ -16,14 +12,6 @@ pub enum EncoderOverlayKind {
 }
 
 impl EncoderOverlayKind {
-    pub const fn captures_mouse(self) -> bool {
-        false
-    }
-
-    pub const fn captures_sectors(self) -> bool {
-        false
-    }
-
     pub fn from_action(action: &ResolvedHostAction) -> Option<Self> {
         match action {
             ResolvedHostAction::AgentCommand { command, .. } => match command.as_str() {
@@ -154,30 +142,10 @@ pub enum ConfirmExecutionDisposition {
 }
 
 #[derive(Clone, Debug, Default)]
-struct MouseFlickState {
-    acc_dx: f64,
-    acc_dy: f64,
-    last_delta_at: Option<Instant>,
-    last_flick_at: Option<Instant>,
-}
-
-impl MouseFlickState {
-    fn reset_accumulators(&mut self) {
-        self.acc_dx = 0.0;
-        self.acc_dy = 0.0;
-    }
-
-    fn clear(&mut self) {
-        *self = Self::default();
-    }
-}
-
-#[derive(Clone, Debug, Default)]
 pub struct EncoderModelPicker {
     next_hold_generation: u64,
     hold: Option<EncoderHoldState>,
     active: Option<ActiveModelPickerSession>,
-    flick: MouseFlickState,
 }
 
 pub type EncoderModelPickerState = EncoderModelPicker;
@@ -227,7 +195,6 @@ impl EncoderModelPicker {
         if self.active.as_ref().is_some_and(|session| {
             now.saturating_duration_since(session.last_activity_at) > MODEL_PICKER_IDLE_TIMEOUT
         }) {
-            self.flick.clear();
             return self.active.take();
         }
         None
@@ -255,10 +222,7 @@ impl EncoderModelPicker {
             )
         });
         let entering_search = next_kind == Some(EncoderOverlayKind::SearchConversations);
-        if self.active.is_some() {
-            self.active = None;
-            self.flick.clear();
-        }
+        self.active = None;
         was_popup_overlay && entering_search
     }
 
@@ -277,7 +241,6 @@ impl EncoderModelPicker {
                     opened_at: now,
                     last_activity_at: now,
                 });
-                self.flick.clear();
                 return OverlayTransition::Entered(kind);
             }
             OverlayTransition::None
@@ -340,7 +303,6 @@ impl EncoderModelPicker {
                 opened_at: now,
                 last_activity_at: now,
             });
-            self.flick.clear();
             return OverlayTransition::Entered(kind);
         }
         OverlayTransition::None
@@ -486,7 +448,6 @@ impl EncoderModelPicker {
             };
         }
         if let Some(active) = self.active.take() {
-            self.flick.clear();
             let command = match active.kind {
                 EncoderOverlayKind::ModelPicker => ModelPickerCommand::ModelPickerConfirm,
                 EncoderOverlayKind::SearchConversations => ModelPickerCommand::SearchConfirm,
@@ -498,81 +459,6 @@ impl EncoderModelPicker {
             };
         }
         EncoderReleaseOutcome::ShortPress
-    }
-
-    pub fn on_mouse_delta(&mut self, dx: f64, dy: f64, now: Instant) -> Option<ModelPickerCommand> {
-        self.expire_if_idle(now);
-        let active = self.active.as_mut()?;
-        if !active.kind.captures_mouse() {
-            return None;
-        }
-        if !dx.is_finite() || !dy.is_finite() || (dx == 0.0 && dy == 0.0) {
-            return None;
-        }
-        if self
-            .flick
-            .last_flick_at
-            .is_some_and(|last| now.saturating_duration_since(last) < MOUSE_FLICK_COOLDOWN)
-        {
-            self.flick.reset_accumulators();
-            self.flick.last_delta_at = Some(now);
-            return None;
-        }
-        if self
-            .flick
-            .last_delta_at
-            .is_some_and(|last| now.saturating_duration_since(last) > MOUSE_FLICK_IDLE_RESET)
-        {
-            self.flick.reset_accumulators();
-        }
-        if (self.flick.acc_dx > 0.0 && dx < 0.0) || (self.flick.acc_dx < 0.0 && dx > 0.0) {
-            self.flick.reset_accumulators();
-        }
-        self.flick.acc_dx += dx;
-        self.flick.acc_dy += dy.abs();
-        self.flick.last_delta_at = Some(now);
-
-        if dy.abs() > dx.abs() && self.flick.acc_dy > self.flick.acc_dx.abs() {
-            self.flick.reset_accumulators();
-            return None;
-        }
-
-        let abs_dx = self.flick.acc_dx.abs();
-        if abs_dx >= MOUSE_FLICK_DX_THRESHOLD
-            && abs_dx >= MOUSE_FLICK_HORIZONTAL_DOMINANCE * self.flick.acc_dy
-        {
-            let cmd = if self.flick.acc_dx > 0.0 {
-                ModelPickerCommand::EffortRight
-            } else {
-                ModelPickerCommand::EffortLeft
-            };
-            self.flick.reset_accumulators();
-            self.flick.last_flick_at = Some(now);
-            active.last_activity_at = now;
-            return Some(cmd);
-        }
-        None
-    }
-
-    pub fn on_sector_direction_while_active(
-        &mut self,
-        binding_id: &str,
-        now: Instant,
-    ) -> Option<ModelPickerCommand> {
-        self.expire_if_idle(now);
-        let active = self.active.as_mut()?;
-        if !active.kind.captures_sectors() {
-            return None;
-        }
-        let cmd = match binding_id {
-            "AG18" => ModelPickerCommand::EffortRight,
-            "AG16" => ModelPickerCommand::EffortLeft,
-            "AG15" => ModelPickerCommand::ModelPickerPrev,
-            "AG17" => ModelPickerCommand::ModelPickerNext,
-            _ => return None,
-        };
-        active.last_activity_at = now;
-        Some(cmd)
     }
 
     pub fn enter_active_session(
@@ -587,12 +473,10 @@ impl EncoderModelPicker {
             opened_at: now,
             last_activity_at: now,
         });
-        self.flick.clear();
     }
 
     pub fn cancel(&mut self) -> Option<ActiveModelPickerSession> {
         self.hold = None;
-        self.flick.clear();
         self.active.take()
     }
 }
@@ -767,41 +651,9 @@ mod tests {
     }
 
     #[test]
-    fn mouse_deltas_never_intercept_hardware_mouse_pointer_even_while_model_picker_active() {
+    fn idle_timeout_and_cancel_behave_deterministically() {
         let mut picker = EncoderModelPicker::new();
         let t0 = Instant::now();
-
-        assert!(!EncoderOverlayKind::ModelPicker.captures_mouse());
-        assert!(!EncoderOverlayKind::SearchConversations.captures_mouse());
-        assert_eq!(picker.on_mouse_delta(40.0, 0.0, t0), None);
-
-        let gen = picker.on_encoder_press(9, t0);
-        picker.on_hold_timer(
-            gen,
-            Some("antigravity"),
-            true,
-            t0 + Duration::from_millis(350),
-        );
-        picker.apply_hold_execution_outcome(
-            "antigravity",
-            Some(EncoderOverlayKind::ModelPicker),
-            true,
-            t0 + Duration::from_millis(350),
-        );
-
-        let mut now = t0 + Duration::from_millis(400);
-        for (dx, dy) in [(15.0, 2.0), (25.0, -2.0), (-40.0, 0.0), (50.0, 0.0)] {
-            now += Duration::from_millis(16);
-            assert_eq!(picker.on_mouse_delta(dx, dy, now), None);
-        }
-    }
-
-    #[test]
-    fn sector_directions_idle_timeout_and_cancel_behave_deterministically() {
-        let mut picker = EncoderModelPicker::new();
-        let t0 = Instant::now();
-        assert!(!EncoderOverlayKind::ModelPicker.captures_sectors());
-        assert!(!EncoderOverlayKind::SearchConversations.captures_sectors());
 
         let gen = picker.on_encoder_press(5, t0);
         picker.on_hold_timer(
@@ -822,20 +674,6 @@ mod tests {
             true,
             t0 + Duration::from_millis(400),
         );
-
-        let t1 = t0 + Duration::from_secs(1);
-        for (idx, binding) in ["AG15", "AG17", "AG18", "AG16", "AG00"]
-            .into_iter()
-            .enumerate()
-        {
-            assert_eq!(
-                picker.on_sector_direction_while_active(
-                    binding,
-                    t1 + Duration::from_millis(idx as u64 * 50)
-                ),
-                None
-            );
-        }
 
         let t_expired =
             t0 + Duration::from_millis(350) + Duration::from_secs(12) + Duration::from_millis(1);
@@ -864,7 +702,7 @@ mod tests {
     }
 
     #[test]
-    fn search_conversations_overlay_disables_mouse_and_sectors_but_routes_turns_and_confirm() {
+    fn search_conversations_overlay_routes_turns_and_confirm() {
         let mut picker = EncoderModelPicker::new();
         let t0 = Instant::now();
 
@@ -873,20 +711,6 @@ mod tests {
         assert_eq!(
             picker.active_kind(t0),
             Some(EncoderOverlayKind::SearchConversations)
-        );
-
-        assert_eq!(
-            picker.on_mouse_delta(50.0, 0.0, t0 + Duration::from_millis(10)),
-            None
-        );
-
-        assert_eq!(
-            picker.on_sector_direction_while_active("AG15", t0 + Duration::from_millis(20)),
-            None
-        );
-        assert_eq!(
-            picker.on_sector_direction_while_active("AG18", t0 + Duration::from_millis(30)),
-            None
         );
 
         assert_eq!(
@@ -930,7 +754,7 @@ mod tests {
     }
 
     #[test]
-    fn model_picker_to_search_long_hold_transition_signals_escape_and_resets_capture() {
+    fn model_picker_to_search_long_hold_transition_signals_escape() {
         let mut picker = EncoderModelPicker::new();
         let t0 = Instant::now();
 
@@ -986,10 +810,6 @@ mod tests {
                 OverlayTransition::Entered(EncoderOverlayKind::ModelPicker)
             );
             assert!(picker.is_active(t0));
-            assert_eq!(
-                picker.on_mouse_delta(32.0, 0.0, t0 + Duration::from_millis(20)),
-                None
-            );
         }
 
         picker.on_encoder_press(10, t0 + Duration::from_millis(60));

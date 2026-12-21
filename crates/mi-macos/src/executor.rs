@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::io::{self, Write};
 use std::path::Path;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -196,23 +196,6 @@ type CFDictionaryRef = *const std::ffi::c_void;
 #[cfg(target_os = "macos")]
 type CFArrayRef = *const std::ffi::c_void;
 #[cfg(target_os = "macos")]
-type CFMachPortRef = *mut std::ffi::c_void;
-#[cfg(target_os = "macos")]
-type CFRunLoopRef = *mut std::ffi::c_void;
-#[cfg(target_os = "macos")]
-type CFRunLoopSourceRef = *mut std::ffi::c_void;
-#[cfg(target_os = "macos")]
-type CGEventTapProxy = *mut std::ffi::c_void;
-#[cfg(target_os = "macos")]
-type CGEventMask = u64;
-#[cfg(target_os = "macos")]
-type CGEventTapCallBack = unsafe extern "C" fn(
-    proxy: CGEventTapProxy,
-    event_type: u32,
-    event: CGEventRef,
-    user_info: *mut std::ffi::c_void,
-) -> CGEventRef;
-#[cfg(target_os = "macos")]
 type CFIndex = isize;
 #[cfg(target_os = "macos")]
 type AXError = i32;
@@ -276,44 +259,11 @@ const CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE: i32 = 1;
 #[cfg(target_os = "macos")]
 const CG_HID_EVENT_TAP: u32 = 0;
 #[cfg(target_os = "macos")]
-const CG_SESSION_EVENT_TAP: u32 = 1;
-#[cfg(target_os = "macos")]
-const CG_HEAD_INSERT_EVENT_TAP: u32 = 0;
-#[cfg(target_os = "macos")]
-const CG_EVENT_TAP_OPTION_DEFAULT: u32 = 0;
-#[cfg(target_os = "macos")]
-const CG_EVENT_TAP_OPTION_LISTEN_ONLY: u32 = 1;
-#[cfg(target_os = "macos")]
-const CG_EVENT_TAP_DISABLED_BY_TIMEOUT: u32 = 0xFFFF_FFFE;
-#[cfg(target_os = "macos")]
-const CG_EVENT_TAP_DISABLED_BY_USER_INPUT: u32 = 0xFFFF_FFFF;
-#[cfg(target_os = "macos")]
-const K_CG_MOUSE_EVENT_DELTA_X: u32 = 4;
-#[cfg(target_os = "macos")]
-const K_CG_MOUSE_EVENT_DELTA_Y: u32 = 5;
-#[cfg(target_os = "macos")]
-const MAX_MODEL_PICKER_MOUSE_DELTAS: usize = 256;
-#[cfg(target_os = "macos")]
 const CG_SCROLL_EVENT_UNIT_LINE: u32 = 1;
 #[cfg(target_os = "macos")]
 const K_AX_ERROR_SUCCESS: AXError = 0;
 #[cfg(target_os = "macos")]
 const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
-
-#[cfg(target_os = "macos")]
-#[repr(C)]
-struct CFRunLoopSourceContext {
-    version: CFIndex,
-    info: *mut std::ffi::c_void,
-    retain: Option<unsafe extern "C" fn(*const std::ffi::c_void) -> *const std::ffi::c_void>,
-    release: Option<unsafe extern "C" fn(*const std::ffi::c_void)>,
-    copy_description: Option<unsafe extern "C" fn(*const std::ffi::c_void) -> CFTypeRef>,
-    equal: Option<unsafe extern "C" fn(*const std::ffi::c_void, *const std::ffi::c_void) -> u8>,
-    hash: Option<unsafe extern "C" fn(*const std::ffi::c_void) -> usize>,
-    schedule: Option<unsafe extern "C" fn(*mut std::ffi::c_void, CFRunLoopRef, CFStringRef)>,
-    cancel: Option<unsafe extern "C" fn(*mut std::ffi::c_void, CFRunLoopRef, CFStringRef)>,
-    perform: Option<unsafe extern "C" fn(*mut std::ffi::c_void)>,
-}
 
 /// CoreGraphics wildcard mask (`kCGEventMaskForAllEvents`).
 pub const CG_EVENT_MASK_FOR_ALL_EVENTS: u64 = !0u64;
@@ -371,16 +321,6 @@ impl SafeEventMask {
     pub const fn bits(self) -> u64 {
         self.0
     }
-
-    #[cfg(target_os = "macos")]
-    const fn ephemeral_model_picker_mouse_moved() -> Self {
-        Self(1u64 << CG_EVENT_TYPE_MOUSE_MOVED)
-    }
-}
-
-#[cfg(target_os = "macos")]
-unsafe extern "C" fn tap_stop_source_perform(_info: *mut std::ffi::c_void) {
-    CFRunLoopStop(CFRunLoopGetCurrent());
 }
 
 #[cfg(target_os = "macos")]
@@ -412,39 +352,9 @@ unsafe extern "C" {
     static kCFBooleanFalse: CFTypeRef;
     static kCFTypeDictionaryKeyCallBacks: u8;
     static kCFTypeDictionaryValueCallBacks: u8;
-    static kCFRunLoopCommonModes: CFStringRef;
-    static kCFRunLoopDefaultMode: CFStringRef;
     fn CGEventSourceCreate(state_id: i32) -> CGEventSourceRef;
     fn CGEventCreate(source: CGEventSourceRef) -> CGEventRef;
     fn CGEventGetLocation(event: CGEventRef) -> CGPoint;
-    fn CGEventGetDoubleValueField(event: CGEventRef, field: u32) -> f64;
-    fn CGEventTapCreate(
-        tap: u32,
-        place: u32,
-        options: u32,
-        events_of_interest: CGEventMask,
-        callback: CGEventTapCallBack,
-        user_info: *mut std::ffi::c_void,
-    ) -> CFMachPortRef;
-    fn CGEventTapEnable(tap: CFMachPortRef, enable: bool);
-    fn CFMachPortCreateRunLoopSource(
-        allocator: CFTypeRef,
-        port: CFMachPortRef,
-        order: CFIndex,
-    ) -> CFRunLoopSourceRef;
-    fn CFMachPortInvalidate(port: CFMachPortRef);
-    fn CFRunLoopGetCurrent() -> CFRunLoopRef;
-    fn CFRunLoopSourceCreate(
-        allocator: CFTypeRef,
-        order: CFIndex,
-        context: *mut CFRunLoopSourceContext,
-    ) -> CFRunLoopSourceRef;
-    fn CFRunLoopSourceSignal(source: CFRunLoopSourceRef);
-    fn CFRunLoopAddSource(rl: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFStringRef);
-    fn CFRunLoopRemoveSource(rl: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFStringRef);
-    fn CFRunLoopRunInMode(mode: CFStringRef, seconds: f64, return_after_source_handled: u8) -> i32;
-    fn CFRunLoopWakeUp(rl: CFRunLoopRef);
-    fn CFRunLoopStop(rl: CFRunLoopRef);
     fn CGEventCreateMouseEvent(
         source: CGEventSourceRef,
         mouse_type: u32,
@@ -1068,10 +978,6 @@ pub trait HostOsDriver: Send + Sync {
         infer_managed_adapter_from_profile_id(profile_id).unwrap_or("antigravity")
     }
     fn set_isolated_mode(&self, _isolated: bool) {}
-    fn set_model_picker_mouse_capture(&self, _enabled: bool) {}
-    fn drain_model_picker_mouse_deltas(&self) -> Vec<(f64, f64)> {
-        Vec::new()
-    }
 }
 
 fn infer_managed_adapter_from_profile_id(profile_id: &str) -> Option<&'static str> {
@@ -1115,322 +1021,6 @@ fn clamp_point_to_rects(point: (f64, f64), rects: &[(f64, f64, f64, f64)]) -> (f
     }
     best.map_or(point, |(clamped, _)| clamped)
 }
-
-#[cfg(target_os = "macos")]
-struct TapCallbackContext {
-    active: AtomicBool,
-    suppress_mouse_moved: AtomicBool,
-    tap_port: AtomicUsize,
-    run_loop_addr: AtomicUsize,
-    stop_source_addr: AtomicUsize,
-    deltas: Arc<Mutex<Vec<(f64, f64)>>>,
-}
-
-#[cfg(target_os = "macos")]
-unsafe extern "C" fn model_picker_mouse_tap_callback(
-    _proxy: CGEventTapProxy,
-    event_type: u32,
-    event: CGEventRef,
-    user_info: *mut std::ffi::c_void,
-) -> CGEventRef {
-    if user_info.is_null() || event.is_null() {
-        return event;
-    }
-    let ctx = &*(user_info as *const TapCallbackContext);
-    if !ctx.active.load(Ordering::Acquire) {
-        return event;
-    }
-    if event_type == CG_EVENT_TAP_DISABLED_BY_TIMEOUT {
-        let port = ctx.tap_port.load(Ordering::Acquire) as CFMachPortRef;
-        if !port.is_null() {
-            CGEventTapEnable(port, true);
-        }
-        return event;
-    }
-    if event_type == CG_EVENT_TAP_DISABLED_BY_USER_INPUT {
-        return event;
-    }
-    if event_type == CG_EVENT_MOUSE_MOVED {
-        let dx = CGEventGetDoubleValueField(event, K_CG_MOUSE_EVENT_DELTA_X);
-        let dy = CGEventGetDoubleValueField(event, K_CG_MOUSE_EVENT_DELTA_Y);
-        if (dx != 0.0 || dy != 0.0) && dx.is_finite() && dy.is_finite() {
-            if let Ok(mut queue) = ctx.deltas.lock() {
-                if queue.len() >= MAX_MODEL_PICKER_MOUSE_DELTAS {
-                    let drop_count = queue.len() + 1 - MAX_MODEL_PICKER_MOUSE_DELTAS;
-                    queue.drain(0..drop_count);
-                }
-                queue.push((dx, dy));
-            }
-        }
-        if ctx.suppress_mouse_moved.load(Ordering::Acquire) {
-            return std::ptr::null_mut();
-        }
-    }
-    event
-}
-
-#[cfg(target_os = "macos")]
-trait TapRuntime: Send + Sync + 'static {
-    unsafe fn create_tap(
-        &self,
-        options: u32,
-        mask: SafeEventMask,
-        ctx: *mut std::ffi::c_void,
-    ) -> CFMachPortRef;
-    unsafe fn create_source(&self, tap: CFMachPortRef) -> CFRunLoopSourceRef;
-    unsafe fn create_stop_source(&self) -> CFRunLoopSourceRef;
-    unsafe fn invalidate_port(&self, tap: CFMachPortRef);
-    unsafe fn current_run_loop(&self) -> CFRunLoopRef;
-    unsafe fn add_source(&self, rl: CFRunLoopRef, source: CFRunLoopSourceRef);
-    unsafe fn remove_source(&self, rl: CFRunLoopRef, source: CFRunLoopSourceRef);
-    unsafe fn enable_tap(&self, tap: CFMachPortRef, enable: bool);
-    unsafe fn run_loop_once(&self);
-    unsafe fn stop_run_loop(&self, rl: CFRunLoopRef, stop_source: CFRunLoopSourceRef);
-    unsafe fn retain_cf(&self, cf: CFTypeRef) -> CFTypeRef;
-    unsafe fn release_cf(&self, cf: CFTypeRef);
-}
-
-#[cfg(target_os = "macos")]
-struct LiveTapRuntime;
-
-#[cfg(target_os = "macos")]
-impl TapRuntime for LiveTapRuntime {
-    unsafe fn create_tap(
-        &self,
-        options: u32,
-        mask: SafeEventMask,
-        ctx: *mut std::ffi::c_void,
-    ) -> CFMachPortRef {
-        CGEventTapCreate(
-            CG_SESSION_EVENT_TAP,
-            CG_HEAD_INSERT_EVENT_TAP,
-            options,
-            mask.bits(),
-            model_picker_mouse_tap_callback,
-            ctx,
-        )
-    }
-    unsafe fn create_source(&self, tap: CFMachPortRef) -> CFRunLoopSourceRef {
-        CFMachPortCreateRunLoopSource(std::ptr::null(), tap, 0)
-    }
-    unsafe fn create_stop_source(&self) -> CFRunLoopSourceRef {
-        let mut ctx = CFRunLoopSourceContext {
-            version: 0,
-            info: std::ptr::null_mut(),
-            retain: None,
-            release: None,
-            copy_description: None,
-            equal: None,
-            hash: None,
-            schedule: None,
-            cancel: None,
-            perform: Some(tap_stop_source_perform),
-        };
-        CFRunLoopSourceCreate(std::ptr::null(), 0, &mut ctx)
-    }
-    unsafe fn invalidate_port(&self, tap: CFMachPortRef) {
-        CFMachPortInvalidate(tap);
-    }
-    unsafe fn current_run_loop(&self) -> CFRunLoopRef {
-        CFRunLoopGetCurrent()
-    }
-    unsafe fn add_source(&self, rl: CFRunLoopRef, source: CFRunLoopSourceRef) {
-        CFRunLoopAddSource(rl, source, kCFRunLoopCommonModes);
-    }
-    unsafe fn remove_source(&self, rl: CFRunLoopRef, source: CFRunLoopSourceRef) {
-        CFRunLoopRemoveSource(rl, source, kCFRunLoopCommonModes);
-    }
-    unsafe fn enable_tap(&self, tap: CFMachPortRef, enable: bool) {
-        CGEventTapEnable(tap, enable);
-    }
-    unsafe fn run_loop_once(&self) {
-        let _ = CFRunLoopRunInMode(kCFRunLoopDefaultMode, 3600.0, 0);
-    }
-    unsafe fn stop_run_loop(&self, rl: CFRunLoopRef, stop_source: CFRunLoopSourceRef) {
-        if !stop_source.is_null() {
-            CFRunLoopSourceSignal(stop_source);
-        }
-        CFRunLoopWakeUp(rl);
-        CFRunLoopStop(rl);
-    }
-    unsafe fn retain_cf(&self, cf: CFTypeRef) -> CFTypeRef {
-        CFRetain(cf)
-    }
-    unsafe fn release_cf(&self, cf: CFTypeRef) {
-        CFRelease(cf);
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn cleanup_mouse_tap(
-    ctx_ptr: *mut TapCallbackContext,
-    join_handle: Option<std::thread::JoinHandle<()>>,
-    runtime: &dyn TapRuntime,
-) {
-    unsafe {
-        (*ctx_ptr).active.store(false, Ordering::SeqCst);
-        let rl_addr = (*ctx_ptr).run_loop_addr.load(Ordering::SeqCst);
-        let stop_src_addr = (*ctx_ptr).stop_source_addr.load(Ordering::SeqCst);
-        if rl_addr != 0 {
-            runtime.stop_run_loop(rl_addr as CFRunLoopRef, stop_src_addr as CFRunLoopSourceRef);
-        }
-        if let Some(handle) = join_handle {
-            let _ = handle.join();
-        }
-        let retained_stop_src = (*ctx_ptr).stop_source_addr.swap(0, Ordering::AcqRel);
-        if retained_stop_src != 0 {
-            runtime.release_cf(retained_stop_src as CFTypeRef);
-        }
-        let retained_rl = (*ctx_ptr).run_loop_addr.swap(0, Ordering::AcqRel);
-        if retained_rl != 0 {
-            runtime.release_cf(retained_rl as CFTypeRef);
-        }
-        drop(Box::from_raw(ctx_ptr));
-    }
-}
-
-#[cfg(target_os = "macos")]
-struct ModelPickerMouseTap {
-    ctx_ptr: *mut TapCallbackContext,
-    join_handle: Option<std::thread::JoinHandle<()>>,
-    runtime: Arc<dyn TapRuntime>,
-}
-
-#[cfg(target_os = "macos")]
-unsafe impl Send for ModelPickerMouseTap {}
-
-#[cfg(target_os = "macos")]
-impl ModelPickerMouseTap {
-    fn start(deltas: Arc<Mutex<Vec<(f64, f64)>>>) -> Option<Self> {
-        Self::start_with_runtime(deltas, Arc::new(LiveTapRuntime), Duration::from_millis(500))
-    }
-
-    fn start_with_runtime(
-        deltas: Arc<Mutex<Vec<(f64, f64)>>>,
-        runtime: Arc<dyn TapRuntime>,
-        timeout: Duration,
-    ) -> Option<Self> {
-        if let Ok(mut queue) = deltas.lock() {
-            queue.clear();
-        }
-        let ctx_ptr = Box::into_raw(Box::new(TapCallbackContext {
-            active: AtomicBool::new(true),
-            suppress_mouse_moved: AtomicBool::new(true),
-            tap_port: AtomicUsize::new(0),
-            run_loop_addr: AtomicUsize::new(0),
-            stop_source_addr: AtomicUsize::new(0),
-            deltas,
-        }));
-        let ctx_addr = ctx_ptr as usize;
-        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<bool>(1);
-        let worker_runtime = Arc::clone(&runtime);
-        let handle = std::thread::Builder::new()
-            .name("mi-model-picker-mouse-tap".into())
-            .spawn(move || unsafe {
-                let ctx = &*(ctx_addr as *const TapCallbackContext);
-                if !ctx.active.load(Ordering::SeqCst) {
-                    let _ = ready_tx.send(false);
-                    return;
-                }
-                let mask = SafeEventMask::ephemeral_model_picker_mouse_moved();
-                let mut tap = worker_runtime.create_tap(
-                    CG_EVENT_TAP_OPTION_DEFAULT,
-                    mask,
-                    ctx_addr as *mut std::ffi::c_void,
-                );
-                if tap.is_null() {
-                    ctx.suppress_mouse_moved.store(false, Ordering::Release);
-                    tap = worker_runtime.create_tap(
-                        CG_EVENT_TAP_OPTION_LISTEN_ONLY,
-                        mask,
-                        ctx_addr as *mut std::ffi::c_void,
-                    );
-                }
-                if tap.is_null() {
-                    let _ = ready_tx.send(false);
-                    return;
-                }
-                let source = worker_runtime.create_source(tap);
-                if source.is_null() {
-                    worker_runtime.invalidate_port(tap);
-                    worker_runtime.release_cf(tap as CFTypeRef);
-                    let _ = ready_tx.send(false);
-                    return;
-                }
-                ctx.tap_port.store(tap as usize, Ordering::Release);
-                let rl = worker_runtime.current_run_loop();
-                if rl.is_null() {
-                    worker_runtime.invalidate_port(tap);
-                    worker_runtime.release_cf(source as CFTypeRef);
-                    worker_runtime.release_cf(tap as CFTypeRef);
-                    let _ = ready_tx.send(false);
-                    return;
-                }
-                let stop_source = worker_runtime.create_stop_source();
-                if !stop_source.is_null() {
-                    worker_runtime.add_source(rl, stop_source);
-                    worker_runtime.retain_cf(stop_source as CFTypeRef);
-                    ctx.stop_source_addr
-                        .store(stop_source as usize, Ordering::SeqCst);
-                }
-                worker_runtime.retain_cf(rl as CFTypeRef);
-                ctx.run_loop_addr.store(rl as usize, Ordering::SeqCst);
-                if !ctx.active.load(Ordering::SeqCst) {
-                    if !stop_source.is_null() {
-                        worker_runtime.remove_source(rl, stop_source);
-                        worker_runtime.release_cf(stop_source as CFTypeRef);
-                    }
-                    worker_runtime.invalidate_port(tap);
-                    worker_runtime.release_cf(source as CFTypeRef);
-                    worker_runtime.release_cf(tap as CFTypeRef);
-                    let _ = ready_tx.send(false);
-                    return;
-                }
-                worker_runtime.add_source(rl, source);
-                worker_runtime.enable_tap(tap, true);
-                if ready_tx.send(true).is_ok() {
-                    while ctx.active.load(Ordering::Acquire) {
-                        worker_runtime.run_loop_once();
-                    }
-                }
-                worker_runtime.enable_tap(tap, false);
-                worker_runtime.remove_source(rl, source);
-                if !stop_source.is_null() {
-                    worker_runtime.remove_source(rl, stop_source);
-                    worker_runtime.release_cf(stop_source as CFTypeRef);
-                }
-                worker_runtime.invalidate_port(tap);
-                worker_runtime.release_cf(source as CFTypeRef);
-                worker_runtime.release_cf(tap as CFTypeRef);
-            })
-            .ok();
-        let Some(handle) = handle else {
-            cleanup_mouse_tap(ctx_ptr, None, runtime.as_ref());
-            return None;
-        };
-        match ready_rx.recv_timeout(timeout) {
-            Ok(true) => Some(Self {
-                ctx_ptr,
-                join_handle: Some(handle),
-                runtime,
-            }),
-            Ok(false) | Err(_) => {
-                cleanup_mouse_tap(ctx_ptr, Some(handle), runtime.as_ref());
-                None
-            }
-        }
-    }
-}
-
-#[cfg(target_os = "macos")]
-impl Drop for ModelPickerMouseTap {
-    fn drop(&mut self) {
-        cleanup_mouse_tap(self.ctx_ptr, self.join_handle.take(), self.runtime.as_ref());
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-struct ModelPickerMouseTap;
 
 pub(crate) fn is_sensitive_pasteboard_type(uti: &str) -> bool {
     uti.eq_ignore_ascii_case("org.nspasteboard.ConcealedType")
@@ -2215,8 +1805,6 @@ pub struct MacOsSystemDriver {
     #[cfg(target_os = "macos")]
     rex_controls: Mutex<crate::rex::RexControls>,
     isolated: AtomicBool,
-    model_picker_mouse_deltas: Arc<Mutex<Vec<(f64, f64)>>>,
-    model_picker_mouse_tap: Mutex<Option<ModelPickerMouseTap>>,
     last_mouse_click: Mutex<Option<LastMouseClickState>>,
 }
 
@@ -2246,17 +1834,7 @@ impl Default for MacOsSystemDriver {
             #[cfg(target_os = "macos")]
             rex_controls: Mutex::default(),
             isolated: AtomicBool::new(false),
-            model_picker_mouse_deltas: Arc::new(Mutex::new(Vec::new())),
-            model_picker_mouse_tap: Mutex::new(None),
             last_mouse_click: Mutex::new(None),
-        }
-    }
-}
-
-impl Drop for MacOsSystemDriver {
-    fn drop(&mut self) {
-        if let Ok(mut tap) = self.model_picker_mouse_tap.lock() {
-            let _ = tap.take();
         }
     }
 }
@@ -2272,8 +1850,6 @@ impl MacOsSystemDriver {
             #[cfg(target_os = "macos")]
             rex_controls: Mutex::default(),
             isolated: AtomicBool::new(true),
-            model_picker_mouse_deltas: Arc::new(Mutex::new(Vec::new())),
-            model_picker_mouse_tap: Mutex::new(None),
             last_mouse_click: Mutex::new(None),
         }
     }
@@ -2289,8 +1865,6 @@ impl MacOsSystemDriver {
             #[cfg(target_os = "macos")]
             rex_controls: Mutex::default(),
             isolated: AtomicBool::new(true),
-            model_picker_mouse_deltas: Arc::new(Mutex::new(Vec::new())),
-            model_picker_mouse_tap: Mutex::new(None),
             last_mouse_click: Mutex::new(None),
         }
     }
@@ -2307,12 +1881,6 @@ impl MacOsSystemDriver {
         adapter: &str,
     ) -> Result<ManagedControlReadiness, String> {
         self.managed_controls.inspect(adapter)
-    }
-
-    pub fn inject_model_picker_mouse_delta(&self, dx: f64, dy: f64) {
-        if let Ok(mut queue) = self.model_picker_mouse_deltas.lock() {
-            queue.push((dx, dy));
-        }
     }
 }
 
@@ -3142,37 +2710,6 @@ impl HostOsDriver for MacOsSystemDriver {
 
     fn set_isolated_mode(&self, isolated: bool) {
         self.isolated.store(isolated, Ordering::SeqCst);
-        if isolated {
-            self.set_model_picker_mouse_capture(false);
-        }
-    }
-
-    fn set_model_picker_mouse_capture(&self, enabled: bool) {
-        let Ok(mut slot) = self.model_picker_mouse_tap.lock() else {
-            return;
-        };
-        if !enabled {
-            let _ = slot.take();
-            if let Ok(mut queue) = self.model_picker_mouse_deltas.lock() {
-                queue.clear();
-            }
-            return;
-        }
-        if self.is_isolated_environment() || !self.is_accessibility_trusted() {
-            let _ = slot.take();
-            return;
-        }
-        #[cfg(target_os = "macos")]
-        if slot.is_none() {
-            *slot = ModelPickerMouseTap::start(Arc::clone(&self.model_picker_mouse_deltas));
-        }
-    }
-
-    fn drain_model_picker_mouse_deltas(&self) -> Vec<(f64, f64)> {
-        self.model_picker_mouse_deltas
-            .lock()
-            .map(|mut queue| std::mem::take(&mut *queue))
-            .unwrap_or_default()
     }
 }
 
@@ -3240,8 +2777,6 @@ struct RecordingState {
     clipboard_write_error: Option<String>,
     active_conversation_id_result: Option<Result<String, String>>,
     events: Vec<RecordedOsEvent>,
-    model_picker_mouse_capture: bool,
-    model_picker_mouse_deltas: Vec<(f64, f64)>,
 }
 
 #[derive(Debug, Clone)]
@@ -3269,8 +2804,6 @@ impl RecordingOsDriver {
                 clipboard_write_error: None,
                 active_conversation_id_result: None,
                 events: Vec::new(),
-                model_picker_mouse_capture: false,
-                model_picker_mouse_deltas: Vec::new(),
             })),
         }
     }
@@ -3281,17 +2814,6 @@ impl RecordingOsDriver {
 
     pub fn set_active_conversation_id_result(&self, result: Option<Result<String, String>>) {
         self.state.lock().unwrap().active_conversation_id_result = result;
-    }
-
-    pub fn push_model_picker_mouse_delta(&self, dx: f64, dy: f64) {
-        let mut st = self.state.lock().unwrap();
-        if st.model_picker_mouse_capture {
-            st.model_picker_mouse_deltas.push((dx, dy));
-        }
-    }
-
-    pub fn is_model_picker_mouse_capture_enabled(&self) -> bool {
-        self.state.lock().unwrap().model_picker_mouse_capture
     }
 
     pub fn set_accessibility_trusted(&self, trusted: bool) {
@@ -3659,19 +3181,6 @@ impl HostOsDriver for RecordingOsDriver {
         self.send_model_picker_key(adapter, KEY_CODE_RETURN)?;
         Ok(ModelPickerConfirmResult::Confirmed)
     }
-
-    fn set_model_picker_mouse_capture(&self, enabled: bool) {
-        let mut st = self.state.lock().unwrap();
-        st.model_picker_mouse_capture = enabled;
-        if !enabled {
-            st.model_picker_mouse_deltas.clear();
-        }
-    }
-
-    fn drain_model_picker_mouse_deltas(&self) -> Vec<(f64, f64)> {
-        let mut st = self.state.lock().unwrap();
-        std::mem::take(&mut st.model_picker_mouse_deltas)
-    }
 }
 
 pub(crate) struct ActionDescriptor {
@@ -3962,21 +3471,9 @@ impl<D: HostOsDriver> LiveHostActionExecutor<D> {
     pub fn set_isolated_mode(&self, isolated: bool) {
         self.driver.set_isolated_mode(isolated);
     }
-
-    pub fn set_model_picker_mouse_capture(&self, enabled: bool) {
-        self.driver.set_model_picker_mouse_capture(enabled);
-    }
-
-    pub fn drain_model_picker_mouse_deltas(&self) -> Vec<(f64, f64)> {
-        self.driver.drain_model_picker_mouse_deltas()
-    }
 }
 
 impl LiveHostActionExecutor<MacOsSystemDriver> {
-    pub fn inject_model_picker_mouse_delta(&self, dx: f64, dy: f64) {
-        self.driver.inject_model_picker_mouse_delta(dx, dy);
-    }
-
     pub fn set_unconfirmed_apple_fn_release_for_test(&self, input: Option<HeldInputId>) {
         if !self.driver.isolated.load(Ordering::Acquire) {
             return;
@@ -3999,7 +3496,6 @@ impl LiveHostActionExecutor<MacOsSystemDriver> {
 impl<D: HostOsDriver> LiveHostActionExecutor<D> {
     pub fn stop_owned_actions(&self) -> Result<(), String> {
         let _execution = self.execution_lock.lock().unwrap();
-        self.driver.set_model_picker_mouse_capture(false);
         let mut held = self.held_apple_fn_bindings.lock().unwrap();
         let released = if held.is_empty() {
             Ok(())
@@ -5823,115 +5319,6 @@ mod serialized_effect_tests {
                 | RecordedOsEvent::RestoreClipboard { .. }
                 | RecordedOsEvent::PostKeyShortcut { .. }
         )));
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn model_picker_mouse_tap_timeout_and_drop_balance_run_loop_retains() {
-        struct MockTapRuntime {
-            delay_before_run_loop: Duration,
-            retains: AtomicUsize,
-            releases: AtomicUsize,
-            stops: AtomicUsize,
-            tap_releases: AtomicUsize,
-            source_releases: AtomicUsize,
-        }
-
-        impl MockTapRuntime {
-            fn new(delay_before_run_loop: Duration) -> Self {
-                Self {
-                    delay_before_run_loop,
-                    retains: AtomicUsize::new(0),
-                    releases: AtomicUsize::new(0),
-                    stops: AtomicUsize::new(0),
-                    tap_releases: AtomicUsize::new(0),
-                    source_releases: AtomicUsize::new(0),
-                }
-            }
-        }
-
-        impl TapRuntime for MockTapRuntime {
-            unsafe fn create_tap(
-                &self,
-                _options: u32,
-                _mask: SafeEventMask,
-                _ctx: *mut std::ffi::c_void,
-            ) -> CFMachPortRef {
-                0x1001 as CFMachPortRef
-            }
-            unsafe fn create_source(&self, _tap: CFMachPortRef) -> CFRunLoopSourceRef {
-                0x2002 as CFRunLoopSourceRef
-            }
-            unsafe fn create_stop_source(&self) -> CFRunLoopSourceRef {
-                0x4004 as CFRunLoopSourceRef
-            }
-            unsafe fn invalidate_port(&self, _tap: CFMachPortRef) {}
-            unsafe fn current_run_loop(&self) -> CFRunLoopRef {
-                if !self.delay_before_run_loop.is_zero() {
-                    std::thread::sleep(self.delay_before_run_loop);
-                }
-                0x3003 as CFRunLoopRef
-            }
-            unsafe fn add_source(&self, _rl: CFRunLoopRef, _source: CFRunLoopSourceRef) {}
-            unsafe fn remove_source(&self, _rl: CFRunLoopRef, _source: CFRunLoopSourceRef) {}
-            unsafe fn enable_tap(&self, _tap: CFMachPortRef, _enable: bool) {}
-            unsafe fn run_loop_once(&self) {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            unsafe fn stop_run_loop(&self, _rl: CFRunLoopRef, _stop_source: CFRunLoopSourceRef) {
-                self.stops.fetch_add(1, Ordering::SeqCst);
-            }
-            unsafe fn retain_cf(&self, cf: CFTypeRef) -> CFTypeRef {
-                if cf as usize == 0x3003 {
-                    self.retains.fetch_add(1, Ordering::SeqCst);
-                }
-                cf
-            }
-            unsafe fn release_cf(&self, cf: CFTypeRef) {
-                match cf as usize {
-                    0x1001 => {
-                        self.tap_releases.fetch_add(1, Ordering::SeqCst);
-                    }
-                    0x2002 => {
-                        self.source_releases.fetch_add(1, Ordering::SeqCst);
-                    }
-                    0x3003 => {
-                        self.releases.fetch_add(1, Ordering::SeqCst);
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        let deltas = Arc::new(Mutex::new(Vec::new()));
-        let timeout_rt = Arc::new(MockTapRuntime::new(Duration::from_millis(30)));
-        assert!(ModelPickerMouseTap::start_with_runtime(
-            Arc::clone(&deltas),
-            Arc::clone(&timeout_rt) as Arc<dyn TapRuntime>,
-            Duration::from_millis(1),
-        )
-        .is_none());
-        assert_eq!(
-            timeout_rt.retains.load(Ordering::SeqCst),
-            timeout_rt.releases.load(Ordering::SeqCst),
-            "timed-out tap setup must balance CFRetain/CFRelease on CFRunLoopRef"
-        );
-        assert_eq!(timeout_rt.tap_releases.load(Ordering::SeqCst), 1);
-        assert_eq!(timeout_rt.source_releases.load(Ordering::SeqCst), 1);
-
-        let live_rt = Arc::new(MockTapRuntime::new(Duration::ZERO));
-        let tap = ModelPickerMouseTap::start_with_runtime(
-            Arc::clone(&deltas),
-            Arc::clone(&live_rt) as Arc<dyn TapRuntime>,
-            Duration::from_millis(200),
-        )
-        .expect("live mock tap should start");
-        assert_eq!(live_rt.retains.load(Ordering::SeqCst), 1);
-        drop(tap);
-        assert_eq!(live_rt.stops.load(Ordering::SeqCst), 1);
-        assert_eq!(live_rt.releases.load(Ordering::SeqCst), 1);
-        assert_eq!(live_rt.tap_releases.load(Ordering::SeqCst), 1);
-        assert_eq!(live_rt.source_releases.load(Ordering::SeqCst), 1);
     }
 
     #[test]

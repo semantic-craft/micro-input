@@ -433,7 +433,6 @@ mod store_unit_tests {
             )
             .expect("idle short press opens search");
         assert_eq!(short_search.detail, "antigravity/search");
-        assert!(!store.is_model_picker_mouse_capture_enabled());
         assert_eq!(
             store
                 .encoder_model_picker
@@ -474,7 +473,6 @@ mod store_unit_tests {
             )
             .expect("idle CCW turn enters model picker");
         assert_eq!(turn_receipt.detail, "antigravity/model-picker-prev");
-        assert!(!store.is_model_picker_mouse_capture_enabled());
 
         let closed_receipt = HostActionReceipt {
             action_type: "agent_command".into(),
@@ -490,7 +488,6 @@ mod store_unit_tests {
             store.finalize_encoder_confirm_outcome(Some(&closed_receipt)),
             crate::encoder_model_picker::ConfirmExecutionDisposition::FallbackToShortPress
         );
-        assert!(!store.is_model_picker_mouse_capture_enabled());
 
         let fallback_search = store
             .execute_encoder_short_press(&ag_id, 1, t0 + Duration::from_millis(680))
@@ -543,7 +540,6 @@ mod store_unit_tests {
             )
             .expect("press+turn dispatches fast scroll");
         assert_eq!(fast_scroll.detail, "antigravity/scroll-down-fast");
-        assert!(!store.is_model_picker_mouse_capture_enabled());
         assert!(!store
             .encoder_model_picker
             .is_active(t0 + Duration::from_millis(50)));
@@ -599,7 +595,6 @@ mod store_unit_tests {
             .consume_physical_input_event(mk_ev(4, "AG00", InputEventKind::Pressed), t1)
             .expect("host/search slot opens search");
         assert_eq!(search_open.detail, "dsh-desktop/search");
-        assert!(!store.is_model_picker_mouse_capture_enabled());
 
         let search_step = store
             .consume_physical_input_event(

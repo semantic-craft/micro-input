@@ -565,7 +565,6 @@ pub struct WorkbenchStore {
     pub live_executor: Arc<LiveHostActionExecutor<MacOsSystemDriver>>,
     pub encoder_model_picker: crate::encoder_model_picker::EncoderModelPicker,
     encoder_hold_profile_id: Option<String>,
-    model_picker_mouse_capture_enabled: bool,
     dial_pressed: bool,
     dial_turned_while_pressed: bool,
     held_dictation: Option<HeldDictation>,
@@ -722,7 +721,6 @@ impl WorkbenchStore {
             })),
             encoder_model_picker: crate::encoder_model_picker::EncoderModelPicker::new(),
             encoder_hold_profile_id: None,
-            model_picker_mouse_capture_enabled: false,
             dial_pressed: false,
             dial_turned_while_pressed: false,
             held_dictation: None,
@@ -1054,7 +1052,6 @@ impl WorkbenchStore {
             || self.session_navigation.is_pending()
             || self.encoder_model_picker.hold_state().is_some()
             || self.encoder_model_picker.active_session().is_some()
-            || self.model_picker_mouse_capture_enabled
             || !matches!(self.lighting_preview_state, LightingPreviewState::Idle)
             || self.overlay_controller.has_expiring_notice()
             || self
@@ -1342,28 +1339,9 @@ impl WorkbenchStore {
         &self.six_layer_state
     }
 
-    pub fn is_model_picker_mouse_capture_enabled(&self) -> bool {
-        self.model_picker_mouse_capture_enabled
-    }
-
-    pub fn inject_model_picker_mouse_delta_for_test(&self, dx: f64, dy: f64) {
-        self.live_executor.inject_model_picker_mouse_delta(dx, dy);
-    }
-
-    pub(crate) fn set_model_picker_mouse_capture(&mut self, enabled: bool) {
-        if self.model_picker_mouse_capture_enabled != enabled {
-            self.model_picker_mouse_capture_enabled = enabled;
-            self.live_executor.set_model_picker_mouse_capture(enabled);
-        } else if !enabled {
-            self.live_executor.set_model_picker_mouse_capture(false);
-        }
-    }
-
     pub(crate) fn cancel_encoder_model_picker(&mut self) {
         self.encoder_model_picker.cancel();
         self.encoder_hold_profile_id = None;
-        self.model_picker_mouse_capture_enabled = false;
-        self.live_executor.set_model_picker_mouse_capture(false);
     }
 
     fn poll_encoder_model_picker(&mut self, now: Instant) -> bool {
@@ -1372,7 +1350,6 @@ impl WorkbenchStore {
         {
             if self.encoder_model_picker.hold_state().is_some()
                 || self.encoder_model_picker.active_session().is_some()
-                || self.model_picker_mouse_capture_enabled
             {
                 self.cancel_encoder_model_picker();
                 return true;
@@ -1380,12 +1357,7 @@ impl WorkbenchStore {
             return false;
         }
 
-        let mut dirty = false;
-        if self.encoder_model_picker.expire_if_idle(now).is_some() {
-            self.set_model_picker_mouse_capture(false);
-            dirty = true;
-        }
-
+        let mut dirty = self.encoder_model_picker.expire_if_idle(now).is_some();
         if let Some(hold) = self.encoder_model_picker.hold_state().cloned() {
             if !hold.hold_fired
                 && !hold.turned_while_pressed
@@ -1402,30 +1374,6 @@ impl WorkbenchStore {
             }
         }
 
-        if self.encoder_model_picker.is_active(now) {
-            let deltas = self.live_executor.drain_model_picker_mouse_deltas();
-            for (dx, dy) in deltas {
-                if let Some(cmd) = self.encoder_model_picker.on_mouse_delta(dx, dy, now) {
-                    let Some(adapter) = self
-                        .encoder_model_picker
-                        .active_adapter(now)
-                        .map(str::to_owned)
-                    else {
-                        continue;
-                    };
-                    let profile_id = self.resolved_active_profile_id().unwrap_or_default();
-                    let action = cmd.into_host_action(adapter);
-                    let _ = self.execute_resolved_physical_action_with_session_commit(
-                        &profile_id,
-                        "ENC_CLK",
-                        0,
-                        action,
-                        false,
-                    );
-                    dirty = true;
-                }
-            }
-        }
         dirty
     }
 

@@ -240,7 +240,6 @@ impl WorkbenchStore {
 
     fn encoder_picker_hash(&self) -> u64 {
         let mut h = Fnv1a::new();
-        h.write_bool(self.model_picker_mouse_capture_enabled);
         match self.encoder_model_picker.hold_state() {
             None => h.write_u8(0),
             Some(hold) => {
