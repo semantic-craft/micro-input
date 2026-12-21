@@ -15,6 +15,9 @@ pub use mi_ipc::{
     CONFIRM_REQUIRED_INTENTS, DENIED_INTENTS, EXTERNAL_TEXT_MAX_CHARS, SAFE_INTENTS,
     TRUST_UNTRUSTED_EXTERNAL,
 };
+use mi_model::agent_snapshot::{
+    query_options, resolve_layer, summarize_layer_lighting, AgentProjection,
+};
 use mi_model::draft::{Action, ActionKind};
 use mi_model::host_router::BottomRowLayout;
 use mi_model::lighting::{
@@ -41,8 +44,7 @@ use crate::v070_hardware::V070HardwareAction;
 
 pub const CONFIRM_TOKEN_TTL: Duration = Duration::from_secs(60);
 pub const CONFIRM_TOKEN_MAX_LIVE: usize = 32;
-pub const QUERY_DEFAULT_LIMIT: usize = 50;
-pub const QUERY_MAX_LIMIT: usize = 200;
+pub use mi_model::agent_snapshot::{QUERY_DEFAULT_LIMIT, QUERY_MAX_LIMIT};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfirmBinding {
@@ -442,34 +444,11 @@ fn build_sessions_section(store: &WorkbenchStore) -> Value {
     })
 }
 
-fn summarize_layer_lighting(store: &WorkbenchStore, layer_id: &str) -> Option<Value> {
-    let lighting = store
-        .document_store
-        .draft
-        .document
-        .lighting(layer_id)
-        .ok()?;
-    let summarize_zone = |zone: LightingZone| {
-        let raw = lighting.zone(zone);
-        json!({
-            "effect": raw.get("effect"),
-            "brightness": raw.get("brightness"),
-            "speed": raw.get("speed"),
-            "magic": raw.get("magic"),
-            "color": raw.get("color").and_then(Value::as_u64).and_then(|c| mi_model::lighting::color_to_hex(c as u32).ok()),
-        })
-    };
-    Some(json!({
-        "backlight": summarize_zone(LightingZone::Backlight),
-        "underglow": summarize_zone(LightingZone::Underglow),
-    }))
-}
-
 fn build_lighting_section(store: &WorkbenchStore) -> Value {
     let lp = &store.projection().session_strip.lighting_popover;
     let selected_layer_lighting = store
         .selected_layer_id()
-        .and_then(|lid| summarize_layer_lighting(store, lid));
+        .and_then(|lid| summarize_layer_lighting(&store.document_store.draft, lid));
     json!({
         "lighting_enabled": lp.lighting_enabled,
         "auto_session_color": lp.auto_session_color,
@@ -552,283 +531,54 @@ fn is_denied_slot_action(action: &Action) -> bool {
     }
 }
 
-fn summarize_action_safe(action: &Action, command_execution_enabled: bool) -> Value {
-    let cap = mi_model::action_library::capability(action, command_execution_enabled);
-    let (kind, has_redacted_body, detail_meta) =
-        match serde_json::from_value::<ActionKind>(action.payload.clone()) {
-            Ok(ActionKind::DeviceKey { token }) => ("device_key", false, json!({ "token": token })),
-            Ok(ActionKind::Shortcut {
-                key,
-                modifiers,
-                target,
-            }) => (
-                "shortcut",
-                false,
-                json!({ "key": key, "modifiers": modifiers, "target": target }),
-            ),
-            Ok(ActionKind::Text { .. }) => ("text", true, json!({})),
-            Ok(ActionKind::ShellCommand { .. }) => ("shell_command", true, json!({})),
-            Ok(ActionKind::OpenUrl { .. }) => ("open_url", true, json!({})),
-            Ok(ActionKind::OpenApp { bundle_id }) => (
-                "open_app",
-                false,
-                json!({ "bundle_id": sanitize_external_text(&bundle_id).0 }),
-            ),
-            Ok(ActionKind::AgentCommand { adapter, command }) => {
-                let safe_adapter = sanitize_external_text(&adapter).0;
-                if is_prompt_or_paste_command(&command) {
-                    (
-                        "agent_command",
-                        true,
-                        json!({ "adapter": safe_adapter, "command_kind": "prompt_or_paste" }),
-                    )
-                } else {
-                    (
-                        "agent_command",
-                        false,
-                        json!({
-                            "adapter": safe_adapter,
-                            "command": sanitize_external_text(&command).0,
-                        }),
-                    )
-                }
-            }
-            Ok(ActionKind::FocusSession { adapter, .. }) => (
-                "focus_session",
-                false,
-                json!({ "adapter": sanitize_external_text(&adapter).0 }),
-            ),
-            Ok(ActionKind::SkillReference { adapter, skill }) => (
-                "skill_reference",
-                false,
-                json!({
-                    "adapter": sanitize_external_text(&adapter).0,
-                    "skill": sanitize_external_text(&skill).0,
-                }),
-            ),
-            Ok(ActionKind::LocalMacro { macro_sequence }) => (
-                "local_macro",
-                false,
-                json!({ "step_count": macro_sequence.events.len() }),
-            ),
-            Ok(ActionKind::LocalMulti { multi }) => {
-                ("local_multi", false, json!({ "term_ms": multi.term_ms }))
-            }
-            Err(_) => ("unknown", true, json!({})),
-        };
-
-    json!({
-        "action_id": action.id,
-        "name": sanitize_external_text(&action.name).0,
-        "category": sanitize_external_text(&action.category).0,
-        "kind": kind,
-        "host_required": cap.host_required,
-        "execution_available": cap.execution_available,
-        "has_redacted_body": has_redacted_body,
-        "meta": detail_meta,
-    })
-}
-
-fn resolve_slot_binding<'a>(
-    store: &'a WorkbenchStore,
-    layer: &'a mi_model::document::LayerNode,
-    slot: u32,
-) -> (Option<String>, Option<&'a Action>) {
-    let logical = format!("logical-{slot}");
-    let Some(binding) = layer
-        .controls
-        .values()
-        .find(|b| b.logical_control == logical)
-    else {
-        return (None, None);
-    };
-    let doc = &store.document_store.draft.document;
-    let action = binding
-        .action_id
-        .as_ref()
-        .and_then(|aid| doc.editable.graph.actions.get(aid));
-    (binding.action_id.clone(), action)
-}
+const PROJECTION: AgentProjection =
+    AgentProjection::new(sanitize_external_text, is_prompt_or_paste_command);
 
 fn handle_query(store: &WorkbenchStore, query: AgentQuery) -> AgentRpcResponse {
-    let limit = query
-        .limit
-        .unwrap_or(QUERY_DEFAULT_LIMIT)
-        .clamp(1, QUERY_MAX_LIMIT);
-    let filter_lower = query
-        .filter
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_lowercase);
+    let (limit, filter_lower) = query_options(query.limit, query.filter.as_deref());
 
-    let doc = &store.document_store.draft.document;
-    let graph = &doc.editable.graph;
+    let draft = &store.document_store.draft;
     let cmd_exec_enabled = store.document_store.command_execution_enabled();
 
     match query.target {
         AgentQueryTarget::Profile => {
             if let Some(pid) = query.profile_id.as_deref() {
-                let Some(profile) = graph.profiles.get(pid) else {
-                    return AgentRpcResponse::err(
-                        AgentErrorCode::NotFound,
-                        format!("profile not found: {pid}"),
-                        None,
-                    );
+                return match PROJECTION.profile(
+                    draft,
+                    pid,
+                    store.selected_profile_id(),
+                    store.resolved_active_profile_id_for_agent().as_deref(),
+                ) {
+                    Ok(value) => AgentRpcResponse::ok(value),
+                    Err(err) => AgentRpcResponse::err(AgentErrorCode::NotFound, err, None),
                 };
-                let layers: Vec<Value> = profile
-                    .layer_order
-                    .iter()
-                    .filter_map(|lid| {
-                        let layer = graph.layers.get(lid)?;
-                        Some(json!({
-                            "layer_id": lid,
-                            "name": sanitize_external_text(&layer.name).0,
-                            "is_protected_oai": doc.is_protected_oai_layer(lid),
-                            "control_count": layer.controls.len(),
-                            "has_lighting": layer.lighting.is_some(),
-                        }))
-                    })
-                    .collect();
-                return AgentRpcResponse::ok(json!({
-                    "profile_id": pid,
-                    "name": sanitize_external_text(&profile.name).0,
-                    "is_protected_oai": store.is_protected_oai_profile_for_agent(pid),
-                    "is_selected": store.selected_profile_id() == Some(pid),
-                    "is_active_host": store.resolved_active_profile_id_for_agent().as_deref() == Some(pid),
-                    "layers": layers,
-                }));
             }
-            let items: Vec<Value> = graph
-                .profile_order
-                .iter()
-                .filter_map(|pid| {
-                    let profile = graph.profiles.get(pid)?;
-                    if let Some(f) = filter_lower.as_deref() {
-                        if !pid.to_lowercase().contains(f)
-                            && !profile.name.to_lowercase().contains(f)
-                        {
-                            return None;
-                        }
-                    }
-                    Some(json!({
-                        "profile_id": pid,
-                        "name": sanitize_external_text(&profile.name).0,
-                        "is_protected_oai": store.is_protected_oai_profile_for_agent(pid),
-                        "layer_count": profile.layer_order.len(),
-                    }))
-                })
-                .take(limit)
-                .collect();
+            let items = PROJECTION.profiles(draft, filter_lower.as_deref(), limit);
             AgentRpcResponse::ok(json!({ "limit": limit, "items": items }))
         }
-        AgentQueryTarget::Layer => {
-            let pid = query
-                .profile_id
-                .or_else(|| store.selected_profile_id().map(str::to_owned));
-            let Some(pid) = pid else {
+        AgentQueryTarget::Layer | AgentQueryTarget::Slot => {
+            let selected = store.selected_profile_id();
+            let Some(pid) = query.profile_id.as_deref().or(selected) else {
                 return AgentRpcResponse::err(
                     AgentErrorCode::NotFound,
                     "no profile selected or specified",
                     None,
                 );
             };
-            let Some(profile) = graph.profiles.get(&pid) else {
-                return AgentRpcResponse::err(
-                    AgentErrorCode::NotFound,
-                    format!("profile not found: {pid}"),
-                    None,
-                );
+            let lid = query.layer_id.as_deref().or_else(|| {
+                if selected == Some(pid) {
+                    store.selected_layer_id()
+                } else {
+                    None
+                }
+            });
+            let resolved = match resolve_layer(draft, pid, lid) {
+                Ok(resolved) => resolved,
+                Err(err) => return AgentRpcResponse::err(AgentErrorCode::NotFound, err, None),
             };
-            let lid = query
-                .layer_id
-                .or_else(|| {
-                    if store.selected_profile_id() == Some(pid.as_str()) {
-                        store.selected_layer_id().map(str::to_owned)
-                    } else {
-                        None
-                    }
-                })
-                .or_else(|| profile.layer_order.first().cloned());
-            let Some(lid) = lid else {
-                return AgentRpcResponse::err(
-                    AgentErrorCode::NotFound,
-                    "profile has no layers",
-                    None,
-                );
-            };
-            let Some(layer) = graph.layers.get(&lid) else {
-                return AgentRpcResponse::err(
-                    AgentErrorCode::NotFound,
-                    format!("layer not found: {lid}"),
-                    None,
-                );
-            };
-            let mut slots = Vec::with_capacity(20);
-            for slot in 0..20u32 {
-                let (graph_action_id, action) = resolve_slot_binding(store, layer, slot);
-                slots.push(json!({
-                    "slot": slot,
-                    "graph_action_id": graph_action_id,
-                    "action": action.map(|a| summarize_action_safe(a, cmd_exec_enabled)),
-                }));
+            if matches!(query.target, AgentQueryTarget::Layer) {
+                return AgentRpcResponse::ok(PROJECTION.layer(&resolved, cmd_exec_enabled));
             }
-            AgentRpcResponse::ok(json!({
-                "profile_id": pid,
-                "layer_id": lid,
-                "name": sanitize_external_text(&layer.name).0,
-                "is_protected_oai": doc.is_protected_oai_layer(&lid),
-                "lighting": summarize_layer_lighting(store, &lid),
-                "control_settings": layer.control_settings.as_ref().map(|cs| json!({
-                    "joystick_mode": cs.joystick_mode,
-                    "active_sectors": cs.active_sectors,
-                    "encoder_hold_action_id": cs.encoder_hold_action_id,
-                })),
-                "slots": slots,
-            }))
-        }
-        AgentQueryTarget::Slot => {
-            let pid = query
-                .profile_id
-                .or_else(|| store.selected_profile_id().map(str::to_owned));
-            let Some(pid) = pid else {
-                return AgentRpcResponse::err(
-                    AgentErrorCode::NotFound,
-                    "no profile selected or specified",
-                    None,
-                );
-            };
-            let Some(profile) = graph.profiles.get(&pid) else {
-                return AgentRpcResponse::err(
-                    AgentErrorCode::NotFound,
-                    format!("profile not found: {pid}"),
-                    None,
-                );
-            };
-            let lid = query
-                .layer_id
-                .or_else(|| {
-                    if store.selected_profile_id() == Some(pid.as_str()) {
-                        store.selected_layer_id().map(str::to_owned)
-                    } else {
-                        None
-                    }
-                })
-                .or_else(|| profile.layer_order.first().cloned());
-            let Some(lid) = lid else {
-                return AgentRpcResponse::err(
-                    AgentErrorCode::NotFound,
-                    "profile has no layers",
-                    None,
-                );
-            };
-            let Some(layer) = graph.layers.get(&lid) else {
-                return AgentRpcResponse::err(
-                    AgentErrorCode::NotFound,
-                    format!("layer not found: {lid}"),
-                    None,
-                );
-            };
             let slot = query
                 .slot
                 .or_else(|| store.selected_binding_slot())
@@ -842,53 +592,17 @@ fn handle_query(store: &WorkbenchStore, query: AgentQuery) -> AgentRpcResponse {
             }
             let layout = store.projection().canvas.bottom_row_layout;
             let surface = ControlSurfaceId::from_logical_slot(slot, layout);
-            let (graph_action_id, action) = resolve_slot_binding(store, layer, slot);
-            AgentRpcResponse::ok(json!({
-                "profile_id": pid,
-                "layer_id": lid,
-                "slot": slot,
-                "surface": surface,
-                "binding_id": surface.map(|s| s.binding_id()),
-                "is_protected_layer": doc.is_protected_oai_layer(&lid),
-                "graph_action_id": graph_action_id,
-                "bound_action": action.map(|a| summarize_action_safe(a, cmd_exec_enabled)),
-            }))
+            let mut value = PROJECTION.slot(&resolved, slot, cmd_exec_enabled);
+            value["surface"] = json!(surface);
+            value["binding_id"] = json!(surface.map(|s| s.binding_id()));
+            AgentRpcResponse::ok(value)
         }
-        AgentQueryTarget::Actions => {
-            let mut by_id = std::collections::BTreeMap::<String, Action>::new();
-            for action in mi_model::draft::actions() {
-                by_id.insert(action.id.clone(), action);
-            }
-            for (graph_key, action) in &graph.actions {
-                by_id
-                    .entry(action.id.clone())
-                    .or_insert_with(|| action.clone());
-                if graph_key != &action.id {
-                    by_id
-                        .entry(graph_key.clone())
-                        .or_insert_with(|| action.clone());
-                }
-            }
-            let matching: Vec<Value> = by_id
-                .values()
-                .filter(|action| {
-                    let Some(f) = filter_lower.as_deref() else {
-                        return true;
-                    };
-                    action.id.to_lowercase().contains(f)
-                        || action.name.to_lowercase().contains(f)
-                        || action.category.to_lowercase().contains(f)
-                })
-                .map(|action| summarize_action_safe(action, cmd_exec_enabled))
-                .collect();
-            let total = matching.len();
-            let items: Vec<Value> = matching.into_iter().take(limit).collect();
-            AgentRpcResponse::ok(json!({
-                "total": total,
-                "limit": limit,
-                "items": items,
-            }))
-        }
+        AgentQueryTarget::Actions => AgentRpcResponse::ok(PROJECTION.actions(
+            Some(draft),
+            filter_lower.as_deref(),
+            limit,
+            cmd_exec_enabled,
+        )),
         AgentQueryTarget::Sessions => {
             let strip = &store.projection().session_strip;
             let slots: Vec<Value> = strip

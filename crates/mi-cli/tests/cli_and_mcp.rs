@@ -62,6 +62,69 @@ fn manifest_advertises_doctor_perf_window() {
 }
 
 #[test]
+fn offline_snapshot_migrates_v1_preferences_without_writing() {
+    let tmp = make_short_tempdir();
+    let dir = make_private_doc_dir(&tmp);
+    let draft = Draft::default();
+    let pid = &draft.document.editable.graph.profile_order[0];
+    let document = serde_json::to_vec(&draft.document).unwrap();
+    let preferences = serde_json::to_vec(&json!({
+        "schema_version": 1,
+        "favorites": [],
+        "host_active_profile_id": pid,
+        "host_execution_enabled": true,
+        "hardware_profile_slots": ["startup", pid, null, "third"],
+        "active_hardware_slot": 3,
+    }))
+    .unwrap();
+    let doc_path = dir.join("workbench.json");
+    let prefs_path = dir.join("workbench.preferences.json");
+    std::fs::write(&doc_path, &document).unwrap();
+    std::fs::write(&prefs_path, &preferences).unwrap();
+    let modified = prefs_path.metadata().unwrap().modified().unwrap();
+
+    let out = run_mi(&[
+        "snapshot",
+        "--doc-dir",
+        dir.to_str().unwrap(),
+        "--sections",
+        "status,board,lighting",
+        "--json",
+    ]);
+    assert!(out.status.success(), "{out:?}");
+    let response: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let result = &response["result"];
+    assert_eq!(result["mode"], "offline");
+    assert_eq!(result["status"]["host_execution_enabled"], true);
+    assert_eq!(result["status"]["unified_profile_mode"], true);
+    assert_eq!(result["lighting"]["session_sa_rgb_sync_enabled"], false);
+    let board = &result["board"];
+    assert_eq!(board["usb_startup_profile_id"], "startup");
+    let routes: Vec<_> = board["board_layers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| json!([row["layer"], row["profile_id"]]))
+        .collect();
+    assert_eq!(
+        json!(routes),
+        json!([
+            [1, pid],
+            [2, null],
+            [3, "third"],
+            [4, null],
+            [5, null],
+            [6, null]
+        ])
+    );
+    assert_eq!(std::fs::read(&prefs_path).unwrap(), preferences);
+    assert_eq!(prefs_path.metadata().unwrap().modified().unwrap(), modified);
+    assert_eq!(std::fs::read(&doc_path).unwrap(), document);
+    // No instance/document lock, migration backup, or other sidecar.
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+}
+
+#[test]
 fn offline_status_snapshot_query_and_act_exit_codes_are_deterministic() {
     let tmp = TempDir::new().unwrap();
     let doc_dir = make_private_doc_dir(&tmp);

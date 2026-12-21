@@ -481,6 +481,7 @@ mod device;
 pub use device::parse_device_files;
 
 pub mod action_library;
+pub mod agent_snapshot;
 pub mod document;
 
 pub mod comparison;

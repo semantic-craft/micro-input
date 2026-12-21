@@ -3,7 +3,6 @@ pub mod doctor;
 pub mod manifest;
 pub mod mcp;
 pub mod offline;
-pub mod sanitize;
 
 use std::path::{Path, PathBuf};
 

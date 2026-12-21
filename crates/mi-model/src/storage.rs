@@ -10,6 +10,16 @@ use std::{
     path::PathBuf,
 };
 const LIMIT: u64 = 4 * 1024 * 1024;
+const NOT_REGULAR: &str = "本地文档不是常规文件；原文件保留";
+const TOO_LARGE: &str = "本地文档超过 4 MiB；原文件保留";
+const CORRUPT_POINTER: &str = "所选文档记录损坏；原文件保留";
+const INVALID_POINTER: &str = "所选文档路径无效";
+
+#[derive(Clone, Copy, PartialEq)]
+enum OpenMode {
+    Editor,
+    Snapshot,
+}
 
 #[cfg(unix)]
 const O_NONBLOCK_FLAG: i32 = {
@@ -65,14 +75,14 @@ pub(crate) fn read(path: &std::path::Path) -> Result<Option<Vec<u8>>, String> {
     };
     let meta = f.metadata().map_err(|e| e.to_string())?;
     if !meta.file_type().is_file() {
-        return Err("本地文档不是常规文件；原文件保留".into());
+        return Err(NOT_REGULAR.into());
     }
     let mut b = Vec::new();
     f.take(LIMIT + 1)
         .read_to_end(&mut b)
         .map_err(|e| e.to_string())?;
     if b.len() as u64 > LIMIT {
-        return Err("本地文档超过 4 MiB；原文件保留".into());
+        return Err(TOO_LARGE.into());
     }
     Ok(Some(b))
 }
@@ -265,26 +275,51 @@ impl DocumentStore {
     }
 
     pub fn open(&mut self, path: PathBuf) -> Result<(), String> {
+        self.open_inner(path, OpenMode::Editor)
+    }
+
+    /// Shares the editor's reader and migrations, without synthesizing a missing
+    /// document or inspecting device operations for editability.
+    pub(crate) fn open_snapshot(&mut self, path: PathBuf) -> Result<bool, String> {
+        self.open_inner(path, OpenMode::Snapshot)
+            .map(|()| self.expected.is_some())
+            .map_err(|err| match err.as_str() {
+                NOT_REGULAR => "target path is not a regular file".into(),
+                TOO_LARGE => "file exceeds 4 MiB safety limit".into(),
+                CORRUPT_POINTER => "corrupt workbench.active.json pointer".into(),
+                INVALID_POINTER => "invalid workbench.active.json target filename".into(),
+                _ => err,
+            })
+    }
+
+    fn open_inner(&mut self, path: PathBuf, mode: OpenMode) -> Result<(), String> {
         self.blocked = true;
         let preferences_path = path.with_extension("preferences.json");
         let selection_path = path.with_extension("active.json");
-        let selection_bytes = read(&selection_path)?;
+        let selection_bytes = read(&selection_path);
+        // Preferences are independent of a missing or unreadable pointer.
+        if selection_bytes.is_ok() || mode == OpenMode::Snapshot {
+            self.preferences.open(preferences_path.clone());
+        }
+        let selection_bytes = selection_bytes?;
         self.path = Some(path.clone());
         self.selection = Some((selection_path.clone(), selection_bytes.clone()));
         self.recovery_preview = None;
-        self.preferences.open(preferences_path.clone());
         let path = if let Some(bytes) = &selection_bytes {
-            let name: String =
-                serde_json::from_slice(bytes).map_err(|_| "所选文档记录损坏；原文件保留")?;
+            let name: String = serde_json::from_slice(bytes).map_err(|_| CORRUPT_POINTER)?;
             let id = name
                 .strip_prefix("draft-")
                 .and_then(|s| s.strip_suffix(".json"))
-                .ok_or("所选文档路径无效")?;
-            if uuid::Uuid::parse_str(id).is_err() || name.contains('/') || name.contains('\\') {
-                return Err("所选文档路径无效".into());
+                .ok_or(INVALID_POINTER)?;
+            if (mode == OpenMode::Snapshot && id.len() != 36)
+                || uuid::Uuid::parse_str(id).is_err()
+                || name.contains('/')
+                || name.contains('\\')
+            {
+                return Err(INVALID_POINTER.into());
             }
             let chosen = path.parent().ok_or("无效文档目录")?.join(name);
-            if !chosen.is_file() {
+            if mode == OpenMode::Editor && !chosen.is_file() {
                 return Err("所选本地文档不存在；没有切换到其他草稿".into());
             }
             chosen
@@ -295,16 +330,24 @@ impl DocumentStore {
         let bytes = read(&path)?;
         let draft = match &bytes {
             Some(b) => Draft::from_bytes(b)?,
+            None if mode == OpenMode::Snapshot => {
+                self.expected = None;
+                return Ok(());
+            }
             None => Draft::default(),
         };
         self.draft = draft;
-        if crate::operation_record::ensure_document_editable(&path).is_err() {
+        if mode == OpenMode::Editor
+            && crate::operation_record::ensure_document_editable(&path).is_err()
+        {
             self.draft.read_only = true;
         }
         self.path = Some(path);
         self.expected = bytes;
         self.selection = Some((selection_path, selection_bytes));
-        self.preferences.open(preferences_path);
+        if mode == OpenMode::Editor {
+            self.preferences.open(preferences_path);
+        }
         if self.preferences.migration_backup.is_some() {
             if let Some(plan) = &mut self.preferences.value.board_layer_plan {
                 for layer in BoardLayer::ALL {
