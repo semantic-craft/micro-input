@@ -1,5 +1,4 @@
 use std::collections::BTreeSet;
-#[cfg(test)]
 use std::ffi::c_void;
 use std::ffi::{c_char, c_int, c_uchar, CStr, CString};
 use std::path::Path;
@@ -57,7 +56,6 @@ unsafe extern "C" {
     fn sqlite3_column_int64(stmt: *mut sqlite3_stmt, i_col: c_int) -> i64;
     fn sqlite3_column_double(stmt: *mut sqlite3_stmt, i_col: c_int) -> f64;
     fn sqlite3_errmsg(db: *mut sqlite3) -> *const c_char;
-    #[cfg(test)]
     pub(super) fn sqlite3_exec(
         db: *mut sqlite3,
         sql: *const c_char,
@@ -71,6 +69,7 @@ unsafe extern "C" {
     pub(super) fn sqlite3_free(ptr: *mut c_void);
 }
 
+#[derive(Debug)]
 pub(super) struct SqliteDb {
     pub(super) ptr: *mut sqlite3,
 }
@@ -128,8 +127,51 @@ impl SqliteDb {
                 db.last_error()
             ));
         }
+        crate::perf::inc_codex_db_opens();
         db.check_rc("busy_timeout", unsafe { sqlite3_busy_timeout(db.ptr, 250) })?;
+        db.exec(c"PRAGMA query_only = ON; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -4096;")?;
         Ok(db)
+    }
+
+    fn exec(&self, sql: &CStr) -> Result<(), String> {
+        self.check_rc("exec", unsafe {
+            sqlite3_exec(
+                self.ptr,
+                sql.as_ptr(),
+                None,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        })
+    }
+
+    pub(super) fn data_version(&self) -> Result<i64, String> {
+        let mut stmt = self.prepare("PRAGMA data_version")?;
+        if !stmt.step()? {
+            return Err("blocked:codex_sqlite_missing_data_version".into());
+        }
+        Ok(stmt.col_int64(0))
+    }
+
+    pub(super) fn transaction<T>(
+        &self,
+        read: impl FnOnce(&Self) -> Result<T, String>,
+    ) -> Result<T, String> {
+        struct Rollback<'a>(Option<&'a SqliteDb>);
+        impl Drop for Rollback<'_> {
+            fn drop(&mut self) {
+                if let Some(db) = self.0 {
+                    let _ = db.exec(c"ROLLBACK");
+                }
+            }
+        }
+
+        self.exec(c"BEGIN DEFERRED")?;
+        let mut guard = Rollback(Some(self));
+        let value = read(self)?;
+        self.exec(c"COMMIT")?;
+        guard.0 = None;
+        Ok(value)
     }
 
     pub(super) fn query_text_set(&self, sql: &str) -> Result<BTreeSet<String>, String> {

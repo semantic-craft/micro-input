@@ -1298,3 +1298,124 @@ fn codex_observation_cache_skips_redundant_sqlite_reads_and_invalidates_on_wal_w
     assert!(err_cache.observe(empty_dir.path(), 64).is_ok());
     assert_eq!(err_cache.stats(), (1, 2));
 }
+
+#[cfg(unix)]
+#[test]
+fn cached_reader_tracks_replacement_removal_and_rejects_symlinks() {
+    let dir = TempDir::new().unwrap();
+    create_codex_fixture(dir.path());
+    let mut cache = CodexObservationCache::new();
+    let original = cache.observe(dir.path(), 64).unwrap();
+    let state = dir.path().join("state_5.sqlite");
+    let replacement = dir.path().join("replacement");
+    std::fs::copy(&state, &replacement).unwrap();
+    exec_sql(&replacement, "UPDATE threads SET archived=1");
+    std::fs::rename(&replacement, &state).unwrap();
+    assert_ne!(cache.observe(dir.path(), 64).unwrap(), original);
+    std::fs::rename(&state, &replacement).unwrap();
+    assert!(cache
+        .observe(dir.path(), 64)
+        .unwrap_err()
+        .contains("sqlite_missing"));
+    std::os::unix::fs::symlink(&replacement, &state).unwrap();
+    assert!(cache
+        .observe(dir.path(), 64)
+        .unwrap_err()
+        .contains("sqlite_unsafe"));
+}
+
+#[test]
+fn reader_releases_transactions_after_error_and_panic() {
+    let dir = TempDir::new().unwrap();
+    create_codex_fixture(dir.path());
+    let path = dir.path().join("state_5.sqlite");
+    let db = SqliteDb::open_readonly(&path).unwrap();
+    for (pragma, expected) in [("query_only", 1), ("temp_store", 2), ("cache_size", -4096)] {
+        let mut stmt = db.prepare(&format!("PRAGMA {pragma}")).unwrap();
+        assert!(stmt.step().unwrap());
+        assert_eq!(stmt.col_int64(0), expected);
+    }
+    let failed = db.transaction(|db| {
+        db.query_text_set("SELECT id FROM threads")?;
+        db.query_text_set("SELECT id FROM nonexistent")
+    });
+    assert!(failed.is_err());
+    let panic = std::panic::catch_unwind(|| {
+        let _: Result<(), String> = db.transaction(|db| {
+            db.query_text_set("SELECT id FROM threads")?;
+            panic!("interrupted observation");
+        });
+    });
+    assert!(panic.is_err());
+    exec_sql(&path, "UPDATE threads SET archived=1");
+    db.transaction(|db| db.query_text_set("SELECT id FROM threads"))
+        .unwrap();
+}
+
+#[test]
+fn commit_during_snapshot_is_visible_on_next_read() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("history.sqlite");
+    exec_sql(&path,"PRAGMA journal_mode=WAL; CREATE TABLE turns(status TEXT); INSERT INTO turns VALUES ('failed');");
+    let mut slot = None;
+    let reader = Reader::sync(&mut slot, path.clone()).unwrap();
+    let statuses = |db: &SqliteDb| db.query_text_set("SELECT status FROM turns");
+    reader
+        .read(|db, data| {
+            *data = Some(statuses(db)?);
+            exec_sql(&path, "UPDATE turns SET status='inProgress'");
+            assert_eq!(statuses(db)?, BTreeSet::from(["failed".to_string()]));
+            Ok(())
+        })
+        .unwrap();
+    let next = Reader::sync(&mut slot, path)
+        .unwrap()
+        .load(statuses)
+        .unwrap();
+    assert_eq!(*next, BTreeSet::from(["inProgress".to_string()]));
+}
+
+#[test]
+fn partial_history_hit_uses_the_transaction_snapshot() {
+    let dir = TempDir::new().unwrap();
+    create_codex_fixture(dir.path());
+    let path = dir.path().join("thread_history_1.sqlite");
+    exec_sql(
+        &path,
+        "PRAGMA journal_mode=WAL; UPDATE thread_turns SET rollout_ordinal=2",
+    );
+    let mut cache = CodexObservationCache::new();
+    cache.observe(dir.path(), 1).unwrap();
+    let history = Reader::sync(&mut cache.history, path.clone()).unwrap();
+    // A commit between the poll stamp and the first transaction read must
+    // also refresh the old priority set when filling missing latest turns.
+    exec_sql(&path, "UPDATE thread_turns SET status='completed'");
+    let catalog = cache.catalog.as_ref().unwrap().data.as_ref().unwrap();
+    let state = cache.state.as_ref().unwrap().data.as_ref().unwrap();
+    let rows = history
+        .read(|db, data| observe_history(db, data, catalog, state, 64))
+        .unwrap();
+    assert_eq!(rows, observe_codex_threads(dir.path(), 64).unwrap());
+}
+
+#[test]
+fn priority_limits_apply_to_distinct_threads_per_status() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("thread_history_1.sqlite");
+    exec_sql(
+        &path,
+        "CREATE TABLE thread_turns(thread_id TEXT, status TEXT);
+        WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<257)
+        INSERT INTO thread_turns SELECT 'working-'||i, 'inProgress' FROM n;
+        WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<65)
+        INSERT INTO thread_turns SELECT 'failed-'||i, 'failed' FROM n;
+        INSERT INTO thread_turns VALUES ('failed-1','failed'), ('working-1','inProgress');",
+    );
+    let ids = load_raw_priority_turn_ids(&SqliteDb::open_readonly(&path).unwrap()).unwrap();
+    assert_eq!(ids.len(), 320);
+    for prefix in ["working", "failed"] {
+        assert!(ids.contains(&format!("{prefix}-1")));
+        assert!(!ids.contains(&format!("{prefix}-2")));
+        assert!(ids.contains(&format!("{prefix}-3")));
+    }
+}
