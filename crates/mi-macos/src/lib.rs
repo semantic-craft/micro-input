@@ -1,10 +1,9 @@
 pub mod antigravity_ax_labels;
 pub mod app_cache;
-pub mod ax_dictation;
+pub mod ax_catalog;
 pub mod codex_sessions;
 pub mod diagnostics;
 pub mod executor;
-pub(crate) mod grokbot_ax_labels;
 pub mod instance_lock;
 pub mod managed_controls;
 pub mod native_ax;
@@ -19,7 +18,7 @@ pub mod session_navigation;
 pub mod status_item;
 
 pub use app_cache::{AppBundleCache, AppBundleInfo, OTHER_APPS_WILDCARD_BUNDLE_ID};
-pub use ax_dictation::DictationAdapter;
+pub use ax_catalog::ManagedAdapter;
 pub use codex_sessions::{
     apply_codex_window_signals, build_codex_thread_deeplink, observe_codex_threads,
     read_codex_thread_fingerprint, verify_codex_window_readback, CodexLiveWindowSignals,
@@ -37,9 +36,10 @@ pub use executor::{
     CG_EVENT_MASK_FOR_ALL_EVENTS, CG_EVENT_TYPE_MOUSE_MOVED,
 };
 pub use instance_lock::DocumentInstanceLock;
+pub use managed_controls::provider::ManagedAxProvider;
 pub use managed_controls::{
-    AntigravitySidebarGrouping, CodexReasoningAction, ContainerIdentity, ModelPickerConfirmResult,
-    SidebarStepDirection, SubagentOpenResult,
+    AntigravitySidebarGrouping, CaptureScope, CodexReasoningAction, ContainerIdentity,
+    ModelPickerConfirmResult, SidebarStepDirection, SubagentOpenResult, WindowActivationPolicy,
 };
 pub use native_ax::{observe_codex_live_window_signals, observe_codex_window_state};
 pub use passive_panel::{
@@ -229,5 +229,49 @@ mod local_time_tests {
         let ms = local_civil_to_epoch_ms(2026, 6, 15, 12, 30, 45, 123).expect("valid date");
         assert_eq!(ms % 1000, 123);
         assert_eq!(local_year_for_epoch_secs((ms / 1000) as i64), Some(2026));
+    }
+}
+
+// The formal lease replay implements the original single-window contract.
+// Keep its old import path isolated until that fixture can migrate.
+mod replay_compat {
+    use super::{CaptureScope, DialScrollRequest, ManagedAxProvider, WindowActivationPolicy};
+    use crate::managed_controls::{ManagedWindow, ManagedWindowIdentity};
+
+    macro_rules! replay_provider {
+        ($(fn $method:ident(&mut self $(, $arg:ident: $ty:ty)*) -> $result:ty;)*) => {
+            pub trait ReplayProvider: Send {
+                fn capture(&mut self, bundle_id: &str) -> Result<ManagedWindow, String>;
+                fn process_has_exited(&self, pid: i32) -> bool;
+                $(fn $method(&mut self $(, $arg: $ty)*) -> $result;)*
+            }
+
+            impl<T: ReplayProvider> ManagedAxProvider for T {
+                fn capture(&mut self, bundle_id: &str, _: CaptureScope, _: WindowActivationPolicy) -> Result<ManagedWindow, String> {
+                    ReplayProvider::capture(self, bundle_id)
+                }
+
+                fn process_has_exited(&self, pid: i32) -> bool {
+                    ReplayProvider::process_has_exited(self, pid)
+                }
+
+                $(fn $method(&mut self $(, $arg: $ty)*) -> $result {
+                    ReplayProvider::$method(self $(, $arg)*)
+                })*
+            }
+        }
+    }
+
+    replay_provider! {
+        fn retain_target(&mut self, target: &ManagedWindowIdentity) -> Result<(), String>;
+        fn release_target(&mut self, target: &ManagedWindowIdentity) -> ();
+        fn read(&mut self, target: &ManagedWindowIdentity) -> Result<ManagedWindow, String>;
+        fn press(&mut self, target: &ManagedWindowIdentity, control: u64) -> Result<(), String>;
+        fn focus(&mut self, target: &ManagedWindowIdentity, control: u64) -> Result<(), String>;
+        fn scroll(&mut self, target: &ManagedWindowIdentity, request: &DialScrollRequest) -> Result<(), String>;
+        fn shortcut(&mut self, target: &ManagedWindowIdentity, control: u64, key: u16, modifiers: &[String]) -> Result<(), String>;
+        fn insert_text(&mut self, target: &ManagedWindowIdentity, control: u64, text: &str) -> Result<(), String>;
+        fn submit(&mut self, target: &ManagedWindowIdentity, control: u64) -> Result<(), String>;
+        fn send_window_key(&mut self, target: &ManagedWindowIdentity, key: u16, modifiers: &[String]) -> Result<(), String>;
     }
 }

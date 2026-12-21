@@ -101,14 +101,6 @@ pub fn select_antigravity_new_conversation_target(
     }
 }
 
-pub(crate) fn is_antigravity_live_voice_start_label(label: &str) -> bool {
-    crate::antigravity_ax_labels::is_live_voice_start(label)
-}
-
-pub(crate) fn is_antigravity_live_voice_end_label(label: &str) -> bool {
-    crate::antigravity_ax_labels::is_live_voice_end(label)
-}
-
 pub fn parse_pid_from_lsappinfo_output(text: &str) -> Option<i32> {
     for line in text.lines() {
         let lower = line.to_ascii_lowercase();
@@ -4360,10 +4352,9 @@ fn is_managed_adapter(adapter: &str) -> bool {
 
 fn is_composer_shortcut_adapter(adapter: &str) -> bool {
     matches!(
-        crate::ax_dictation::DictationAdapter::parse(adapter),
+        crate::ax_catalog::ManagedAdapter::parse(adapter),
         Some(
-            crate::ax_dictation::DictationAdapter::Antigravity
-                | crate::ax_dictation::DictationAdapter::Dsh
+            crate::ax_catalog::ManagedAdapter::Antigravity | crate::ax_catalog::ManagedAdapter::Dsh
         )
     )
 }

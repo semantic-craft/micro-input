@@ -3,11 +3,11 @@ use mi_macos::executor::{
     RecordedOsEvent, RecordingOsDriver, SimulatedHostActionExecutor,
 };
 use mi_macos::managed_controls::{
-    blocked, AntigravitySidebarGrouping, CodexReasoningAction, ManagedAxControls,
-    ManagedAxProvider, ManagedControl, ManagedWindow, ManagedWindowIdentity,
-    ModelPickerConfirmResult, ObservedDictationState, SidebarStepDirection, SubagentOpenResult,
-    WindowActivationPolicy,
+    blocked, AntigravitySidebarGrouping, CaptureScope, CodexReasoningAction, ManagedAxControls,
+    ManagedControl, ManagedWindow, ManagedWindowIdentity, ModelPickerConfirmResult,
+    ObservedDictationState, SidebarStepDirection, SubagentOpenResult, WindowActivationPolicy,
 };
+use mi_macos::ManagedAxProvider;
 use mi_model::host_router::ResolvedHostAction;
 use std::sync::{Arc, Barrier, Mutex};
 use std::time::Duration;
@@ -135,7 +135,12 @@ impl ManagedAxProvider for Provider {
     fn process_has_exited(&self, pid: i32) -> bool {
         self.0.lock().unwrap().exited_pids.contains(&pid)
     }
-    fn capture(&mut self, bundle: &str) -> Result<ManagedWindow, String> {
+    fn capture(
+        &mut self,
+        bundle: &str,
+        _: CaptureScope,
+        _: WindowActivationPolicy,
+    ) -> Result<ManagedWindow, String> {
         let mut state = self.0.lock().unwrap();
         state.events.push(format!("capture:{bundle}"));
         if let Some(error) = &state.capture_error {
@@ -1234,12 +1239,12 @@ fn stopping_after_a_confirmed_process_exit_does_not_press_the_new_idle_window() 
 
 #[test]
 fn current_dsh_labels_are_distinct_from_setup_and_transcription_states() {
-    use mi_macos::DictationAdapter;
+    use mi_macos::ManagedAdapter;
     for label in ["开始录音", "Start recording"] {
-        assert!(DictationAdapter::Dsh.matches_start_label(label));
+        assert!(ManagedAdapter::Dsh.matches_start_label(label));
     }
     for label in ["停止并识别", "Stop and transcribe"] {
-        assert!(DictationAdapter::Dsh.matches_stop_label(label));
+        assert!(ManagedAdapter::Dsh.matches_stop_label(label));
     }
     for label in [
         "打开语音输入引导",
@@ -1247,8 +1252,8 @@ fn current_dsh_labels_are_distinct_from_setup_and_transcription_states() {
         "下载并准备",
         "正在识别",
     ] {
-        assert!(!DictationAdapter::Dsh.matches_start_label(label));
-        assert!(!DictationAdapter::Dsh.matches_stop_label(label));
+        assert!(!ManagedAdapter::Dsh.matches_start_label(label));
+        assert!(!ManagedAdapter::Dsh.matches_stop_label(label));
     }
 }
 
@@ -5760,15 +5765,19 @@ impl ManagedAxProvider for GrokBotTestProvider {
         st.retained_targets.retain(|t| t != target);
     }
 
-    fn capture(&mut self, bundle_id: &str) -> Result<ManagedWindow, String> {
+    fn capture(
+        &mut self,
+        bundle_id: &str,
+        scope: CaptureScope,
+        _: WindowActivationPolicy,
+    ) -> Result<ManagedWindow, String> {
+        let kind = if scope == CaptureScope::FullWindow {
+            "capture_full_window"
+        } else {
+            "capture"
+        };
         let mut st = self.0.lock().unwrap();
-        st.events.push(format!("capture:{bundle_id}"));
-        Ok(st.window.clone())
-    }
-
-    fn capture_full_window(&mut self, bundle_id: &str) -> Result<ManagedWindow, String> {
-        let mut st = self.0.lock().unwrap();
-        st.events.push(format!("capture_full_window:{bundle_id}"));
+        st.events.push(format!("{kind}:{bundle_id}"));
         Ok(st.window.clone())
     }
 
@@ -6344,7 +6353,11 @@ fn manual_grokbot_readonly_ax_verify() {
 
     let mut provider = mi_macos::native_ax::NativeAxProvider::default();
     let window = provider
-        .capture_full_window("com.anysphere.sand")
+        .capture(
+            "com.anysphere.sand",
+            CaptureScope::FullWindow,
+            WindowActivationPolicy::PreserveFocus,
+        )
         .expect("capture full Grok Bot window");
     let voice_start_matches: Vec<&ManagedControl> = window
         .controls
@@ -6382,29 +6395,22 @@ struct SidebarAndArchiveFixture {
 struct SidebarAndArchiveProvider(Arc<Mutex<SidebarAndArchiveFixture>>);
 
 impl ManagedAxProvider for SidebarAndArchiveProvider {
-    fn capture(&mut self, bundle_id: &str) -> Result<ManagedWindow, String> {
+    fn capture(
+        &mut self,
+        bundle_id: &str,
+        scope: CaptureScope,
+        _: WindowActivationPolicy,
+    ) -> Result<ManagedWindow, String> {
+        let kind = if scope == CaptureScope::FullWindow {
+            "capture_full_window"
+        } else {
+            "capture"
+        };
         self.0
             .lock()
             .unwrap()
             .events
-            .push(format!("capture:{bundle_id}"));
-        Ok(ManagedWindow {
-            identity: ManagedWindowIdentity {
-                bundle_id: bundle_id.into(),
-                pid: 4242,
-                window_id: 9,
-                scope_id: 0,
-                title: "Antigravity".into(),
-            },
-            controls: Vec::new(),
-        })
-    }
-    fn capture_full_window(&mut self, bundle_id: &str) -> Result<ManagedWindow, String> {
-        self.0
-            .lock()
-            .unwrap()
-            .events
-            .push(format!("capture_full_window:{bundle_id}"));
+            .push(format!("{kind}:{bundle_id}"));
         Ok(ManagedWindow {
             identity: ManagedWindowIdentity {
                 bundle_id: bundle_id.into(),
@@ -6419,6 +6425,7 @@ impl ManagedAxProvider for SidebarAndArchiveProvider {
     fn capture_window_identity(
         &mut self,
         bundle_id: &str,
+        _: WindowActivationPolicy,
     ) -> Result<ManagedWindowIdentity, String> {
         self.0
             .lock()
@@ -7053,49 +7060,33 @@ impl ManagedAxProvider for ActivationPolicyProvider {
         Ok(())
     }
 
-    fn capture(&mut self, bundle_id: &str) -> Result<ManagedWindow, String> {
-        self.capture_with_policy(bundle_id, WindowActivationPolicy::PreserveFocus)
-    }
-
-    fn capture_with_policy(
+    fn capture(
         &mut self,
         bundle_id: &str,
+        scope: CaptureScope,
         activation: WindowActivationPolicy,
     ) -> Result<ManagedWindow, String> {
-        self.handle_capture("capture", bundle_id, activation, true)
+        let kind = match scope {
+            CaptureScope::FocusedPane => "capture",
+            CaptureScope::FullWindow => "capture_full_window",
+            CaptureScope::Scroll => "capture_for_scroll",
+            CaptureScope::WindowKey => "capture_for_window_key",
+        };
+        self.handle_capture(
+            kind,
+            bundle_id,
+            activation,
+            scope != CaptureScope::FullWindow,
+        )
     }
 
-    fn capture_full_window_with_policy(
-        &mut self,
-        bundle_id: &str,
-        activation: WindowActivationPolicy,
-    ) -> Result<ManagedWindow, String> {
-        self.handle_capture("capture_full_window", bundle_id, activation, false)
-    }
-
-    fn capture_window_identity_with_policy(
+    fn capture_window_identity(
         &mut self,
         bundle_id: &str,
         activation: WindowActivationPolicy,
     ) -> Result<ManagedWindowIdentity, String> {
         self.handle_capture("capture_window_identity", bundle_id, activation, false)
             .map(|w| w.identity)
-    }
-
-    fn capture_for_scroll_with_policy(
-        &mut self,
-        bundle_id: &str,
-        activation: WindowActivationPolicy,
-    ) -> Result<ManagedWindow, String> {
-        self.handle_capture("capture_for_scroll", bundle_id, activation, true)
-    }
-
-    fn capture_for_window_key_with_policy(
-        &mut self,
-        bundle_id: &str,
-        activation: WindowActivationPolicy,
-    ) -> Result<ManagedWindow, String> {
-        self.handle_capture("capture_for_window_key", bundle_id, activation, true)
     }
 
     fn read(&mut self, target: &ManagedWindowIdentity) -> Result<ManagedWindow, String> {
@@ -7306,6 +7297,7 @@ fn interactive_actions_activate_before_scope_resolution_across_all_managed_comma
     ag.reset_trace_and_background();
     assert_eq!(ag_controls.start_dictation("antigravity"), Ok(()));
     assert_brought_to_front(&ag, "start_dictation");
+    assert_eq!(ag.captures()[0].kind, "capture");
 
     ag.reset_trace_and_background();
     assert_eq!(ag_controls.submit("antigravity", Some("hello")), Ok(()));
@@ -7337,6 +7329,7 @@ fn interactive_actions_activate_before_scope_resolution_across_all_managed_comma
         Ok("conv-1234".into())
     );
     assert_brought_to_front(&ag, "active_conversation_id");
+    assert_eq!(ag.captures()[0].kind, "capture_window_identity");
 
     ag.reset_trace_and_background();
     assert_eq!(
@@ -7349,6 +7342,7 @@ fn interactive_actions_activate_before_scope_resolution_across_all_managed_comma
         Ok(())
     );
     assert_brought_to_front(&ag, "scroll(main)");
+    assert_eq!(ag.captures()[0].kind, "capture_for_scroll");
 
     ag.reset_trace_and_background();
     assert_eq!(
@@ -7361,6 +7355,7 @@ fn interactive_actions_activate_before_scope_resolution_across_all_managed_comma
         Ok(())
     );
     assert_brought_to_front(&ag, "scroll(sidebar)");
+    assert_eq!(ag.captures()[0].kind, "capture_full_window");
 
     ag.reset_trace_and_background();
     assert_eq!(
@@ -7376,6 +7371,7 @@ fn interactive_actions_activate_before_scope_resolution_across_all_managed_comma
     ag.reset_trace_and_background();
     assert_eq!(ag_controls.open_model_picker("antigravity"), Ok(()));
     assert_brought_to_front(&ag, "open_model_picker");
+    assert_eq!(ag.captures()[0].kind, "capture_for_window_key");
 
     ag.reset_trace_and_background();
     assert_eq!(ag_controls.step_model_picker("antigravity", 0x7D), Ok(()));
@@ -7800,13 +7796,10 @@ impl ManagedAxProvider for SidebarGroupingProvider {
         Ok(())
     }
 
-    fn capture(&mut self, bundle_id: &str) -> Result<ManagedWindow, String> {
-        self.capture_full_window_with_policy(bundle_id, WindowActivationPolicy::PreserveFocus)
-    }
-
-    fn capture_full_window_with_policy(
+    fn capture(
         &mut self,
         bundle_id: &str,
+        _: CaptureScope,
         activation: WindowActivationPolicy,
     ) -> Result<ManagedWindow, String> {
         let mut st = self.0.lock().unwrap();

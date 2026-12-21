@@ -1,8 +1,15 @@
-use crate::ax_dictation::DictationAdapter;
+use crate::antigravity_ax_labels as ag;
+use crate::ax_catalog::{
+    classify_ax_control, is_codex_explicit_effort_trigger, is_codex_fallback_reasoning_trigger,
+    is_codex_popover_menu_item, is_codex_subagent_picker_trigger, is_dsh_model_picker_trigger,
+    is_dsh_subagent_picker_trigger, is_grokbot_voice_chat_end, is_grokbot_voice_chat_start,
+    AxControlClass, ManagedAdapter,
+};
 use crate::executor::DialScrollRequest;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
+use WindowActivationPolicy::{InteractiveBringToFront, PreserveFocus};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ContainerIdentity {
@@ -76,135 +83,117 @@ pub enum WindowActivationPolicy {
     PreserveFocus,
 }
 
-pub trait ManagedAxProvider: Send {
-    fn retain_target(&mut self, _target: &ManagedWindowIdentity) -> Result<(), String> {
-        Ok(())
-    }
-    fn release_target(&mut self, _target: &ManagedWindowIdentity) {}
-    fn activate_window(&mut self, _target: &ManagedWindowIdentity) -> Result<(), String> {
-        Ok(())
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureScope {
+    FocusedPane,
+    FullWindow,
+    Scroll,
+    /// Prefer the focused pane, but allow window-wide shortcuts when ambiguous.
+    WindowKey,
+}
 
-    fn process_has_exited(&self, _pid: i32) -> bool {
-        false
-    }
-    fn capture(&mut self, bundle_id: &str) -> Result<ManagedWindow, String>;
-    fn capture_with_policy(
-        &mut self,
-        bundle_id: &str,
-        _activation: WindowActivationPolicy,
-    ) -> Result<ManagedWindow, String> {
-        self.capture(bundle_id)
-    }
-    fn capture_full_window(&mut self, bundle_id: &str) -> Result<ManagedWindow, String> {
-        self.capture(bundle_id)
-    }
-    fn capture_full_window_with_policy(
-        &mut self,
-        bundle_id: &str,
-        _activation: WindowActivationPolicy,
-    ) -> Result<ManagedWindow, String> {
-        self.capture_full_window(bundle_id)
-    }
-    fn capture_window_identity(
-        &mut self,
-        bundle_id: &str,
-    ) -> Result<ManagedWindowIdentity, String> {
-        self.capture_full_window(bundle_id).map(|w| w.identity)
-    }
-    fn capture_window_identity_with_policy(
-        &mut self,
-        bundle_id: &str,
-        _activation: WindowActivationPolicy,
-    ) -> Result<ManagedWindowIdentity, String> {
-        self.capture_window_identity(bundle_id)
-    }
-    fn capture_for_scroll(&mut self, bundle_id: &str) -> Result<ManagedWindow, String> {
-        self.capture(bundle_id)
-    }
-    fn capture_for_scroll_with_policy(
-        &mut self,
-        bundle_id: &str,
-        _activation: WindowActivationPolicy,
-    ) -> Result<ManagedWindow, String> {
-        self.capture_for_scroll(bundle_id)
-    }
-    fn capture_for_window_key(&mut self, bundle_id: &str) -> Result<ManagedWindow, String> {
-        self.capture(bundle_id)
-    }
-    fn capture_for_window_key_with_policy(
-        &mut self,
-        bundle_id: &str,
-        _activation: WindowActivationPolicy,
-    ) -> Result<ManagedWindow, String> {
-        self.capture_for_window_key(bundle_id)
-    }
-    fn read(&mut self, target: &ManagedWindowIdentity) -> Result<ManagedWindow, String>;
-    fn read_container(&mut self, target: &ManagedWindowIdentity) -> Result<ManagedWindow, String> {
-        self.read(target)
-    }
-    fn read_control(
-        &mut self,
-        target: &ManagedWindowIdentity,
-        control: u64,
-    ) -> Result<ManagedControl, String> {
-        read(self, target)?
-            .controls
-            .into_iter()
-            .find(|item| item.id == control)
-            .ok_or_else(|| blocked("ax_control_removed"))
-    }
-    fn press(&mut self, target: &ManagedWindowIdentity, control: u64) -> Result<(), String>;
-    fn focus(&mut self, target: &ManagedWindowIdentity, control: u64) -> Result<(), String>;
-    fn focus_control(
-        &mut self,
-        _target: &ManagedWindowIdentity,
-        _control: u64,
-    ) -> Result<(), String> {
-        Ok(())
-    }
-    fn scroll(
-        &mut self,
-        target: &ManagedWindowIdentity,
-        request: &DialScrollRequest,
-    ) -> Result<(), String>;
-    fn shortcut(
-        &mut self,
-        target: &ManagedWindowIdentity,
-        control: u64,
-        key: u16,
-        modifiers: &[String],
-    ) -> Result<(), String>;
-    fn insert_text(
-        &mut self,
-        target: &ManagedWindowIdentity,
-        control: u64,
-        text: &str,
-    ) -> Result<(), String>;
-    fn submit(&mut self, target: &ManagedWindowIdentity, control: u64) -> Result<(), String>;
-    fn send_window_key(
-        &mut self,
-        _target: &ManagedWindowIdentity,
-        _key_code: u16,
-        _modifiers: &[String],
-    ) -> Result<(), String> {
-        Err(blocked("window_key_unavailable"))
-    }
-    fn step_sidebar_conversation(
-        &mut self,
-        _target: &ManagedWindowIdentity,
-        _direction: SidebarStepDirection,
-    ) -> Result<(), String> {
-        Err(blocked("sidebar_conversations_unavailable"))
-    }
-    fn archive_conversation(&mut self, _target: &ManagedWindowIdentity) -> Result<(), String> {
-        Err(blocked("archive_control_unavailable"))
-    }
-    fn active_conversation_id(
-        &mut self,
-        _target: &ManagedWindowIdentity,
-    ) -> Result<String, String> {
-        Err(blocked("no_active_conversation"))
+#[doc(hidden)]
+pub use crate::replay_compat::ReplayProvider as ManagedAxProvider;
+
+pub(crate) mod provider {
+    use super::*;
+
+    pub trait ManagedAxProvider: Send {
+        fn retain_target(&mut self, _target: &ManagedWindowIdentity) -> Result<(), String> {
+            Ok(())
+        }
+        fn release_target(&mut self, _target: &ManagedWindowIdentity) {}
+        fn activate_window(&mut self, _target: &ManagedWindowIdentity) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn process_has_exited(&self, _pid: i32) -> bool {
+            false
+        }
+        fn capture(
+            &mut self,
+            bundle_id: &str,
+            scope: CaptureScope,
+            activation: WindowActivationPolicy,
+        ) -> Result<ManagedWindow, String>;
+        fn capture_window_identity(
+            &mut self,
+            bundle_id: &str,
+            activation: WindowActivationPolicy,
+        ) -> Result<ManagedWindowIdentity, String> {
+            self.capture(bundle_id, CaptureScope::FullWindow, activation)
+                .map(|window| window.identity)
+        }
+        fn read(&mut self, target: &ManagedWindowIdentity) -> Result<ManagedWindow, String>;
+        fn read_container(
+            &mut self,
+            target: &ManagedWindowIdentity,
+        ) -> Result<ManagedWindow, String> {
+            self.read(target)
+        }
+        fn read_control(
+            &mut self,
+            target: &ManagedWindowIdentity,
+            control: u64,
+        ) -> Result<ManagedControl, String> {
+            read(self, target)?
+                .controls
+                .into_iter()
+                .find(|item| item.id == control)
+                .ok_or_else(|| blocked("ax_control_removed"))
+        }
+        fn press(&mut self, target: &ManagedWindowIdentity, control: u64) -> Result<(), String>;
+        fn focus(&mut self, target: &ManagedWindowIdentity, control: u64) -> Result<(), String>;
+        fn focus_control(
+            &mut self,
+            _target: &ManagedWindowIdentity,
+            _control: u64,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn scroll(
+            &mut self,
+            target: &ManagedWindowIdentity,
+            request: &DialScrollRequest,
+        ) -> Result<(), String>;
+        fn shortcut(
+            &mut self,
+            target: &ManagedWindowIdentity,
+            control: u64,
+            key: u16,
+            modifiers: &[String],
+        ) -> Result<(), String>;
+        fn insert_text(
+            &mut self,
+            target: &ManagedWindowIdentity,
+            control: u64,
+            text: &str,
+        ) -> Result<(), String>;
+        fn submit(&mut self, target: &ManagedWindowIdentity, control: u64) -> Result<(), String>;
+        fn send_window_key(
+            &mut self,
+            _target: &ManagedWindowIdentity,
+            _key_code: u16,
+            _modifiers: &[String],
+        ) -> Result<(), String> {
+            Err(blocked("window_key_unavailable"))
+        }
+        fn step_sidebar_conversation(
+            &mut self,
+            _target: &ManagedWindowIdentity,
+            _direction: SidebarStepDirection,
+        ) -> Result<(), String> {
+            Err(blocked("sidebar_conversations_unavailable"))
+        }
+        fn archive_conversation(&mut self, _target: &ManagedWindowIdentity) -> Result<(), String> {
+            Err(blocked("archive_control_unavailable"))
+        }
+        fn active_conversation_id(
+            &mut self,
+            _target: &ManagedWindowIdentity,
+        ) -> Result<String, String> {
+            Err(blocked("no_active_conversation"))
+        }
     }
 }
 
@@ -241,213 +230,6 @@ pub enum SubagentOpenResult {
 
 const MODEL_PICKER_FALLBACK_TTL: Duration = Duration::from_secs(12);
 const BROWSER_PRE_MUTATION_DISCOVERY_TIMEOUT: Duration = Duration::from_millis(250);
-
-fn is_codex_trigger_excluded(label: &str) -> bool {
-    let lower = label.trim().to_lowercase();
-    let excluded = [
-        "actions",
-        "options",
-        "menu",
-        "switch mode",
-        "rate response",
-        "more actions",
-        "regenerate response",
-        "change permissions",
-        "attach files",
-    ];
-    excluded.iter().any(|ex| lower.contains(ex))
-}
-
-pub(crate) fn is_codex_explicit_effort_trigger(label: &str) -> bool {
-    if is_codex_trigger_excluded(label) {
-        return false;
-    }
-    let trimmed = label.trim();
-    if trimmed.eq_ignore_ascii_case("select effort") {
-        return true;
-    }
-    let standalone = ["minimal", "low", "medium", "high", "extra high", "max"];
-    if standalone
-        .iter()
-        .any(|level| trimmed.eq_ignore_ascii_case(level))
-    {
-        return true;
-    }
-    let suffixes = [
-        " Minimal",
-        " Low",
-        " Medium",
-        " High",
-        " Extra High",
-        " Max",
-    ];
-    suffixes.iter().any(|suffix| trimmed.ends_with(suffix))
-}
-
-pub(crate) fn is_codex_fallback_reasoning_trigger(label: &str) -> bool {
-    if is_codex_trigger_excluded(label) {
-        return false;
-    }
-    let trimmed = label.trim();
-    if trimmed.eq_ignore_ascii_case("select model") {
-        return true;
-    }
-    let prefixes = ["GPT-", "o1", "o3", "o4", "codex-"];
-    if prefixes.iter().any(|prefix| trimmed.starts_with(prefix)) {
-        return true;
-    }
-    trimmed.ends_with(" Standard")
-}
-
-pub(crate) fn is_codex_reasoning_trigger(label: &str) -> bool {
-    is_codex_explicit_effort_trigger(label) || is_codex_fallback_reasoning_trigger(label)
-}
-
-pub(crate) fn is_codex_popover_menu_item(label: &str) -> bool {
-    let trimmed = label.trim();
-    let allowed = [
-        "select model",
-        "enable fast mode",
-        "enable standard mode",
-        "reset to default",
-        "power",
-    ];
-    allowed
-        .iter()
-        .any(|target| trimmed.eq_ignore_ascii_case(target))
-}
-
-pub(crate) fn is_codex_model_picker_trigger(label: &str) -> bool {
-    if is_codex_trigger_excluded(label) {
-        return false;
-    }
-    let trimmed = label.trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto approve") {
-        return false;
-    }
-    if is_codex_fallback_reasoning_trigger(label) {
-        return true;
-    }
-    let exact = [
-        "model",
-        "select model",
-        "choose model",
-        "switch model",
-        "模型",
-        "选择模型",
-        "切换模型",
-    ];
-    if exact.iter().any(|item| trimmed.eq_ignore_ascii_case(item)) {
-        return true;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    let prefixes = [
-        "gpt-", "claude", "gemini", "deepseek", "o1", "o3", "o4", "codex-", "auto ",
-    ];
-    prefixes.iter().any(|prefix| lower.starts_with(prefix))
-}
-
-pub(crate) fn is_dsh_model_picker_trigger(label: &str) -> bool {
-    if is_codex_trigger_excluded(label) {
-        return false;
-    }
-    let trimmed = label.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    let lower = trimmed.to_lowercase();
-    if lower.contains("subagent") || trimmed.contains("子智能体") {
-        return false;
-    }
-    let exact = [
-        "model",
-        "select model",
-        "choose model",
-        "switch model",
-        "effort",
-        "select effort",
-        "模型",
-        "选择模型",
-        "切换模型",
-        "深度思考",
-        "思考力度",
-        "推理力度",
-    ];
-    if exact.iter().any(|item| trimmed.eq_ignore_ascii_case(item)) {
-        return true;
-    }
-    if lower.starts_with("select model")
-        || lower.starts_with("choose model")
-        || lower.starts_with("switch model")
-        || trimmed.starts_with("选择模型")
-        || trimmed.starts_with("切换模型")
-    {
-        return true;
-    }
-    let prefixes = [
-        "deepseek",
-        "claude",
-        "gemini",
-        "gpt-",
-        "qwen",
-        "r1",
-        "v3",
-        "model:",
-        "模型:",
-        "模型：",
-    ];
-    prefixes.iter().any(|prefix| lower.starts_with(prefix))
-}
-
-pub(crate) fn is_antigravity_model_picker_trigger(label: &str) -> bool {
-    crate::antigravity_ax_labels::is_model_picker_trigger(label)
-}
-
-pub(crate) fn is_antigravity_subagent_popup_trigger(label: &str) -> bool {
-    crate::antigravity_ax_labels::is_subagent_popup_trigger(label)
-}
-
-pub(crate) fn is_antigravity_overview_subagents_button(label: &str) -> bool {
-    crate::antigravity_ax_labels::is_overview_subagents_button(label)
-}
-
-pub(crate) fn is_antigravity_open_subagent_button(label: &str) -> bool {
-    crate::antigravity_ax_labels::is_open_subagent_button(label)
-}
-
-pub(crate) fn is_dsh_subagent_picker_trigger(label: &str) -> bool {
-    let trimmed = label.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    let lower = trimmed.to_lowercase();
-    let excluded = [
-        "stop subagent",
-        "cancel subagent",
-        "open in sidebar",
-        "在侧边栏打开",
-    ];
-    if excluded.iter().any(|ex| lower.contains(ex)) {
-        return false;
-    }
-    lower.contains("subagent") || trimmed.contains("子智能体")
-}
-
-pub(crate) fn is_codex_subagent_picker_trigger(label: &str) -> bool {
-    let trimmed = label.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    let lower = trimmed.to_lowercase();
-    let excluded = ["stop subagent", "cancel subagent"];
-    if excluded.iter().any(|ex| lower.contains(ex)) {
-        return false;
-    }
-    lower.contains("subagent")
-        || lower.contains("switch agent")
-        || lower.contains("select agent")
-        || trimmed.contains("子智能体")
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ObservedModelPickerPopupState {
@@ -495,52 +277,29 @@ fn has_codex_popover_menu_items(window: &ManagedWindow) -> bool {
 }
 
 fn unique_codex_model_trigger(window: &ManagedWindow) -> Option<&ManagedControl> {
-    let popup_candidates: Vec<&ManagedControl> = window
-        .controls
-        .iter()
-        .filter(|c| {
-            c.enabled
-                && c.pressable
-                && c.role == "AXPopUpButton"
-                && is_codex_model_picker_trigger(&c.label)
-        })
-        .collect();
-    if let [only] = popup_candidates.as_slice() {
-        return Some(*only);
+    // Prefer a model popup, then a model button, then an effort popup.
+    // Ambiguity at the highest available priority blocks lower priorities.
+    let mut candidates = [Vec::new(), Vec::new(), Vec::new()];
+    for c in window.controls.iter().filter(|c| c.enabled && c.pressable) {
+        let role = c.role.as_str();
+        let class = classify_ax_control(
+            Some(ManagedAdapter::Codex),
+            role,
+            &c.label,
+            c.pressable,
+            c.editable,
+        );
+        match (role, class) {
+            ("AXPopUpButton", Some(AxControlClass::ModelPicker)) => candidates[0].push(c),
+            ("AXButton", Some(AxControlClass::ModelPicker)) => candidates[1].push(c),
+            ("AXPopUpButton", Some(AxControlClass::Reasoning)) => candidates[2].push(c),
+            _ => {}
+        }
     }
-    if !popup_candidates.is_empty() {
-        return None;
-    }
-    let button_candidates: Vec<&ManagedControl> = window
-        .controls
-        .iter()
-        .filter(|c| {
-            c.enabled
-                && c.pressable
-                && c.role == "AXButton"
-                && is_codex_model_picker_trigger(&c.label)
-        })
-        .collect();
-    if let [only] = button_candidates.as_slice() {
-        return Some(*only);
-    }
-    if !button_candidates.is_empty() {
-        return None;
-    }
-    let fallback_reasoning: Vec<&ManagedControl> = window
-        .controls
-        .iter()
-        .filter(|c| {
-            c.enabled
-                && c.pressable
-                && c.role == "AXPopUpButton"
-                && is_codex_reasoning_trigger(&c.label)
-        })
-        .collect();
-    if let [only] = fallback_reasoning.as_slice() {
-        Some(*only)
-    } else {
-        None
+    let best = candidates.iter().find(|items| !items.is_empty())?;
+    match best.as_slice() {
+        [only] => Some(*only),
+        _ => None,
     }
 }
 
@@ -551,18 +310,18 @@ fn is_codex_model_popover_visible(window: &ManagedWindow) -> bool {
 
 fn observe_model_picker_popup_state(
     window: &ManagedWindow,
-    adapter: DictationAdapter,
+    adapter: ManagedAdapter,
 ) -> Result<ObservedModelPickerPopupState, String> {
     match adapter {
-        DictationAdapter::Antigravity => {
-            let trigger = select_unique_model_trigger(window, is_antigravity_model_picker_trigger)?;
+        ManagedAdapter::Antigravity => {
+            let trigger = select_unique_model_trigger(window, ag::is_model_picker_trigger)?;
             Ok(match trigger.and_then(|c| c.expanded) {
                 Some(true) => ObservedModelPickerPopupState::Open,
                 Some(false) => ObservedModelPickerPopupState::Closed,
                 None => ObservedModelPickerPopupState::Unknown,
             })
         }
-        DictationAdapter::Dsh => {
+        ManagedAdapter::Dsh => {
             let trigger = select_unique_model_trigger(window, is_dsh_model_picker_trigger)?;
             Ok(match trigger.and_then(|c| c.expanded) {
                 Some(true) => ObservedModelPickerPopupState::Open,
@@ -570,7 +329,7 @@ fn observe_model_picker_popup_state(
                 None => ObservedModelPickerPopupState::Unknown,
             })
         }
-        DictationAdapter::Codex => {
+        ManagedAdapter::Codex => {
             if is_codex_model_popover_visible(window) {
                 return Ok(ObservedModelPickerPopupState::Open);
             }
@@ -579,11 +338,11 @@ fn observe_model_picker_popup_state(
             }
             Ok(ObservedModelPickerPopupState::Unknown)
         }
-        DictationAdapter::GrokBot => Ok(ObservedModelPickerPopupState::Unknown),
+        ManagedAdapter::GrokBot => Ok(ObservedModelPickerPopupState::Unknown),
     }
 }
 
-fn confirm_popup_expansion_with_reason<P: ManagedAxProvider>(
+fn confirm_popup_expansion_with_reason<P: provider::ManagedAxProvider>(
     provider: &mut P,
     target: &ManagedWindowIdentity,
     control_id: u64,
@@ -608,7 +367,7 @@ fn confirm_popup_expansion_with_reason<P: ManagedAxProvider>(
     }
 }
 
-fn confirm_popup_expansion<P: ManagedAxProvider>(
+fn confirm_popup_expansion<P: provider::ManagedAxProvider>(
     provider: &mut P,
     target: &ManagedWindowIdentity,
     control_id: u64,
@@ -623,7 +382,7 @@ fn confirm_popup_expansion<P: ManagedAxProvider>(
     )
 }
 
-fn poll_optional_popup_expansion<P: ManagedAxProvider>(
+fn poll_optional_popup_expansion<P: provider::ManagedAxProvider>(
     provider: &mut P,
     target: &ManagedWindowIdentity,
     control_id: u64,
@@ -666,23 +425,23 @@ fn select_latest_subagent_trigger(
 
 fn observe_subagent_picker_popup_state(
     window: &ManagedWindow,
-    adapter: DictationAdapter,
+    adapter: ManagedAdapter,
 ) -> ObservedModelPickerPopupState {
     let trigger = match adapter {
-        DictationAdapter::Antigravity => {
-            select_latest_subagent_trigger(window, is_antigravity_subagent_popup_trigger, None)
+        ManagedAdapter::Antigravity => {
+            select_latest_subagent_trigger(window, ag::is_subagent_popup_trigger, None)
         }
-        DictationAdapter::Dsh => select_latest_subagent_trigger(
+        ManagedAdapter::Dsh => select_latest_subagent_trigger(
             window,
             is_dsh_subagent_picker_trigger,
             Some(is_dsh_subagent_picker_trigger),
         ),
-        DictationAdapter::Codex => select_latest_subagent_trigger(
+        ManagedAdapter::Codex => select_latest_subagent_trigger(
             window,
             is_codex_subagent_picker_trigger,
             Some(is_codex_subagent_picker_trigger),
         ),
-        DictationAdapter::GrokBot => None,
+        ManagedAdapter::GrokBot => None,
     };
     match trigger.and_then(|c| c.expanded) {
         Some(true) => ObservedModelPickerPopupState::Open,
@@ -699,7 +458,7 @@ enum ActivePickerKind {
 
 struct ActivePickerTarget {
     kind: ActivePickerKind,
-    adapter: DictationAdapter,
+    adapter: ManagedAdapter,
     container: ContainerIdentity,
     updated_at: Instant,
     ax_open_confirmed: bool,
@@ -750,7 +509,7 @@ impl<P: 'static> Drop for ManagedAxControls<P> {
     }
 }
 
-impl<P: ManagedAxProvider + 'static> ManagedAxControls<P> {
+impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
     pub fn new(provider: P) -> Self {
         Self::with_timeouts(
             provider,
@@ -906,7 +665,8 @@ impl<P: ManagedAxProvider + 'static> ManagedAxControls<P> {
         let window = capture(
             &mut *provider,
             adapter,
-            WindowActivationPolicy::PreserveFocus,
+            CaptureScope::FocusedPane,
+            PreserveFocus,
         )?;
         Ok(ManagedControlReadiness {
             editable_inputs: window
@@ -929,7 +689,8 @@ impl<P: ManagedAxProvider + 'static> ManagedAxControls<P> {
         let window = capture(
             &mut *provider,
             adapter,
-            WindowActivationPolicy::InteractiveBringToFront,
+            CaptureScope::FocusedPane,
+            InteractiveBringToFront,
         )?;
         let mut leases = self
             .dictation_leases
@@ -966,7 +727,7 @@ impl<P: ManagedAxProvider + 'static> ManagedAxControls<P> {
         let adapter = managed_adapter(adapter)?;
         if !matches!(
             adapter,
-            DictationAdapter::Antigravity | DictationAdapter::GrokBot
+            ManagedAdapter::Antigravity | ManagedAdapter::GrokBot
         ) {
             return Err(blocked("unsupported_live_voice_adapter"));
         }
@@ -975,11 +736,12 @@ impl<P: ManagedAxProvider + 'static> ManagedAxControls<P> {
             .lock()
             .map_err(|_| blocked("ax_lock_poisoned"))?;
         match adapter {
-            DictationAdapter::Antigravity => {
+            ManagedAdapter::Antigravity => {
                 let window = capture(
                     &mut *provider,
-                    DictationAdapter::Antigravity,
-                    WindowActivationPolicy::InteractiveBringToFront,
+                    ManagedAdapter::Antigravity,
+                    CaptureScope::FocusedPane,
+                    InteractiveBringToFront,
                 )?;
                 let (active, control) = live_voice_control(&window)?;
                 provider.press(&window.identity, control)?;
@@ -998,9 +760,13 @@ impl<P: ManagedAxProvider + 'static> ManagedAxControls<P> {
                     std::thread::sleep(Duration::from_millis(25));
                 }
             }
-            DictationAdapter::GrokBot => {
-                let window =
-                    self.capture_full_window_for_key(&mut *provider, DictationAdapter::GrokBot)?;
+            ManagedAdapter::GrokBot => {
+                let window = capture(
+                    &mut *provider,
+                    ManagedAdapter::GrokBot,
+                    CaptureScope::FullWindow,
+                    InteractiveBringToFront,
+                )?;
                 let (active, control) = grokbot_live_voice_control(&window)?;
                 provider.press(&window.identity, control)?;
                 let deadline = Instant::now() + self.readback_timeout;
@@ -1010,7 +776,7 @@ impl<P: ManagedAxProvider + 'static> ManagedAxControls<P> {
                     let has_hangup = current
                         .controls
                         .iter()
-                        .any(|c| crate::grokbot_ax_labels::is_voice_chat_end(&c.label));
+                        .any(|c| is_grokbot_voice_chat_end(&c.label));
                     if (!active && has_hangup) || (active && !has_hangup) {
                         return Ok(());
                     }
@@ -1033,7 +799,8 @@ impl<P: ManagedAxProvider + 'static> ManagedAxControls<P> {
         let window = capture(
             &mut *provider,
             adapter,
-            WindowActivationPolicy::PreserveFocus,
+            CaptureScope::FocusedPane,
+            PreserveFocus,
         )?;
         self.stop_in_window(&mut *provider, &window, adapter)
     }
@@ -1047,7 +814,8 @@ impl<P: ManagedAxProvider + 'static> ManagedAxControls<P> {
         let window = capture(
             &mut *provider,
             adapter,
-            WindowActivationPolicy::InteractiveBringToFront,
+            CaptureScope::FocusedPane,
+            InteractiveBringToFront,
         )?;
         let mut leases = self
             .dictation_leases
@@ -1092,7 +860,7 @@ impl<P: ManagedAxProvider + 'static> ManagedAxControls<P> {
         &self,
         provider: &mut P,
         window: &ManagedWindow,
-        adapter: DictationAdapter,
+        adapter: ManagedAdapter,
     ) -> Result<bool, String> {
         let mut leases = self
             .dictation_leases
@@ -1127,27 +895,30 @@ impl<P: ManagedAxProvider + 'static> ManagedAxControls<P> {
         let window = capture(
             &mut *provider,
             adapter,
-            WindowActivationPolicy::InteractiveBringToFront,
+            CaptureScope::FocusedPane,
+            InteractiveBringToFront,
         )?;
         focus_in_window(&mut *provider, &window.identity, self.readback_timeout).map(|_| ())
     }
 
     pub fn set_side_panel_open(&self, adapter: &str, open: bool) -> Result<(), String> {
-        if managed_adapter(adapter)? != DictationAdapter::Antigravity {
+        if managed_adapter(adapter)? != ManagedAdapter::Antigravity {
             return Err(blocked("unsupported_side_panel_adapter"));
         }
         let mut provider = self
             .provider
             .lock()
             .map_err(|_| blocked("ax_lock_poisoned"))?;
-        let window =
-            self.capture_full_window_for_key(&mut *provider, DictationAdapter::Antigravity)?;
+        let window = capture(
+            &mut *provider,
+            ManagedAdapter::Antigravity,
+            CaptureScope::FullWindow,
+            InteractiveBringToFront,
+        )?;
         let btn = window
             .controls
             .iter()
-            .find(|c| {
-                c.role == "AXButton" && crate::antigravity_ax_labels::is_toggle_side_panel(&c.label)
-            })
+            .find(|c| c.role == "AXButton" && ag::is_toggle_side_panel(&c.label))
             .ok_or_else(|| blocked("side_panel_control_not_found"))?;
         if !btn.enabled || !btn.pressable {
             return Err(blocked("side_panel_unavailable"));
@@ -1181,10 +952,7 @@ impl<P: ManagedAxProvider + 'static> ManagedAxControls<P> {
                     refreshed
                         .controls
                         .iter()
-                        .find(|c| {
-                            c.role == "AXButton"
-                                && crate::antigravity_ax_labels::is_toggle_side_panel(&c.label)
-                        })
+                        .find(|c| c.role == "AXButton" && ag::is_toggle_side_panel(&c.label))
                         .and_then(|c| c.expanded)
                 }
                 Err(error) => return Err(format!("unconfirmed:{error}")),
@@ -1212,8 +980,8 @@ impl<P: ManagedAxProvider + 'static> ManagedAxControls<P> {
         grouping: AntigravitySidebarGrouping,
     ) -> Result<(), String> {
         if !matches!(
-            DictationAdapter::parse(adapter),
-            Some(DictationAdapter::Antigravity)
+            ManagedAdapter::parse(adapter),
+            Some(ManagedAdapter::Antigravity)
         ) {
             return Err(blocked("unsupported_sidebar_grouping_adapter"));
         }
@@ -1221,8 +989,12 @@ impl<P: ManagedAxProvider + 'static> ManagedAxControls<P> {
             .provider
             .lock()
             .map_err(|_| blocked("ax_lock_poisoned"))?;
-        let mut current =
-            self.capture_full_window_for_key(&mut *provider, DictationAdapter::Antigravity)?;
+        let mut current = capture(
+            &mut *provider,
+            ManagedAdapter::Antigravity,
+            CaptureScope::FullWindow,
+            InteractiveBringToFront,
+        )?;
         let identity = current.identity.clone();
         let timeout = if self.readback_timeout.is_zero() {
             Duration::from_millis(900)
@@ -1432,15 +1204,19 @@ impl<P: ManagedAxProvider + 'static> ManagedAxControls<P> {
     }
 
     pub fn open_side_question(&self, adapter: &str) -> Result<(), String> {
-        if managed_adapter(adapter)? != DictationAdapter::Antigravity {
+        if managed_adapter(adapter)? != ManagedAdapter::Antigravity {
             return Err(blocked("unsupported_side_question_adapter"));
         }
         let mut provider = self
             .provider
             .lock()
             .map_err(|_| blocked("ax_lock_poisoned"))?;
-        let window =
-            self.capture_full_window_for_key(&mut *provider, DictationAdapter::Antigravity)?;
+        let window = capture(
+            &mut *provider,
+            ManagedAdapter::Antigravity,
+            CaptureScope::FullWindow,
+            InteractiveBringToFront,
+        )?;
         provider.activate_window(&window.identity)?;
 
         let timeout = if self.readback_timeout.is_zero() {
@@ -1521,14 +1297,14 @@ impl<P: ManagedAxProvider + 'static> ManagedAxControls<P> {
 
             let toggle_panel_btn = current.controls.iter().find(|c| {
                 c.role == "AXButton"
-                    && crate::antigravity_ax_labels::is_toggle_side_panel(&c.label)
+                    && ag::is_toggle_side_panel(&c.label)
                     && c.enabled
                     && c.pressable
             });
 
             if let Some(btn) = current.controls.iter().find(|c| {
                 c.role == "AXButton"
-                    && crate::antigravity_ax_labels::is_new_side_question(&c.label)
+                    && ag::is_new_side_question(&c.label)
                     && c.enabled
                     && c.pressable
             }) {
@@ -1543,9 +1319,11 @@ impl<P: ManagedAxProvider + 'static> ManagedAxControls<P> {
                     }
                 }
                 std::thread::sleep(Duration::from_millis(25));
-            } else if let Some(btn) = current.controls.iter().find(|c| {
-                c.role == "AXButton" && crate::antigravity_ax_labels::is_side_question(&c.label)
-            }) {
+            } else if let Some(btn) = current
+                .controls
+                .iter()
+                .find(|c| c.role == "AXButton" && ag::is_side_question(&c.label))
+            {
                 if !btn.enabled || !btn.pressable {
                     return Err(blocked("side_question_unavailable"));
                 }
@@ -1573,10 +1351,7 @@ impl<P: ManagedAxProvider + 'static> ManagedAxControls<P> {
                 }
                 std::thread::sleep(Duration::from_millis(25));
             } else if let Some(btn) = current.controls.iter().find(|c| {
-                c.role == "AXButton"
-                    && crate::antigravity_ax_labels::is_new_tab(&c.label)
-                    && c.enabled
-                    && c.pressable
+                c.role == "AXButton" && ag::is_new_tab(&c.label) && c.enabled && c.pressable
             }) {
                 if !pressed_new_tab {
                     match provider.press(&window.identity, btn.id) {
@@ -1608,15 +1383,19 @@ impl<P: ManagedAxProvider + 'static> ManagedAxControls<P> {
     }
 
     pub fn open_browser(&self, adapter: &str) -> Result<(), String> {
-        if managed_adapter(adapter)? != DictationAdapter::Antigravity {
+        if managed_adapter(adapter)? != ManagedAdapter::Antigravity {
             return Err(blocked("unsupported_browser_adapter"));
         }
         let mut provider = self
             .provider
             .lock()
             .map_err(|_| blocked("ax_lock_poisoned"))?;
-        let window =
-            self.capture_full_window_for_key(&mut *provider, DictationAdapter::Antigravity)?;
+        let window = capture(
+            &mut *provider,
+            ManagedAdapter::Antigravity,
+            CaptureScope::FullWindow,
+            InteractiveBringToFront,
+        )?;
         let identity = window.identity.clone();
         provider.activate_window(&identity)?;
 
@@ -1696,9 +1475,10 @@ impl<P: ManagedAxProvider + 'static> ManagedAxControls<P> {
                 },
             };
 
-            let toggle_panel_btn = current.controls.iter().find(|c| {
-                c.role == "AXButton" && crate::antigravity_ax_labels::is_toggle_side_panel(&c.label)
-            });
+            let toggle_panel_btn = current
+                .controls
+                .iter()
+                .find(|c| c.role == "AXButton" && ag::is_toggle_side_panel(&c.label));
             let panel_collapsed = toggle_panel_btn.is_some_and(|btn| btn.expanded == Some(false));
 
             if panel_collapsed {
@@ -1730,23 +1510,21 @@ impl<P: ManagedAxProvider + 'static> ManagedAxControls<P> {
                 continue;
             }
 
-            let has_new_tab_search = current.controls.iter().any(|c| {
-                c.role == "AXTextField"
-                    && crate::antigravity_ax_labels::is_search_for_content_to_open(&c.label)
-            });
+            let has_new_tab_search = current
+                .controls
+                .iter()
+                .any(|c| c.role == "AXTextField" && ag::is_search_for_content_to_open(&c.label));
 
             let browser_btn = current
                 .controls
                 .iter()
-                .find(|c| {
-                    c.role == "AXButton" && crate::antigravity_ax_labels::is_browser(&c.label)
-                })
+                .find(|c| c.role == "AXButton" && ag::is_browser(&c.label))
                 .or_else(|| {
                     has_new_tab_search.then(|| {
-                        current.controls.iter().find(|c| {
-                            c.role == "AXButton"
-                                && crate::antigravity_ax_labels::is_preview(&c.label)
-                        })
+                        current
+                            .controls
+                            .iter()
+                            .find(|c| c.role == "AXButton" && ag::is_preview(&c.label))
                     })?
                 });
 
@@ -1762,7 +1540,7 @@ impl<P: ManagedAxProvider + 'static> ManagedAxControls<P> {
             } else if has_new_tab_search {
                 if let Some(btn) = current.controls.iter().find(|c| {
                     c.role == "AXButton"
-                        && crate::antigravity_ax_labels::is_clear_search(&c.label)
+                        && ag::is_clear_search(&c.label)
                         && c.enabled
                         && c.pressable
                 }) {
@@ -1774,9 +1552,11 @@ impl<P: ManagedAxProvider + 'static> ManagedAxControls<P> {
                     )?;
                 }
                 std::thread::sleep(Duration::from_millis(25));
-            } else if let Some(btn) = current.controls.iter().find(|c| {
-                c.role == "AXButton" && crate::antigravity_ax_labels::is_new_tab(&c.label)
-            }) {
+            } else if let Some(btn) = current
+                .controls
+                .iter()
+                .find(|c| c.role == "AXButton" && ag::is_new_tab(&c.label))
+            {
                 if !pressed_new_tab {
                     if !btn.enabled || !btn.pressable {
                         return Err(wrap_post_mutation(
@@ -1817,11 +1597,12 @@ impl<P: ManagedAxProvider + 'static> ManagedAxControls<P> {
             .provider
             .lock()
             .map_err(|_| blocked("ax_lock_poisoned"))?;
-        let window = provider.capture_full_window_with_policy(
-            "com.google.antigravity",
-            WindowActivationPolicy::InteractiveBringToFront,
+        let window = capture(
+            &mut *provider,
+            ManagedAdapter::Antigravity,
+            CaptureScope::FullWindow,
+            InteractiveBringToFront,
         )?;
-        validate_target(&window.identity, "com.google.antigravity")?;
         provider.archive_conversation(&window.identity)
     }
 
@@ -1833,11 +1614,11 @@ impl<P: ManagedAxProvider + 'static> ManagedAxControls<P> {
             .provider
             .lock()
             .map_err(|_| blocked("ax_lock_poisoned"))?;
-        let identity = provider.capture_window_identity_with_policy(
-            "com.google.antigravity",
-            WindowActivationPolicy::InteractiveBringToFront,
+        let identity = provider.capture_window_identity(
+            ManagedAdapter::Antigravity.bundle_id(),
+            InteractiveBringToFront,
         )?;
-        validate_target(&identity, "com.google.antigravity")?;
+        validate_target(&identity, ManagedAdapter::Antigravity.bundle_id())?;
         let cid = provider.active_conversation_id(&identity)?;
         let trimmed = cid.trim();
         if trimmed.is_empty() {
@@ -1847,34 +1628,36 @@ impl<P: ManagedAxProvider + 'static> ManagedAxControls<P> {
     }
 
     pub fn scroll(&self, request: &DialScrollRequest) -> Result<(), String> {
-        if !matches!(
-            request.target_bundle_id.as_str(),
-            "com.google.antigravity" | "com.deepseek.dsh" | "com.openai.codex"
-        ) {
+        let Some(
+            adapter @ (ManagedAdapter::Antigravity | ManagedAdapter::Dsh | ManagedAdapter::Codex),
+        ) = ManagedAdapter::from_bundle_id(&request.target_bundle_id)
+        else {
             return Err(blocked("unsupported_scroll_target"));
-        }
+        };
         let mut provider = self
             .provider
             .lock()
             .map_err(|_| blocked("ax_lock_poisoned"))?;
-        if request.sidebar && request.target_bundle_id == "com.google.antigravity" {
+        if request.sidebar && adapter == ManagedAdapter::Antigravity {
             let direction = if request.delta_lines < 0 {
                 SidebarStepDirection::Previous
             } else {
                 SidebarStepDirection::Next
             };
-            let window = provider.capture_full_window_with_policy(
-                &request.target_bundle_id,
-                WindowActivationPolicy::InteractiveBringToFront,
+            let window = capture(
+                &mut *provider,
+                adapter,
+                CaptureScope::FullWindow,
+                InteractiveBringToFront,
             )?;
-            validate_target(&window.identity, &request.target_bundle_id)?;
             return provider.step_sidebar_conversation(&window.identity, direction);
         }
-        let window = provider.capture_for_scroll_with_policy(
-            &request.target_bundle_id,
-            WindowActivationPolicy::InteractiveBringToFront,
+        let window = capture(
+            &mut *provider,
+            adapter,
+            CaptureScope::Scroll,
+            InteractiveBringToFront,
         )?;
-        validate_target(&window.identity, &request.target_bundle_id)?;
         provider.scroll(&window.identity, request)?;
         if request.jump_to_bottom {
             focus_in_window(&mut *provider, &window.identity, self.readback_timeout)?;
@@ -1891,9 +1674,10 @@ impl<P: ManagedAxProvider + 'static> ManagedAxControls<P> {
         let window = capture(
             &mut *provider,
             adapter,
-            WindowActivationPolicy::InteractiveBringToFront,
+            CaptureScope::FocusedPane,
+            InteractiveBringToFront,
         )?;
-        if adapter == DictationAdapter::GrokBot && prompt.is_none() {
+        if adapter == ManagedAdapter::GrokBot && prompt.is_none() {
             {
                 let mut leases = self
                     .dictation_leases
@@ -1986,7 +1770,8 @@ impl<P: ManagedAxProvider + 'static> ManagedAxControls<P> {
         let window = capture(
             &mut *provider,
             adapter,
-            WindowActivationPolicy::InteractiveBringToFront,
+            CaptureScope::FocusedPane,
+            InteractiveBringToFront,
         )?;
         let control = focus_in_window(&mut *provider, &window.identity, self.readback_timeout)?;
         provider.shortcut(&window.identity, control, key, modifiers)
@@ -2001,7 +1786,8 @@ impl<P: ManagedAxProvider + 'static> ManagedAxControls<P> {
         let window = capture(
             &mut *provider,
             adapter,
-            WindowActivationPolicy::InteractiveBringToFront,
+            CaptureScope::FocusedPane,
+            InteractiveBringToFront,
         )?;
         let control = focus_in_window(&mut *provider, &window.identity, self.readback_timeout)?;
         provider.insert_text(&window.identity, control, prompt)
@@ -2010,7 +1796,7 @@ impl<P: ManagedAxProvider + 'static> ManagedAxControls<P> {
     fn active_picker_state(
         &self,
         kind: ActivePickerKind,
-        adapter: DictationAdapter,
+        adapter: ManagedAdapter,
         identity: &ManagedWindowIdentity,
     ) -> Option<bool> {
         let Ok(mut guard) = self.active_picker_target.lock() else {
@@ -2030,13 +1816,13 @@ impl<P: ManagedAxProvider + 'static> ManagedAxControls<P> {
     fn effective_popup_state(
         &self,
         window: &ManagedWindow,
-        adapter: DictationAdapter,
+        adapter: ManagedAdapter,
     ) -> Result<ObservedModelPickerPopupState, String> {
         match observe_model_picker_popup_state(window, adapter)? {
             ObservedModelPickerPopupState::Open => Ok(ObservedModelPickerPopupState::Open),
             ObservedModelPickerPopupState::Closed => {
                 let has_focused_editable = window.controls.iter().any(|c| c.editable && c.focused);
-                if adapter == DictationAdapter::Codex
+                if adapter == ManagedAdapter::Codex
                     && self.active_picker_state(ActivePickerKind::Model, adapter, &window.identity)
                         == Some(false)
                     && !has_focused_editable
@@ -2053,7 +1839,7 @@ impl<P: ManagedAxProvider + 'static> ManagedAxControls<P> {
     fn record_active_picker_target(
         &self,
         kind: ActivePickerKind,
-        adapter: DictationAdapter,
+        adapter: ManagedAdapter,
         identity: &ManagedWindowIdentity,
         ax_open_confirmed: bool,
     ) {
@@ -2072,34 +1858,6 @@ impl<P: ManagedAxProvider + 'static> ManagedAxControls<P> {
         if let Ok(mut guard) = self.active_picker_target.lock() {
             *guard = None;
         }
-    }
-
-    fn capture_window_for_key(
-        &self,
-        provider: &mut P,
-        adapter: DictationAdapter,
-    ) -> Result<ManagedWindow, String> {
-        let bundle = adapter_bundle(adapter);
-        let window = provider.capture_for_window_key_with_policy(
-            bundle,
-            WindowActivationPolicy::InteractiveBringToFront,
-        )?;
-        validate_target(&window.identity, bundle)?;
-        Ok(window)
-    }
-
-    fn capture_full_window_for_key(
-        &self,
-        provider: &mut P,
-        adapter: DictationAdapter,
-    ) -> Result<ManagedWindow, String> {
-        let bundle = adapter_bundle(adapter);
-        let window = provider.capture_full_window_with_policy(
-            bundle,
-            WindowActivationPolicy::InteractiveBringToFront,
-        )?;
-        validate_target(&window.identity, bundle)?;
-        Ok(window)
     }
 
     fn press_subagent_trigger_in_window(
@@ -2133,24 +1891,27 @@ impl<P: ManagedAxProvider + 'static> ManagedAxControls<P> {
     fn open_subagent_picker_in_window(
         &self,
         provider: &mut P,
-        adapter: DictationAdapter,
+        adapter: ManagedAdapter,
         window: ManagedWindow,
     ) -> Result<(ManagedWindowIdentity, bool, SubagentOpenResult), String> {
         match adapter {
-            DictationAdapter::Antigravity => {
-                if let Some(trigger) = select_latest_subagent_trigger(
-                    &window,
-                    is_antigravity_subagent_popup_trigger,
-                    None,
-                ) {
+            ManagedAdapter::Antigravity => {
+                if let Some(trigger) =
+                    select_latest_subagent_trigger(&window, ag::is_subagent_popup_trigger, None)
+                {
                     let (id, confirmed) =
                         Self::press_subagent_trigger_in_window(provider, &window, trigger)?;
                     return Ok((id, confirmed, SubagentOpenResult::PopupOpened));
                 }
-                let full_window = self.capture_full_window_for_key(provider, adapter)?;
+                let full_window = capture(
+                    provider,
+                    adapter,
+                    CaptureScope::FullWindow,
+                    InteractiveBringToFront,
+                )?;
                 if let Some(trigger) = select_latest_subagent_trigger(
                     &full_window,
-                    is_antigravity_subagent_popup_trigger,
+                    ag::is_subagent_popup_trigger,
                     None,
                 ) {
                     let (id, confirmed) =
@@ -2161,7 +1922,7 @@ impl<P: ManagedAxProvider + 'static> ManagedAxControls<P> {
                     c.enabled
                         && c.pressable
                         && c.role == "AXButton"
-                        && is_antigravity_overview_subagents_button(&c.label)
+                        && ag::is_overview_subagents_button(&c.label)
                 }) {
                     provider.activate_window(&full_window.identity)?;
                     provider.press(&full_window.identity, overview_btn.id)?;
@@ -2175,7 +1936,7 @@ impl<P: ManagedAxProvider + 'static> ManagedAxControls<P> {
                     c.enabled
                         && c.pressable
                         && c.role == "AXButton"
-                        && is_antigravity_open_subagent_button(&c.label)
+                        && ag::is_open_subagent_button(&c.label)
                 }) {
                     provider.activate_window(&full_window.identity)?;
                     provider.press(&full_window.identity, open_btn.id)?;
@@ -2187,7 +1948,7 @@ impl<P: ManagedAxProvider + 'static> ManagedAxControls<P> {
                 }
                 Err(blocked("subagent_picker_unavailable"))
             }
-            DictationAdapter::Dsh => {
+            ManagedAdapter::Dsh => {
                 if let Some(trigger) = select_latest_subagent_trigger(
                     &window,
                     is_dsh_subagent_picker_trigger,
@@ -2197,7 +1958,12 @@ impl<P: ManagedAxProvider + 'static> ManagedAxControls<P> {
                         Self::press_subagent_trigger_in_window(provider, &window, trigger)?;
                     return Ok((id, confirmed, SubagentOpenResult::PopupOpened));
                 }
-                let full_window = self.capture_full_window_for_key(provider, adapter)?;
+                let full_window = capture(
+                    provider,
+                    adapter,
+                    CaptureScope::FullWindow,
+                    InteractiveBringToFront,
+                )?;
                 if let Some(trigger) = select_latest_subagent_trigger(
                     &full_window,
                     is_dsh_subagent_picker_trigger,
@@ -2209,7 +1975,7 @@ impl<P: ManagedAxProvider + 'static> ManagedAxControls<P> {
                 }
                 Err(blocked("subagent_picker_unavailable"))
             }
-            DictationAdapter::Codex => {
+            ManagedAdapter::Codex => {
                 if let Some(trigger) = select_latest_subagent_trigger(
                     &window,
                     is_codex_subagent_picker_trigger,
@@ -2219,7 +1985,12 @@ impl<P: ManagedAxProvider + 'static> ManagedAxControls<P> {
                         Self::press_subagent_trigger_in_window(provider, &window, trigger)?;
                     return Ok((id, confirmed, SubagentOpenResult::PopupOpened));
                 }
-                let full_window = self.capture_full_window_for_key(provider, adapter)?;
+                let full_window = capture(
+                    provider,
+                    adapter,
+                    CaptureScope::FullWindow,
+                    InteractiveBringToFront,
+                )?;
                 if let Some(trigger) = select_latest_subagent_trigger(
                     &full_window,
                     is_codex_subagent_picker_trigger,
@@ -2231,20 +2002,20 @@ impl<P: ManagedAxProvider + 'static> ManagedAxControls<P> {
                 }
                 Err(blocked("subagent_picker_unavailable"))
             }
-            DictationAdapter::GrokBot => Err(blocked("subagent_picker_unavailable")),
+            ManagedAdapter::GrokBot => Err(blocked("subagent_picker_unavailable")),
         }
     }
 
     fn open_model_picker_in_window(
         &self,
         provider: &mut P,
-        adapter: DictationAdapter,
+        adapter: ManagedAdapter,
         window: ManagedWindow,
     ) -> Result<(ManagedWindowIdentity, bool), String> {
         match adapter {
-            DictationAdapter::Antigravity => {
+            ManagedAdapter::Antigravity => {
                 if let Some(trigger) =
-                    select_unique_model_trigger(&window, is_antigravity_model_picker_trigger)?
+                    select_unique_model_trigger(&window, ag::is_model_picker_trigger)?
                 {
                     let trigger_id = trigger.id;
                     let initial_expanded = trigger.expanded;
@@ -2269,7 +2040,8 @@ impl<P: ManagedAxProvider + 'static> ManagedAxControls<P> {
                 let fallback_window = capture(
                     provider,
                     adapter,
-                    WindowActivationPolicy::InteractiveBringToFront,
+                    CaptureScope::FocusedPane,
+                    InteractiveBringToFront,
                 )?;
                 let control =
                     focus_in_window(provider, &fallback_window.identity, self.readback_timeout)?;
@@ -2277,7 +2049,7 @@ impl<P: ManagedAxProvider + 'static> ManagedAxControls<P> {
                 provider.shortcut(&fallback_window.identity, control, 0x2C, &cmd)?;
                 Ok((fallback_window.identity, false))
             }
-            DictationAdapter::Codex => {
+            ManagedAdapter::Codex => {
                 provider.activate_window(&window.identity)?;
                 if is_codex_model_popover_visible(&window) {
                     return Ok((window.identity, true));
@@ -2339,7 +2111,7 @@ impl<P: ManagedAxProvider + 'static> ManagedAxControls<P> {
                 }
                 Ok((window.identity, confirmed))
             }
-            DictationAdapter::Dsh => {
+            ManagedAdapter::Dsh => {
                 provider.activate_window(&window.identity)?;
                 if let Some(trigger) =
                     select_unique_model_trigger(&window, is_dsh_model_picker_trigger)?
@@ -2373,20 +2145,25 @@ impl<P: ManagedAxProvider + 'static> ManagedAxControls<P> {
                 }
                 Ok((window.identity, false))
             }
-            DictationAdapter::GrokBot => Err(blocked("model_picker_control_unavailable")),
+            ManagedAdapter::GrokBot => Err(blocked("model_picker_control_unavailable")),
         }
     }
 
     pub fn open_model_picker(&self, adapter: &str) -> Result<(), String> {
         let adapter = managed_adapter(adapter)?;
-        if adapter == DictationAdapter::Codex {
+        if adapter == ManagedAdapter::Codex {
             let _ = self.begin_codex_reasoning_turn();
         }
         let mut provider = self
             .provider
             .lock()
             .map_err(|_| blocked("ax_lock_poisoned"))?;
-        let window = self.capture_window_for_key(&mut *provider, adapter)?;
+        let window = capture(
+            &mut *provider,
+            adapter,
+            CaptureScope::WindowKey,
+            InteractiveBringToFront,
+        )?;
         let (target_identity, ax_open_confirmed) =
             self.open_model_picker_in_window(&mut *provider, adapter, window)?;
         self.record_active_picker_target(
@@ -2400,14 +2177,19 @@ impl<P: ManagedAxProvider + 'static> ManagedAxControls<P> {
 
     pub fn step_model_picker(&self, adapter: &str, key_code: u16) -> Result<(), String> {
         let adapter = managed_adapter(adapter)?;
-        if adapter == DictationAdapter::Codex {
+        if adapter == ManagedAdapter::Codex {
             let _ = self.begin_codex_reasoning_turn();
         }
         let mut provider = self
             .provider
             .lock()
             .map_err(|_| blocked("ax_lock_poisoned"))?;
-        let window = self.capture_window_for_key(&mut *provider, adapter)?;
+        let window = capture(
+            &mut *provider,
+            adapter,
+            CaptureScope::WindowKey,
+            InteractiveBringToFront,
+        )?;
         let prior_ax_confirmed =
             self.active_picker_state(ActivePickerKind::Model, adapter, &window.identity);
         let observed = self.effective_popup_state(&window, adapter)?;
@@ -2437,14 +2219,19 @@ impl<P: ManagedAxProvider + 'static> ManagedAxControls<P> {
 
     pub fn confirm_model_picker(&self, adapter: &str) -> Result<ModelPickerConfirmResult, String> {
         let adapter = managed_adapter(adapter)?;
-        if adapter == DictationAdapter::Codex {
+        if adapter == ManagedAdapter::Codex {
             let _ = self.begin_codex_reasoning_turn();
         }
         let mut provider = self
             .provider
             .lock()
             .map_err(|_| blocked("ax_lock_poisoned"))?;
-        let window = self.capture_window_for_key(&mut *provider, adapter)?;
+        let window = capture(
+            &mut *provider,
+            adapter,
+            CaptureScope::WindowKey,
+            InteractiveBringToFront,
+        )?;
         match self.effective_popup_state(&window, adapter)? {
             ObservedModelPickerPopupState::Closed => {
                 self.clear_active_picker_target();
@@ -2460,14 +2247,19 @@ impl<P: ManagedAxProvider + 'static> ManagedAxControls<P> {
 
     pub fn open_subagent_picker(&self, adapter: &str) -> Result<SubagentOpenResult, String> {
         let adapter = managed_adapter(adapter)?;
-        if adapter == DictationAdapter::Codex {
+        if adapter == ManagedAdapter::Codex {
             let _ = self.begin_codex_reasoning_turn();
         }
         let mut provider = self
             .provider
             .lock()
             .map_err(|_| blocked("ax_lock_poisoned"))?;
-        let window = self.capture_window_for_key(&mut *provider, adapter)?;
+        let window = capture(
+            &mut *provider,
+            adapter,
+            CaptureScope::WindowKey,
+            InteractiveBringToFront,
+        )?;
         let (target_identity, ax_open_confirmed, mode) =
             self.open_subagent_picker_in_window(&mut *provider, adapter, window)?;
         match mode {
@@ -2488,20 +2280,30 @@ impl<P: ManagedAxProvider + 'static> ManagedAxControls<P> {
 
     pub fn step_subagent_picker(&self, adapter: &str, key_code: u16) -> Result<(), String> {
         let adapter = managed_adapter(adapter)?;
-        if adapter == DictationAdapter::Codex {
+        if adapter == ManagedAdapter::Codex {
             let _ = self.begin_codex_reasoning_turn();
         }
         let mut provider = self
             .provider
             .lock()
             .map_err(|_| blocked("ax_lock_poisoned"))?;
-        let window = self.capture_window_for_key(&mut *provider, adapter)?;
+        let window = capture(
+            &mut *provider,
+            adapter,
+            CaptureScope::WindowKey,
+            InteractiveBringToFront,
+        )?;
         let mut resolved_identity = window.identity.clone();
         let mut prior_ax_confirmed =
             self.active_picker_state(ActivePickerKind::Subagent, adapter, &window.identity);
         let mut observed = observe_subagent_picker_popup_state(&window, adapter);
         if observed == ObservedModelPickerPopupState::Unknown && window.identity.scope_id != 0 {
-            if let Ok(full_window) = self.capture_full_window_for_key(&mut *provider, adapter) {
+            if let Ok(full_window) = capture(
+                &mut *provider,
+                adapter,
+                CaptureScope::FullWindow,
+                InteractiveBringToFront,
+            ) {
                 let full_observed = observe_subagent_picker_popup_state(&full_window, adapter);
                 let full_prior = self.active_picker_state(
                     ActivePickerKind::Subagent,
@@ -2550,20 +2352,30 @@ impl<P: ManagedAxProvider + 'static> ManagedAxControls<P> {
         adapter: &str,
     ) -> Result<ModelPickerConfirmResult, String> {
         let adapter = managed_adapter(adapter)?;
-        if adapter == DictationAdapter::Codex {
+        if adapter == ManagedAdapter::Codex {
             let _ = self.begin_codex_reasoning_turn();
         }
         let mut provider = self
             .provider
             .lock()
             .map_err(|_| blocked("ax_lock_poisoned"))?;
-        let window = self.capture_window_for_key(&mut *provider, adapter)?;
+        let window = capture(
+            &mut *provider,
+            adapter,
+            CaptureScope::WindowKey,
+            InteractiveBringToFront,
+        )?;
         let mut target_identity = window.identity.clone();
         let mut prior_ax_confirmed =
             self.active_picker_state(ActivePickerKind::Subagent, adapter, &window.identity);
         let mut observed = observe_subagent_picker_popup_state(&window, adapter);
         if observed == ObservedModelPickerPopupState::Unknown && window.identity.scope_id != 0 {
-            if let Ok(full_window) = self.capture_full_window_for_key(&mut *provider, adapter) {
+            if let Ok(full_window) = capture(
+                &mut *provider,
+                adapter,
+                CaptureScope::FullWindow,
+                InteractiveBringToFront,
+            ) {
                 let full_observed = observe_subagent_picker_popup_state(&full_window, adapter);
                 let full_prior = self.active_picker_state(
                     ActivePickerKind::Subagent,
@@ -2596,14 +2408,19 @@ impl<P: ManagedAxProvider + 'static> ManagedAxControls<P> {
 
     pub fn send_model_picker_key(&self, adapter: &str, key_code: u16) -> Result<(), String> {
         let adapter = managed_adapter(adapter)?;
-        if adapter == DictationAdapter::Codex {
+        if adapter == ManagedAdapter::Codex {
             let _ = self.begin_codex_reasoning_turn();
         }
         let mut provider = self
             .provider
             .lock()
             .map_err(|_| blocked("ax_lock_poisoned"))?;
-        let window = self.capture_window_for_key(&mut *provider, adapter)?;
+        let window = capture(
+            &mut *provider,
+            adapter,
+            CaptureScope::WindowKey,
+            InteractiveBringToFront,
+        )?;
         if key_code == 0x35 {
             self.clear_active_picker_target();
         } else if matches!(key_code, 0x7B | 0x7C) {
@@ -2623,7 +2440,7 @@ impl<P: ManagedAxProvider + 'static> ManagedAxControls<P> {
 
     pub fn codex_reasoning(&self, action: CodexReasoningAction) -> Result<(), String> {
         let prior_owned_by_us = self.begin_codex_reasoning_turn();
-        let adapter = DictationAdapter::Codex;
+        let adapter = ManagedAdapter::Codex;
         let mut provider = self
             .provider
             .lock()
@@ -2631,9 +2448,9 @@ impl<P: ManagedAxProvider + 'static> ManagedAxControls<P> {
         let mut window = capture(
             &mut *provider,
             adapter,
-            WindowActivationPolicy::InteractiveBringToFront,
+            CaptureScope::FocusedPane,
+            InteractiveBringToFront,
         )?;
-        validate_target(&window.identity, adapter_bundle(adapter))?;
 
         let is_popover_visible = |w: &ManagedWindow| {
             w.controls
@@ -2772,23 +2589,14 @@ impl<P: ManagedAxProvider + 'static> ManagedAxControls<P> {
     }
 }
 
-impl<P: ManagedAxProvider + Default + 'static> Default for ManagedAxControls<P> {
+impl<P: provider::ManagedAxProvider + Default + 'static> Default for ManagedAxControls<P> {
     fn default() -> Self {
         Self::new(P::default())
     }
 }
 
-pub fn managed_adapter(adapter: &str) -> Result<DictationAdapter, String> {
-    DictationAdapter::parse(adapter).ok_or_else(|| blocked("unsupported_adapter"))
-}
-
-pub fn adapter_bundle(adapter: DictationAdapter) -> &'static str {
-    match adapter {
-        DictationAdapter::Antigravity => "com.google.antigravity",
-        DictationAdapter::Dsh => "com.deepseek.dsh",
-        DictationAdapter::Codex => "com.openai.codex",
-        DictationAdapter::GrokBot => "com.anysphere.sand",
-    }
+pub fn managed_adapter(adapter: &str) -> Result<ManagedAdapter, String> {
+    ManagedAdapter::parse(adapter).ok_or_else(|| blocked("unsupported_adapter"))
 }
 
 pub fn blocked(reason: &str) -> String {
@@ -2802,18 +2610,19 @@ fn validate_target(target: &ManagedWindowIdentity, bundle: &str) -> Result<(), S
     Ok(())
 }
 
-fn capture<P: ManagedAxProvider>(
+fn capture<P: provider::ManagedAxProvider>(
     provider: &mut P,
-    adapter: DictationAdapter,
+    adapter: ManagedAdapter,
+    scope: CaptureScope,
     activation: WindowActivationPolicy,
 ) -> Result<ManagedWindow, String> {
-    let bundle = adapter_bundle(adapter);
-    let window = provider.capture_with_policy(bundle, activation)?;
+    let bundle = adapter.bundle_id();
+    let window = provider.capture(bundle, scope, activation)?;
     validate_target(&window.identity, bundle)?;
     Ok(window)
 }
 
-fn read<P: ManagedAxProvider + ?Sized>(
+fn read<P: provider::ManagedAxProvider + ?Sized>(
     provider: &mut P,
     target: &ManagedWindowIdentity,
 ) -> Result<ManagedWindow, String> {
@@ -2865,9 +2674,9 @@ fn live_voice_control(window: &ManagedWindow) -> Result<(bool, u64), String> {
         .controls
         .iter()
         .filter_map(|control| {
-            let active = if crate::executor::is_antigravity_live_voice_start_label(&control.label) {
+            let active = if ag::is_live_voice_start(&control.label) {
                 false
-            } else if crate::executor::is_antigravity_live_voice_end_label(&control.label) {
+            } else if ag::is_live_voice_end(&control.label) {
                 true
             } else {
                 return None;
@@ -2888,7 +2697,7 @@ fn grokbot_live_voice_control(window: &ManagedWindow) -> Result<(bool, u64), Str
     let end_controls: Vec<_> = window
         .controls
         .iter()
-        .filter(|control| crate::grokbot_ax_labels::is_voice_chat_end(&control.label))
+        .filter(|control| is_grokbot_voice_chat_end(&control.label))
         .collect();
     if !end_controls.is_empty() {
         let [control] = end_controls.as_slice() else {
@@ -2902,7 +2711,7 @@ fn grokbot_live_voice_control(window: &ManagedWindow) -> Result<(bool, u64), Str
     let start_controls: Vec<_> = window
         .controls
         .iter()
-        .filter(|control| crate::grokbot_ax_labels::is_voice_chat_start(&control.label))
+        .filter(|control| is_grokbot_voice_chat_start(&control.label))
         .collect();
     let [control] = start_controls.as_slice() else {
         return Err(blocked("ambiguous_or_missing_live_voice_control"));
@@ -2918,9 +2727,7 @@ fn unique_grokbot_send_button(window: &ManagedWindow) -> Option<u64> {
         .controls
         .iter()
         .filter(|control| {
-            control.enabled
-                && control.pressable
-                && crate::grokbot_ax_labels::is_send_message(&control.label)
+            control.enabled && control.pressable && ag::is_send_message(&control.label)
         })
         .collect();
     match buttons.as_slice() {
@@ -2931,7 +2738,7 @@ fn unique_grokbot_send_button(window: &ManagedWindow) -> Option<u64> {
 
 fn dictation_control(
     window: &ManagedWindow,
-    adapter: DictationAdapter,
+    adapter: ManagedAdapter,
 ) -> Result<(ObservedDictationState, u64), String> {
     if window
         .controls
@@ -2964,18 +2771,16 @@ fn dictation_control(
 }
 
 pub(crate) fn validate_codex_submit(window: &ManagedWindow) -> Result<(), String> {
-    let adapter = if window.identity.bundle_id == adapter_bundle(DictationAdapter::Codex) {
-        DictationAdapter::Codex
-    } else if window.identity.bundle_id == adapter_bundle(DictationAdapter::GrokBot) {
-        DictationAdapter::GrokBot
-    } else {
+    let Some(adapter @ (ManagedAdapter::Codex | ManagedAdapter::GrokBot)) =
+        ManagedAdapter::from_bundle_id(&window.identity.bundle_id)
+    else {
         return Ok(());
     };
-    if !window.controls.iter().any(|control| {
-        adapter.matches_start_label(&control.label)
-            || adapter.matches_stop_label(&control.label)
-            || adapter.matches_finishing_label(&control.label)
-    }) {
+    if !window
+        .controls
+        .iter()
+        .any(|control| adapter.matches_dictation_label(&control.label))
+    {
         return Ok(());
     }
     match dictation_control(window, adapter)? {
@@ -2984,10 +2789,10 @@ pub(crate) fn validate_codex_submit(window: &ManagedWindow) -> Result<(), String
     }
 }
 
-fn press_and_confirm<P: ManagedAxProvider>(
+fn press_and_confirm<P: provider::ManagedAxProvider>(
     provider: &mut P,
     target: &ManagedWindowIdentity,
-    adapter: DictationAdapter,
+    adapter: ManagedAdapter,
     control: u64,
     desired: ObservedDictationState,
     timeout: Duration,
@@ -3001,10 +2806,10 @@ fn press_and_confirm<P: ManagedAxProvider>(
     confirm_dictation_state(provider, target, adapter, desired, timeout)
 }
 
-fn confirm_dictation_state<P: ManagedAxProvider>(
+fn confirm_dictation_state<P: provider::ManagedAxProvider>(
     provider: &mut P,
     target: &ManagedWindowIdentity,
-    adapter: DictationAdapter,
+    adapter: ManagedAdapter,
     desired: ObservedDictationState,
     timeout: Duration,
 ) -> Result<(), String> {
@@ -3023,10 +2828,10 @@ fn confirm_dictation_state<P: ManagedAxProvider>(
     }
 }
 
-fn stop_in_window<P: ManagedAxProvider>(
+fn stop_in_window<P: provider::ManagedAxProvider>(
     provider: &mut P,
     window: &ManagedWindow,
-    adapter: DictationAdapter,
+    adapter: ManagedAdapter,
     timeout: Duration,
     allow_absent: bool,
 ) -> Result<bool, String> {
@@ -3036,7 +2841,7 @@ fn stop_in_window<P: ManagedAxProvider>(
             || adapter.matches_stop_label(&control.label)
             || adapter.matches_finishing_label(&control.label)
     });
-    if matches!(adapter, DictationAdapter::Codex | DictationAdapter::GrokBot)
+    if matches!(adapter, ManagedAdapter::Codex | ManagedAdapter::GrokBot)
         && !has_dictation
         && !allow_absent
     {
@@ -3075,47 +2880,42 @@ fn stop_in_window<P: ManagedAxProvider>(
 }
 
 pub(crate) fn is_side_question_input(control: &ManagedControl) -> bool {
-    control.label == crate::antigravity_ax_labels::SIDE_QUESTION_INPUT_SYNTHETIC_LABEL
+    control.label == ag::SIDE_QUESTION_INPUT_SYNTHETIC_LABEL
 }
 
 fn is_antigravity_browser_open(window: &ManagedWindow) -> bool {
     window.controls.iter().any(|c| {
-        (matches!(c.role.as_str(), "AXComboBox" | "AXTextField")
-            && crate::antigravity_ax_labels::is_address_bar(&c.label))
-            || (c.role == "AXButton"
-                && crate::antigravity_ax_labels::is_open_in_external_browser(&c.label))
+        (matches!(c.role.as_str(), "AXComboBox" | "AXTextField") && ag::is_address_bar(&c.label))
+            || (c.role == "AXButton" && ag::is_open_in_external_browser(&c.label))
     })
 }
 
 fn find_customize_sidebar_trigger(window: &ManagedWindow) -> Option<&ManagedControl> {
-    window.controls.iter().find(|c| {
-        c.role == "AXPopUpButton" && crate::antigravity_ax_labels::is_customize_sidebar(&c.label)
-    })
+    window
+        .controls
+        .iter()
+        .find(|c| c.role == "AXPopUpButton" && ag::is_customize_sidebar(&c.label))
 }
 
 fn find_collapsed_sidebar_toggle(window: &ManagedWindow) -> Option<&ManagedControl> {
     window.controls.iter().find(|c| {
         c.role == "AXButton"
-            && (crate::antigravity_ax_labels::is_open_sidebar(&c.label)
-                || (crate::antigravity_ax_labels::is_toggle_sidebar(&c.label)
-                    && c.expanded == Some(false)))
+            && (ag::is_open_sidebar(&c.label)
+                || (ag::is_toggle_sidebar(&c.label) && c.expanded == Some(false)))
     })
 }
 
 fn find_group_by_menu_item(window: &ManagedWindow) -> Option<&ManagedControl> {
-    window.controls.iter().find(|c| {
-        c.role == "AXMenuItem" && crate::antigravity_ax_labels::is_group_by_menu_item(&c.label)
-    })
+    window
+        .controls
+        .iter()
+        .find(|c| c.role == "AXMenuItem" && ag::is_group_by_menu_item(&c.label))
 }
 
 fn group_by_menu_item_matches_grouping(label: &str, grouping: AntigravitySidebarGrouping) -> bool {
     match grouping {
-        AntigravitySidebarGrouping::Status => {
-            crate::antigravity_ax_labels::group_by_menu_item_matches_status(label)
-        }
-        AntigravitySidebarGrouping::Project => {
-            crate::antigravity_ax_labels::group_by_menu_item_matches_project(label)
-        }
+        AntigravitySidebarGrouping::Status => ag::group_by_menu_item_matches_status(label),
+        AntigravitySidebarGrouping::Project => ag::group_by_menu_item_matches_project(label),
     }
 }
 
@@ -3129,12 +2929,8 @@ fn matching_sidebar_grouping_options(
         .filter(|c| {
             c.role == "AXMenuItem"
                 && match grouping {
-                    AntigravitySidebarGrouping::Status => {
-                        crate::antigravity_ax_labels::is_group_by_status(&c.label)
-                    }
-                    AntigravitySidebarGrouping::Project => {
-                        crate::antigravity_ax_labels::is_group_by_project(&c.label)
-                    }
+                    AntigravitySidebarGrouping::Status => ag::is_group_by_status(&c.label),
+                    AntigravitySidebarGrouping::Project => ag::is_group_by_project(&c.label),
                 }
         })
         .collect()
@@ -3143,8 +2939,7 @@ fn matching_sidebar_grouping_options(
 fn has_sidebar_grouping_submenu_items(window: &ManagedWindow) -> bool {
     window.controls.iter().any(|c| {
         c.role == "AXMenuItem"
-            && (crate::antigravity_ax_labels::is_group_by_status(&c.label)
-                || crate::antigravity_ax_labels::is_group_by_project(&c.label))
+            && (ag::is_group_by_status(&c.label) || ag::is_group_by_project(&c.label))
     })
 }
 
@@ -3164,7 +2959,7 @@ fn unconfirmed_error(error: String) -> String {
     }
 }
 
-fn dismiss_sidebar_menus_with_escape<P: ManagedAxProvider>(
+fn dismiss_sidebar_menus_with_escape<P: provider::ManagedAxProvider>(
     provider: &mut P,
     target: &ManagedWindowIdentity,
     settle: Duration,
@@ -3176,7 +2971,7 @@ fn dismiss_sidebar_menus_with_escape<P: ManagedAxProvider>(
     let _ = provider.send_window_key(target, 0x35, &[]);
 }
 
-fn focus_in_window<P: ManagedAxProvider>(
+fn focus_in_window<P: provider::ManagedAxProvider>(
     provider: &mut P,
     target: &ManagedWindowIdentity,
     timeout: Duration,
@@ -3250,7 +3045,7 @@ pub(crate) fn insert_at_utf16_selection(
 
 pub(crate) fn observe_container_dictation(
     window: &ManagedWindow,
-    adapter: DictationAdapter,
+    adapter: ManagedAdapter,
 ) -> ObservedContainerDictation {
     if window
         .controls
@@ -3297,11 +3092,11 @@ pub(crate) struct DictationLeaseRegistry {
 }
 
 impl DictationLeaseRegistry {
-    pub(crate) fn reconcile_for_captured_window<P: ManagedAxProvider>(
+    pub(crate) fn reconcile_for_captured_window<P: provider::ManagedAxProvider>(
         &mut self,
         provider: &mut P,
         captured: &ManagedWindow,
-        adapter: DictationAdapter,
+        adapter: ManagedAdapter,
     ) -> Result<(), String> {
         let Some(owned) = self.claims.get(&captured.identity.bundle_id).cloned() else {
             return Ok(());
@@ -3324,7 +3119,7 @@ impl DictationLeaseRegistry {
         Err(blocked("uncleared_dictation_target_changed"))
     }
 
-    pub(crate) fn retain_claim<P: ManagedAxProvider>(
+    pub(crate) fn retain_claim<P: provider::ManagedAxProvider>(
         &mut self,
         provider: &mut P,
         identity: &ManagedWindowIdentity,
@@ -3342,7 +3137,7 @@ impl DictationLeaseRegistry {
         Ok(())
     }
 
-    pub(crate) fn release_claim<P: ManagedAxProvider>(
+    pub(crate) fn release_claim<P: provider::ManagedAxProvider>(
         &mut self,
         provider: &mut P,
         bundle_id: &str,
@@ -3356,7 +3151,7 @@ impl DictationLeaseRegistry {
         self.claims.contains_key(bundle_id)
     }
 
-    pub(crate) fn stop_all_owned<P: ManagedAxProvider>(
+    pub(crate) fn stop_all_owned<P: provider::ManagedAxProvider>(
         &mut self,
         provider: &mut P,
         readback_timeout: Duration,
@@ -3367,14 +3162,7 @@ impl DictationLeaseRegistry {
                 self.release_claim(provider, &owned.container.bundle_id);
                 continue;
             }
-            let Some(adapter) = [
-                DictationAdapter::Antigravity,
-                DictationAdapter::Dsh,
-                DictationAdapter::Codex,
-                DictationAdapter::GrokBot,
-            ]
-            .into_iter()
-            .find(|adapter| adapter_bundle(*adapter) == owned.container.bundle_id) else {
+            let Some(adapter) = ManagedAdapter::from_bundle_id(&owned.container.bundle_id) else {
                 failures.push(blocked("unsupported_dictation_target"));
                 continue;
             };

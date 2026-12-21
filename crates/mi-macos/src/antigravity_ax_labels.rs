@@ -734,7 +734,7 @@ pub fn is_submit_message(label: &str) -> bool {
 }
 
 pub fn is_scroll_or_send_button(label: &str) -> bool {
-    is_scroll_to_bottom(label) || is_submit_message(label)
+    is_scroll_to_bottom(label) || is_send_message(label) || is_submit_message(label)
 }
 
 #[cfg(test)]

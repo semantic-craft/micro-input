@@ -1,8 +1,8 @@
-use mi_macos::ax_dictation::DictationAdapter;
 use mi_macos::executor::{
     ClipboardItemSnapshot, HeldInputId, LiveHostActionExecutor, RecordedOsEvent, RecordingOsDriver,
     APPLE_FN_KEY_CODE, CG_EVENT_FLAG_MASK_SECONDARY_FN, CG_EVENT_TYPE_FLAGS_CHANGED,
 };
+use mi_macos::ManagedAdapter;
 #[cfg(feature = "qa-runner")]
 use mi_macos::{
     run_config_write_scenario, run_diagnostic_export_scenario, run_host_execution_scenario,
@@ -920,7 +920,7 @@ fn retired_agent_actions_are_blocked_and_chatgpt_fallback_remains_targeted() {
     );
     assert_eq!(receipt.outcome, "blocked");
     assert!(driver.events().is_empty());
-    assert!(DictationAdapter::parse("cindy").is_none());
+    assert!(ManagedAdapter::parse("cindy").is_none());
     for command in [
         "new-chat",
         "search",
@@ -1069,4 +1069,30 @@ fn shell_command_redacts_home_target_and_releases_execution_lock_during_wait() {
     );
     let shell_receipt = handle.join().unwrap();
     assert_eq!(shell_receipt.outcome, "executed");
+}
+
+#[test]
+fn managed_bundle_lookup_is_exact_and_includes_grokbot() {
+    for (alias, bundle, adapter) in [
+        (
+            "antigravity",
+            "com.google.antigravity",
+            ManagedAdapter::Antigravity,
+        ),
+        ("deepseek", "com.deepseek.dsh", ManagedAdapter::Dsh),
+        ("codex", "com.openai.codex", ManagedAdapter::Codex),
+        ("grok-bot", "com.anysphere.sand", ManagedAdapter::GrokBot),
+    ] {
+        assert_eq!(ManagedAdapter::parse(alias), Some(adapter));
+        assert_eq!(adapter.bundle_id(), bundle);
+        assert_eq!(
+            mi_macos::executor::bundle_id_for_adapter(alias),
+            Some(bundle)
+        );
+        assert_eq!(ManagedAdapter::from_bundle_id(bundle), Some(adapter));
+    }
+    assert_eq!(
+        ManagedAdapter::from_bundle_id("com.anysphere.sand.beta"),
+        None
+    );
 }

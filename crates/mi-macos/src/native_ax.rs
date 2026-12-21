@@ -1,7 +1,8 @@
 use crate::executor::DialScrollRequest;
 use crate::managed_controls::{
-    blocked, ManagedAxProvider, ManagedWindow, ManagedWindowIdentity, SidebarStepDirection,
+    blocked, ManagedWindow, ManagedWindowIdentity, SidebarStepDirection,
 };
+use crate::{CaptureScope, ManagedAxProvider, WindowActivationPolicy};
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn select_target_window_index(
@@ -67,10 +68,19 @@ impl ManagedAxProvider for NativeAxProvider {
     fn activate_window(&mut self, _: &ManagedWindowIdentity) -> Result<(), String> {
         Err(blocked("macos_required"))
     }
-    fn capture(&mut self, _: &str) -> Result<ManagedWindow, String> {
+    fn capture(
+        &mut self,
+        _: &str,
+        _: CaptureScope,
+        _: WindowActivationPolicy,
+    ) -> Result<ManagedWindow, String> {
         Err(blocked("macos_required"))
     }
-    fn capture_window_identity(&mut self, _: &str) -> Result<ManagedWindowIdentity, String> {
+    fn capture_window_identity(
+        &mut self,
+        _: &str,
+        _: WindowActivationPolicy,
+    ) -> Result<ManagedWindowIdentity, String> {
         Err(blocked("macos_required"))
     }
     fn read(&mut self, _: &ManagedWindowIdentity) -> Result<ManagedWindow, String> {
@@ -178,7 +188,8 @@ pub use macos::{
 mod macos {
     mod cursor_controls;
     use super::*;
-    use crate::managed_controls::{ManagedControl, WindowActivationPolicy};
+    use crate::ax_catalog::{classify_ax_control, AxControlClass, ManagedAdapter};
+    use crate::managed_controls::ManagedControl;
     pub(crate) use cursor_controls::CursorControls;
     use std::ffi::c_void;
     use std::time::{Duration, Instant};
@@ -1439,7 +1450,7 @@ mod macos {
     }
 
     pub(crate) fn activate_focused_codex_window() -> Result<i32, String> {
-        let window = CapturedWindow::capture("com.openai.codex", true)?;
+        let window = CapturedWindow::capture(ManagedAdapter::Codex.bundle_id(), true)?;
         window
             .application
             .set("AXFrontmost", unsafe { kCFBooleanTrue })?;
@@ -2422,7 +2433,7 @@ mod macos {
 
     pub fn observe_codex_window_state() -> Result<crate::codex_sessions::CodexWindowSnapshot, String>
     {
-        let window = CapturedWindow::capture("com.openai.codex", true)?;
+        let window = CapturedWindow::capture(ManagedAdapter::Codex.bundle_id(), true)?;
         let deadline = Instant::now() + Duration::from_secs(2);
         let nodes = collect_codex_nodes(window.element.clone(), deadline, |element| {
             read_codex_ax_node(|names| element.attributes(names, deadline))
@@ -2436,7 +2447,7 @@ mod macos {
         if !accessibility_trusted() {
             return None;
         }
-        let pid = crate::executor::find_pid_for_bundle_id("com.openai.codex")?;
+        let pid = crate::executor::find_pid_for_bundle_id(ManagedAdapter::Codex.bundle_id())?;
         if pid <= 0 {
             return None;
         }
@@ -3136,7 +3147,7 @@ mod macos {
             &mut self,
             pid: i32,
         ) -> Result<crate::session_navigation::SessionNavigationWindow, String> {
-            let window = CapturedWindow::capture("com.google.antigravity", true)?;
+            let window = CapturedWindow::capture(ManagedAdapter::Antigravity.bundle_id(), true)?;
             if window.pid != pid {
                 return Err(blocked("session_process_changed"));
             }
@@ -3288,159 +3299,29 @@ mod macos {
                 .target
                 .as_ref()
                 .map(|target| target.identity.bundle_id.as_str());
-            Self::control_from_node_data_for_bundle(bundle_id, id, data)
+            Self::managed_control_from_node(
+                bundle_id.and_then(ManagedAdapter::from_bundle_id),
+                id,
+                &data,
+            )
         }
-        fn control_from_node_data_for_bundle(
-            bundle_id: Option<&str>,
+        fn managed_control_from_node(
+            adapter: Option<ManagedAdapter>,
             id: u64,
-            data: NodeData,
+            data: &NodeData,
         ) -> Option<ManagedControl> {
-            let is_antigravity = bundle_id == Some("com.google.antigravity");
-            let is_codex = bundle_id == Some("com.openai.codex");
-            let is_dsh = bundle_id == Some("com.deepseek.dsh");
-            let is_grokbot = bundle_id == Some("com.anysphere.sand");
-            let antigravity_model_trigger = is_antigravity
-                && matches!(data.role.as_str(), "AXPopUpButton" | "AXButton")
-                && data.pressable
-                && crate::managed_controls::is_antigravity_model_picker_trigger(&data.label);
-            let codex_reasoning_trigger = is_codex
-                && data.role == "AXPopUpButton"
-                && data.pressable
-                && crate::managed_controls::is_codex_reasoning_trigger(&data.label);
-            let codex_model_trigger = is_codex
-                && matches!(data.role.as_str(), "AXPopUpButton" | "AXButton")
-                && data.pressable
-                && crate::managed_controls::is_codex_model_picker_trigger(&data.label);
-            let codex_popover_item = is_codex
-                && data.role == "AXMenuItem"
-                && crate::managed_controls::is_codex_popover_menu_item(&data.label);
-            let dsh_model_trigger = is_dsh
-                && matches!(data.role.as_str(), "AXPopUpButton" | "AXButton")
-                && data.pressable
-                && crate::managed_controls::is_dsh_model_picker_trigger(&data.label);
-            let antigravity_subagent_trigger = is_antigravity
-                && data.pressable
-                && ((data.role == "AXPopUpButton"
-                    && crate::managed_controls::is_antigravity_subagent_popup_trigger(
-                        &data.label,
-                    ))
-                    || (data.role == "AXButton"
-                        && (crate::managed_controls::is_antigravity_overview_subagents_button(
-                            &data.label,
-                        ) || crate::managed_controls::is_antigravity_open_subagent_button(
-                            &data.label,
-                        ))));
-            let codex_subagent_trigger = is_codex
-                && matches!(data.role.as_str(), "AXPopUpButton" | "AXButton")
-                && data.pressable
-                && crate::managed_controls::is_codex_subagent_picker_trigger(&data.label);
-            let dsh_subagent_trigger = is_dsh
-                && matches!(data.role.as_str(), "AXPopUpButton" | "AXButton")
-                && data.pressable
-                && crate::managed_controls::is_dsh_subagent_picker_trigger(&data.label);
-            let subagent_trigger =
-                antigravity_subagent_trigger || codex_subagent_trigger || dsh_subagent_trigger;
-
-            let is_antigravity_side_panel_btn = is_antigravity
-                && data.role == "AXButton"
-                && crate::antigravity_ax_labels::is_side_panel_button(&data.label);
-            let is_antigravity_sidebar_customize = is_antigravity
-                && data.role == "AXPopUpButton"
-                && crate::antigravity_ax_labels::is_customize_sidebar(&data.label);
-            let is_antigravity_sidebar_toggle = is_antigravity
-                && data.role == "AXButton"
-                && (crate::antigravity_ax_labels::is_toggle_sidebar(&data.label)
-                    || crate::antigravity_ax_labels::is_open_sidebar(&data.label));
-            let is_antigravity_sidebar_grouping_menu_item = is_antigravity
-                && data.role == "AXMenuItem"
-                && (crate::antigravity_ax_labels::is_group_by_menu_item(&data.label)
-                    || crate::antigravity_ax_labels::is_group_by_status(&data.label)
-                    || crate::antigravity_ax_labels::is_group_by_project(&data.label));
-            let is_antigravity_browser_address_bar = is_antigravity
-                && matches!(data.role.as_str(), "AXComboBox" | "AXTextField")
-                && crate::antigravity_ax_labels::is_address_bar(&data.label);
-            let is_antigravity_new_tab_search = is_antigravity
-                && data.role == "AXTextField"
-                && crate::antigravity_ax_labels::is_search_for_content_to_open(&data.label);
-
-            let relevant_button = data.pressable
-                && ([
-                    crate::ax_dictation::DictationAdapter::Antigravity,
-                    crate::ax_dictation::DictationAdapter::Dsh,
-                    crate::ax_dictation::DictationAdapter::Codex,
-                    crate::ax_dictation::DictationAdapter::GrokBot,
-                ]
-                .iter()
-                .any(|adapter| {
-                    adapter.matches_start_label(&data.label)
-                        || adapter.matches_stop_label(&data.label)
-                }) || crate::executor::is_antigravity_live_voice_start_label(&data.label)
-                    || crate::executor::is_antigravity_live_voice_end_label(&data.label)
-                    || crate::grokbot_ax_labels::is_voice_chat_start(&data.label)
-                    || crate::grokbot_ax_labels::is_voice_chat_end(&data.label)
-                    || crate::grokbot_ax_labels::is_send_message(&data.label)
-                    || is_antigravity_side_panel_btn
-                    || crate::antigravity_ax_labels::is_scroll_or_send_button(&data.label));
-            let chat_heading = data.role == "AXHeading"
-                && crate::antigravity_ax_labels::is_conversation_log_heading(&data.label)
-                && is_antigravity;
-            let codex = crate::ax_dictation::DictationAdapter::Codex;
-            let codex_dictation = codex.matches_start_label(&data.label)
-                || codex.matches_stop_label(&data.label)
-                || codex.matches_finishing_label(&data.label);
-            let grokbot = crate::ax_dictation::DictationAdapter::GrokBot;
-            let grokbot_dictation = grokbot.matches_start_label(&data.label)
-                || grokbot.matches_stop_label(&data.label)
-                || grokbot.matches_finishing_label(&data.label);
-            let grokbot_voice_chat = is_grokbot
-                && data.role == "AXButton"
-                && (crate::grokbot_ax_labels::is_voice_chat_start(&data.label)
-                    || crate::grokbot_ax_labels::is_voice_chat_end(&data.label));
-            let editable_text_input = data.editable && data.role != "AXComboBox";
-            if !editable_text_input
-                && !relevant_button
-                && !codex_dictation
-                && !grokbot_dictation
-                && !grokbot_voice_chat
-                && !is_antigravity_side_panel_btn
-                && !is_antigravity_sidebar_customize
-                && !is_antigravity_sidebar_toggle
-                && !is_antigravity_sidebar_grouping_menu_item
-                && !is_antigravity_browser_address_bar
-                && !is_antigravity_new_tab_search
-                && !chat_heading
-                && data.role != "AXScrollArea"
-                && !antigravity_model_trigger
-                && !codex_reasoning_trigger
-                && !codex_model_trigger
-                && !codex_popover_item
-                && !dsh_model_trigger
-                && !subagent_trigger
-            {
-                return None;
-            }
-            let pressable = if codex_popover_item
-                || grokbot_voice_chat
-                || is_antigravity_side_panel_btn
-                || is_antigravity_sidebar_customize
-                || is_antigravity_sidebar_toggle
-                || is_antigravity_sidebar_grouping_menu_item
-            {
-                data.pressable
-            } else if antigravity_model_trigger
-                || codex_reasoning_trigger
-                || codex_model_trigger
-                || dsh_model_trigger
-                || subagent_trigger
-            {
-                true
-            } else {
-                relevant_button
-            };
+            let class = classify_ax_control(
+                adapter,
+                &data.role,
+                &data.label,
+                data.pressable,
+                data.editable,
+            )?;
+            let pressable = class != AxControlClass::Passive;
             Some(ManagedControl {
                 id,
-                role: data.role,
-                label: data.label,
+                role: data.role.clone(),
+                label: data.label.clone(),
                 enabled: data.enabled,
                 pressable,
                 editable: data.editable,
@@ -3639,6 +3520,7 @@ mod macos {
             mut assign_id: impl FnMut(usize, &Owned) -> Result<u64, String>,
             mut read_lazy_expanded: impl FnMut(&Owned) -> Option<bool>,
         ) -> Result<FilteredObservation, String> {
+            let adapter = bundle_id.and_then(ManagedAdapter::from_bundle_id);
             let mut controls = Vec::new();
             let mut paths: Vec<Vec<u64>> = Vec::new();
             let mut control_paths: Vec<(u64, Vec<u64>)> = Vec::new();
@@ -3652,15 +3534,13 @@ mod macos {
                     .unwrap_or_default();
                 path.push(id);
                 paths.push(path.clone());
-                let Some(control) =
-                    Self::control_from_node_data_for_bundle(bundle_id, id, node.data.clone())
-                else {
+                let Some(control) = Self::managed_control_from_node(adapter, id, &node.data) else {
                     continue;
                 };
                 control_paths.push((id, path));
                 controls.push(control);
             }
-            let is_antigravity = bundle_id == Some("com.google.antigravity");
+            let is_antigravity = adapter == Some(ManagedAdapter::Antigravity);
             if is_antigravity {
                 let multi_text_areas = controls
                     .iter()
@@ -4033,13 +3913,6 @@ mod macos {
         }
     }
 
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    enum ScopePolicy {
-        RequireFocusedPane,
-        AllowFallback,
-        FullWindow,
-    }
-
     fn activate_window_with<T>(
         mut validate_container: impl FnMut() -> Result<T, String>,
         mut is_focused: impl FnMut(&T) -> Result<bool, String>,
@@ -4159,115 +4032,6 @@ mod macos {
                 }
             }
             Ok((identity, window))
-        }
-
-        fn capture_window_with_scope_policy(
-            &mut self,
-            bundle_id: &str,
-            policy: ScopePolicy,
-            activation: WindowActivationPolicy,
-        ) -> Result<ManagedWindow, String> {
-            let previous_target = self.target.clone();
-            let (identity, window) = self.register_captured_window(bundle_id, activation)?;
-            let pid = identity.pid;
-            let window_id = identity.window_id;
-            let snapshot = self.read(&identity)?;
-            if policy == ScopePolicy::FullWindow {
-                return Ok(snapshot);
-            }
-            let require_focused_pane = policy == ScopePolicy::RequireFocusedPane;
-            let input_controls: Vec<_> = snapshot
-                .controls
-                .iter()
-                .filter(|control| {
-                    control.enabled && control.editable && control.role == "AXTextArea"
-                })
-                .filter_map(|control| {
-                    self.control_paths
-                        .iter()
-                        .find(|(id, _)| *id == control.id)
-                        .map(|(_, path)| (control, path.clone()))
-                })
-                .collect();
-            let input_paths: Vec<_> = input_controls
-                .iter()
-                .map(|(_, path)| path.clone())
-                .collect();
-            let mut focus_path = Vec::new();
-            if input_paths.len() > 1 {
-                let mut focused = self
-                    .target
-                    .as_ref()
-                    .unwrap()
-                    .window
-                    .application
-                    .attr("AXFocusedUIElement")?;
-                let deadline = Instant::now() + Duration::from_millis(300);
-                for _ in 0..MAX_DEPTH {
-                    let Some(element) = focused else {
-                        break;
-                    };
-                    if Instant::now() >= deadline {
-                        break;
-                    }
-                    focus_path.push(self.register(&element)?);
-                    if unsafe { CFEqual(element.0, window.0) } != 0 {
-                        break;
-                    }
-                    focused = element.attr("AXParent")?;
-                }
-                focus_path.reverse();
-            }
-            let scope_selection =
-                match crate::managed_controls::select_input_scope(&input_paths, &focus_path) {
-                    Ok(selection) => Ok(selection),
-                    Err(err) => {
-                        let primary_paths: Vec<_> = input_controls
-                            .iter()
-                            .filter(|(control, _)| {
-                                !crate::managed_controls::is_side_question_input(control)
-                            })
-                            .map(|(_, path)| path.clone())
-                            .collect();
-                        if primary_paths.len() < input_paths.len() {
-                            if primary_paths.len() == 1 {
-                                return Ok(snapshot);
-                            } else if primary_paths.len() > 1 {
-                                crate::managed_controls::select_input_scope(
-                                    &primary_paths,
-                                    &focus_path,
-                                )
-                            } else {
-                                Err(err)
-                            }
-                        } else {
-                            Err(err)
-                        }
-                    }
-                };
-            let scope_element_id = match scope_selection {
-                Ok(Some(id)) => id,
-                Ok(None) => return Ok(snapshot),
-                Err(err) if require_focused_pane => return Err(err),
-                Err(_) => return Ok(snapshot),
-            };
-            let scope = self.element(scope_element_id)?;
-            let scope_id = self.scope_identity(pid, window_id, &scope, previous_target.as_ref())?;
-            let mut identity = identity;
-            identity.scope_id = scope_id;
-            let target = self.target.as_mut().unwrap();
-            target.identity = identity.clone();
-            target.scope = scope;
-            let controls: Vec<_> = snapshot
-                .controls
-                .into_iter()
-                .filter(|control| {
-                    self.control_paths
-                        .iter()
-                        .any(|(id, path)| *id == control.id && path.contains(&scope_element_id))
-                })
-                .collect();
-            Ok(ManagedWindow { identity, controls })
         }
 
         fn hit_is_passive_target(
@@ -4456,73 +4220,123 @@ mod macos {
                 && unsafe { libc::kill(pid, 0) } == -1
                 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
         }
-        fn capture(&mut self, bundle_id: &str) -> Result<ManagedWindow, String> {
-            self.capture_with_policy(bundle_id, WindowActivationPolicy::PreserveFocus)
-        }
-        fn capture_with_policy(
+        fn capture(
             &mut self,
             bundle_id: &str,
+            scope: CaptureScope,
             activation: WindowActivationPolicy,
         ) -> Result<ManagedWindow, String> {
-            self.capture_window_with_scope_policy(
-                bundle_id,
-                ScopePolicy::RequireFocusedPane,
-                activation,
-            )
+            let previous_target = self.target.clone();
+            let (identity, window) = self.register_captured_window(bundle_id, activation)?;
+            let pid = identity.pid;
+            let window_id = identity.window_id;
+            let snapshot = self.read(&identity)?;
+            let require_focused_pane = match scope {
+                CaptureScope::FullWindow => return Ok(snapshot),
+                CaptureScope::FocusedPane | CaptureScope::Scroll => true,
+                CaptureScope::WindowKey => false,
+            };
+            let input_controls: Vec<_> = snapshot
+                .controls
+                .iter()
+                .filter(|control| {
+                    control.enabled && control.editable && control.role == "AXTextArea"
+                })
+                .filter_map(|control| {
+                    self.control_paths
+                        .iter()
+                        .find(|(id, _)| *id == control.id)
+                        .map(|(_, path)| (control, path.clone()))
+                })
+                .collect();
+            let input_paths: Vec<_> = input_controls
+                .iter()
+                .map(|(_, path)| path.clone())
+                .collect();
+            let mut focus_path = Vec::new();
+            if input_paths.len() > 1 {
+                let mut focused = self
+                    .target
+                    .as_ref()
+                    .unwrap()
+                    .window
+                    .application
+                    .attr("AXFocusedUIElement")?;
+                let deadline = Instant::now() + Duration::from_millis(300);
+                for _ in 0..MAX_DEPTH {
+                    let Some(element) = focused else {
+                        break;
+                    };
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    focus_path.push(self.register(&element)?);
+                    if unsafe { CFEqual(element.0, window.0) } != 0 {
+                        break;
+                    }
+                    focused = element.attr("AXParent")?;
+                }
+                focus_path.reverse();
+            }
+            let scope_selection =
+                match crate::managed_controls::select_input_scope(&input_paths, &focus_path) {
+                    Ok(selection) => Ok(selection),
+                    Err(err) => {
+                        let primary_paths: Vec<_> = input_controls
+                            .iter()
+                            .filter(|(control, _)| {
+                                !crate::managed_controls::is_side_question_input(control)
+                            })
+                            .map(|(_, path)| path.clone())
+                            .collect();
+                        if primary_paths.len() < input_paths.len() {
+                            if primary_paths.len() == 1 {
+                                return Ok(snapshot);
+                            } else if primary_paths.len() > 1 {
+                                crate::managed_controls::select_input_scope(
+                                    &primary_paths,
+                                    &focus_path,
+                                )
+                            } else {
+                                Err(err)
+                            }
+                        } else {
+                            Err(err)
+                        }
+                    }
+                };
+            let scope_element_id = match scope_selection {
+                Ok(Some(id)) => id,
+                Ok(None) => return Ok(snapshot),
+                Err(err) if require_focused_pane => return Err(err),
+                Err(_) => return Ok(snapshot),
+            };
+            let scope = self.element(scope_element_id)?;
+            let scope_id = self.scope_identity(pid, window_id, &scope, previous_target.as_ref())?;
+            let mut identity = identity;
+            identity.scope_id = scope_id;
+            let target = self.target.as_mut().unwrap();
+            target.identity = identity.clone();
+            target.scope = scope;
+            let controls: Vec<_> = snapshot
+                .controls
+                .into_iter()
+                .filter(|control| {
+                    self.control_paths
+                        .iter()
+                        .any(|(id, path)| *id == control.id && path.contains(&scope_element_id))
+                })
+                .collect();
+            Ok(ManagedWindow { identity, controls })
         }
-        fn capture_full_window(&mut self, bundle_id: &str) -> Result<ManagedWindow, String> {
-            self.capture_full_window_with_policy(bundle_id, WindowActivationPolicy::PreserveFocus)
-        }
-        fn capture_full_window_with_policy(
-            &mut self,
-            bundle_id: &str,
-            activation: WindowActivationPolicy,
-        ) -> Result<ManagedWindow, String> {
-            self.capture_window_with_scope_policy(bundle_id, ScopePolicy::FullWindow, activation)
-        }
+
         fn capture_window_identity(
-            &mut self,
-            bundle_id: &str,
-        ) -> Result<ManagedWindowIdentity, String> {
-            self.capture_window_identity_with_policy(
-                bundle_id,
-                WindowActivationPolicy::PreserveFocus,
-            )
-        }
-        fn capture_window_identity_with_policy(
             &mut self,
             bundle_id: &str,
             activation: WindowActivationPolicy,
         ) -> Result<ManagedWindowIdentity, String> {
             self.register_captured_window(bundle_id, activation)
                 .map(|(identity, _)| identity)
-        }
-        fn capture_for_scroll(&mut self, bundle_id: &str) -> Result<ManagedWindow, String> {
-            self.capture_for_scroll_with_policy(bundle_id, WindowActivationPolicy::PreserveFocus)
-        }
-        fn capture_for_scroll_with_policy(
-            &mut self,
-            bundle_id: &str,
-            activation: WindowActivationPolicy,
-        ) -> Result<ManagedWindow, String> {
-            self.capture_window_with_scope_policy(
-                bundle_id,
-                ScopePolicy::RequireFocusedPane,
-                activation,
-            )
-        }
-        fn capture_for_window_key(&mut self, bundle_id: &str) -> Result<ManagedWindow, String> {
-            self.capture_for_window_key_with_policy(
-                bundle_id,
-                WindowActivationPolicy::PreserveFocus,
-            )
-        }
-        fn capture_for_window_key_with_policy(
-            &mut self,
-            bundle_id: &str,
-            activation: WindowActivationPolicy,
-        ) -> Result<ManagedWindow, String> {
-            self.capture_window_with_scope_policy(bundle_id, ScopePolicy::AllowFallback, activation)
         }
         fn read(&mut self, target: &ManagedWindowIdentity) -> Result<ManagedWindow, String> {
             self.validate(target)?;
@@ -4539,7 +4353,7 @@ mod macos {
                 .ok_or_else(|| blocked("ax_target_missing"))?
                 .scope
                 .clone();
-            let purpose = if target.bundle_id == "com.google.antigravity" {
+            let purpose = if target.bundle_id == ManagedAdapter::Antigravity.bundle_id() {
                 ObservationPurpose::AntigravityControls
             } else {
                 ObservationPurpose::Controls
@@ -4563,7 +4377,7 @@ mod macos {
                 .ok_or_else(|| blocked("ax_target_missing"))?
                 .scope
                 .clone();
-            let purpose = if target.bundle_id == "com.google.antigravity" {
+            let purpose = if target.bundle_id == ManagedAdapter::Antigravity.bundle_id() {
                 ObservationPurpose::AntigravityControls
             } else {
                 ObservationPurpose::Controls
@@ -4628,7 +4442,7 @@ mod macos {
             target: &ManagedWindowIdentity,
             request: &DialScrollRequest,
         ) -> Result<(), String> {
-            if request.sidebar && target.bundle_id == "com.google.antigravity" {
+            if request.sidebar && target.bundle_id == ManagedAdapter::Antigravity.bundle_id() {
                 let direction = if request.delta_lines < 0 {
                     SidebarStepDirection::Previous
                 } else {
@@ -5191,10 +5005,10 @@ mod macos {
             assert_eq!(status_data.label, "正在转写语音输入…");
             assert!(!status_data.pressable);
 
-            let status_control = NativeAxProvider::control_from_node_data_for_bundle(
-                Some("com.anysphere.sand"),
+            let status_control = NativeAxProvider::managed_control_from_node(
+                Some(ManagedAdapter::GrokBot),
                 41,
-                status_data,
+                &status_data,
             )
             .expect("Grok Bot transcribing status node retained");
             assert_eq!(status_control.label, "正在转写语音输入…");
@@ -5217,10 +5031,10 @@ mod macos {
                 ("发送消息", true, true),
                 ("傳送訊息", true, true),
             ] {
-                let retained = NativeAxProvider::control_from_node_data_for_bundle(
-                    Some("com.anysphere.sand"),
+                let retained = NativeAxProvider::managed_control_from_node(
+                    Some(ManagedAdapter::GrokBot),
                     50,
-                    NodeData {
+                    &NodeData {
                         role: "AXButton".into(),
                         label: label.into(),
                         enabled,
@@ -5810,7 +5624,13 @@ mod macos {
                 crate::session_navigation::parse_antigravity_loopback_url(url).is_some()
             }));
             let mut controls = NativeAxProvider::default();
-            let snapshot = controls.capture("com.google.antigravity").unwrap();
+            let snapshot = controls
+                .capture(
+                    "com.google.antigravity",
+                    CaptureScope::FocusedPane,
+                    WindowActivationPolicy::PreserveFocus,
+                )
+                .unwrap();
             assert_eq!(snapshot.identity.pid, pid);
             assert!(snapshot.controls.iter().any(|control| control.editable));
             assert_eq!(
@@ -5938,7 +5758,11 @@ mod macos {
         #[ignore = "read-only observation of running Antigravity and DSH windows"]
         fn live_native_ax_provider_surfaces_subagent_and_model_controls_readonly() {
             let mut provider = NativeAxProvider::default();
-            if let Ok(ag_win) = provider.capture_full_window("com.google.antigravity") {
+            if let Ok(ag_win) = provider.capture(
+                "com.google.antigravity",
+                CaptureScope::FullWindow,
+                WindowActivationPolicy::PreserveFocus,
+            ) {
                 println!(
                     "live Antigravity filtered controls ({}): {:?}",
                     ag_win.controls.len(),
@@ -5972,7 +5796,11 @@ mod macos {
                     );
                 }
             }
-            if let Ok(dsh_win) = provider.capture_full_window("com.deepseek.dsh") {
+            if let Ok(dsh_win) = provider.capture(
+                "com.deepseek.dsh",
+                CaptureScope::FullWindow,
+                WindowActivationPolicy::PreserveFocus,
+            ) {
                 println!(
                     "live DSH filtered controls ({}): {:?}",
                     dsh_win.controls.len(),
@@ -5983,9 +5811,10 @@ mod macos {
                         .collect::<Vec<_>>()
                 );
                 assert!(
-                    dsh_win.controls.iter().any(|c| {
-                        crate::managed_controls::is_dsh_model_picker_trigger(&c.label)
-                    }),
+                    dsh_win
+                        .controls
+                        .iter()
+                        .any(|c| { crate::ax_catalog::is_dsh_model_picker_trigger(&c.label) }),
                     "filtered DSH controls must surface the composer model picker popup"
                 );
             }
@@ -10232,8 +10061,9 @@ mod macos {
             let detect_current_grouping = || -> Option<AntigravitySidebarGrouping> {
                 let mut probe = NativeAxProvider::default();
                 let mut window = probe
-                    .capture_full_window_with_policy(
+                    .capture(
                         "com.google.antigravity",
+                        CaptureScope::FullWindow,
                         WindowActivationPolicy::InteractiveBringToFront,
                     )
                     .ok()?;
@@ -10293,7 +10123,11 @@ mod macos {
             let assert_no_open_grouping_menus = |phase: &str| {
                 let mut probe = NativeAxProvider::default();
                 let window = probe
-                    .capture_full_window("com.google.antigravity")
+                    .capture(
+                        "com.google.antigravity",
+                        CaptureScope::FullWindow,
+                        WindowActivationPolicy::PreserveFocus,
+                    )
                     .expect("capture live Antigravity window after grouping");
                 let trigger_expanded = window.controls.iter().any(|c| {
                     c.role == "AXPopUpButton"
