@@ -2512,3 +2512,60 @@ fn background_binding_keeps_foreground_session_key_role() {
         "TaskKey"
     );
 }
+
+#[test]
+fn background_binding_preserves_explicit_roles_across_layer_switches() {
+    use mi_core::{CanvasAction, InspectorAction, KeycapRole};
+
+    fn assert_slot_zero(store: &WorkbenchStore, layer: &str, role: KeycapRole) {
+        let view = store.projection();
+        assert_eq!(view.canvas.selected_layer_id.as_deref(), Some(layer));
+        assert_eq!(view.canvas.keycap_cells[0].slot_role, format!("{role:?}"));
+        let inspector = view.inspector.editable().unwrap();
+        assert_eq!(inspector.selected_logical_slot, 0);
+        assert_eq!(inspector.slot_role, role);
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = WorkbenchStore::open_isolated(dir.path()).unwrap();
+    let first = store.selected_layer_id().unwrap().to_owned();
+    store
+        .dispatch_inspector_action(InspectorAction::SelectSlot(0))
+        .unwrap();
+    store
+        .dispatch_inspector_action(InspectorAction::SetSlotRole(KeycapRole::TaskKey))
+        .unwrap();
+    let created = store
+        .handle_agent_rpc(AgentRpcRequest::new(act_req(
+            "create_layer",
+            json!({"name":"Other layer"}),
+            None,
+            false,
+            None,
+        )))
+        .result
+        .unwrap();
+    let second = created["outcome"]["created_layer_id"].as_str().unwrap();
+    let bind = store.handle_agent_rpc(AgentRpcRequest::new(act_req(
+        "bind_slot_action",
+        json!({"layer_id":second,"slot":0,"action_id":"save"}),
+        None,
+        false,
+        None,
+    )));
+    assert!(bind.ok, "{:?}", bind.error);
+    assert_slot_zero(&store, &first, KeycapRole::TaskKey);
+
+    for (layer, role) in [
+        (second, KeycapRole::ActionKey),
+        (first.as_str(), KeycapRole::TaskKey),
+    ] {
+        store
+            .dispatch_canvas_action(CanvasAction::SelectLayer(layer.to_owned()))
+            .unwrap();
+        store
+            .dispatch_inspector_action(InspectorAction::SelectSlot(0))
+            .unwrap();
+        assert_slot_zero(&store, layer, role);
+    }
+}

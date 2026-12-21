@@ -1096,6 +1096,35 @@ fn idle_live_candidates_none_does_not_force_commit_local_update() {
 }
 
 #[test]
+fn background_restore_clears_only_the_target_layers_role_overrides() {
+    let (_dir, mut store, _) = active_store();
+    let pid = store.selected_profile_id().unwrap().to_owned();
+    let first = store.selected_layer_id().unwrap().to_owned();
+    store
+        .set_slot_action(&pid, &first, Some(0), None, Some("slot-open-0"))
+        .unwrap();
+    let first_roles = store.slot_role_overrides.clone();
+
+    let second = store.create_layer(&pid, true, "Second").unwrap();
+    store
+        .set_slot_action(&pid, &second, Some(1), None, Some("save"))
+        .unwrap();
+    store
+        .dispatch_canvas_action(CanvasAction::SelectLayer(first))
+        .unwrap();
+    assert_ne!(store.slot_role_overrides, first_roles);
+    store.restore_default_layout(&pid, &second).unwrap();
+    assert_eq!(store.slot_role_overrides, first_roles);
+
+    store
+        .set_slot_action(&pid, &second, Some(0), None, Some("save"))
+        .unwrap();
+    assert_eq!(store.slot_role_overrides.len(), first_roles.len() + 1);
+    store.delete_layer(&pid, &second).unwrap();
+    assert_eq!(store.slot_role_overrides, first_roles);
+}
+
+#[test]
 fn external_board_configuration_and_slot_role_override_mutations_are_detected_by_poll_at() {
     let (_dir, mut store, now) = active_store();
     let target = store
@@ -1130,6 +1159,7 @@ fn external_board_configuration_and_slot_role_override_mutations_are_detected_by
     );
 
     let profile_id = store.selected_profile_id().unwrap().to_string();
+    let layer_id = store.selected_layer_id().unwrap().to_owned();
     let flipped_role = if store.projection().canvas.keycap_cells[0].slot_role == "TaskKey" {
         KeycapRole::ActionKey
     } else {
@@ -1141,7 +1171,7 @@ fn external_board_configuration_and_slot_role_override_mutations_are_detected_by
     };
     store
         .slot_role_overrides
-        .insert((profile_id, 0), flipped_role);
+        .insert((profile_id, layer_id, 0), flipped_role);
     assert!(store.poll_at(now + Duration::from_millis(48)));
     assert_eq!(store.projection_generation(), gen_after_assign + 2);
     assert_eq!(

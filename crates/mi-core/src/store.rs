@@ -602,7 +602,7 @@ pub struct WorkbenchStore {
     banner_flash_count: usize,
     last_switch_duration: Duration,
     keycap_overrides: BTreeMap<(String, u32), CodexKeycapId>,
-    slot_role_overrides: BTreeMap<(String, u32), KeycapRole>,
+    slot_role_overrides: BTreeMap<(String, String, u32), KeycapRole>,
     keycap_search_query: String,
     bind_keycap_default_action_on_select: bool,
     shortcut_recorder: ShortcutRecorderState,

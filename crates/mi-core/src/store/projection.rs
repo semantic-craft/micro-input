@@ -89,7 +89,7 @@ pub(super) struct ProjectionInputs<'a> {
     pub six_layer_state: &'a crate::six_layer_runtime::SavedSixLayerState,
     pub six_layer_user_pinned: bool,
     pub six_layer_view: &'a Option<SixLayerView>,
-    pub slot_role_overrides: &'a BTreeMap<(String, u32), KeycapRole>,
+    pub slot_role_overrides: &'a BTreeMap<(String, String, u32), KeycapRole>,
     pub slot_table: &'a FourAppSlotTable,
     pub status_menu_open: bool,
     pub status_message: &'a String,
@@ -338,6 +338,17 @@ impl ProjectionInputs<'_> {
         }
         self.project_six_layer_runtime(&mut result);
         result
+    }
+
+    fn selected_slot_role_override(&self, slot: u32) -> Option<KeycapRole> {
+        if self.slot_role_overrides.is_empty() {
+            return None;
+        }
+        let pid = self.selected_profile_id.as_ref()?;
+        let lid = self.selected_layer_id.as_ref()?;
+        self.slot_role_overrides
+            .get(&(pid.clone(), lid.clone(), slot))
+            .copied()
     }
 
     pub(super) fn build_canvas_projection(&self, can_edit_draft: bool) -> CanvasProjection {
@@ -594,19 +605,8 @@ impl ProjectionInputs<'_> {
                 KeycapRole::ActionKey
             } else if is_protected {
                 KeycapRole::TaskKey
-            } else if let Some(pid) = self
-                .selected_profile_id
-                .as_ref()
-                .filter(|_| !self.slot_role_overrides.is_empty())
-            {
-                self.slot_role_overrides
-                    .get(&(pid.clone(), primary_slot))
-                    .copied()
-                    .unwrap_or(if is_session_slot.is_some() {
-                        KeycapRole::TaskKey
-                    } else {
-                        KeycapRole::ActionKey
-                    })
+            } else if let Some(role) = self.selected_slot_role_override(primary_slot) {
+                role
             } else if is_session_slot.is_some() {
                 KeycapRole::TaskKey
             } else {
@@ -1026,15 +1026,8 @@ impl ProjectionInputs<'_> {
 
         let slot_role = if !supports_task_role {
             KeycapRole::ActionKey
-        } else if let Some(pid) = &self.selected_profile_id {
-            self.slot_role_overrides
-                .get(&(pid.clone(), slot))
-                .copied()
-                .unwrap_or(if is_session_action {
-                    KeycapRole::TaskKey
-                } else {
-                    KeycapRole::ActionKey
-                })
+        } else if let Some(role) = self.selected_slot_role_override(slot) {
+            role
         } else if is_session_action {
             KeycapRole::TaskKey
         } else {

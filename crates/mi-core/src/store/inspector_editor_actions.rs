@@ -180,11 +180,11 @@ impl WorkbenchStore {
                             .update(|draft| draft.assign(&json!(pid), &json!(lid), slot, action))
                             .map_err(WorkbenchError::Storage)?;
                         self.slot_role_overrides
-                            .insert((pid, slot), KeycapRole::TaskKey);
+                            .insert((pid, lid, slot), KeycapRole::TaskKey);
                     }
                     KeycapRole::ActionKey => {
                         self.slot_role_overrides
-                            .insert((pid.clone(), slot), KeycapRole::ActionKey);
+                            .insert((pid.clone(), lid.clone(), slot), KeycapRole::ActionKey);
                         let doc = &self.document_store.draft.document;
                         let layer = doc.editable.graph.layers.get(&lid);
                         let is_session =
@@ -253,7 +253,7 @@ impl WorkbenchStore {
                 self.keycap_overrides.insert((pid.clone(), slot), keycap);
                 if bind_default_action {
                     self.slot_role_overrides
-                        .insert((pid.clone(), slot), KeycapRole::ActionKey);
+                        .insert((pid.clone(), lid.clone(), slot), KeycapRole::ActionKey);
                     if let Some(action) = keycap.default_action() {
                         self.document_store
                             .update(|draft| draft.assign(&json!(pid), &json!(lid), slot, action))
@@ -288,7 +288,7 @@ impl WorkbenchStore {
                 self.keycap_overrides
                     .insert((pid.clone(), slot), CodexKeycapId::Mic);
                 self.slot_role_overrides
-                    .insert((pid, slot), KeycapRole::ActionKey);
+                    .insert((pid, lid, slot), KeycapRole::ActionKey);
                 self.shortcut_recorder.is_recording = false;
                 self.shortcut_recorder.validation_error = None;
                 self.sync_v070_session_sa_rgb();
@@ -389,7 +389,7 @@ impl WorkbenchStore {
                         .update(|draft| draft.assign(&json!(pid), &json!(lid), slot, action))
                         .map_err(WorkbenchError::Storage)?;
                     self.slot_role_overrides
-                        .insert((pid, slot), KeycapRole::ActionKey);
+                        .insert((pid, lid, slot), KeycapRole::ActionKey);
                     self.sync_v070_session_sa_rgb();
                 }
                 self.shortcut_recorder.is_recording = false;
@@ -452,7 +452,7 @@ impl WorkbenchStore {
                         .update(|draft| draft.assign(&json!(pid), &json!(lid), slot, action))
                         .map_err(WorkbenchError::Storage)?;
                     self.slot_role_overrides
-                        .insert((pid, slot), KeycapRole::ActionKey);
+                        .insert((pid, lid, slot), KeycapRole::ActionKey);
                     self.sync_v070_session_sa_rgb();
                 }
                 self.commit_runtime_update();
@@ -568,6 +568,8 @@ impl WorkbenchStore {
         self.document_store
             .update(|draft| draft.delete_layer(pid, lid))
             .map_err(WorkbenchError::Storage)?;
+        self.slot_role_overrides
+            .retain(|(p, l, _), _| p != pid || l != lid);
         self.stop_removed_preview();
         if self.selected_layer_id() == Some(lid) {
             self.focus_layer(
@@ -636,16 +638,14 @@ impl WorkbenchStore {
                 (false, None) => draft.unassign(&json!(pid), &json!(lid), slot),
             })
             .map_err(WorkbenchError::Storage)?;
-        if !hold && self.selected_layer_id() == Some(lid) {
+        if !hold {
             let role = if slot < 6 && action_id.is_some_and(|id| id.starts_with("slot-open-")) {
                 KeycapRole::TaskKey
             } else {
                 KeycapRole::ActionKey
             };
             self.slot_role_overrides
-                .insert((pid.to_owned(), slot), role);
-        }
-        if !hold {
+                .insert((pid.to_owned(), lid.to_owned(), slot), role);
             self.sync_v070_session_sa_rgb();
         }
         self.refresh_four_app_lighting();
@@ -1105,7 +1105,7 @@ impl WorkbenchStore {
                             })
                             .map_err(WorkbenchError::Storage)?;
                         self.slot_role_overrides
-                            .insert((pid, slot), KeycapRole::ActionKey);
+                            .insert((pid, lid, slot), KeycapRole::ActionKey);
                     }
                 } else {
                     self.document_store
@@ -1137,7 +1137,7 @@ impl WorkbenchStore {
                         })
                         .map_err(WorkbenchError::Storage)?;
                     self.slot_role_overrides
-                        .insert((pid, slot), KeycapRole::ActionKey);
+                        .insert((pid, lid, slot), KeycapRole::ActionKey);
                     self.sync_v070_session_sa_rgb();
                 }
                 self.commit_runtime_update();
@@ -1367,7 +1367,7 @@ impl WorkbenchStore {
                             })
                             .map_err(WorkbenchError::Storage)?;
                         self.slot_role_overrides
-                            .insert((pid, slot), KeycapRole::ActionKey);
+                            .insert((pid, lid, slot), KeycapRole::ActionKey);
                     }
                 } else if let Some(ref existing_id) = modal.multi_id {
                     self.document_store
@@ -1428,7 +1428,7 @@ impl WorkbenchStore {
                         })
                         .map_err(WorkbenchError::Storage)?;
                     self.slot_role_overrides
-                        .insert((pid, slot), KeycapRole::ActionKey);
+                        .insert((pid, lid, slot), KeycapRole::ActionKey);
                     self.sync_v070_session_sa_rgb();
                 }
                 self.commit_runtime_update();

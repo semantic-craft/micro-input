@@ -410,7 +410,8 @@ impl WorkbenchStore {
     fn slot_role_overrides_hash(&self) -> u64 {
         let mut h = Fnv1a::new();
         h.write_u64(self.slot_role_overrides.len() as u64);
-        for ((layer_id, slot), role) in &self.slot_role_overrides {
+        for ((profile_id, layer_id, slot), role) in &self.slot_role_overrides {
+            h.write_str(profile_id);
             h.write_str(layer_id);
             h.write_u64(u64::from(*slot));
             h.write_u8(match role {

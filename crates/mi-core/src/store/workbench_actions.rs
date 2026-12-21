@@ -694,6 +694,8 @@ impl WorkbenchStore {
                 self.document_store
                     .update(|draft| draft.delete_profile(&profile_id))
                     .map_err(WorkbenchError::Storage)?;
+                self.slot_role_overrides
+                    .retain(|(p, _, _), _| p != &profile_id);
                 self.stop_removed_preview();
                 if deleted_selected {
                     self.selected_profile_id = None;
@@ -1406,11 +1408,12 @@ impl WorkbenchStore {
                 Ok(())
             })
             .map_err(WorkbenchError::Storage)?;
+        self.slot_role_overrides
+            .retain(|(p, l, _), _| p != pid || l != lid);
         if self.selected_layer_id() == Some(lid) {
             let _ = self.apply_routing_operation(RoutingOperation::BottomRowLayout {
                 layout: BottomRowLayout::Split,
             });
-            self.slot_role_overrides.retain(|(p, _), _| p != pid);
             self.keycap_overrides.retain(|(p, _), _| p != pid);
             self.bottom_row_layout = BottomRowLayout::Split;
             self.merge_wide_key.store(false, Ordering::SeqCst);
@@ -1510,7 +1513,8 @@ impl WorkbenchStore {
                     })
                     .map_err(WorkbenchError::Storage)?;
                 for slot in 0..6u32 {
-                    self.slot_role_overrides.remove(&(pid.clone(), slot));
+                    self.slot_role_overrides
+                        .remove(&(pid.clone(), lid.clone(), slot));
                     self.keycap_overrides.remove(&(pid.clone(), slot));
                 }
                 self.refresh_four_app_lighting();
