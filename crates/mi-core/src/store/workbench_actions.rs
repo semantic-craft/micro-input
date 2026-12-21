@@ -365,8 +365,12 @@ impl WorkbenchStore {
         let bundle_changed = self.foreground_bundle_id.as_deref() != bundle_id;
         if bundle_changed {
             self.cancel_encoder_model_picker();
+            self.foreground_bundle_id = bundle_id.map(str::to_owned);
+            *self
+                .shared_foreground_bundle_id()
+                .write()
+                .unwrap_or_else(|err| err.into_inner()) = self.foreground_bundle_id.clone();
         }
-        self.foreground_bundle_id = bundle_id.map(str::to_owned);
         let unlocked = self.document_store.locked_profile_id().is_none();
         let updated = if let Some(running) = &self.six_layer_running {
             let running_updated = running.foreground_changed(bundle_id);

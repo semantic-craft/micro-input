@@ -1219,6 +1219,7 @@ fn handle_query(store: &WorkbenchStore, query: AgentQuery) -> AgentRpcResponse {
                 "firmware_version": store.observed_firmware_version_for_agent().map(|v| sanitize_external_text(&v).0),
                 "status_message": sanitize_external_text(store.status_message()).0,
                 "last_exported_diagnostics": last_diag,
+                "runtime_perf": store.runtime_perf_report(),
                 "last_device_error": proj.v070_hardware.last_error.as_deref().map(UntrustedExternalText::from_raw),
             }))
         }

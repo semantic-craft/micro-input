@@ -362,6 +362,9 @@ pub enum WorkbenchCommand {
         sector: u8,
         config: RadialSlotConfig,
     },
+    CompetingInputAppRunningChanged {
+        running: bool,
+    },
     ForegroundAppChanged {
         bundle_id: Option<String>,
     },
@@ -526,6 +529,8 @@ pub struct WorkbenchStore {
     last_accessibility_check_at: Instant,
     last_competing_app_check_at: Instant,
     foreground_bundle_id: Option<String>,
+    shared_foreground_bundle_id: Arc<std::sync::RwLock<Option<String>>>,
+    perf_baseline: crate::perf_telemetry::PerfTelemetryBaseline,
     tokio_runtime: Arc<tokio::runtime::Runtime>,
     pub(crate) budget_registry: Arc<mi_transport::budget::DeviceBudgetRegistry>,
     hardware_event_tx: RuntimeInbox,
@@ -598,6 +603,7 @@ pub struct WorkbenchStore {
     last_hud_panel: Option<Option<PassivePanelFrameSpec>>,
     last_radial_panel: Option<Option<PassivePanelFrameSpec>>,
     applications: BTreeMap<String, bool>,
+    radial_installations: Option<BTreeMap<String, bool>>,
     six_layer_view: Option<SixLayerView>,
     captured_app_cache_stamp: (usize, u64),
     last_committed_stamp: Option<RuntimeCommitStamp>,
@@ -612,6 +618,7 @@ pub struct WorkbenchStore {
 impl WorkbenchStore {
     pub fn open(config: WorkbenchStoreConfig) -> Result<Self, WorkbenchError> {
         let now = Instant::now();
+        let perf_baseline = crate::perf_telemetry::PerfTelemetryBaseline::new(now);
         ensure_private_document_dir(&config.document_dir)?;
         let mut document_store = DocumentStore::default();
         let workbench_path = config.workbench_json_path();
@@ -732,6 +739,8 @@ impl WorkbenchStore {
             last_accessibility_check_at: now,
             last_competing_app_check_at: now,
             foreground_bundle_id: None,
+            shared_foreground_bundle_id: Arc::default(),
+            perf_baseline,
             selected_profile_id: None,
             selected_layer_id: None,
             selected_binding_slot: Some(0),
@@ -770,6 +779,7 @@ impl WorkbenchStore {
             last_hud_panel: None,
             last_radial_panel: None,
             applications: BTreeMap::new(),
+            radial_installations: None,
             six_layer_view: None,
             captured_app_cache_stamp: (0, 0),
             last_committed_stamp: None,
@@ -827,6 +837,14 @@ impl WorkbenchStore {
         Ok(store)
     }
 
+    pub fn runtime_perf_report(&self) -> crate::perf_telemetry::RuntimePerfReport {
+        self.perf_baseline.report()
+    }
+
+    pub(crate) fn shared_foreground_bundle_id(&self) -> Arc<std::sync::RwLock<Option<String>>> {
+        Arc::clone(&self.shared_foreground_bundle_id)
+    }
+
     pub fn set_accessibility_trusted_for_test(&mut self, trusted: Option<bool>) {
         self.accessibility_trusted_override = trusted;
         let _ = self.refresh_accessibility_trusted();
@@ -864,11 +882,15 @@ impl WorkbenchStore {
         {
             return false;
         }
+        self.update_competing_input_app_running(mi_macos::is_bundle_running("com.worklouder.input"))
+    }
+
+    fn update_competing_input_app_running(&mut self, running: bool) -> bool {
         self.last_competing_app_check_at = self.update_now;
-        let running = mi_macos::is_bundle_running("com.worklouder.input");
         self.applications
             .insert("com.worklouder.input".to_string(), running)
-            != Some(running)
+            .unwrap_or(false)
+            != running
     }
 
     pub fn open_accessibility_settings(&mut self) {
@@ -1039,6 +1061,7 @@ impl WorkbenchStore {
     }
 
     pub fn poll_at(&mut self, now: Instant) -> bool {
+        mi_macos::perf::inc_store_polls();
         self.hardware_event_tx.reset_wake_signal();
         self.update_now = now;
         let before_gen = self.projection_generation;
@@ -1401,6 +1424,7 @@ impl WorkbenchStore {
                     | WorkbenchCommand::SystemWillSleep
                     | WorkbenchCommand::SystemDidWake
                     | WorkbenchCommand::SystemWillTerminate
+                    | WorkbenchCommand::CompetingInputAppRunningChanged { .. }
                     | WorkbenchCommand::ForegroundAppChanged { .. }
                     | WorkbenchCommand::MainWindowActiveChanged { .. }
             )
@@ -1437,6 +1461,12 @@ impl WorkbenchStore {
             WorkbenchCommand::SetRadialSlotConfig { sector, config } => {
                 if let Some(sec) = SectorIndex::new(sector) {
                     self.set_radial_slot_config(sec, config);
+                }
+                Ok(())
+            }
+            WorkbenchCommand::CompetingInputAppRunningChanged { running } => {
+                if self.update_competing_input_app_running(running) {
+                    self.commit_runtime_update();
                 }
                 Ok(())
             }
@@ -1939,6 +1969,7 @@ impl WorkbenchStore {
     }
 
     fn commit_runtime_update(&mut self) {
+        mi_macos::perf::inc_store_commits();
         self.capture_runtime_view();
         self.commit_local_update();
         self.reconcile_presentation();
@@ -2090,7 +2121,10 @@ impl WorkbenchStore {
             action_category_filter: &self.action_category_filter,
             action_search_query: &self.action_search_query,
             active_modal: &self.active_modal,
-            applications: &self.applications,
+            applications: self
+                .radial_installations
+                .as_ref()
+                .unwrap_or(&self.applications),
             available_usb_candidates: &self.available_usb_candidates,
             banner_flash_count: self.banner_flash_count,
             bind_keycap_default_action_on_select: self.bind_keycap_default_action_on_select,
@@ -2174,24 +2208,36 @@ impl WorkbenchStore {
     }
 
     fn capture_runtime_view(&mut self) {
-        for agent in CanonicalAgent::ALL {
-            let bundle = agent.bundle_id();
+        const INPUT: &str = "com.worklouder.input";
+        let mut input_installed = None;
+        let mut capture = |bundle: &str| {
             let installed = self.app_cache.is_installed(bundle);
-            if let Some(slot) = self.applications.get_mut(bundle) {
-                *slot = installed;
-            } else {
+            if bundle == INPUT {
+                input_installed = Some(installed);
+            } else if self.applications.get(bundle) != Some(&installed) {
                 self.applications.insert(bundle.to_owned(), installed);
+                self.radial_installations = None;
+            }
+        };
+        for agent in CanonicalAgent::ALL {
+            capture(agent.bundle_id());
+        }
+        for slot in &self.radial_slot_configs {
+            if let Some(bundle) = slot.bundle_id.as_deref() {
+                capture(bundle);
             }
         }
-        for slot_cfg in &self.radial_slot_configs {
-            if let Some(bundle) = slot_cfg.bundle_id.as_deref() {
-                let installed = self.app_cache.is_installed(bundle);
-                if let Some(slot) = self.applications.get_mut(bundle) {
-                    *slot = installed;
-                } else {
-                    self.applications.insert(bundle.to_owned(), installed);
-                }
+        // Input's entry tracks running state. Only a launcher targeting Input
+        // needs a distinct installation view, cached until installations change.
+        if let Some(installed) = input_installed {
+            let apps = self
+                .radial_installations
+                .get_or_insert_with(|| self.applications.clone());
+            if apps.get(INPUT) != Some(&installed) {
+                apps.insert(INPUT.to_owned(), installed);
             }
+        } else {
+            self.radial_installations = None;
         }
         self.captured_app_cache_stamp = (
             Arc::as_ptr(&self.app_cache) as usize,
@@ -2377,5 +2423,63 @@ impl Drop for WorkbenchStore {
         if let Some(running) = &self.six_layer_running {
             running.retire();
         }
+    }
+}
+
+#[cfg(test)]
+mod perf_telemetry_tests {
+    use super::*;
+
+    #[test]
+    fn foreground_and_competitor_events_sync_without_duplicate_commits() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = WorkbenchStore::open_isolated(dir.path()).unwrap();
+        let shared = store.shared_foreground_bundle_id();
+        for (bundle, expected) in [(" org.example.app ", Some("org.example.app")), ("*", None)] {
+            store
+                .dispatch_command(WorkbenchCommand::ForegroundAppChanged {
+                    bundle_id: Some(bundle.into()),
+                })
+                .unwrap();
+            assert_eq!(shared.read().unwrap().as_deref(), expected);
+        }
+        store.set_radial_slot_config(
+            SectorIndex::EAST,
+            RadialSlotConfig::open_app("Input", "com.worklouder.input", None, None),
+        );
+        let before = store.runtime_perf_report().counters;
+        let event = WorkbenchCommand::CompetingInputAppRunningChanged { running: true };
+        store.dispatch_command(event.clone()).unwrap();
+        assert!(store
+            .projection()
+            .status_menu
+            .competing_host_notice
+            .is_some());
+        assert_eq!(
+            store
+                .projection_inputs()
+                .applications
+                .get("com.worklouder.input"),
+            Some(&false)
+        );
+        let generation = store.projection_generation();
+        let now = Instant::now();
+        store.dispatch_at(event, now).unwrap();
+        assert_eq!(store.last_competing_app_check_at, now);
+        assert_eq!(store.projection_generation(), generation);
+        store
+            .dispatch_command(WorkbenchCommand::CompetingInputAppRunningChanged { running: false })
+            .unwrap();
+        assert!(store
+            .projection()
+            .status_menu
+            .competing_host_notice
+            .is_none());
+        store.poll_at(Instant::now());
+        let delta = store
+            .runtime_perf_report()
+            .counters
+            .saturating_delta_since(&before);
+        assert!(delta.store_commits >= 2 && delta.store_polls >= 1);
     }
 }

@@ -191,7 +191,10 @@ pub unsafe extern "C" fn mi_core_project_json(ptr: *mut WorkbenchStore) -> *mut 
         // SAFETY: Caller guarantees `ptr` is live and not concurrently mutated.
         let store = &*ptr;
         match serde_json::to_string(store.projection()) {
-            Ok(json) => string_to_c_char(json),
+            Ok(json) => {
+                mi_macos::perf::inc_ffi_projection_serializes();
+                string_to_c_char(json)
+            }
             Err(err) => {
                 eprintln!("failed to serialize projection: {err}");
                 ptr::null_mut()
@@ -240,7 +243,10 @@ pub unsafe extern "C" fn mi_core_dispatch_json(
             return ptr::null_mut();
         }
         match serde_json::to_string(store.projection()) {
-            Ok(json) => string_to_c_char(json),
+            Ok(json) => {
+                mi_macos::perf::inc_ffi_projection_serializes();
+                string_to_c_char(json)
+            }
             Err(_) => ptr::null_mut(),
         }
     })
@@ -256,7 +262,10 @@ pub unsafe extern "C" fn mi_core_poll_json(ptr: *mut WorkbenchStore) -> *mut c_c
         let store = &mut *ptr;
         if store.poll_hardware_events() {
             match serde_json::to_string(store.projection()) {
-                Ok(json) => string_to_c_char(json),
+                Ok(json) => {
+                    mi_macos::perf::inc_ffi_projection_serializes();
+                    string_to_c_char(json)
+                }
                 Err(_) => ptr::null_mut(),
             }
         } else {
@@ -365,6 +374,7 @@ mod tests {
             let store = mi_core_new(dir_cstr.as_ptr());
             assert!(!store.is_null());
 
+            let before = mi_macos::perf::snapshot_counters();
             let proj_ptr = mi_core_project_json(store);
             assert!(!proj_ptr.is_null());
             let proj_str = CStr::from_ptr(proj_ptr).to_string_lossy().into_owned();
@@ -377,6 +387,12 @@ mod tests {
                     .unwrap();
             let updated_ptr = mi_core_dispatch_json(store, cmd.as_ptr());
             assert!(!updated_ptr.is_null());
+            assert!(
+                mi_macos::perf::snapshot_counters()
+                    .saturating_delta_since(&before)
+                    .ffi_projection_serializes
+                    >= 2
+            );
             let updated_str = CStr::from_ptr(updated_ptr).to_string_lossy().into_owned();
             mi_core_string_free(updated_ptr);
             assert!(updated_str.contains("\"EncoderPress\""));

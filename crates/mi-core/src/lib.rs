@@ -10,6 +10,7 @@ pub mod inspector;
 pub mod karabiner;
 pub mod lighting_arbiter;
 pub mod overlay;
+pub mod perf_telemetry;
 #[cfg(feature = "qa-runner")]
 pub mod qa_runner;
 pub mod radial;

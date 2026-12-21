@@ -380,6 +380,18 @@ fn sanitizes_untrusted_external_text_redacts_paths_and_omits_secrets_and_raw_bod
     assert!(diag_q.ok);
     let diag_str = serde_json::to_string(&diag_q).unwrap();
     assert!(!diag_str.contains("/Users/"));
+    let perf = &diag_q.result.as_ref().unwrap()["runtime_perf"];
+    assert_eq!(perf["pid"], std::process::id());
+    assert!(perf["window_secs"].as_f64().unwrap() > 0.0);
+    assert!(perf["counters"]["store_commits"].as_u64().unwrap() > 0);
+    assert!(perf["rates"]["cpu_percent"].is_number());
+    assert!(matches!(
+        perf["perf_health"].as_str(),
+        Some("ok" | "degraded" | "critical")
+    ));
+    #[cfg(target_os = "macos")]
+    assert!(perf["task_info"]["thread_num"].as_u64().unwrap() > 0);
+    serde_json::from_value::<mi_core::perf_telemetry::RuntimePerfReport>(perf.clone()).unwrap();
     assert_eq!(
         diag_q.result.as_ref().unwrap()["last_exported_diagnostics"]["basename"],
         "diagnostic-report.json"
