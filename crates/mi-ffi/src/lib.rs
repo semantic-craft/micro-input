@@ -487,7 +487,7 @@ mod tests {
             }
             assert!(store.active_host_profile_id().is_none());
             assert_eq!(store.projection().selected_profile_id, editing_profile);
-            assert!(!store.ptt_controller.is_active);
+            assert!(!store.live_executor.dictation_active());
             assert!(store.dispatched_receipts().is_empty());
         }
         store

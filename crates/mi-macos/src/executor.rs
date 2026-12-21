@@ -633,6 +633,10 @@ impl DialScrollRequest {
 pub trait HostOsDriver: Send + Sync {
     const USES_NATIVE_PIDS: bool = false;
 
+    fn simulates_board_dictation(&self) -> bool {
+        false
+    }
+
     fn is_accessibility_trusted(&self) -> bool {
         true
     }
@@ -1578,6 +1582,10 @@ fn wait_child_with_timeout(
 
 impl HostOsDriver for MacOsSystemDriver {
     const USES_NATIVE_PIDS: bool = true;
+
+    fn simulates_board_dictation(&self) -> bool {
+        self.isolated.load(Ordering::Acquire)
+    }
 
     fn is_accessibility_trusted(&self) -> bool {
         #[cfg(target_os = "macos")]
@@ -2547,6 +2555,81 @@ struct FnOwner {
     release_failed: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DictationSource {
+    Board(u64),
+    SixLayer(String),
+    Direct,
+}
+
+#[derive(Clone, Debug)]
+pub struct DictationOrigin {
+    pub source: DictationSource,
+    pub binding_id: String,
+    pub profile_id: String,
+    pub adapter: String,
+}
+
+/// Logical ownership lives here. AX backends retain only the concrete targets
+/// needed to stop the original recording without refocusing another window.
+#[derive(Default)]
+pub struct HostLease {
+    apple_fn: HashMap<FnHoldKey, FnOwner>,
+    dictation: Option<DictationOrigin>,
+    dictation_unconfirmed: bool,
+    cleanup_failed: bool,
+    retiring: bool,
+}
+
+impl HostLease {
+    pub fn has_unconfirmed_cleanup(&self) -> bool {
+        self.cleanup_reason().is_some()
+    }
+
+    fn cleanup_reason(&self) -> Option<&'static str> {
+        if self.apple_fn.values().any(|owner| owner.release_failed) {
+            Some("blocked:unconfirmed_apple_fn_release")
+        } else if self.dictation_unconfirmed || self.cleanup_failed || self.retiring {
+            Some("宿主动作清理未确认")
+        } else {
+            None
+        }
+    }
+
+    pub fn dictation_active(&self) -> bool {
+        self.dictation.is_some() && !self.has_unconfirmed_cleanup()
+    }
+
+    pub fn board_origin(&self) -> Option<&DictationOrigin> {
+        self.dictation
+            .as_ref()
+            .filter(|d| matches!(d.source, DictationSource::Board(_)))
+    }
+
+    // Submit may stop a recording before key-up. A later send failure
+    // does not invalidate a confirmed stop of the captured target.
+    fn reconcile_target(&mut self, adapter: &str, retained: bool, failed: bool) {
+        if self
+            .dictation
+            .as_ref()
+            .is_some_and(|d| bundle_id_for_adapter(&d.adapter) == bundle_id_for_adapter(adapter))
+        {
+            if !retained {
+                self.finish_dictation(&Ok(()));
+            } else if failed {
+                self.dictation_unconfirmed = true;
+            }
+        }
+    }
+
+    fn finish_dictation(&mut self, result: &Result<(), String>) {
+        self.dictation_unconfirmed = result.is_err();
+        if result.is_ok() {
+            self.dictation = None;
+        }
+    }
+}
+
 pub type MacHostExecutor = LiveHostActionExecutor<MacOsSystemDriver>;
 
 /// Pair each built-in driver with its default AX backend. Explicit injection
@@ -2588,7 +2671,7 @@ pub struct LiveHostActionExecutor<
     #[cfg(target_os = "macos")]
     rex_controls: Mutex<crate::rex::RexControls>,
     execution_lock: Mutex<()>,
-    held_apple_fn_bindings: Mutex<HashMap<FnHoldKey, FnOwner>>,
+    lease: Mutex<HostLease>,
     mouse_speed_tier: AtomicU8,
     shell_command_timeout: Duration,
 }
@@ -2624,7 +2707,7 @@ impl<D: HostOsDriver, P: ManagedAxProvider + 'static> LiveHostActionExecutor<D, 
             #[cfg(target_os = "macos")]
             rex_controls: Mutex::default(),
             execution_lock: Mutex::new(()),
-            held_apple_fn_bindings: Mutex::new(HashMap::new()),
+            lease: Mutex::default(),
             mouse_speed_tier: AtomicU8::new(1),
             shell_command_timeout: DEFAULT_SHELL_COMMAND_TIMEOUT,
         }
@@ -2706,12 +2789,44 @@ impl<D: HostOsDriver, P: ManagedAxProvider + 'static> LiveHostActionExecutor<D, 
         self.driver.open_accessibility_settings()
     }
 
-    pub fn has_unconfirmed_apple_fn_release(&self) -> bool {
-        self.held_apple_fn_bindings
-            .lock()
-            .unwrap()
-            .values()
-            .any(|owner| owner.release_failed)
+    pub fn with_host_lease<T>(&self, read: impl FnOnce(&HostLease) -> T) -> T {
+        read(&self.lease())
+    }
+
+    pub fn dictation_active(&self) -> bool {
+        self.with_host_lease(HostLease::dictation_active)
+    }
+
+    pub fn board_origin(&self) -> Option<DictationOrigin> {
+        self.lease().board_origin().cloned()
+    }
+
+    #[cfg(feature = "test-util")]
+    pub fn fail_dictation_release_for_test(&self) {
+        self.lease()
+            .finish_dictation(&Err("unconfirmed:dictation_readback".into()));
+    }
+
+    fn lease(&self) -> std::sync::MutexGuard<'_, HostLease> {
+        self.lease.lock().unwrap()
+    }
+
+    pub fn has_unconfirmed_cleanup(&self) -> bool {
+        self.with_host_lease(HostLease::has_unconfirmed_cleanup)
+    }
+
+    pub fn cleanup_reason(&self) -> Option<&'static str> {
+        self.lease().cleanup_reason()
+    }
+
+    pub fn begin_retirement(&self) {
+        self.lease().retiring = true;
+    }
+
+    pub fn finish_retirement(&self, result: &Result<(), String>) {
+        let mut lease = self.lease();
+        lease.retiring = false;
+        lease.cleanup_failed = result.is_err();
     }
 }
 
@@ -2724,7 +2839,7 @@ impl LiveHostActionExecutor<MacOsSystemDriver> {
         if !self.isolated.load(Ordering::Acquire) {
             return;
         }
-        let mut held = self.held_apple_fn_bindings.lock().unwrap();
+        let held = &mut self.lease().apple_fn;
         held.clear();
         if let Some(input) = input {
             held.insert(
@@ -2759,14 +2874,27 @@ impl<D: HostOsDriver, P: ManagedAxProvider + 'static> LiveHostActionExecutor<D, 
     fn cursor_action(&self, command: &str, admitted: &dyn Fn() -> bool) -> Result<(), String> {
         #[cfg(target_os = "macos")]
         if !self.is_isolated_environment() {
-            return self
-                .cursor_controls
-                .lock()
-                .unwrap()
-                .execute(command, admitted);
+            let mut controls = self.cursor_controls.lock().unwrap();
+            let result = controls.execute(command, admitted);
+            if command == "submit" {
+                self.lease().reconcile_target(
+                    "cursor",
+                    controls.retains_dictation_target(),
+                    result.is_err(),
+                );
+            }
+            return result;
         }
         let _ = (command, admitted);
         Err("blocked:cursor_controls_unavailable".into())
+    }
+
+    fn submit_managed(&self, adapter: &str, prompt: Option<&str>) -> Result<(), String> {
+        let result = self.managed_controls.submit(adapter, prompt);
+        let retained = self.managed_controls.retains_dictation_target(adapter);
+        self.lease()
+            .reconcile_target(adapter, retained, result.is_err());
+        result
     }
 
     fn stop_owned_cursor_dictation(&self) -> Result<(), String> {
@@ -2837,7 +2965,7 @@ impl<D: HostOsDriver, P: ManagedAxProvider + 'static> LiveHostActionExecutor<D, 
             PickerKey(_, key) => controls.send_model_picker_key(adapter, key),
             Scroll(request) if managed => controls.scroll(&request),
             Scroll(request) => self.driver.scroll_window(&request),
-            Submit(prompt) if managed => controls.submit(adapter, prompt),
+            Submit(prompt) if managed => self.submit_managed(adapter, prompt),
             Submit(prompt) => legacy_submit_agent_input(&self.driver, adapter, prompt),
             Insert(prompt) if managed => controls.insert_prompt(adapter, prompt),
             Insert(prompt) => legacy_insert_agent_prompt(&self.driver, adapter, prompt),
@@ -2855,7 +2983,11 @@ impl<D: HostOsDriver, P: ManagedAxProvider + 'static> LiveHostActionExecutor<D, 
                 if !managed {
                     return Err("unsupported_dictation_adapter".into());
                 }
-                *detail = match controls.toggle_dictation(adapter)? {
+                let toggled = controls.toggle_dictation(adapter);
+                let retained = controls.retains_dictation_target(adapter);
+                self.lease()
+                    .reconcile_target(adapter, retained, toggled.is_err());
+                *detail = match toggled? {
                     ObservedDictationState::Idle => "dictation_stopped",
                     ObservedDictationState::Recording => "dictation_started",
                 }
@@ -2911,8 +3043,13 @@ impl<D: HostOsDriver, P: ManagedAxProvider + 'static> LiveHostActionExecutor<D, 
         self.driver.post_key_shortcut(key, modifiers, false)
     }
     pub fn stop_owned_actions(&self) -> Result<(), String> {
+        self.stop_owned_actions_with_origin().1
+    }
+
+    pub fn stop_owned_actions_with_origin(&self) -> (Option<DictationOrigin>, Result<(), String>) {
         let _execution = self.execution_lock.lock().unwrap();
-        let mut held = self.held_apple_fn_bindings.lock().unwrap();
+        let mut lease = self.lease();
+        let held = &mut lease.apple_fn;
         let released = if held.is_empty() {
             Ok(())
         } else {
@@ -2929,46 +3066,96 @@ impl<D: HostOsDriver, P: ManagedAxProvider + 'static> LiveHostActionExecutor<D, 
                 }
             }
         };
+        drop(lease);
         let stopped = self.cleanup_dictations();
-        released.and(stopped)
+        let mut lease = self.lease();
+        let origin = lease.board_origin().cloned();
+        lease.finish_dictation(&stopped);
+        lease.cleanup_failed = false;
+        (origin, released.and(stopped))
     }
 
-    pub fn start_owned_dictation(&self, adapter: &str) -> Result<(), String> {
+    pub fn start_owned_dictation(
+        &self,
+        origin: DictationOrigin,
+        admitted: impl Fn() -> bool,
+    ) -> Result<(), String> {
         let _execution = self.execution_lock.lock().unwrap();
-        if self.has_unconfirmed_apple_fn_release() {
-            return Err("apple_fn_cleanup_unconfirmed".into());
-        }
-        if adapter == "cursor" {
-            return self.cursor_action("push-to-talk", &|| true);
-        }
-        if !self.is_accessibility_trusted() {
-            return Err("accessibility_untrusted".into());
-        }
-        self.managed_controls.start_dictation(adapter)
+        self.start_dictation_locked(origin, &admitted)
     }
 
-    pub fn finish_owned_cursor_dictation(&self, profile: &str, binding: &str) -> HostActionReceipt {
-        let _execution = self.execution_lock.lock().unwrap();
-        let operation = self.stop_owned_cursor_dictation();
-        let (outcome, detail) = match operation {
-            Ok(()) => ("executed", "cursor/dictation-stopped".to_owned()),
-            Err(error) => (managed_error_outcome(&error), error),
+    fn start_dictation_locked(
+        &self,
+        origin: DictationOrigin,
+        admitted: &dyn Fn() -> bool,
+    ) -> Result<(), String> {
+        if !admitted() {
+            return Err("blocked:input_retired".into());
+        }
+        if let Some(reason) = self.cleanup_reason() {
+            return Err(reason.into());
+        }
+        if self.lease().dictation.is_some() {
+            return Err("blocked:dictation_already_recording".into());
+        }
+        let result = if matches!(origin.source, DictationSource::Board(_))
+            && self.driver.simulates_board_dictation()
+        {
+            Ok(())
+        } else if origin.adapter == "cursor" {
+            self.cursor_action("push-to-talk", admitted)
+        } else if !self.is_accessibility_trusted() {
+            Err("accessibility_untrusted".into())
+        } else {
+            self.managed_controls.start_dictation(&origin.adapter)
         };
-        HostActionReceipt {
+        let uncertain = result
+            .as_ref()
+            .is_err_and(|e| e.starts_with("unconfirmed:"));
+        if result.is_ok() || uncertain {
+            let mut lease = self.lease();
+            lease.dictation = Some(origin);
+            lease.dictation_unconfirmed = uncertain;
+        }
+        result
+    }
+
+    pub fn release_dictation(
+        &self,
+        source: &DictationSource,
+        binding: Option<&str>,
+    ) -> Option<(DictationOrigin, Result<(), String>)> {
+        let _execution = self.execution_lock.lock().unwrap();
+        let origin = self.lease().dictation.clone()?;
+        if &origin.source != source || binding.is_some_and(|id| id != origin.binding_id) {
+            return None;
+        }
+        let result = if origin.adapter == "cursor" {
+            self.stop_owned_cursor_dictation()
+        } else {
+            self.managed_controls.stop_owned_dictations()
+        };
+        self.lease().finish_dictation(&result);
+        Some((origin, result))
+    }
+
+    pub fn release_six_layer_dictation(&self, generation: &str) -> Option<HostActionReceipt> {
+        let (origin, result) =
+            self.release_dictation(&DictationSource::SixLayer(generation.into()), None)?;
+        let (outcome, detail) = match result {
+            Ok(()) => ("executed", format!("{}/dictation-stopped", origin.adapter)),
+            Err(error) => ("unconfirmed", error),
+        };
+        Some(HostActionReceipt {
             action_type: "agent_command".into(),
-            binding_id: binding.into(),
+            binding_id: origin.binding_id,
             detail,
             outcome: outcome.into(),
-            profile_id: profile.into(),
-            target: "cursor".into(),
+            profile_id: origin.profile_id,
+            target: origin.adapter,
             text_byte_len: None,
             timestamp_ms: now_timestamp_ms(),
-        }
-    }
-
-    pub fn stop_owned_dictations(&self) -> Result<(), String> {
-        let _execution = self.execution_lock.lock().unwrap();
-        self.cleanup_dictations()
+        })
     }
 
     pub fn handle_apple_fn_press(
@@ -2978,7 +3165,9 @@ impl<D: HostOsDriver, P: ManagedAxProvider + 'static> LiveHostActionExecutor<D, 
         target: &str,
     ) -> Option<HostActionReceipt> {
         let _execution = self.execution_lock.lock().unwrap();
-        let mut held = self.held_apple_fn_bindings.lock().unwrap();
+        let mut lease = self.lease();
+        let reason = lease.cleanup_reason();
+        let held = &mut lease.apple_fn;
         let key = FnHoldKey::Input(input.clone());
         if held.contains_key(&key) {
             return None;
@@ -2989,8 +3178,8 @@ impl<D: HostOsDriver, P: ManagedAxProvider + 'static> LiveHostActionExecutor<D, 
         } else {
             target
         };
-        let blocked = if held.values().any(|owner| owner.release_failed) {
-            Some("apple_fn_cleanup_unconfirmed")
+        let blocked = if let Some(reason) = reason {
+            Some(action_cleanup_detail(reason))
         } else if !self.driver.is_accessibility_trusted() {
             Some("accessibility_untrusted")
         } else {
@@ -3047,7 +3236,7 @@ impl<D: HostOsDriver, P: ManagedAxProvider + 'static> LiveHostActionExecutor<D, 
 
     pub fn handle_apple_fn_release(&self, input: &HeldInputId) -> Option<HostActionReceipt> {
         let _execution = self.execution_lock.lock().unwrap();
-        let mut held = self.held_apple_fn_bindings.lock().unwrap();
+        let held = &mut self.lease().apple_fn;
         let key = FnHoldKey::Input(input.clone());
         let owner = held.get(&key)?;
         let profile_id = owner.profile_id.clone();
@@ -3080,7 +3269,7 @@ impl<D: HostOsDriver, P: ManagedAxProvider + 'static> LiveHostActionExecutor<D, 
     }
 
     fn pulse_apple_fn(&self, profile_id: &str, target: &str) -> Result<(), String> {
-        let mut held = self.held_apple_fn_bindings.lock().unwrap();
+        let held = &mut self.lease().apple_fn;
         if !held.is_empty() {
             return Err("apple_fn_already_held".into());
         }
@@ -3116,8 +3305,8 @@ impl<D: HostOsDriver, P: ManagedAxProvider + 'static> LiveHostActionExecutor<D, 
         if !admitted() {
             return Err("blocked:session_navigation_retired".to_string());
         }
-        if self.has_unconfirmed_apple_fn_release() {
-            return Err("blocked:unconfirmed_apple_fn_release".to_string());
+        if let Some(reason) = self.cleanup_reason() {
+            return Err(reason.to_string());
         }
         effect(&self.driver)
     }
@@ -3138,6 +3327,17 @@ impl<D: HostOsDriver, P: ManagedAxProvider + 'static> LiveHostActionExecutor<D, 
         action: &ResolvedHostAction,
         admitted: impl Fn() -> bool,
     ) -> HostActionReceipt {
+        self.execute_from(profile_id, binding_id, action, None, admitted)
+    }
+
+    pub fn execute_from(
+        &self,
+        profile_id: &str,
+        binding_id: &str,
+        action: &ResolvedHostAction,
+        generation: Option<&str>,
+        admitted: impl Fn() -> bool,
+    ) -> HostActionReceipt {
         let execution = self.execution_lock.lock().unwrap();
         let desc = describe_resolved_action(action);
         let make_receipt = |outcome: &str, detail: String| HostActionReceipt {
@@ -3154,8 +3354,8 @@ impl<D: HostOsDriver, P: ManagedAxProvider + 'static> LiveHostActionExecutor<D, 
         if !admitted() {
             return make_receipt("blocked", "input_retired".to_string());
         }
-        if self.has_unconfirmed_apple_fn_release() {
-            return make_receipt("blocked", "apple_fn_cleanup_unconfirmed".to_string());
+        if let Some(reason) = self.cleanup_reason() {
+            return make_receipt("blocked", action_cleanup_detail(reason).to_string());
         }
 
         match action {
@@ -3239,7 +3439,7 @@ impl<D: HostOsDriver, P: ManagedAxProvider + 'static> LiveHostActionExecutor<D, 
                         return make_receipt("blocked", "blocked:managed_target_mismatch".into());
                     }
                     let result = if *submit {
-                        self.managed_controls.submit(managed, Some(sanitized))
+                        self.submit_managed(managed, Some(sanitized))
                     } else {
                         self.managed_controls.insert_prompt(managed, sanitized)
                     };
@@ -3369,7 +3569,25 @@ impl<D: HostOsDriver, P: ManagedAxProvider + 'static> LiveHostActionExecutor<D, 
                     };
                 }
                 if effective_adapter == "cursor" {
-                    return match self.cursor_action(command, &admitted) {
+                    let result = if command == "push-to-talk" {
+                        self.start_dictation_locked(
+                            DictationOrigin {
+                                source: generation.map_or(DictationSource::Direct, |g| {
+                                    DictationSource::SixLayer(g.into())
+                                }),
+                                profile_id: profile_id.into(),
+                                binding_id: binding_id.into(),
+                                adapter: effective_adapter.into(),
+                            },
+                            &admitted,
+                        )
+                    } else {
+                        self.cursor_action(command, &admitted)
+                    };
+                    return match result {
+                        Err(error) if error.starts_with("unconfirmed:") => {
+                            make_receipt("unconfirmed", error)
+                        }
                         Ok(()) => make_receipt("executed", desc.detail),
                         Err(error) => make_receipt(managed_error_outcome(&error), error),
                     };
@@ -3472,6 +3690,13 @@ impl SimulatedHostActionExecutor {
         let receipt = self.execute(profile_id, binding_id, action);
         receipt.append_to_audit_log(audit_log_path)?;
         Ok(receipt)
+    }
+}
+
+fn action_cleanup_detail(reason: &'static str) -> &'static str {
+    match reason {
+        "blocked:unconfirmed_apple_fn_release" => "apple_fn_cleanup_unconfirmed",
+        _ => reason,
     }
 }
 
@@ -3609,7 +3834,7 @@ mod serialized_effect_tests {
         driver.set_accessibility_trusted(false);
         let release_receipt = executor.handle_apple_fn_release(&held_input).unwrap();
         assert_eq!(release_receipt.outcome, "failed");
-        assert!(executor.has_unconfirmed_apple_fn_release());
+        assert!(executor.has_unconfirmed_cleanup());
 
         assert_eq!(
             executor
@@ -3619,7 +3844,7 @@ mod serialized_effect_tests {
 
         driver.set_accessibility_trusted(true);
         executor.stop_owned_actions().unwrap();
-        assert!(!executor.has_unconfirmed_apple_fn_release());
+        assert!(!executor.has_unconfirmed_cleanup());
 
         let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
         let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);

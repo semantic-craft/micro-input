@@ -1780,7 +1780,7 @@ fn six_layer_preview_cannot_activate_an_unassigned_or_missing_host() {
         assert!(store
             .consume_physical_input_event(radial, Instant::now())
             .is_none());
-        assert!(!store.ptt_controller.is_active);
+        assert!(!store.live_executor.dictation_active());
         assert!(store.dispatched_receipts().is_empty());
     }
     let profile_id = store
@@ -1823,7 +1823,7 @@ fn desired_board_edits_leave_held_ptt_for_the_original_release() {
         board_test_event("AG11", mi_session::InputEventKind::Pressed),
         Instant::now(),
     );
-    assert!(store.ptt_controller.is_active);
+    assert!(store.live_executor.dictation_active());
     let receipts = store.dispatched_receipts().len();
     store.reset_board_layer_plan().unwrap();
     let native = store
@@ -1833,14 +1833,14 @@ fn desired_board_edits_leave_held_ptt_for_the_original_release() {
         .assign_board_layer(BoardLayer::ALL[0], Some(native))
         .unwrap();
     store.preview_board_layer(BoardLayer::ALL[0]).unwrap();
-    assert!(store.ptt_controller.is_active);
+    assert!(store.live_executor.dictation_active());
     assert_eq!(store.active_host_profile_id(), active);
     assert_eq!(store.dispatched_receipts().len(), receipts);
     store.consume_physical_input_event(
         board_test_event("AG11", mi_session::InputEventKind::Released),
         Instant::now(),
     );
-    assert!(!store.ptt_controller.is_active);
+    assert!(!store.live_executor.dictation_active());
 }
 
 #[test]
@@ -1885,7 +1885,7 @@ fn a_forged_host_route_does_not_grant_execution_to_unknown_protected_owners() {
             Instant::now()
         )
         .is_none());
-    assert!(!store.ptt_controller.is_active);
+    assert!(!store.live_executor.dictation_active());
     assert!(store.dispatched_receipts().is_empty());
 }
 
@@ -2099,7 +2099,7 @@ fn workspace_sleep_command_retires_a_held_dictation_without_editing_the_draft() 
         board_test_event("AG11", mi_session::InputEventKind::Pressed),
         Instant::now(),
     );
-    assert!(store.ptt_controller.is_active);
+    assert!(store.live_executor.dictation_active());
     let original = store.document_store.draft.document.editable.clone();
     store
         .document_store
@@ -2115,7 +2115,7 @@ fn workspace_sleep_command_retires_a_held_dictation_without_editing_the_draft() 
     );
     store.dispatch_command(command.unwrap()).unwrap();
     assert!(
-        !store.ptt_controller.is_active,
+        !store.live_executor.dictation_active(),
         "sleep must stop held dictation"
     );
     assert_eq!(

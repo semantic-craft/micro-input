@@ -1049,6 +1049,10 @@ impl CursorControls {
         Ok(())
     }
 
+    pub(crate) fn retains_dictation_target(&self) -> bool {
+        self.dictation.is_some()
+    }
+
     pub(crate) fn stop_dictation(&mut self) -> Result<(), String> {
         let Some(lease) = self.dictation.as_ref() else {
             return Ok(());

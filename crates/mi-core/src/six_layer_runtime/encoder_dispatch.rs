@@ -194,13 +194,22 @@ struct PressAdmission {
     input_generation: String,
 }
 
-struct CursorHold {
+fn hold_expired(start: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(start) >= Duration::from_secs(120)
+}
+
+#[test]
+fn hold_to_talk_expires_at_two_minutes() {
+    let start = Instant::now();
+    assert!(!hold_expired(start, start + Duration::from_millis(119_999)));
+    assert!(hold_expired(start, start + Duration::from_secs(120)));
+}
+
+struct PressedSwitches {
     layer: u8,
     slot: usize,
     members: u64,
     profile: String,
-    binding: &'static str,
-    started_at: Instant,
     admission: ExecutionAdmission,
 }
 
@@ -249,6 +258,7 @@ pub(super) fn execute_clicks_with_encoder_picker(
         },
         check_connection,
         execute,
+        || unreachable!("unexpected dictation release"),
         || {},
     );
 }
@@ -272,6 +282,7 @@ pub(super) fn execute_clicks_with_encoder_picker_wait(
         &ResolvedHostAction,
         ExecutionAdmission,
     ) -> mi_macos::HostActionReceipt,
+    mut release: impl FnMut() -> Option<mi_macos::HostActionReceipt>,
     wake: impl Fn(),
 ) {
     use crate::encoder_model_picker::{
@@ -279,14 +290,38 @@ pub(super) fn execute_clicks_with_encoder_picker_wait(
     };
 
     let mut picker = EncoderModelPicker::<PressAdmission>::default();
-    let mut cursor_hold: Option<CursorHold> = None;
-    let cursor_release = ResolvedHostAction::AgentCommand {
-        adapter: "cursor".into(),
-        command: "finish-owned-dictation".into(),
+    let mut switches: Option<PressedSwitches> = None;
+    let mut release_switches = || {
+        if let Some(receipt) = release() {
+            if receipts.try_send(receipt).is_err() {
+                receiver.invalidate("执行回执积压，输入已暂停");
+                wake();
+                return false;
+            }
+        }
+        true
     };
     let cursor_start = ResolvedHostAction::AgentCommand {
         adapter: "cursor".into(),
         command: "push-to-talk".into(),
+    };
+
+    // Only the bottom switches emit key-up for dictation. Never start a
+    // recording from a click-only slot or a deferred encoder action.
+    let mut execute = |profile: &str, binding: &str, action: &ResolvedHostAction, admission| {
+        if action == &cursor_start && !CONTROL_BINDINGS[10..=11].contains(&binding) {
+            return mi_macos::HostActionReceipt {
+                action_type: "agent_command".into(),
+                binding_id: binding.into(),
+                profile_id: profile.into(),
+                target: "cursor".into(),
+                outcome: "blocked".into(),
+                detail: "blocked:dictation_requires_key_up".into(),
+                text_byte_len: None,
+                timestamp_ms: 0,
+            };
+        }
+        execute(profile, binding, action, admission)
     };
 
     let dispatch = |picker: &mut EncoderModelPicker<PressAdmission>,
@@ -340,8 +375,8 @@ pub(super) fn execute_clicks_with_encoder_picker_wait(
             wake();
         }
         let loop_now = Instant::now();
-        if cursor_hold.as_ref().is_some_and(|hold| {
-            loop_now.saturating_duration_since(hold.started_at) >= Duration::from_secs(120)
+        if switches.as_ref().is_some_and(|hold| {
+            hold_expired(hold.admission.received_at, loop_now)
                 || observed.load(Ordering::Acquire) != hold.layer
                 || !policy.admits(hold.admission, &cursor_start)
                 || routing
@@ -353,11 +388,8 @@ pub(super) fn execute_clicks_with_encoder_picker_wait(
                     })
                 || check_connection().is_err()
         }) {
-            let hold = cursor_hold.take().unwrap();
-            let receipt = execute(&hold.profile, hold.binding, &cursor_release, hold.admission);
-            if receipts.try_send(receipt).is_err() {
-                receiver.invalidate("执行回执积压，输入已暂停");
-                wake();
+            switches = None;
+            if !release_switches() {
                 return;
             }
             needs_wake = true;
@@ -400,7 +432,7 @@ pub(super) fn execute_clicks_with_encoder_picker_wait(
             wake();
         }
 
-        let has_active_timers = cursor_hold.is_some()
+        let has_active_timers = switches.is_some()
             || picker.hold_state().is_some()
             || picker.active_session().is_some();
         let wait_timeout = has_active_timers.then_some(Duration::from_millis(5));
@@ -435,16 +467,13 @@ pub(super) fn execute_clicks_with_encoder_picker_wait(
         let combined = plan.bottom_row_layout.is_merged() && is_bottom;
         let slot = if combined { 10 } else { slot };
 
-        if let Some(hold) = cursor_hold.as_mut() {
+        if let Some(hold) = switches.as_mut() {
             if hold.layer == control_layer && hold.slot == slot && is_bottom {
                 if event.released {
                     hold.members &= !bit;
                     if hold.members == 0 {
-                        let hold = cursor_hold.take().unwrap();
-                        let receipt =
-                            execute(&hold.profile, hold.binding, &cursor_release, hold.admission);
-                        if receipts.try_send(receipt).is_err() {
-                            receiver.invalidate("执行回执积压，输入已暂停");
+                        switches = None;
+                        if !release_switches() {
                             return;
                         }
                     }
@@ -454,10 +483,8 @@ pub(super) fn execute_clicks_with_encoder_picker_wait(
                 continue;
             }
             if !event.released && hold.layer != control_layer {
-                let hold = cursor_hold.take().unwrap();
-                let receipt = execute(&hold.profile, hold.binding, &cursor_release, hold.admission);
-                if receipts.try_send(receipt).is_err() {
-                    receiver.invalidate("执行回执积压，输入已暂停");
+                switches = None;
+                if !release_switches() {
                     return;
                 }
             }
@@ -468,13 +495,11 @@ pub(super) fn execute_clicks_with_encoder_picker_wait(
                     if policy.admits(admission, action) && check_connection().is_ok() {
                         let receipt = execute(profile, binding, action, admission);
                         if receipt.succeeded() || receipt.outcome == "unconfirmed" {
-                            cursor_hold = Some(CursorHold {
+                            switches = Some(PressedSwitches {
                                 layer: control_layer,
                                 slot,
                                 members: bit,
                                 profile: profile.to_owned(),
-                                binding,
-                                started_at: event.received_at,
                                 admission,
                             });
                         }

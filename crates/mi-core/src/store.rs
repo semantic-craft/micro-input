@@ -440,43 +440,11 @@ impl Default for WorkbenchProjection {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct DictationControllerState {
-    pub is_active: bool,
-    pub cleanup_confirmed: bool,
-    #[cfg(test)]
-    next_verify_stopped: bool,
-}
-
-impl Default for DictationControllerState {
-    fn default() -> Self {
-        Self {
-            is_active: false,
-            cleanup_confirmed: true,
-            #[cfg(test)]
-            next_verify_stopped: true,
-        }
-    }
-}
-
-impl DictationControllerState {
-    pub fn cancel(&mut self) {
-        self.is_active = false;
-    }
-
-    pub fn verify_stopped(&mut self) -> bool {
-        #[cfg(test)]
-        let stopped = self.next_verify_stopped;
-        #[cfg(not(test))]
-        let stopped = true;
-        self.cleanup_confirmed = stopped;
-        stopped
-    }
-
-    #[cfg(test)]
-    pub fn set_next_verify_stopped(&mut self, stopped: bool) {
-        self.next_verify_stopped = stopped;
-    }
+// Display snapshot shared by the projection and runtime stamp only.
+// Admission and cleanup always consult the executor.
+#[derive(Default)]
+struct DictationIndicator {
+    is_active: bool,
 }
 
 pub(crate) const HOST_CAUTION_TTL: Duration = Duration::from_secs(12);
@@ -486,13 +454,6 @@ pub(crate) struct HostActionCaution {
     pub detail_code: String,
     pub is_sticky_cleanup: bool,
     pub expires_at: Option<Instant>,
-}
-
-#[derive(Clone)]
-struct HeldDictation {
-    input: HeldInputId,
-    profile_id: String,
-    adapter: String,
 }
 
 /// DocumentStore keeps its load failure private. Track it at the workbench
@@ -564,7 +525,7 @@ pub struct WorkbenchStore {
     pub(crate) firmware_update: crate::firmware_update::FirmwareUpdater,
     pub config: WorkbenchStoreConfig,
     pub document_store: WorkbenchDocumentStore,
-    pub ptt_controller: DictationControllerState,
+    ptt_controller: DictationIndicator,
     pub lighting_arbiter: FourAppLightingArbiter,
     pub slot_table: FourAppSlotTable,
     pub codex_slot_table: FourAppSlotTable,
@@ -610,7 +571,7 @@ pub struct WorkbenchStore {
     mac_watcher_transport: Option<Arc<mi_transport::MacTransport>>,
     system_lifecycle: SystemLifecycle,
     lifecycle_epoch: Arc<AtomicU64>,
-    lifecycle_cleanup: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
+    lifecycle_cleanup: Option<std::sync::mpsc::Receiver<host_execution::HostCleanup>>,
     discovery_enabled: bool,
     discovery_refresh_count: u64,
     resume_requires_explicit_connect: bool,
@@ -634,7 +595,6 @@ pub struct WorkbenchStore {
     pub(crate) host_caution: Option<HostActionCaution>,
     pub live_executor: Arc<LiveHostActionExecutor<MacOsSystemDriver>>,
     pub encoder_model_picker: crate::encoder_model_picker::EncoderModelPicker,
-    held_dictation: Option<HeldDictation>,
     selected_profile_id: Option<String>,
     selected_layer_id: Option<String>,
     selected_binding_slot: Option<u32>,
@@ -733,7 +693,7 @@ impl WorkbenchStore {
             firmware_update: Default::default(),
             config,
             document_store,
-            ptt_controller: DictationControllerState::default(),
+            ptt_controller: DictationIndicator::default(),
             lighting_arbiter: FourAppLightingArbiter::new(),
             slot_table: FourAppSlotTable::new(),
             codex_slot_table: FourAppSlotTable::new(),
@@ -786,7 +746,6 @@ impl WorkbenchStore {
                 MacOsSystemDriver::default()
             })),
             encoder_model_picker: crate::encoder_model_picker::EncoderModelPicker::new(),
-            held_dictation: None,
             board_routing: BoardRouting::Legacy,
             board_decoder: Arc::new(AtomicBool::new(false)),
             board_admit_after: 0,
@@ -1858,6 +1817,7 @@ impl WorkbenchStore {
     }
 
     fn commit_local_update(&mut self) {
+        self.ptt_controller.is_active = self.live_executor.dictation_active();
         self.refresh_accessibility_on_error();
         self.normalize_view_state();
         let current_locale = self.effective_locale();

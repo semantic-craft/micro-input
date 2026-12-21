@@ -41,7 +41,7 @@ impl WorkbenchStore {
         self.v070_hardware.set_host_sleep_status("sleeping");
         self.lifecycle_epoch.fetch_add(1, Ordering::AcqRel);
         self.resume_requires_explicit_connect = true;
-        self.ptt_controller.cancel();
+        self.live_executor.begin_retirement();
         self.cancel_encoder_model_picker();
         self.board_decoder.store(false, Ordering::Release);
         self.board_routing = BoardRouting::Unverified;
@@ -84,23 +84,12 @@ impl WorkbenchStore {
         if let Some(transport) = self.mac_watcher_transport.take() {
             mi_transport::HidTransport::stop_discovery(transport.as_ref());
         }
-        let stop_result = if self.config.isolated {
-            if self.ptt_controller.verify_stopped() {
-                Ok(())
-            } else {
-                Err("原听写停止未确认".into())
-            }
-        } else {
-            Ok(())
-        };
-        self.ptt_controller.cleanup_confirmed = false;
         let executor = Arc::clone(&self.live_executor);
-        let isolated = self.config.isolated;
         let runtime = Arc::clone(&self.tokio_runtime);
         let wake_inbox = self.hardware_event_tx.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let mut result = stop_result;
+            let mut result = Ok(());
             if let Some(session) = session {
                 runtime.block_on(session.shutdown());
             }
@@ -116,10 +105,7 @@ impl WorkbenchStore {
                     Err(_) => result = result.and(Err("旧设备操作清理未确认".into())),
                 }
             }
-            if !isolated {
-                result = result.and(executor.stop_owned_actions());
-            }
-            let _ = tx.send(result);
+            let _ = tx.send(host_execution::HostCleanup::run(&executor, result));
             wake_inbox.notify_wake();
         });
         self.lifecycle_cleanup = Some(rx);
@@ -426,7 +412,7 @@ mod tests {
         assert_eq!(store.last_hardware_auto_acceptance, Some(receipt));
         assert_eq!(fs::read(path).unwrap(), saved);
         assert_eq!(store.status_message(), status);
-        assert!(!store.ptt_controller.is_active);
+        assert!(!store.live_executor.dictation_active());
         current.disconnect();
         link.release.notify_one();
         store.tokio_runtime.block_on(current.shutdown());
@@ -494,7 +480,7 @@ mod tests {
         assert_eq!(store.system_lifecycle, SystemLifecycle::Sleeping);
         store.system_did_wake();
         assert_eq!(store.system_lifecycle, SystemLifecycle::Awake);
-        store.ptt_controller.set_next_verify_stopped(false);
+        store.six_layer_job = Some(std::sync::mpsc::channel().1);
         store.system_will_sleep();
         store.system_did_wake();
         until(|| {
@@ -507,7 +493,7 @@ mod tests {
         ));
         store.system_did_wake();
         assert!(store.require_awake().is_err());
-        assert!(!store.ptt_controller.cleanup_confirmed);
+        assert!(store.live_executor.has_unconfirmed_cleanup());
         assert!(store.status_message().contains("未确认"));
         assert!(store
             .dispatch_session_strip_action(SessionStripAction::ActivateSlot(0))
@@ -519,7 +505,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut store = WorkbenchStore::open_isolated(dir.path()).unwrap();
 
-        store.ptt_controller.set_next_verify_stopped(false);
+        store.six_layer_job = Some(std::sync::mpsc::channel().1);
         store.system_will_sleep();
         store.system_did_wake();
         until(|| {
@@ -539,13 +525,13 @@ mod tests {
                 .status_menu
                 .host_caution_notice
                 .as_deref(),
-            Some("原听写停止未确认")
+            Some("旧设备操作清理未确认")
         );
 
         store.retry_host_cleanup();
         assert_eq!(store.system_lifecycle, SystemLifecycle::Awake);
         assert!(store.require_awake().is_ok());
-        assert!(store.ptt_controller.cleanup_confirmed);
+        assert!(!store.live_executor.has_unconfirmed_cleanup());
         assert!(!store.projection().status_menu.can_retry_host_cleanup);
         assert!(!store.projection().header.can_retry_host_cleanup);
         assert!(store.projection().status_menu.host_caution_notice.is_none());
@@ -560,7 +546,7 @@ mod tests {
             store.system_lifecycle,
             SystemLifecycle::CleanupFailed(_)
         ));
-        assert!(!store.ptt_controller.cleanup_confirmed);
+        assert!(store.live_executor.has_unconfirmed_cleanup());
         assert!(store.projection().status_menu.can_retry_host_cleanup);
         assert_eq!(
             store

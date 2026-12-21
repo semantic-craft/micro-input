@@ -746,50 +746,6 @@ impl WorkbenchStore {
         binding: String,
         commit: bool,
     ) {
-        let fn_unconfirmed = self.live_executor.has_unconfirmed_apple_fn_release();
-        self.begin_session_navigation_checked_with_commit(
-            place,
-            history,
-            input_generation,
-            profile,
-            binding,
-            fn_unconfirmed,
-            commit,
-        );
-    }
-
-    #[cfg(test)]
-    fn begin_session_navigation_checked(
-        &mut self,
-        place: NavigationPlace,
-        history: NavigationHistory,
-        input_generation: Option<NavigationInputLease>,
-        profile: String,
-        binding: String,
-        fn_unconfirmed: bool,
-    ) {
-        self.begin_session_navigation_checked_with_commit(
-            place,
-            history,
-            input_generation,
-            profile,
-            binding,
-            fn_unconfirmed,
-            true,
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn begin_session_navigation_checked_with_commit(
-        &mut self,
-        place: NavigationPlace,
-        history: NavigationHistory,
-        input_generation: Option<NavigationInputLease>,
-        profile: String,
-        binding: String,
-        fn_unconfirmed: bool,
-        commit: bool,
-    ) {
         if self.config.isolated && !self.has_navigation_test_worker() {
             self.navigation_rejected_with_commit(
                 &profile,
@@ -829,11 +785,13 @@ impl WorkbenchStore {
             );
             return;
         }
-        if fn_unconfirmed {
+        if self.live_executor.has_unconfirmed_cleanup() {
             self.navigation_rejected_with_commit(
                 &profile,
                 &binding,
-                "blocked:unconfirmed_apple_fn_release",
+                self.live_executor
+                    .cleanup_reason()
+                    .unwrap_or("宿主动作清理未确认"),
                 commit,
             );
             return;
@@ -2139,6 +2097,30 @@ mod tests {
     }
 
     #[test]
+    fn navigation_waits_for_non_fn_host_cleanup() {
+        let (_dir, mut store) = store();
+        let row = candidate("conv-cleanup", "wm-cleanup");
+        store.update_navigation_catalog(Some(catalog(vec![row.clone()], "/tmp/hub")));
+        let requests = worker(&mut store);
+        store
+            .finish_host_cleanup(Err("original window stop unconfirmed".into()))
+            .unwrap_err();
+        let mut history = store.navigation_history.clone();
+        history.visit(row.place.clone());
+        store.begin_session_navigation_with_commit(
+            row.place,
+            history,
+            None,
+            "workbench".into(),
+            "session-strip".into(),
+            true,
+        );
+        assert!(requests.try_recv().is_err());
+        assert!(store.session_navigation.pending.is_none());
+        assert_eq!(store.last_host_action_receipt().unwrap().outcome, "blocked");
+    }
+
+    #[test]
     fn begin_session_navigation_rejects_when_unconfirmed_apple_fn_release_is_pending() {
         let (_dir, mut store) = store();
         let row = candidate("conv-fn", "wm-fn");
@@ -2147,7 +2129,13 @@ mod tests {
 
         let mut history = store.navigation_history.clone();
         history.visit(row.place.clone());
-        store.begin_session_navigation_checked(
+        store
+            .live_executor
+            .set_unconfirmed_apple_fn_release_for_test(Some(HeldInputId {
+                session_id: 1,
+                binding_id: "fn".into(),
+            }));
+        store.begin_session_navigation_with_commit(
             row.place.clone(),
             history,
             None,

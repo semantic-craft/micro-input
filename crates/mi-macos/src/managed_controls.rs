@@ -846,6 +846,14 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
         result
     }
 
+    pub(crate) fn retains_dictation_target(&self, adapter: &str) -> bool {
+        managed_adapter(adapter).is_ok_and(|adapter| {
+            self.dictation_leases
+                .lock()
+                .map_or(true, |leases| leases.has_claim(adapter.bundle_id()))
+        })
+    }
+
     pub fn stop_owned_dictations(&self) -> Result<(), String> {
         let mut provider = self
             .provider

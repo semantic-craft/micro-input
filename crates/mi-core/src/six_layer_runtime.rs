@@ -754,34 +754,38 @@ impl RunningSixLayer {
                     receiver.failure().map_or(Ok(()), Err)
                 },
                 |profile, binding, action, admission| {
-                    if matches!(action, ResolvedHostAction::AgentCommand { adapter, command }
-                        if adapter == "cursor" && command == "finish-owned-dictation")
-                    {
-                        return executor.finish_owned_cursor_dictation(profile, binding);
-                    }
                     let cursor = matches!(action, ResolvedHostAction::AgentCommand { adapter, .. }
                         if adapter == "cursor");
                     let originating_layer = observed.load(Ordering::Acquire);
-                    executor.execute_when(profile, binding, action, || {
-                        !stop.load(Ordering::Acquire)
-                            && receiver.failure().is_none()
-                            && transport
-                                .as_ref()
-                                .is_none_or(|transport| transport.has_vendor_lease())
-                            && policy.admits(admission, action)
-                            && (!cursor
-                                || (observed.load(Ordering::Acquire) == originating_layer
-                                    && routing
-                                        .lock()
-                                        .unwrap()
-                                        .effective_profile_id_str(&plan, originating_layer)
-                                        == Some(profile)))
-                    })
+                    executor.execute_from(
+                        profile,
+                        binding,
+                        action,
+                        Some(receiver.generation()),
+                        || {
+                            !stop.load(Ordering::Acquire)
+                                && receiver.failure().is_none()
+                                && transport
+                                    .as_ref()
+                                    .is_none_or(|transport| transport.has_vendor_lease())
+                                && policy.admits(admission, action)
+                                && (!cursor
+                                    || (observed.load(Ordering::Acquire) == originating_layer
+                                        && routing
+                                            .lock()
+                                            .unwrap()
+                                            .effective_profile_id_str(&plan, originating_layer)
+                                            == Some(profile)))
+                        },
+                    )
                 },
+                || executor.release_six_layer_dictation(receiver.generation()),
                 notify_wake,
             );
-            let cleanup = executor.finish_owned_cursor_dictation("", "AG11");
-            if !cleanup.succeeded() {
+            if let Some(cleanup) = executor
+                .release_six_layer_dictation(receiver.generation())
+                .filter(|r| !r.succeeded())
+            {
                 let detail = cleanup.detail.clone();
                 let _ = tx.try_send(cleanup);
                 notify_wake();

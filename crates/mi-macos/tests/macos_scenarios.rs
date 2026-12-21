@@ -619,7 +619,7 @@ fn failed_fn_release_preserves_owner_until_confirmed_cleanup() {
     driver.set_accessibility_trusted(false);
     let failed = executor.handle_apple_fn_release(&input).unwrap();
     assert_eq!(failed.outcome, "failed");
-    assert!(executor.has_unconfirmed_apple_fn_release());
+    assert!(executor.has_unconfirmed_cleanup());
     assert_eq!(failed.profile_id, "original");
     assert!(executor.stop_owned_actions().is_err());
     driver.set_accessibility_trusted(true);
@@ -649,7 +649,7 @@ fn failed_fn_release_preserves_owner_until_confirmed_cleanup() {
     assert_eq!(blocked.detail, "apple_fn_cleanup_unconfirmed");
     let retried = executor.handle_apple_fn_release(&input).unwrap();
     assert_eq!(retried.outcome, "executed");
-    assert!(!executor.has_unconfirmed_apple_fn_release());
+    assert!(!executor.has_unconfirmed_cleanup());
     assert_eq!(retried.target, "original-target");
     assert!(executor.handle_apple_fn_release(&input).is_none());
     assert_eq!(

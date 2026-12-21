@@ -424,8 +424,7 @@ impl WorkbenchStore {
             || self.config.isolated
             || !self.config.auto_connect_usb
             || self.system_lifecycle != SystemLifecycle::Awake
-            || !self.ptt_controller.cleanup_confirmed
-            || self.live_executor.has_unconfirmed_apple_fn_release()
+            || self.live_executor.has_unconfirmed_cleanup()
             || self.six_layer_job.is_some()
             || self
                 .six_layer_running
@@ -483,7 +482,7 @@ impl WorkbenchStore {
                 return Err(WorkbenchError::Routing(error));
             }
         }
-        let stopped = self.live_executor.stop_owned_actions();
+        let stopped = host_execution::HostCleanup::run(&self.live_executor, Ok(()));
         self.finish_host_cleanup(stopped)
             .map_err(WorkbenchError::Routing)?;
         self.radial_state.cancel();
@@ -796,9 +795,7 @@ impl WorkbenchStore {
                 receipts.push(receipt);
             }
         }
-        if self.live_executor.has_unconfirmed_apple_fn_release()
-            || !self.ptt_controller.cleanup_confirmed
-        {
+        if self.live_executor.has_unconfirmed_cleanup() {
             running
                 .receiver
                 .invalidate("宿主动作清理未确认，输入已暂停");
@@ -842,8 +839,8 @@ impl WorkbenchStore {
                 .six_layer_running
                 .as_mut()
                 .unwrap()
-                .quiesce(&self.tokio_runtime)
-                .and(self.live_executor.stop_owned_actions());
+                .quiesce(&self.tokio_runtime);
+            let stopped = host_execution::HostCleanup::run(&self.live_executor, stopped);
             if let Err(error) = self.finish_host_cleanup(stopped) {
                 let localized = crate::i18n::localize_managed_error_detail(
                     &error,
@@ -2245,7 +2242,9 @@ mod tests {
             Some("live_voice_readback_timeout")
         );
 
-        store.ptt_controller.cleanup_confirmed = false;
+        store
+            .live_executor
+            .finish_retirement(&Err("cleanup failed".into()));
         store.poll_six_layer_runtime();
         assert!(store.six_layer_running.as_ref().unwrap().is_retired());
         assert_eq!(store.status_message, "宿主动作清理未确认，输入已暂停");
@@ -2680,7 +2679,9 @@ mod tests {
         }));
         store.six_layer_running = Some(running);
 
-        store.ptt_controller.cleanup_confirmed = false;
+        store
+            .live_executor
+            .finish_retirement(&Err("cleanup failed".into()));
         store.poll_six_layer_runtime();
 
         assert!(store.six_layer_running.as_ref().unwrap().is_retired());
@@ -2728,7 +2729,7 @@ mod tests {
             store.system_lifecycle,
             SystemLifecycle::CleanupFailed(_)
         ));
-        assert!(!store.ptt_controller.cleanup_confirmed);
+        assert!(store.live_executor.has_unconfirmed_cleanup());
         assert!(store.projection().status_menu.can_retry_host_cleanup);
         assert_eq!(
             store
@@ -2741,7 +2742,7 @@ mod tests {
 
         store.set_host_execution_enabled(true).unwrap();
         assert_eq!(store.system_lifecycle, SystemLifecycle::Awake);
-        assert!(store.ptt_controller.cleanup_confirmed);
+        assert!(!store.live_executor.has_unconfirmed_cleanup());
         assert!(!store.projection().status_menu.can_retry_host_cleanup);
         assert!(store.projection().status_menu.host_caution_notice.is_none());
         assert!(!store.projection().header.banner.is_caution());
@@ -2781,7 +2782,9 @@ mod tests {
         drop(dummy_running);
 
         let mut now = Instant::now();
-        store.ptt_controller.cleanup_confirmed = false;
+        store
+            .live_executor
+            .finish_retirement(&Err("cleanup failed".into()));
         let mut probe_called = false;
         assert!(store
             .take_auto_resume_six_layer_attempt(now, || {
@@ -2792,7 +2795,7 @@ mod tests {
         assert!(!probe_called);
         assert_eq!(store.six_layer_auto_resume_attempts, 0);
 
-        store.ptt_controller.cleanup_confirmed = true;
+        store.live_executor.stop_owned_actions().unwrap();
         let expected_backoffs = [3_u64, 5, 10, 20, 30, 30];
         for (idx, expected_secs) in expected_backoffs.iter().enumerate() {
             assert!(

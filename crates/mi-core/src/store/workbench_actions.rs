@@ -410,7 +410,7 @@ impl WorkbenchStore {
                         == Some("宿主动作清理未确认，输入已暂停")
             });
             if self.can_retry_host_cleanup() {
-                let stopped = self.live_executor.stop_owned_actions();
+                let stopped = host_execution::HostCleanup::run(&self.live_executor, Ok(()));
                 let _ = self.finish_host_cleanup(stopped);
                 self.finalize_recovered_host_cleanup();
             } else if retired_cleanup_fence {
@@ -2059,9 +2059,9 @@ impl WorkbenchStore {
 
         let gates_ok = self.system_lifecycle == SystemLifecycle::Awake
             && self.document_store.host_execution_enabled()
-            && !self.ptt_controller.is_active
-            && self.ptt_controller.cleanup_confirmed
-            && !self.live_executor.has_unconfirmed_apple_fn_release()
+            && self.live_executor.with_host_lease(|lease| {
+                !lease.dictation_active() && !lease.has_unconfirmed_cleanup()
+            })
             && self.radial_readiness == RadialInputReadiness::Ready
             && self.resolved_active_profile_id().is_some();
 

@@ -4,6 +4,32 @@ use crate::encoder_model_picker::{
     is_closed_confirmation, EncoderResult, EncoderRoute, EncoderStep, OverlayTransition,
 };
 
+/// Carry the original input through asynchronous shutdown for its receipt.
+pub(super) struct HostCleanup {
+    origin: Option<mi_macos::DictationOrigin>,
+    result: Result<(), String>,
+}
+
+impl HostCleanup {
+    pub(super) fn run(
+        executor: &mi_macos::LiveHostActionExecutor,
+        prior: Result<(), String>,
+    ) -> Self {
+        let (origin, stopped) = executor.stop_owned_actions_with_origin();
+        let result = prior.and(stopped);
+        Self { origin, result }
+    }
+}
+
+impl From<Result<(), String>> for HostCleanup {
+    fn from(result: Result<(), String>) -> Self {
+        Self {
+            origin: None,
+            result,
+        }
+    }
+}
+
 impl WorkbenchStore {
     pub(super) fn route_board_input(
         &mut self,
@@ -91,13 +117,12 @@ impl WorkbenchStore {
         self.cancel_physical_session_navigation();
         self.cancel_encoder_model_picker();
         self.radial_state.cancel();
-        let stopped = self.live_executor.stop_owned_actions();
+        let stopped = host_execution::HostCleanup::run(&self.live_executor, Ok(()));
         let _ = self.finish_host_cleanup(stopped);
     }
 
     pub(crate) fn can_retry_host_cleanup(&self) -> bool {
-        !self.ptt_controller.cleanup_confirmed
-            || self.live_executor.has_unconfirmed_apple_fn_release()
+        self.live_executor.has_unconfirmed_cleanup()
             || matches!(self.system_lifecycle, SystemLifecycle::CleanupFailed(_))
     }
 
@@ -119,10 +144,10 @@ impl WorkbenchStore {
     }
 
     pub fn retry_host_cleanup(&mut self) {
-        let had_held_dictation = self.held_dictation.is_some();
-        let stopped = self.live_executor.stop_owned_actions();
+        let stopped = HostCleanup::run(&self.live_executor, Ok(()));
+        let had_board_input = stopped.origin.is_some();
         let ok = self.finish_host_cleanup(stopped).is_ok();
-        if ok && !had_held_dictation {
+        if ok && !had_board_input {
             self.status_message = "已完成宿主动作清理".to_string();
         }
         self.finalize_recovered_host_cleanup();
@@ -190,18 +215,22 @@ impl WorkbenchStore {
 
     pub(super) fn finish_host_cleanup(
         &mut self,
-        stopped: Result<(), String>,
+        cleanup: impl Into<HostCleanup>,
     ) -> Result<(), String> {
-        if self.held_dictation.is_some() {
-            self.finish_dictation(stopped.clone());
-        } else {
-            self.ptt_controller.cancel();
-            self.ptt_controller.cleanup_confirmed = stopped.is_ok();
+        let HostCleanup {
+            origin,
+            result: stopped,
+        } = cleanup.into();
+        if self.lifecycle_cleanup.is_none() {
+            self.live_executor.finish_retirement(&stopped);
+        }
+        if let Some(held) = origin {
+            self.finish_dictation(held, stopped.clone());
         }
         match &stopped {
             Ok(()) => {
                 if self.lifecycle_cleanup.is_none()
-                    && !self.live_executor.has_unconfirmed_apple_fn_release()
+                    && !self.live_executor.has_unconfirmed_cleanup()
                     && matches!(self.system_lifecycle, SystemLifecycle::CleanupFailed(_))
                 {
                     self.lifecycle_epoch.fetch_add(1, Ordering::AcqRel);
@@ -235,14 +264,11 @@ impl WorkbenchStore {
 
     pub(super) fn finish_dictation(
         &mut self,
+        held: mi_macos::DictationOrigin,
         stopped: Result<(), String>,
-    ) -> Option<HostActionReceipt> {
-        let held = self.held_dictation.as_ref()?.clone();
-        self.ptt_controller.cancel();
-        self.ptt_controller.cleanup_confirmed = stopped.is_ok();
+    ) -> HostActionReceipt {
         let (outcome, detail, status_message) = match stopped {
             Ok(()) => {
-                self.held_dictation = None;
                 if !self.can_retry_host_cleanup()
                     && self
                         .host_caution
@@ -251,10 +277,7 @@ impl WorkbenchStore {
                 {
                     self.host_caution = None;
                 }
-                let msg = format!(
-                    "已结束原目标听写 ({}, {})",
-                    held.input.binding_id, held.adapter
-                );
+                let msg = format!("已结束原目标听写 ({}, {})", held.binding_id, held.adapter);
                 ("executed", msg.clone(), msg)
             }
             Err(error) => {
@@ -276,7 +299,7 @@ impl WorkbenchStore {
         };
         let receipt = HostActionReceipt {
             action_type: "agent_command".into(),
-            binding_id: held.input.binding_id,
+            binding_id: held.binding_id,
             profile_id: held.profile_id,
             target: held.adapter,
             outcome: outcome.into(),
@@ -287,7 +310,7 @@ impl WorkbenchStore {
         self.status_message = status_message;
         self.record_host_action_receipt(receipt.clone());
         self.commit_runtime_update();
-        Some(receipt)
+        receipt
     }
 
     pub(super) fn record_host_action_receipt(&mut self, receipt: HostActionReceipt) {
@@ -622,8 +645,7 @@ impl WorkbenchStore {
         if event.kind != InputEventKind::Released
             && (!event.action_eligible
                 || self.input_lost_session == Some(event.session_id)
-                || self.live_executor.has_unconfirmed_apple_fn_release()
-                || !self.ptt_controller.cleanup_confirmed)
+                || self.live_executor.has_unconfirmed_cleanup())
         {
             return None;
         }
@@ -664,9 +686,9 @@ impl WorkbenchStore {
                         mi_model::ResolvedLocale::ZhHans,
                     );
                     self.status_message = format!("已释放 {binding_id} · {localized_detail}");
-                    if self.live_executor.has_unconfirmed_apple_fn_release() {
+                    if let Some(reason) = self.live_executor.cleanup_reason() {
                         self.host_caution = Some(HostActionCaution {
-                            detail_code: "blocked:unconfirmed_apple_fn_release".into(),
+                            detail_code: reason.into(),
                             is_sticky_cleanup: true,
                             expires_at: None,
                         });
@@ -677,19 +699,11 @@ impl WorkbenchStore {
                     self.commit_runtime_update();
                     return Some(receipt);
                 }
-                if self
-                    .held_dictation
-                    .as_ref()
-                    .is_some_and(|held| held.input == input)
-                {
-                    let stopped = if self.config.isolated {
-                        Ok(())
-                    } else {
-                        self.live_executor.stop_owned_dictations()
-                    };
-                    return self.finish_dictation(stopped);
-                }
-                None
+                let (origin, result) = self.live_executor.release_dictation(
+                    &mi_macos::DictationSource::Board(input.session_id),
+                    Some(&input.binding_id),
+                )?;
+                Some(self.finish_dictation(origin, result))
             }
             InputEventKind::Pressed => {
                 if self.radial_state.enabled() {
@@ -866,29 +880,22 @@ impl WorkbenchStore {
             }
             if command == "push-to-talk" {
                 let resolved_adapter = adapter.clone();
-                if self.held_dictation.is_some() {
+                if self.live_executor.board_origin().is_some() {
                     return None;
                 }
-                let started = if self.config.isolated {
-                    Ok(())
-                } else {
-                    self.live_executor.start_owned_dictation(&resolved_adapter)
-                };
+                let started = self.live_executor.start_owned_dictation(
+                    mi_macos::DictationOrigin {
+                        source: mi_macos::DictationSource::Board(session_id),
+                        binding_id: binding_id.into(),
+                        profile_id: profile_id.into(),
+                        adapter: resolved_adapter.clone(),
+                    },
+                    || true,
+                );
                 let uncertain = started
                     .as_ref()
-                    .is_err_and(|error| error.starts_with("unconfirmed:"));
-                self.ptt_controller.is_active = started.is_ok();
-                self.ptt_controller.cleanup_confirmed = !uncertain;
-                if started.is_ok() || uncertain {
-                    self.held_dictation = Some(HeldDictation {
-                        input: HeldInputId {
-                            session_id,
-                            binding_id: binding_id.to_string(),
-                        },
-                        profile_id: profile_id.to_string(),
-                        adapter: resolved_adapter.clone(),
-                    });
-                }
+                    .is_err_and(|e| e.starts_with("unconfirmed:"));
+                let active = started.is_ok();
                 let (outcome, detail) = match started {
                     Ok(()) => (
                         if self.config.isolated {
@@ -914,7 +921,7 @@ impl WorkbenchStore {
                     &detail,
                     mi_model::ResolvedLocale::ZhHans,
                 );
-                self.status_message = if self.ptt_controller.is_active {
+                self.status_message = if active {
                     format!("正在按住语音 ({binding_id})…")
                 } else {
                     format!("听写未启动 · {localized_detail}")

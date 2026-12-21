@@ -1252,6 +1252,85 @@ fn manual_managed_ax_control() {
 }
 
 #[test]
+fn submit_updates_held_dictation_even_before_key_up() {
+    for effect in [PressEffect::Toggle, PressEffect::NoChange] {
+        let provider = Provider::dsh();
+        let executor = LiveHostActionExecutor::with_managed_controls(
+            RecordingOsDriver::new(true),
+            provider.controls(),
+        );
+        executor
+            .start_owned_dictation(
+                mi_macos::DictationOrigin {
+                    source: mi_macos::DictationSource::Board(42),
+                    profile_id: "profile".into(),
+                    binding_id: "voice".into(),
+                    adapter: "dsh-desktop".into(),
+                },
+                || true,
+            )
+            .unwrap();
+        provider.0.lock().unwrap().effect = effect;
+        let receipt = executor.execute(
+            "profile",
+            "send",
+            &ResolvedHostAction::AgentCommand {
+                adapter: "dsh-desktop".into(),
+                command: "submit".into(),
+            },
+        );
+        assert_eq!(receipt.succeeded(), effect == PressEffect::Toggle);
+        assert_eq!(
+            executor.has_unconfirmed_cleanup(),
+            effect == PressEffect::NoChange
+        );
+        assert!(!executor.dictation_active());
+        assert_eq!(
+            executor.board_origin().is_some(),
+            effect == PressEffect::NoChange
+        );
+        provider.0.lock().unwrap().effect = PressEffect::Toggle;
+        executor.stop_owned_actions().unwrap();
+        assert!(!executor.has_unconfirmed_cleanup());
+    }
+}
+
+#[test]
+fn executor_retries_only_the_original_generation_and_fences_effects_until_confirmed() {
+    let provider = Provider::dsh();
+    let executor = LiveHostActionExecutor::with_managed_controls(
+        RecordingOsDriver::new(true),
+        provider.controls(),
+    );
+    let origin = mi_macos::DictationOrigin {
+        source: mi_macos::DictationSource::SixLayer("current".into()),
+        profile_id: "original".into(),
+        binding_id: "AG12".into(),
+        adapter: "dsh-desktop".into(),
+    };
+    executor.start_owned_dictation(origin, || true).unwrap();
+    assert!(executor.release_six_layer_dictation("retired").is_none());
+    assert!(executor.dictation_active());
+    provider.0.lock().unwrap().read_pid = Some(999);
+    let failed = executor.release_six_layer_dictation("current").unwrap();
+    assert_eq!(failed.outcome, "unconfirmed");
+    assert!(executor.has_unconfirmed_cleanup());
+    assert!(executor
+        .with_serialized_host_effect(
+            || true,
+            |_| -> Result<(), String> { panic!("unconfirmed cleanup must fence navigation") }
+        )
+        .is_err());
+    provider.0.lock().unwrap().read_pid = None;
+    let released = executor.release_six_layer_dictation("current").unwrap();
+    assert!(released.succeeded());
+    assert_eq!(released.profile_id, "original");
+    assert_eq!(released.binding_id, "AG12");
+    assert!(!executor.has_unconfirmed_cleanup());
+    assert!(executor.release_six_layer_dictation("current").is_none());
+}
+
+#[test]
 fn owned_dictation_cleanup_reads_the_original_target_without_capturing_frontmost() {
     let provider = Provider::dsh();
     let controls = provider.controls();

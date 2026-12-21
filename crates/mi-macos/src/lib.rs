@@ -28,10 +28,11 @@ pub use codex_sessions::{
 pub use diagnostics::{write_private_json, DiagnosticRedactor};
 pub use executor::{
     is_bundle_frontmost, is_bundle_running, redact_home_path, submit_modifiers_for_adapter,
-    ClipboardItemSnapshot, ClipboardSnapshot, DialScrollRequest, EventMaskError, HeldInputId,
-    HostActionReceipt, HostOsDriver, LiveHostActionExecutor, MacOsSystemDriver, MouseButtonKind,
-    RecordedOsEvent, RecordingOsDriver, SafeEventMask, SimulatedHostActionExecutor,
-    CG_EVENT_MASK_FOR_ALL_EVENTS, CG_EVENT_TYPE_MOUSE_MOVED,
+    ClipboardItemSnapshot, ClipboardSnapshot, DialScrollRequest, DictationOrigin, DictationSource,
+    EventMaskError, HeldInputId, HostActionReceipt, HostLease, HostOsDriver,
+    LiveHostActionExecutor, MacOsSystemDriver, MouseButtonKind, RecordedOsEvent, RecordingOsDriver,
+    SafeEventMask, SimulatedHostActionExecutor, CG_EVENT_MASK_FOR_ALL_EVENTS,
+    CG_EVENT_TYPE_MOUSE_MOVED,
 };
 pub use instance_lock::DocumentInstanceLock;
 pub use managed_controls::provider::ManagedAxProvider;

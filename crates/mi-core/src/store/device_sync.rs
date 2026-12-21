@@ -409,10 +409,8 @@ impl WorkbenchStore {
             }
             self.connected_candidate = None;
         }
-        if self.live_executor.has_unconfirmed_apple_fn_release()
-            || !self.ptt_controller.cleanup_confirmed
-        {
-            let stopped = self.live_executor.stop_owned_actions();
+        if self.live_executor.has_unconfirmed_cleanup() {
+            let stopped = host_execution::HostCleanup::run(&self.live_executor, Ok(()));
             self.finish_host_cleanup(stopped)
                 .map_err(WorkbenchError::Routing)?;
         }
@@ -661,10 +659,8 @@ impl WorkbenchStore {
                 "六层运行独占 USB，不能直接切换连接设备".into(),
             ));
         }
-        if self.live_executor.has_unconfirmed_apple_fn_release()
-            || !self.ptt_controller.cleanup_confirmed
-        {
-            let stopped = self.live_executor.stop_owned_actions();
+        if self.live_executor.has_unconfirmed_cleanup() {
+            let stopped = host_execution::HostCleanup::run(&self.live_executor, Ok(()));
             self.finish_host_cleanup(stopped)
                 .map_err(WorkbenchError::Routing)?;
         }

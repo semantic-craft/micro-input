@@ -160,13 +160,13 @@ fn dictation_release_keeps_original_session_profile_and_adapter_after_deletion()
     assert!(store
         .consume_physical_input_event(input(5, InputEventKind::Released), now)
         .is_none());
-    assert!(store.ptt_controller.is_active);
+    assert!(store.live_executor.dictation_active());
     let released = store
         .consume_physical_input_event(input(4, InputEventKind::Released), now)
         .unwrap();
     assert_eq!(released.profile_id, original.profile_id);
     assert_eq!(released.target, original.target);
-    assert!(!store.ptt_controller.is_active);
+    assert!(!store.live_executor.dictation_active());
     assert!(store
         .consume_physical_input_event(input(4, InputEventKind::Released), now)
         .is_none());
@@ -178,13 +178,14 @@ fn uncertain_dictation_cleanup_retains_origin_and_blocks_new_press_until_retry()
     let original = store
         .consume_physical_input_event(input(4, InputEventKind::Pressed), now)
         .unwrap();
-    let failed = store
-        .finish_dictation(Err("original window stop unconfirmed".into()))
-        .unwrap();
+    let failed = store.live_executor.board_origin().unwrap();
+    let error = Err("original window stop unconfirmed".into());
+    store.live_executor.fail_dictation_release_for_test();
+    let failed = store.finish_dictation(failed, error);
     assert_eq!(failed.outcome, "unconfirmed");
     assert_eq!(failed.profile_id, original.profile_id);
-    assert!(store.held_dictation.is_some());
-    assert!(!store.ptt_controller.cleanup_confirmed);
+    assert!(store.live_executor.board_origin().is_some());
+    assert!(store.live_executor.has_unconfirmed_cleanup());
     assert!(store
         .consume_physical_input_event(input(5, InputEventKind::Pressed), now)
         .is_none());
@@ -192,8 +193,8 @@ fn uncertain_dictation_cleanup_retains_origin_and_blocks_new_press_until_retry()
         .consume_physical_input_event(input(4, InputEventKind::Released), now)
         .unwrap();
     assert_eq!(released.profile_id, original.profile_id);
-    assert!(store.held_dictation.is_none());
-    assert!(store.ptt_controller.cleanup_confirmed);
+    assert!(store.live_executor.board_origin().is_none());
+    assert!(!store.live_executor.has_unconfirmed_cleanup());
     assert!(store
         .consume_physical_input_event(input(5, InputEventKind::Pressed), now)
         .is_some());
@@ -214,8 +215,8 @@ fn legacy_and_managed_gaps_cancel_without_reconstructing_releases_from_current_p
             .select_and_activate_profile_at(&replacement, now, false)
             .unwrap();
         store.route_board_input(input(4, InputEventKind::InputStreamGap), now);
-        assert!(!store.ptt_controller.is_active);
-        assert!(store.held_dictation.is_none());
+        assert!(!store.live_executor.dictation_active());
+        assert!(store.live_executor.board_origin().is_none());
         assert_eq!(
             store.last_host_action_receipt.as_ref().unwrap().profile_id,
             original.profile_id
@@ -240,9 +241,9 @@ fn disabling_execution_cancels_original_dictation() {
         .consume_physical_input_event(input(4, InputEventKind::Pressed), now)
         .unwrap();
     store.set_host_execution_enabled(false).unwrap();
-    assert!(store.held_dictation.is_none());
-    assert!(!store.ptt_controller.is_active);
-    assert!(store.ptt_controller.cleanup_confirmed);
+    assert!(store.live_executor.board_origin().is_none());
+    assert!(!store.live_executor.dictation_active());
+    assert!(!store.live_executor.has_unconfirmed_cleanup());
 }
 
 #[test]
@@ -326,8 +327,8 @@ fn loss_latched_after_batch_prefetch_blocks_remaining_presses_before_next_poll()
         panic!("expected input");
     };
     assert!(store.consume_physical_input_event(event, now).is_none());
-    assert!(!store.ptt_controller.is_active);
-    assert!(store.held_dictation.is_none());
+    assert!(!store.live_executor.dictation_active());
+    assert!(store.live_executor.board_origin().is_none());
 }
 
 #[test]
@@ -376,16 +377,16 @@ fn radial_host_failure_is_preserved_and_does_not_claim_success() {
 #[test]
 fn global_cleanup_without_a_core_ptt_owner_recovers_admission_after_confirmed_retry() {
     let (_dir, mut store, now) = active_store();
-    assert!(store.held_dictation.is_none());
+    assert!(store.live_executor.board_origin().is_none());
     assert!(store
         .finish_host_cleanup(Err("six-layer original window stop unconfirmed".into()))
         .is_err());
-    assert!(!store.ptt_controller.cleanup_confirmed);
+    assert!(store.live_executor.has_unconfirmed_cleanup());
     assert!(store
         .consume_physical_input_event(input(7, InputEventKind::Pressed), now)
         .is_none());
     store.set_host_execution_enabled(false).unwrap();
-    assert!(store.ptt_controller.cleanup_confirmed);
+    assert!(!store.live_executor.has_unconfirmed_cleanup());
     store.set_host_execution_enabled(true).unwrap();
     assert!(store
         .consume_physical_input_event(input(7, InputEventKind::Pressed), now)
@@ -1593,7 +1594,7 @@ fn sticky_cleanup_failure_surfaces_caution_banner_and_self_heals_via_retry_and_e
     store
         .dispatch_status_menu_action(StatusMenuAction::RetryHostCleanup)
         .unwrap();
-    assert!(store.ptt_controller.cleanup_confirmed);
+    assert!(!store.live_executor.has_unconfirmed_cleanup());
     assert!(!store.projection().status_menu.can_retry_host_cleanup);
     assert!(!store.projection().header.can_retry_host_cleanup);
     assert!(store.projection().status_menu.host_caution_notice.is_none());
@@ -1609,7 +1610,7 @@ fn sticky_cleanup_failure_surfaces_caution_banner_and_self_heals_via_retry_and_e
     store
         .dispatch_header_action(HeaderAction::RetryHostCleanup)
         .unwrap();
-    assert!(store.ptt_controller.cleanup_confirmed);
+    assert!(!store.live_executor.has_unconfirmed_cleanup());
     assert!(!store.projection().header.can_retry_host_cleanup);
     assert!(store.projection().status_menu.host_caution_notice.is_none());
     assert!(!store.projection().header.banner.is_caution());
@@ -1618,11 +1619,11 @@ fn sticky_cleanup_failure_surfaces_caution_banner_and_self_heals_via_retry_and_e
         .finish_host_cleanup(Err("unconfirmed:dictation_target_changed".into()))
         .is_err());
     store.commit_runtime_update();
-    assert!(!store.ptt_controller.cleanup_confirmed);
+    assert!(store.live_executor.has_unconfirmed_cleanup());
     assert!(store.projection().header.can_retry_host_cleanup);
 
     store.set_host_execution_enabled(true).unwrap();
-    assert!(store.ptt_controller.cleanup_confirmed);
+    assert!(!store.live_executor.has_unconfirmed_cleanup());
     assert!(!store.projection().header.can_retry_host_cleanup);
     assert!(!store.projection().status_menu.can_retry_host_cleanup);
     assert!(store.projection().status_menu.host_caution_notice.is_none());
@@ -1633,15 +1634,9 @@ fn sticky_cleanup_failure_surfaces_caution_banner_and_self_heals_via_retry_and_e
 fn finish_dictation_preserves_sticky_caution_when_apple_fn_release_unconfirmed() {
     let (_dir, mut store, now) = active_store();
     store.update_now = now;
-    let profile_id = store.active_host_profile_id().unwrap();
-    store.held_dictation = Some(HeldDictation {
-        input: HeldInputId {
-            session_id: 9,
-            binding_id: "AG11".into(),
-        },
-        profile_id,
-        adapter: "antigravity".into(),
-    });
+    store
+        .consume_physical_input_event(input(9, InputEventKind::Pressed), now)
+        .unwrap();
     store
         .live_executor
         .set_unconfirmed_apple_fn_release_for_test(Some(HeldInputId {
@@ -1655,10 +1650,12 @@ fn finish_dictation_preserves_sticky_caution_when_apple_fn_release_unconfirmed()
     });
     store.commit_runtime_update();
 
-    let receipt = store.finish_dictation(Ok(())).expect("dictation receipt");
+    let receipt = store
+        .consume_physical_input_event(input(9, InputEventKind::Released), now)
+        .expect("dictation receipt");
     assert!(receipt.succeeded());
-    assert!(store.held_dictation.is_none());
-    assert!(store.ptt_controller.cleanup_confirmed);
+    assert!(store.live_executor.board_origin().is_none());
+    assert!(store.live_executor.has_unconfirmed_cleanup());
     assert!(store.can_retry_host_cleanup());
     assert!(store.projection().status_menu.can_retry_host_cleanup);
     assert_eq!(
@@ -1673,16 +1670,11 @@ fn finish_dictation_preserves_sticky_caution_when_apple_fn_release_unconfirmed()
     store
         .live_executor
         .set_unconfirmed_apple_fn_release_for_test(None);
-    store.held_dictation = Some(HeldDictation {
-        input: HeldInputId {
-            session_id: 9,
-            binding_id: "AG11".into(),
-        },
-        profile_id: store.active_host_profile_id().unwrap(),
-        adapter: "antigravity".into(),
-    });
+    store
+        .consume_physical_input_event(input(9, InputEventKind::Pressed), now)
+        .unwrap();
     let receipt2 = store
-        .finish_dictation(Ok(()))
+        .consume_physical_input_event(input(9, InputEventKind::Released), now)
         .expect("second dictation receipt");
     assert!(receipt2.succeeded());
     assert!(!store.can_retry_host_cleanup());

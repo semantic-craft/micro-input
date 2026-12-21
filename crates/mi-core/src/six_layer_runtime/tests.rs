@@ -4693,6 +4693,7 @@ fn cursor_merged_vendor_dictation_releases_after_both_switches_or_pause() {
         adapter: "cursor".into(),
         command: "push-to-talk".into(),
     });
+    actions[6] = actions[10].clone();
     let routing = Mutex::new(RoutingContext {
         mode: SixLayerRoutingMode::ManualPinned(Box::new(PinnedProfilePlan {
             profile_id: "cursor-profile".into(),
@@ -4705,8 +4706,8 @@ fn cursor_merged_vendor_dictation_releases_after_both_switches_or_pause() {
     let stop = AtomicBool::new(false);
     let (tx, rx) = std::sync::mpsc::sync_channel(16);
     let mut sequence = 0;
-    let mut dispatched = Vec::new();
-    execute_clicks_with_encoder_picker(
+    let dispatched = std::cell::RefCell::new(Vec::new());
+    execute_clicks_with_encoder_picker_wait(
         &receiver,
         &plan,
         &stop,
@@ -4716,7 +4717,7 @@ fn cursor_merged_vendor_dictation_releases_after_both_switches_or_pause() {
         &routing,
         &tx,
         None,
-        || {
+        |_| {
             sequence += 1;
             let (control, released) = match sequence {
                 1 => (10, false),
@@ -4726,9 +4727,12 @@ fn cursor_merged_vendor_dictation_releases_after_both_switches_or_pause() {
                     assert_eq!(rx.try_iter().count(), 1);
                     (11, true)
                 }
-                5 => (10, false),
-                6 => {
-                    assert_eq!(rx.try_iter().count(), 2);
+                5 => (6, false),
+                6 => (6, true),
+                7 => (10, false),
+                8 => {
+                    let outcomes: Vec<_> = rx.try_iter().map(|r| r.outcome).collect();
+                    assert_eq!(outcomes, ["executed", "blocked", "executed"]);
                     policy.set(false, false, Instant::now());
                     return Ok(None);
                 }
@@ -4751,7 +4755,7 @@ fn cursor_merged_vendor_dictation_releases_after_both_switches_or_pause() {
             let ResolvedHostAction::AgentCommand { command, .. } = action else {
                 panic!("unexpected action: {action:?}");
             };
-            dispatched.push(command.clone());
+            dispatched.borrow_mut().push(command.clone());
             mi_macos::HostActionReceipt {
                 action_type: "agent_command".into(),
                 binding_id: binding.into(),
@@ -4763,14 +4767,23 @@ fn cursor_merged_vendor_dictation_releases_after_both_switches_or_pause() {
                 timestamp_ms: 0,
             }
         },
+        || {
+            dispatched.borrow_mut().push("release".into());
+            Some(mi_macos::HostActionReceipt {
+                action_type: "agent_command".into(),
+                binding_id: "AG11".into(),
+                detail: "released".into(),
+                outcome: "executed".into(),
+                profile_id: "cursor-profile".into(),
+                target: "cursor".into(),
+                text_byte_len: None,
+                timestamp_ms: 0,
+            })
+        },
+        || {},
     );
     assert_eq!(
-        dispatched,
-        [
-            "push-to-talk",
-            "finish-owned-dictation",
-            "push-to-talk",
-            "finish-owned-dictation",
-        ]
+        dispatched.into_inner(),
+        ["push-to-talk", "release", "push-to-talk", "release"]
     );
 }

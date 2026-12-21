@@ -135,7 +135,19 @@ fn shared_executor_serializes_host_effects_and_blocks_after_failed_fn_release() 
     );
     assert_eq!(blocked.outcome, "blocked");
     assert_eq!(blocked.detail, "apple_fn_cleanup_unconfirmed");
-    assert!(executor.start_owned_dictation("antigravity").is_err());
-    executor.stop_owned_dictations().unwrap();
+    assert!(executor
+        .start_owned_dictation(
+            mi_macos::DictationOrigin {
+                source: mi_macos::DictationSource::Board(1),
+                profile_id: "profile".into(),
+                binding_id: "voice".into(),
+                adapter: "antigravity".into()
+            },
+            || true
+        )
+        .is_err());
+    assert!(executor
+        .release_dictation(&mi_macos::DictationSource::Board(1), Some("voice"))
+        .is_none());
     assert_eq!(*events.lock().unwrap(), before);
 }
