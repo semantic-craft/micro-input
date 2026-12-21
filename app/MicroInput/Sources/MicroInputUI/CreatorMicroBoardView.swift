@@ -13,8 +13,11 @@ struct CreatorMicroStageView: View {
         let s = store.sidebar
         let h = store.header
         let locale = store.locale
-        let agentKind = AgentProfileKind.from(profileName: s.selectedRawName)
-        let activeTitle = DesktopAgent.displayName(s.effectiveActiveProfileDisplayName, locale: locale)
+        let agentKind = AgentProfileKind.from(
+            row: s.sidebarRows.first(where: { $0.isSelected }),
+            fallback: s.selectedDisplayName
+        )
+        let activeTitle = s.effectiveActiveProfileDisplayName
         ScrollView {
             VStack(alignment: .leading, spacing: 24) {
                 VStack(alignment: .leading, spacing: 6) {
@@ -42,7 +45,7 @@ struct CreatorMicroStageView: View {
                 if s.selectedProfileId != nil {
                     HStack(alignment: .center, spacing: 10) {
                         VStack(alignment: .leading, spacing: 4) {
-                            Text(DesktopAgent.displayName(s.selectedDisplayName, locale: locale))
+                            Text(s.selectedDisplayName)
                                 .font(UITheme.sectionHeader)
                                 .foregroundStyle(UITheme.textPrimary)
                             Text(locale == .en ? "Editing · \(s.inspectorLayerName)" : "正在编辑 · \(s.inspectorLayerName)")
@@ -88,7 +91,7 @@ struct CreatorMicroStageView: View {
                             .accessibilityIdentifier(AccessibilityID.boardLockProfile)
                             .accessibilityValue(isLockedToSelected ? "locked" : "unlocked")
                         }
-                        if let agent = DesktopAgent.named(s.selectedRawName), !agent.isGeneralFallback {
+                        if let agent = agentKind.desktopAgent {
                             Button(store.tr("打开应用")) {
                                 if let url = DesktopAgent.cachedAppURL(for: agent.bundleID) {
                                     NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())

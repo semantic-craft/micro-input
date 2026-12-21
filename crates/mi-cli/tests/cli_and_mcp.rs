@@ -612,3 +612,44 @@ fn doctor_reports_live_perf_and_reclassifies_window_deltas() {
         .iter()
         .any(|issue| issue.as_str().unwrap().contains("window")));
 }
+
+#[test]
+fn offline_profiles_preserve_raw_names_and_use_sidebar_display_names() {
+    let tmp = TempDir::new().unwrap();
+    let dir = make_private_doc_dir(&tmp);
+    let mut draft = Draft::default();
+    let graph = &draft.document.editable.graph;
+    let pid = graph.profile_order[0].clone();
+    for (raw, display) in [
+        ("Codex · Micro Input", "Codex"),
+        ("DeepSeek Harness", "Deepseek Harness"),
+        ("Custom", "Custom"),
+    ] {
+        draft
+            .document
+            .editable
+            .graph
+            .profiles
+            .get_mut(&pid)
+            .unwrap()
+            .name = raw.into();
+        std::fs::write(
+            dir.join("workbench.json"),
+            serde_json::to_vec(&draft.document).unwrap(),
+        )
+        .unwrap();
+        let out = run_mi(&[
+            "snapshot",
+            "--doc-dir",
+            dir.to_str().unwrap(),
+            "--sections",
+            "profiles",
+            "--json",
+        ]);
+        assert!(out.status.success());
+        let snapshot: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let row = &snapshot["result"]["profiles"]["profiles"][0];
+        assert_eq!(row["name"], raw);
+        assert_eq!(row["display_name"], display);
+    }
+}

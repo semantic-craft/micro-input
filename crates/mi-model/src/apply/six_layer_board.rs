@@ -1,11 +1,11 @@
 use super::{array, field, object};
 use crate::{
     board_layers::{BoardLayer, BoardLayerPlan, BoardLayerRoute, NativeLayerOwner},
-    direct_controls::{CONTROL_BINDINGS, DIRECT_CONTROLS},
+    direct_controls::DIRECT_CONTROLS,
     document::LocalDocumentV2,
     host_router::{
-        resolve_encoder_hold_action, resolve_host_action_with_layout, BottomRowLayout,
-        ResolvedHostAction, CURSOR_BUNDLE_ID,
+        compile_profile_slots, BottomRowLayout, CanonicalAgent, ResolvedHostAction,
+        UnsupportedActionPolicy,
     },
     parse_device_files,
 };
@@ -13,6 +13,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, value::RawValue, Value};
 
 pub const SIX_LAYER_PROFILE_NAME: &str = "Micro Input Six Layers";
+
+const MANAGED_AGENTS: [CanonicalAgent; 3] = [
+    CanonicalAgent::Antigravity,
+    CanonicalAgent::DeepseekHarness,
+    CanonicalAgent::Cursor,
+];
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -162,13 +168,9 @@ impl AppliedSixLayerPlan {
                 return Err("六层摇杆硬件模式不受支持，请先恢复原设备配置".into());
             }
         }
-        for (index, adapter) in ["antigravity", "dsh-desktop", "cursor"]
-            .iter()
-            .take(self.hosts.len())
-            .enumerate()
-        {
+        for (index, agent) in MANAGED_AGENTS.iter().take(self.hosts.len()).enumerate() {
             let host = &self.hosts[index];
-            if host.adapter != *adapter
+            if Some(host.adapter.as_str()) != agent.adapter()
                 || self.desired.route(BoardLayer::ALL[index + 1])
                     != &(BoardLayerRoute::HostProfile {
                         profile_id: host.profile_id.clone(),
@@ -312,15 +314,8 @@ impl AppliedSixLayerPlan {
             return Err("当前第 5、6 层必须留空，尚无额外输入编码".into());
         }
         let codex_joystick_mode = codex_profile_hardware_joystick_mode(doc, codex_profile_id);
-        let names = ["Antigravity", "DeepSeek Coder (DSH)", "Cursor"];
-        let adapters = ["antigravity", "dsh-desktop", "cursor"];
-        let bundles = [
-            "com.google.antigravity",
-            "com.deepseek.dsh",
-            CURSOR_BUNDLE_ID,
-        ];
         let mut hosts = Vec::new();
-        for index in 0..3 {
+        for (index, agent) in MANAGED_AGENTS.into_iter().enumerate() {
             if index == 2 && plan.route(BoardLayer::ALL[3]) == &BoardLayerRoute::Unassigned {
                 break;
             }
@@ -335,7 +330,7 @@ impl AppliedSixLayerPlan {
                 .profiles
                 .get(profile_id)
                 .ok_or("托管方案已缺失")?;
-            if profile.name != names[index]
+            if profile.name != agent.profile_name()
                 || profile
                     .layer_order
                     .iter()
@@ -344,7 +339,7 @@ impl AppliedSixLayerPlan {
                 return Err(format!(
                     "第 {} 层必须为 {} 的托管方案",
                     index + 2,
-                    names[index]
+                    agent.profile_name()
                 ));
             }
             let joystick_mode = if index == 2 {
@@ -352,79 +347,20 @@ impl AppliedSixLayerPlan {
             } else {
                 profile_hardware_joystick_mode(doc, profile_id)
             };
-            let normalize_action = |mut action: ResolvedHostAction| -> ResolvedHostAction {
-                if let ResolvedHostAction::AgentCommand { adapter, command } = &mut action {
-                    if matches!(adapter.as_str(), "host" | "active-agent")
-                        && !crate::is_host_mouse_command(command)
-                    {
-                        *adapter = adapters[index].into();
-                    }
-                    if adapter != "cursor"
-                        && matches!(command.as_str(), "push-to-talk" | "dictation")
-                    {
-                        *command = "toggle-dictation".into();
-                    }
-                }
-                match &mut action {
-                    ResolvedHostAction::Shortcut {
-                        target_bundle_id, ..
-                    } => {
-                        if target_bundle_id.is_none() {
-                            *target_bundle_id = Some(bundles[index].into());
-                        }
-                    }
-                    ResolvedHostAction::PasteText {
-                        target_bundle_id,
-                        adapter,
-                        ..
-                    } => {
-                        if target_bundle_id.is_none() {
-                            *target_bundle_id = Some(bundles[index].into());
-                        }
-                        if adapter.is_none() {
-                            *adapter = Some(adapters[index].into());
-                        }
-                    }
-                    _ => {}
-                }
-                action
-            };
-            let actions = std::array::from_fn(|slot| {
-                resolve_host_action_with_layout(
-                    doc,
-                    Some(profile_id),
-                    CONTROL_BINDINGS[slot],
-                    true,
-                    command_execution,
-                    layout,
-                )
-                .map(&normalize_action)
-            });
-            let encoder_hold_action =
-                resolve_encoder_hold_action(doc, Some(profile_id), command_execution)
-                    .map(&normalize_action);
-            if actions
-                .iter()
-                .flatten()
-                .chain(encoder_hold_action.iter())
-                .any(|action| {
-                    matches!(
-                        action,
-                        ResolvedHostAction::MacroSequence { .. }
-                            | ResolvedHostAction::Shortcut { key_code: 0x3f, .. }
-                    )
-                })
-            {
-                return Err(format!(
-                    "{} 含需要全局按住或宏的动作，六层点击模式不支持",
-                    names[index]
-                ));
-            }
+            let slots = compile_profile_slots(
+                doc,
+                Some(profile_id),
+                Some(agent),
+                command_execution,
+                layout,
+                UnsupportedActionPolicy::Strict,
+            )
+            .map_err(|reason| format!("{} {reason}", agent.profile_name()))?;
             hosts.push(AppliedHostLayer {
                 profile_id: profile_id.clone(),
-                adapter: adapters[index].into(),
-                actions,
-                encoder_hold_action,
+                adapter: agent.adapter().expect("managed agent has adapter").into(),
+                actions: slots.actions,
+                encoder_hold_action: slots.encoder_hold_action,
                 joystick_mode,
             });
         }

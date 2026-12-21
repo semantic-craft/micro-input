@@ -653,6 +653,19 @@ private struct SidebarProfileRowButton: View, Equatable {
     }
 }
 
+private extension SidebarSliceModel {
+    func boardLabel(_ profileId: String?, fallback: String) -> String {
+        guard let profileId, let row = sidebarRows.first(where: { $0.profileId == profileId }) else {
+            return fallback
+        }
+        // Keep native and local profiles distinguishable when both appear in the picker.
+        if boardLayers.profileChoices.contains(where: { $0.profileId != profileId && $0.displayName == row.displayName }) {
+            return fallback
+        }
+        return row.displayName
+    }
+}
+
 struct BoardLayersPanel: View {
     let store: CoreStore
     let board: BoardLayersModel
@@ -664,10 +677,9 @@ struct BoardLayersPanel: View {
     }
 
     private var profileOptions: [SelectOption<String>] {
-        let locale = store.locale
         return [.init(value: Self.unassignedValue, title: store.tr("未分配"))]
             + board.profileChoices.map {
-                .init(value: $0.profileId, title: DesktopAgent.displayName($0.displayName, locale: locale))
+                .init(value: $0.profileId, title: store.sidebar.boardLabel($0.profileId, fallback: $0.displayName))
             }
     }
 
@@ -727,7 +739,7 @@ struct BoardLayersPanel: View {
                             SelectDropdown(
                                 options: options,
                                 selection: row.profileId ?? Self.unassignedValue,
-                                overrideLabel: DesktopAgent.displayName(row.displayName, locale: locale),
+                                overrideLabel: store.sidebar.boardLabel(row.profileId, fallback: row.displayName),
                                 minTriggerWidth: 148
                             ) { chosen in
                                 assign(row.layer, chosen == Self.unassignedValue ? nil : chosen)
@@ -756,7 +768,7 @@ struct BoardLayersPanel: View {
                         SelectDropdown(
                             options: options,
                             selection: board.usbStartupProfileId ?? Self.unassignedValue,
-                            overrideLabel: DesktopAgent.displayName(board.usbStartupDisplayName, locale: locale),
+                            overrideLabel: store.sidebar.boardLabel(board.usbStartupProfileId, fallback: board.usbStartupDisplayName),
                             minTriggerWidth: 148
                         ) { chosen in
                             let payload = chosen == Self.unassignedValue ? nil : chosen
@@ -1243,7 +1255,7 @@ struct BoardLayerOverview: View {
                             Text(L10n.layerNumber(layer.layer, locale))
                                 .font(UITheme.caption)
                                 .foregroundStyle(UITheme.textSecondary)
-                            Text(DesktopAgent.displayName(layer.displayName, locale: locale))
+                            Text(store.sidebar.boardLabel(layer.profileId, fallback: layer.displayName))
                                 .font(UITheme.bodySemibold)
                                 .foregroundStyle(UITheme.textPrimary)
                                 .fixedSize(horizontal: false, vertical: true)

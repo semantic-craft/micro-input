@@ -385,42 +385,38 @@ impl WorkbenchStore {
         profile_id: &str,
         hold_action: Option<&ResolvedHostAction>,
     ) -> Option<String> {
-        if let Some(ResolvedHostAction::AgentCommand { adapter, .. }) = hold_action {
-            if matches!(adapter.as_str(), "antigravity" | "codex" | "dsh-desktop") {
-                return Some(adapter.clone());
-            }
-        }
+        let live_adapter = |agent: CanonicalAgent| {
+            agent
+                .adapter()
+                .filter(|_| agent.supports_live_session_slots())
+        };
         let doc = &self.document_store.host_store().draft.document;
-        if let Some(source_id) = self.runtime_action_profile_id(profile_id) {
-            if let Some(profile) = doc.editable.graph.profiles.get(source_id) {
-                if let Some(agent) = CanonicalAgent::from_profile_name(&profile.name) {
-                    let mapped = match agent {
-                        CanonicalAgent::Antigravity => Some("antigravity"),
-                        CanonicalAgent::Codex => Some("codex"),
-                        CanonicalAgent::DeepseekHarness => Some("dsh-desktop"),
-                        _ => None,
-                    };
-                    if let Some(a) = mapped {
-                        return Some(a.to_string());
-                    }
-                }
+        let held = match hold_action {
+            Some(ResolvedHostAction::AgentCommand { adapter, .. }) => {
+                CanonicalAgent::from_adapter(adapter)
             }
-        }
-        if let Some(adapter) = self.active_desktop_agent_adapter() {
-            if matches!(adapter.as_str(), "antigravity" | "codex" | "dsh-desktop") {
-                return Some(adapter);
-            }
-        }
-        if let Some(bundle) = self.foreground_bundle_id.as_deref() {
-            if bundle == "com.google.antigravity" {
-                return Some("antigravity".to_string());
-            }
-            if bundle == "com.openai.codex" {
-                return Some("codex".to_string());
-            }
-            if bundle.starts_with("com.deepseek.dsh") {
-                return Some("dsh-desktop".to_string());
-            }
+            _ => None,
+        };
+        let adapter = held
+            .and_then(live_adapter)
+            .or_else(|| {
+                let source_id = self.runtime_action_profile_id(profile_id)?;
+                let profile = doc.editable.graph.profiles.get(source_id)?;
+                live_adapter(CanonicalAgent::from_profile_name(&profile.name)?)
+            })
+            .or_else(|| {
+                self.projection_inputs()
+                    .active_canonical_agent()
+                    .and_then(live_adapter)
+            })
+            .or_else(|| {
+                self.foreground_bundle_id
+                    .as_deref()
+                    .and_then(CanonicalAgent::from_bundle_id)
+                    .and_then(live_adapter)
+            });
+        if let Some(adapter) = adapter {
+            return Some(adapter.to_owned());
         }
         if hold_action.is_some_and(
             crate::encoder_model_picker::ModelPickerCommand::is_open_model_picker_action,

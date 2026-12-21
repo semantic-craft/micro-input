@@ -1617,3 +1617,103 @@ fn strict_bundle_id_and_shortcut_target_validation_reject_injection_and_malforme
     assert!(!valid_bad_symbolic);
     assert!(resolved_bad_symbolic.is_none());
 }
+
+#[test]
+fn desktop_identity_keeps_local_codex_rank_and_legacy_grok_routing() {
+    use mi_model::host_router::{canonical_desktop_agent_rank, desktop_agent_for_profile_name};
+    assert_eq!(
+        canonical_desktop_agent_rank(" Codex · Micro Input "),
+        Some(1)
+    );
+    for name in ["Grok Bot", "GrokBot", "grokbot"] {
+        assert_eq!(canonical_desktop_agent_rank(name), None);
+        assert_eq!(
+            desktop_agent_for_profile_name(name),
+            Some(("grokbot", "com.anysphere.sand"))
+        );
+    }
+}
+
+#[test]
+fn canonical_identity_round_trips_and_rejects_unknown_bundle_suffixes() {
+    use mi_model::CanonicalAgent;
+    for agent in CanonicalAgent::ALL {
+        assert_eq!(
+            CanonicalAgent::from_profile_name(agent.profile_name()),
+            Some(agent)
+        );
+        assert_eq!(
+            CanonicalAgent::from_profile_name(agent.display_name()),
+            Some(agent)
+        );
+        assert_eq!(
+            CanonicalAgent::from_bundle_id(agent.bundle_id()),
+            Some(agent)
+        );
+        if let Some(adapter) = agent.adapter() {
+            assert_eq!(CanonicalAgent::from_adapter(adapter), Some(agent));
+        }
+    }
+    let dsh = CanonicalAgent::DeepseekHarness;
+    assert_eq!(
+        CanonicalAgent::from_bundle_id(" com.deepseek.dsh.desktop "),
+        Some(dsh)
+    );
+    assert_eq!(
+        CanonicalAgent::from_bundle_id("com.deepseek.dsh.fake"),
+        None
+    );
+    assert_eq!(
+        CanonicalAgent::from_profile_name("DeepSeek Harness"),
+        Some(dsh)
+    );
+    assert_eq!(CanonicalAgent::from_profile_name("DSH"), Some(dsh));
+    assert_eq!(dsh.adapter(), Some("dsh-desktop"));
+    assert!(dsh.supports_live_session_slots());
+    assert!(!CanonicalAgent::Cursor.supports_live_session_slots());
+    assert_eq!(CanonicalAgent::OtherApps.adapter(), None);
+}
+
+#[test]
+fn profile_slots_reject_or_skip_fn_and_keep_source_separate_from_target() {
+    use mi_model::{
+        compile_profile_slots, BottomRowLayout, CanonicalAgent, UnsupportedActionPolicy,
+    };
+    let mut draft = Draft::default();
+    let ids = install_agent_starter_profiles(&mut draft).unwrap();
+    let pid = ids
+        .iter()
+        .find(|id| draft.document.editable.graph.profiles[*id].name == "其他软件")
+        .unwrap();
+    let lid = draft.document.editable.graph.profiles[pid].layer_order[0].clone();
+    draft.assign(&json!(pid), &json!(lid), 0, Action {
+        id: uuid::Uuid::new_v4().to_string(),
+        name: "Voice".into(), category: "Test".into(), detail: String::new(),
+        payload: json!({"type":"agent_command","adapter":"active-agent","command":"push-to-talk"}),
+    }).unwrap();
+    let compile = |agent, policy| {
+        compile_profile_slots(
+            &draft.document,
+            Some(pid),
+            Some(agent),
+            false,
+            BottomRowLayout::Split,
+            policy,
+        )
+    };
+    assert!(compile(CanonicalAgent::Codex, UnsupportedActionPolicy::Strict).is_err());
+    for (agent, expected_adapter, expected_command) in [
+        (CanonicalAgent::Codex, "codex", "toggle-dictation"),
+        (CanonicalAgent::Cursor, "cursor", "push-to-talk"),
+    ] {
+        let slots = compile(agent, UnsupportedActionPolicy::BestEffort).unwrap();
+        assert_eq!(slots.actions[11], None);
+        assert_eq!(
+            slots.actions[0],
+            Some(ResolvedHostAction::AgentCommand {
+                adapter: expected_adapter.into(),
+                command: expected_command.into()
+            })
+        );
+    }
+}

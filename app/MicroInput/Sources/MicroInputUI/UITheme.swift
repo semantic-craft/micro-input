@@ -996,18 +996,16 @@ public struct DesktopAgent: Identifiable, Sendable {
     }
 
     public static let all: [DesktopAgent] = [
-        .init(name: "Codex", bundleID: "com.openai.codex", symbol: "terminal"),
-        .init(name: "Antigravity", bundleID: "com.google.antigravity", symbol: "sparkles"),
-        .init(name: "DeepSeek Coder (DSH)", bundleID: "com.deepseek.dsh", symbol: "terminal"),
-        .init(name: "Rex", bundleID: "com.superlogical.rex", symbol: "terminal"),
-        .init(name: "Cursor", bundleID: "com.todesktop.230313mzl4w4u92", symbol: "cursorarrow"),
+        .init(name: AgentProfileKind.codex.rawValue, bundleID: "com.openai.codex", symbol: "terminal"),
+        .init(name: AgentProfileKind.antigravity.rawValue, bundleID: "com.google.antigravity", symbol: "sparkles"),
+        .init(name: AgentProfileKind.dsh.rawValue, bundleID: "com.deepseek.dsh", symbol: "terminal"),
+        .init(name: AgentProfileKind.rex.rawValue, bundleID: "com.superlogical.rex", symbol: "terminal"),
+        .init(name: AgentProfileKind.cursor.rawValue, bundleID: "com.todesktop.230313mzl4w4u92", symbol: "cursorarrow"),
         .init(name: "其他软件", bundleID: otherAppsWildcardBundleID, symbol: "keyboard"),
     ]
 
     public static func displayName(_ name: String, locale: ResolvedLocale = .zhHans) -> String {
         switch name {
-        case "DeepSeek Coder (DSH)", "DSH", "DeepSeek Harness", "Deepseek Harness":
-            return "DeepSeek Harness"
         case "其他软件", "Other Apps":
             return locale == .en ? "Other Apps" : "其他软件"
         case "自定义方案", "Custom Profile":
@@ -1025,10 +1023,7 @@ public struct DesktopAgent: Identifiable, Sendable {
         if name == "Other Apps" || name == "其他软件" {
             return all.first { $0.isGeneralFallback }
         }
-        if name == "Codex · Micro Input" || name == "Codex · 原生" || name == "Codex · Native" {
-            return all.first { $0.name == "Codex" }
-        }
-        return all.first { $0.name == name || displayName($0.name) == displayName(name) }
+        return AgentProfileKind.from(profileName: name).desktopAgent
     }
 }
 
@@ -1077,12 +1072,25 @@ public enum AgentProfileKind: String, Sendable {
     case cursor = "Cursor"
     case custom = "Custom"
 
+    public static func from(row: SidebarRowModel?, fallback: String) -> AgentProfileKind {
+        // The Rust enum is serialized by variant name. Legacy rows only have a raw name.
+        guard let identity = row?.canonicalAgent else {
+            return from(profileName: row?.rawName ?? fallback)
+        }
+        if identity == "DeepseekHarness" { return .dsh }
+        return AgentProfileKind(rawValue: identity) ?? .custom
+    }
+
     public static func from(profileName: String?) -> AgentProfileKind {
-        guard let name = profileName else { return .custom }
+        guard let name = profileName?.trimmingCharacters(in: .whitespacesAndNewlines) else { return .custom }
         if name == "Codex · Micro Input" || name == "Codex · 原生" || name == "Codex · Native" { return .codex }
         if name == "Deepseek Harness" || name == "DeepSeek Harness" || name == "DSH" { return .dsh }
         if name == "GrokBot" || name == "grokbot" { return .grokBot }
         return AgentProfileKind(rawValue: name) ?? .custom
+    }
+
+    var desktopAgent: DesktopAgent? {
+        DesktopAgent.all.first { $0.name == rawValue }
     }
 
     public var supportsLiveSessionSlots: Bool {

@@ -34,14 +34,159 @@ fn default_true() -> bool {
 pub const REX_BUNDLE_ID: &str = "com.superlogical.rex";
 pub const CURSOR_BUNDLE_ID: &str = "com.todesktop.230313mzl4w4u92";
 
-pub const CANONICAL_DESKTOP_AGENT_PROFILES: [&str; 6] = [
-    "Antigravity",
-    "Codex",
-    "DeepSeek Coder (DSH)",
-    "Rex",
-    "Cursor",
-    "其他软件",
-];
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum CanonicalAgent {
+    Antigravity = 0,
+    Codex = 1,
+    DeepseekHarness = 2,
+    Rex = 3,
+    Cursor = 4,
+    OtherApps = 5,
+}
+
+impl CanonicalAgent {
+    pub const ALL: [Self; 6] = [
+        Self::Antigravity,
+        Self::Codex,
+        Self::DeepseekHarness,
+        Self::Rex,
+        Self::Cursor,
+        Self::OtherApps,
+    ];
+
+    pub const fn rank(self) -> usize {
+        self as usize
+    }
+
+    pub const fn profile_name(self) -> &'static str {
+        match self {
+            Self::Antigravity => "Antigravity",
+            Self::Codex => "Codex",
+            Self::DeepseekHarness => "DeepSeek Coder (DSH)",
+            Self::Rex => "Rex",
+            Self::Cursor => "Cursor",
+            Self::OtherApps => "其他软件",
+        }
+    }
+
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::DeepseekHarness => "Deepseek Harness",
+            _ => self.profile_name(),
+        }
+    }
+
+    pub const fn display_name_localized(self, locale: crate::ResolvedLocale) -> &'static str {
+        match (self, locale) {
+            (Self::OtherApps, crate::ResolvedLocale::En) => "Other Apps",
+            _ => self.display_name(),
+        }
+    }
+
+    pub const fn bundle_id(self) -> &'static str {
+        match self {
+            Self::Antigravity => "com.google.antigravity",
+            Self::Codex => "com.openai.codex",
+            Self::DeepseekHarness => "com.deepseek.dsh",
+            Self::Rex => REX_BUNDLE_ID,
+            Self::Cursor => CURSOR_BUNDLE_ID,
+            Self::OtherApps => "*",
+        }
+    }
+
+    pub const fn badge_monogram(self) -> &'static str {
+        match self {
+            Self::Antigravity => "AG",
+            Self::Codex => "CX",
+            Self::DeepseekHarness => "DS",
+            Self::Rex => "RX",
+            Self::Cursor => "CU",
+            Self::OtherApps => "通用",
+        }
+    }
+
+    pub const fn badge_monogram_localized(self, locale: crate::ResolvedLocale) -> &'static str {
+        match (self, locale) {
+            (Self::OtherApps, crate::ResolvedLocale::En) => "APP",
+            _ => self.badge_monogram(),
+        }
+    }
+
+    pub const fn is_manual_fallback(self) -> bool {
+        matches!(self, Self::OtherApps)
+    }
+
+    pub const fn is_native_oai_default(self) -> bool {
+        matches!(self, Self::Codex)
+    }
+
+    pub const fn aliases(self) -> &'static [&'static str] {
+        match self {
+            Self::Codex => &[crate::preset::LOCAL_CODEX_PROFILE_NAME],
+            Self::DeepseekHarness => &["DSH", "DeepSeek Harness"],
+            _ => &[],
+        }
+    }
+
+    pub const fn bundle_aliases(self) -> &'static [&'static str] {
+        match self {
+            Self::DeepseekHarness => &["com.deepseek.dsh.desktop"],
+            _ => &[],
+        }
+    }
+
+    pub const fn adapter(self) -> Option<&'static str> {
+        match self {
+            Self::Antigravity => Some("antigravity"),
+            Self::Codex => Some("codex"),
+            Self::DeepseekHarness => Some("dsh-desktop"),
+            Self::Rex => Some("rex"),
+            Self::Cursor => Some("cursor"),
+            Self::OtherApps => None,
+        }
+    }
+
+    pub const fn supports_live_session_slots(self) -> bool {
+        matches!(
+            self,
+            Self::Antigravity | Self::Codex | Self::DeepseekHarness
+        )
+    }
+
+    pub fn from_profile_name(name: &str) -> Option<Self> {
+        let name = name.trim();
+        Self::ALL.into_iter().find(|agent| {
+            agent.profile_name() == name
+                || agent.display_name() == name
+                || agent.aliases().contains(&name)
+        })
+    }
+
+    pub fn from_bundle_id(bundle: &str) -> Option<Self> {
+        let bundle = bundle.trim();
+        Self::ALL
+            .into_iter()
+            .find(|agent| agent.bundle_id() == bundle || agent.bundle_aliases().contains(&bundle))
+    }
+
+    pub fn from_adapter(adapter: &str) -> Option<Self> {
+        let adapter = adapter.trim();
+        Self::ALL
+            .into_iter()
+            .find(|agent| agent.adapter() == Some(adapter))
+    }
+}
+
+pub const CANONICAL_DESKTOP_AGENT_PROFILES: [&str; CanonicalAgent::ALL.len()] = {
+    let mut names = [""; CanonicalAgent::ALL.len()];
+    let mut i = 0;
+    while i < names.len() {
+        names[i] = CanonicalAgent::ALL[i].profile_name();
+        i += 1;
+    }
+    names
+};
 
 pub fn is_reserved_rex_action(payload: &serde_json::Value) -> bool {
     payload["adapter"] == "rex"
@@ -52,29 +197,16 @@ pub fn is_reserved_rex_action(payload: &serde_json::Value) -> bool {
 }
 
 pub fn canonical_desktop_agent_rank(name: &str) -> Option<usize> {
-    match name.trim() {
-        "Antigravity" => Some(0),
-        "Codex" => Some(1),
-        "DeepSeek Coder (DSH)" | "DSH" | "DeepSeek Harness" | "Deepseek Harness" => Some(2),
-        "Rex" => Some(3),
-        "Cursor" => Some(4),
-        "其他软件" => Some(5),
-        _ => None,
-    }
+    CanonicalAgent::from_profile_name(name).map(CanonicalAgent::rank)
 }
 
 pub fn desktop_agent_for_profile_name(name: &str) -> Option<(&'static str, &'static str)> {
-    match name.trim() {
-        "Antigravity" => Some(("antigravity", "com.google.antigravity")),
-        "Cursor" => Some(("cursor", CURSOR_BUNDLE_ID)),
-        "Rex" => Some(("rex", REX_BUNDLE_ID)),
-        "Codex" | "Codex · Micro Input" => Some(("codex", "com.openai.codex")),
-        "DeepSeek Coder (DSH)" | "DSH" | "DeepSeek Harness" | "Deepseek Harness" => {
-            Some(("dsh-desktop", "com.deepseek.dsh"))
-        }
-        "Grok Bot" | "GrokBot" | "grokbot" => Some(("grokbot", "com.anysphere.sand")),
-        _ => None,
+    // Legacy Grok profiles remain routable without adding a seventh sidebar preset.
+    if matches!(name.trim(), "Grok Bot" | "GrokBot" | "grokbot") {
+        return Some(("grokbot", "com.anysphere.sand"));
     }
+    let agent = CanonicalAgent::from_profile_name(name)?;
+    Some((agent.adapter()?, agent.bundle_id()))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -842,6 +974,113 @@ pub fn resolve_encoder_hold_action(
     let profile = doc.editable.graph.profiles.get(pid)?;
     let lid = profile.layer_order.first()?;
     resolve_encoder_hold_action_for_layer(doc, pid, lid, command_execution_enabled)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnsupportedActionPolicy {
+    Strict,
+    BestEffort,
+}
+
+#[derive(Debug)]
+pub struct CompiledProfileSlots {
+    pub actions: [Option<ResolvedHostAction>; 20],
+    pub encoder_hold_action: Option<ResolvedHostAction>,
+}
+
+fn normalize_host_action(
+    mut action: ResolvedHostAction,
+    target: Option<CanonicalAgent>,
+    policy: UnsupportedActionPolicy,
+) -> Result<Option<ResolvedHostAction>, &'static str> {
+    let adapter_name = target.and_then(CanonicalAgent::adapter);
+    let bundle = || {
+        target
+            .filter(|a| !a.is_manual_fallback())
+            .map(|a| a.bundle_id().to_owned())
+    };
+    match &mut action {
+        ResolvedHostAction::MacroSequence { .. }
+        | ResolvedHostAction::Shortcut { key_code: 0x3f, .. } => {
+            return match policy {
+                UnsupportedActionPolicy::Strict => {
+                    Err("含需要全局按住或宏的动作，六层点击模式不支持")
+                }
+                UnsupportedActionPolicy::BestEffort => Ok(None),
+            };
+        }
+        ResolvedHostAction::AgentCommand { adapter, command } => {
+            if matches!(adapter.as_str(), "host" | "active-agent")
+                && !crate::is_host_mouse_command(command)
+            {
+                if let Some(name) = adapter_name {
+                    *adapter = name.into();
+                }
+            }
+            if adapter != "cursor" && matches!(command.as_str(), "push-to-talk" | "dictation") {
+                *command = "toggle-dictation".into();
+            }
+        }
+        ResolvedHostAction::Shortcut {
+            target_bundle_id, ..
+        } => {
+            if target_bundle_id.is_none() {
+                *target_bundle_id = bundle();
+            }
+        }
+        ResolvedHostAction::PasteText {
+            target_bundle_id,
+            adapter,
+            ..
+        } => {
+            if target_bundle_id.is_none() {
+                *target_bundle_id = bundle();
+            }
+            if adapter.is_none() {
+                *adapter = adapter_name.map(str::to_owned);
+            }
+        }
+        _ => {}
+    }
+    Ok(Some(action))
+}
+
+/// The runtime may borrow another profile's bindings while retaining the pinned target.
+pub fn compile_profile_slots(
+    doc: &LocalDocumentV2,
+    source_id: Option<&str>,
+    target: Option<CanonicalAgent>,
+    command_execution: bool,
+    layout: BottomRowLayout,
+    policy: UnsupportedActionPolicy,
+) -> Result<CompiledProfileSlots, &'static str> {
+    let normalize = |action: Option<ResolvedHostAction>| match action {
+        Some(action) => normalize_host_action(action, target, policy),
+        None => Ok(None),
+    };
+    let mut actions = std::array::from_fn(|_| None);
+    for (slot, binding) in crate::direct_controls::CONTROL_BINDINGS
+        .into_iter()
+        .enumerate()
+    {
+        actions[slot] = normalize(resolve_host_action_with_layout(
+            doc,
+            source_id,
+            binding,
+            true,
+            command_execution,
+            layout,
+        ))?;
+    }
+    let encoder_hold_action = normalize(resolve_encoder_hold_action(
+        doc,
+        source_id,
+        command_execution,
+    ))?;
+    Ok(CompiledProfileSlots {
+        actions,
+        encoder_hold_action,
+    })
 }
 
 pub fn resolve_host_action_with_command_consent(

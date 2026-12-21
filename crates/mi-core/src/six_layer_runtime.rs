@@ -29,7 +29,7 @@ use encoder_dispatch::execute_clicks_with_encoder_picker_wait;
 #[cfg(test)]
 use lifecycle::new_running;
 use mi_model::apply::AppliedSixLayerPlan;
-use mi_model::host_router::ResolvedHostAction;
+use mi_model::host_router::{CanonicalAgent, ResolvedHostAction};
 use mi_proto::lighting_candidate::OaiKeyStatusEntry;
 use mi_session::DeviceSession;
 use mi_transport::{HidCandidate, MacTransport, TargetKeyboard, UserCommandReceiver};
@@ -120,7 +120,7 @@ impl RoutingContext {
         match &self.mode {
             SixLayerRoutingMode::Locked(pinned) => Some(pinned.profile_id.as_str()),
             SixLayerRoutingMode::ManualPinned(pinned) => {
-                if pinned.bundle_id.as_deref() == Some("com.openai.codex")
+                if pinned.bundle_id.as_deref() == Some(CanonicalAgent::Codex.bundle_id())
                     && !pinned.has_any_action()
                 {
                     None
@@ -235,7 +235,7 @@ impl RoutingContext {
                     return None;
                 }
                 if matches!(self.mode, SixLayerRoutingMode::ManualPinned(_))
-                    && pinned.bundle_id.as_deref() == Some("com.openai.codex")
+                    && pinned.bundle_id.as_deref() == Some(CanonicalAgent::Codex.bundle_id())
                     && !pinned.has_any_action()
                 {
                     return None;
@@ -313,23 +313,17 @@ impl RoutingContext {
         plan: &'a AppliedSixLayerPlan,
         control_layer: u8,
     ) -> Option<(&'a str, &'static str)> {
+        // The encoder picker additionally supports Cursor, but not Rex.
+        fn layer_adapter(agent: CanonicalAgent) -> Option<&'static str> {
+            agent
+                .adapter()
+                .filter(|_| agent.supports_live_session_slots() || agent == CanonicalAgent::Cursor)
+        }
         fn adapter_from_bundle_id(bundle_id: Option<&str>) -> Option<&'static str> {
-            match bundle_id.map(str::trim) {
-                Some("com.google.antigravity") => Some("antigravity"),
-                Some("com.openai.codex") => Some("codex"),
-                Some(mi_model::host_router::CURSOR_BUNDLE_ID) => Some("cursor"),
-                Some("com.deepseek.dsh" | "com.deepseek.dsh.desktop") => Some("dsh-desktop"),
-                _ => None,
-            }
+            layer_adapter(CanonicalAgent::from_bundle_id(bundle_id?)?)
         }
         fn adapter_from_name(adapter: &str) -> Option<&'static str> {
-            match adapter.trim() {
-                "antigravity" => Some("antigravity"),
-                "codex" => Some("codex"),
-                "cursor" => Some("cursor"),
-                "dsh-desktop" => Some("dsh-desktop"),
-                _ => None,
-            }
+            layer_adapter(CanonicalAgent::from_adapter(adapter)?)
         }
         match &self.mode {
             SixLayerRoutingMode::Locked(pinned) | SixLayerRoutingMode::ManualPinned(pinned) => {
@@ -337,7 +331,7 @@ impl RoutingContext {
                     return None;
                 }
                 if matches!(self.mode, SixLayerRoutingMode::ManualPinned(_))
-                    && pinned.bundle_id.as_deref() == Some("com.openai.codex")
+                    && pinned.bundle_id.as_deref() == Some(CanonicalAgent::Codex.bundle_id())
                     && !pinned.has_any_action()
                 {
                     return None;

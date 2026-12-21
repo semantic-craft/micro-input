@@ -13,7 +13,7 @@ use mi_model::agent_snapshot::{
     AgentProjection, ReadOnlySnapshot,
 };
 use mi_model::board_layers::BoardLayer;
-use mi_model::host_router::canonical_desktop_agent_rank;
+use mi_model::CanonicalAgent;
 use serde_json::{json, Map, Value};
 
 use crate::manifest::CLI_VERSION;
@@ -21,21 +21,15 @@ use crate::manifest::CLI_VERSION;
 const PROJECTION: AgentProjection =
     AgentProjection::new(sanitize_external_text, is_prompt_or_paste_command);
 
-fn canonical_display_name(name: &str) -> String {
-    match canonical_desktop_agent_rank(name) {
-        Some(0) => "Antigravity".to_string(),
-        Some(1) => "Codex".to_string(),
-        Some(2) => "Deepseek Harness".to_string(),
-        Some(3) => "Rex".to_string(),
-        Some(4) => "Cursor".to_string(),
-        Some(5) => "其他软件".to_string(),
-        _ => name.to_string(),
-    }
+fn canonical_display_name(name: &str) -> &str {
+    CanonicalAgent::from_profile_name(name)
+        .map(CanonicalAgent::display_name)
+        .unwrap_or(name)
 }
 
 fn profile_display_name(state: &ReadOnlySnapshot, pid: &str) -> Option<String> {
     let profile = state.draft()?.document.editable.graph.profiles.get(pid)?;
-    Some(sanitize_external_text(&canonical_display_name(&profile.name)).0)
+    Some(sanitize_external_text(canonical_display_name(&profile.name)).0)
 }
 
 fn build_offline_status_value(state: &ReadOnlySnapshot) -> Value {
@@ -95,7 +89,7 @@ fn build_offline_profiles_section(state: &ReadOnlySnapshot) -> Value {
                     Some(json!({
                         "profile_id": pid,
                         "name": sanitize_external_text(&profile.name).0,
-                        "display_name": sanitize_external_text(&display_name).0,
+                        "display_name": sanitize_external_text(display_name).0,
                         "is_selected": active_id.as_deref() == Some(pid.as_str()),
                         "is_active_host": active_id.as_deref() == Some(pid.as_str()),
                         "is_protected_oai": is_protected_oai_profile(draft, pid),

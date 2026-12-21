@@ -290,84 +290,20 @@ impl WorkbenchStore {
             .map(CanonicalAgent::bundle_id)
             .filter(|bundle| *bundle != "*")
             .map(str::to_owned);
-        let adapter_name = match canonical {
-            Some(CanonicalAgent::Antigravity) => Some("antigravity"),
-            Some(CanonicalAgent::Codex) => Some("codex"),
-            Some(CanonicalAgent::DeepseekHarness) => Some("dsh-desktop"),
-            Some(CanonicalAgent::Rex) => Some("rex"),
-            Some(CanonicalAgent::Cursor) => Some("cursor"),
-            _ => None,
-        };
-        let action_profile_id = self.runtime_action_profile_id(profile_id);
-        let layout = self.bottom_row_layout;
-        let command_execution = self.command_execution_enabled;
-        let normalize_action = |mut action: ResolvedHostAction| -> Option<ResolvedHostAction> {
-            if matches!(
-                action,
-                ResolvedHostAction::MacroSequence { .. }
-                    | ResolvedHostAction::Shortcut { key_code: 0x3f, .. }
-            ) {
-                return None;
-            }
-            if let ResolvedHostAction::AgentCommand { adapter, command } = &mut action {
-                if matches!(adapter.as_str(), "host" | "active-agent")
-                    && !mi_model::is_host_mouse_command(command)
-                {
-                    if let Some(target_adapter) = adapter_name {
-                        *adapter = target_adapter.into();
-                    }
-                }
-                if adapter != "cursor" && matches!(command.as_str(), "push-to-talk" | "dictation") {
-                    *command = "toggle-dictation".into();
-                }
-            }
-            match &mut action {
-                ResolvedHostAction::Shortcut {
-                    target_bundle_id, ..
-                } => {
-                    if target_bundle_id.is_none() {
-                        *target_bundle_id = bundle_id.clone();
-                    }
-                }
-                ResolvedHostAction::PasteText {
-                    target_bundle_id,
-                    adapter,
-                    ..
-                } => {
-                    if target_bundle_id.is_none() {
-                        *target_bundle_id = bundle_id.clone();
-                    }
-                    if adapter.is_none() {
-                        *adapter = adapter_name.map(str::to_owned);
-                    }
-                }
-                _ => {}
-            }
-            Some(action)
-        };
-        let actions = std::array::from_fn(|slot| {
-            let binding_id = mi_model::direct_controls::CONTROL_BINDINGS[slot];
-            let source_id = action_profile_id?;
-            let action = resolve_host_action_with_layout(
-                doc,
-                Some(source_id),
-                binding_id,
-                true,
-                command_execution,
-                layout,
-            )?;
-            normalize_action(action)
-        });
-        let encoder_hold_action = action_profile_id
-            .and_then(|source_id| {
-                mi_model::resolve_encoder_hold_action(doc, Some(source_id), command_execution)
-            })
-            .and_then(&normalize_action);
+        let slots = mi_model::compile_profile_slots(
+            doc,
+            self.runtime_action_profile_id(profile_id),
+            canonical,
+            self.command_execution_enabled,
+            self.bottom_row_layout,
+            mi_model::UnsupportedActionPolicy::BestEffort,
+        )
+        .ok()?;
         Some(six_layer_runtime::PinnedProfilePlan {
             profile_id: profile_id.to_string(),
             bundle_id,
-            actions,
-            encoder_hold_action,
+            actions: slots.actions,
+            encoder_hold_action: slots.encoder_hold_action,
         })
     }
 
