@@ -395,17 +395,7 @@ pub(crate) async fn fetch_v070_snapshot_on_session(
     session: &DeviceSession,
     refresh_identity: bool,
 ) -> Result<V070SnapshotPayload, String> {
-    if session.is_disconnected() || !session.has_exclusive_vendor_link() {
-        return Err("需要已连接的 USB 专用独占会话".into());
-    }
-    let version = session
-        .observed_firmware_version()
-        .ok_or_else(|| "固件版本尚未确认".to_string())?;
-    if !mi_model::supports_v070_hardware_capabilities(&version) {
-        return Err(format!(
-            "当前固件 {version} 低于 0.7.0-rc.16，不支持硬件能力接口"
-        ));
-    }
+    let version = session.require_v070_capable().map_err(|e| e.to_string())?;
     let (active_profile, active_layer, battery_percent, is_charging) = if refresh_identity {
         let identity = session
             .read_identity_info()
@@ -464,17 +454,7 @@ pub(crate) async fn execute_v070_command_on_session(
     session: &DeviceSession,
     cmd: &V070BridgeCommand,
 ) -> Result<V070BridgeOutcome, String> {
-    if session.is_disconnected() || !session.has_exclusive_vendor_link() {
-        return Err("需要已连接的 USB 专用独占会话".into());
-    }
-    let version = session
-        .observed_firmware_version()
-        .ok_or_else(|| "固件版本尚未确认".to_string())?;
-    if !mi_model::supports_v070_hardware_capabilities(&version) {
-        return Err(format!(
-            "当前固件 {version} 低于 0.7.0-rc.16，不支持硬件能力接口"
-        ));
-    }
+    session.require_v070_capable().map_err(|e| e.to_string())?;
     match &cmd.command {
         ValidatedV070DeviceCommand::Refresh => fetch_v070_snapshot_on_session(session, true)
             .await
@@ -599,34 +579,20 @@ impl V070CommandTarget {
 impl WorkbenchStore {
     fn resolve_v070_command_target(&self) -> Result<V070CommandTarget, String> {
         if let Some(running) = &self.six_layer_running {
-            let version = running
-                .observed_firmware_version()
-                .ok_or_else(|| "当前设备固件版本尚未确认，不支持 0.7.0 硬件能力".to_string())?;
-            if !mi_model::supports_v070_hardware_capabilities(&version) {
-                return Err(format!(
-                    "当前固件 {version} 低于 0.7.0-rc.16，不支持硬件能力接口"
-                ));
+            if running.receiver.failure().is_some() {
+                return Err("USB 专用桥接当前未连接".into());
             }
             let session = running
                 .live_vendor_session()
                 .ok_or_else(|| "USB 专用桥接当前未连接".to_string())?;
+            session.require_v070_capable().map_err(|e| e.to_string())?;
             return Ok(V070CommandTarget::SixLayerBridge(session));
         }
         let session = self
             .device_session
             .as_ref()
             .ok_or_else(|| "未连接支持 0.7.0 硬件能力的 USB 专用设备".to_string())?;
-        if session.is_disconnected() || !session.has_exclusive_vendor_link() {
-            return Err("需要已连接的 USB 专用独占会话".to_string());
-        }
-        let version = session
-            .observed_firmware_version()
-            .ok_or_else(|| "固件版本尚未确认，请等待连接验证完成".to_string())?;
-        if !mi_model::supports_v070_hardware_capabilities(&version) {
-            return Err(format!(
-                "当前固件 {version} 低于 0.7.0-rc.16，不支持硬件能力接口"
-            ));
-        }
+        session.require_v070_capable().map_err(|e| e.to_string())?;
         Ok(V070CommandTarget::DirectSession(std::sync::Arc::clone(
             session,
         )))
@@ -855,16 +821,9 @@ impl WorkbenchStore {
         &mut self,
         session: &std::sync::Arc<DeviceSession>,
     ) {
-        if session.is_disconnected()
-            || !session.has_exclusive_vendor_link()
-            || !session
-                .observed_firmware_version()
-                .as_deref()
-                .is_some_and(mi_model::supports_v070_hardware_capabilities)
-        {
+        let Ok(version) = session.require_v070_capable() else {
             return;
-        }
-        let version = session.observed_firmware_version().unwrap_or_default();
+        };
         let observed_pl = session.observed_profile_layer();
         let (battery, charging) = session.observed_battery_status();
         self.v070_hardware.mark_supported(
@@ -1504,7 +1463,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use mi_proto::v070_capabilities::{MouseConfig, PmConfig};
-    use mi_proto::{Framer, ProtoError};
+    use mi_session::test_support::{send_frames, NativeRequests};
     use mi_session::{DeviceSession, ReadOnlySchema, SessionConfig};
     use mi_transport::{HidLink, LinkBackend, TransportError};
     use serde_json::{json, Value};
@@ -1513,15 +1472,22 @@ mod tests {
     use crate::six_layer_runtime::RunningSixLayer;
     use crate::store::WorkbenchCommand;
 
-    pub(super) struct TestFramer;
-    impl Framer for TestFramer {
-        fn encode(&self, payload: &[u8]) -> Result<Vec<Vec<u8>>, ProtoError> {
-            Ok(vec![payload.to_vec()])
+    // sa_rgb_tests constructs this by value. Initialize its native reader
+    // lazily so each session has independent fragment state.
+    pub(super) struct LazyNativeFramer(Option<mi_proto::NativeFramer>);
+    #[allow(non_upper_case_globals)]
+    pub(super) const TestFramer: LazyNativeFramer = LazyNativeFramer(None);
+
+    impl mi_proto::Framer for LazyNativeFramer {
+        fn encode(&self, bytes: &[u8]) -> Result<Vec<Vec<u8>>, mi_proto::ProtoError> {
+            mi_proto::NativeFramer::default().encode(bytes)
         }
-        fn feed(&mut self, report: &[u8]) -> Result<Vec<Vec<u8>>, ProtoError> {
-            Ok(vec![report.to_vec()])
+        fn feed(&mut self, report: &[u8]) -> Result<Vec<Vec<u8>>, mi_proto::ProtoError> {
+            self.0.get_or_insert_default().feed(report)
         }
-        fn clear(&mut self) {}
+        fn clear(&mut self) {
+            self.0 = None;
+        }
     }
 
     #[derive(Debug, Clone, PartialEq)]
@@ -1533,6 +1499,7 @@ mod tests {
     pub(super) struct MockV070Link {
         in_tx: std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>>,
         in_rx: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>>,
+        requests: NativeRequests,
         out_tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
         closed: std::sync::atomic::AtomicBool,
         pub(super) wire_events: Arc<Mutex<Vec<MockWireEvent>>>,
@@ -1546,6 +1513,7 @@ mod tests {
                 Arc::new(Self {
                     in_tx: std::sync::Mutex::new(Some(in_tx)),
                     in_rx: tokio::sync::Mutex::new(in_rx),
+                    requests: NativeRequests::default(),
                     out_tx,
                     closed: std::sync::atomic::AtomicBool::new(false),
                     wire_events: Arc::new(Mutex::new(Vec::new())),
@@ -1556,7 +1524,7 @@ mod tests {
 
         pub(super) fn push_wire(&self, value: Value) {
             if let Some(tx) = self.in_tx.lock().unwrap().as_ref() {
-                let _ = tx.send(serde_json::to_vec(&value).unwrap());
+                let _ = send_frames(tx, value.to_string());
             }
         }
 
@@ -1599,15 +1567,16 @@ mod tests {
                 if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
                     return Err(TransportError::Disconnected);
                 }
-                if let Ok(req) = serde_json::from_slice::<Value>(report) {
+                for line in self.requests.feed(report) {
+                    let req: Value = serde_json::from_slice(&line).unwrap();
                     if req.get("method").and_then(Value::as_str) == Some("kb.sa.rgb") {
                         self.wire_events
                             .lock()
                             .unwrap()
                             .push(MockWireEvent::SaRgb(req["params"].clone()));
                     }
+                    let _ = self.out_tx.send(line);
                 }
-                let _ = self.out_tx.send(report.to_vec());
                 Ok(())
             })
         }
@@ -1649,7 +1618,7 @@ mod tests {
         let session = runtime.block_on(async {
             DeviceSession::new(
                 link.clone(),
-                Box::new(TestFramer),
+                Box::<mi_proto::NativeFramer>::default(),
                 Arc::new(ReadOnlySchema),
                 SessionConfig {
                     timeout: Duration::from_millis(500),
@@ -2652,7 +2621,13 @@ mod tests {
         let (session, link, responder) =
             spawn_mock_v070_session(&store.tokio_runtime, "0.7.0-rc.16", sent_methods);
         let mut running = RunningSixLayer::isolated(session.clone(), dir.path());
-        running.attach_test_vendor_session(&store.tokio_runtime, session.clone());
+        // Exercise a late result while retire() still owns the session ID.
+        // Drive bridge teardown only after checking the synchronous outcome.
+        let bridge_runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        running.attach_test_vendor_session(&bridge_runtime, session.clone());
         store.six_layer_running = Some(running);
 
         assert!(store.has_active_v070_device());
@@ -2688,7 +2663,7 @@ mod tests {
 
         drop(link);
         if let Some(running) = store.six_layer_running.take() {
-            running.shutdown(&store.tokio_runtime).unwrap();
+            running.shutdown(&bridge_runtime).unwrap();
         }
         responder.abort();
     }
@@ -2798,7 +2773,7 @@ mod tests {
         let session = store.tokio_runtime.block_on(async {
             DeviceSession::new(
                 link.clone(),
-                Box::new(TestFramer),
+                Box::<mi_proto::NativeFramer>::default(),
                 Arc::new(ReadOnlySchema),
                 SessionConfig {
                     timeout: Duration::from_millis(800),

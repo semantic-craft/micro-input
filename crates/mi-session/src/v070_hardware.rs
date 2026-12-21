@@ -170,7 +170,7 @@ impl DeviceSession {
     {
         self.guarded(async {
             if classify_rpc_call(method, is_write) == RpcTrafficClass::ControlWrite {
-                self.require_v070_exclusive_vendor()?;
+                self.require_v070_capable()?;
                 self.acquire_write_budget(method, priority).await?;
             }
             let mut q = self.queue.lock().await;
@@ -353,7 +353,11 @@ impl DeviceSession {
         self.set_sa_rgb(&reset).await
     }
 
-    fn require_v070_exclusive_vendor(&self) -> Result<String, SessionError> {
+    /// Returns the verified firmware version of the live exclusive USB session.
+    pub fn require_v070_capable(&self) -> Result<String, SessionError> {
+        if self.is_disconnected() {
+            return Err(self.disconnection_error());
+        }
         if self.link.backend() != mi_transport::LinkBackend::MacHidapi267Numbered
             || !self.link.is_exclusive_vendor()
         {
@@ -437,7 +441,7 @@ impl DeviceSession {
         active_profile: Option<u8>,
         active_layer: Option<u8>,
     ) -> Result<Option<String>, SessionError> {
-        self.require_v070_exclusive_vendor()?;
+        self.require_v070_capable()?;
         self.guarded(async {
             let mut q = self.queue.lock().await;
             if usize::from(q.next_id) + 4 > 999 {
@@ -457,7 +461,7 @@ impl DeviceSession {
         document_dir: &Path,
         mode: &str,
     ) -> Result<JoystickHardwareModeReceipt, SessionError> {
-        let initial_version = self.require_v070_exclusive_vendor()?;
+        let initial_version = self.require_v070_capable()?;
         let normalized_requested = match mode.trim().to_ascii_lowercase().as_str() {
             "mouse" => "mouse",
             "scroll" => "scroll",
@@ -634,23 +638,13 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
+    use crate::test_support::{recv_request, send_frames};
     use mi_proto::v070_capabilities::{MouseConfig, PmConfig, SaRgbEffect, SaRgbUpdate};
-    use mi_proto::{Framer, NativeFramer, ProtoError};
+    use mi_proto::{NativeFramer, ProtoError};
     use mi_transport::{HidLink, LinkBackend, TransportError};
     use serde_json::{json, Value};
 
     use crate::{DeviceSession, ReadOnlySchema, SessionConfig, SessionError};
-
-    struct TestFramer;
-    impl Framer for TestFramer {
-        fn encode(&self, payload: &[u8]) -> Result<Vec<Vec<u8>>, ProtoError> {
-            Ok(vec![payload.to_vec()])
-        }
-        fn feed(&mut self, report: &[u8]) -> Result<Vec<Vec<u8>>, ProtoError> {
-            Ok(vec![report.to_vec()])
-        }
-        fn clear(&mut self) {}
-    }
 
     struct NativeVendorTestLink {
         tx: std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>>,
@@ -683,7 +677,7 @@ mod tests {
 
         fn push_reply(&self, value: Value) {
             if let Some(tx) = self.tx.lock().unwrap().as_ref() {
-                let _ = tx.send(serde_json::to_vec(&value).unwrap());
+                let _ = send_frames(tx, value.to_string());
             }
         }
     }
@@ -724,7 +718,7 @@ mod tests {
         let (link, out_rx) = NativeVendorTestLink::new(exclusive, backend);
         let session = DeviceSession::new(
             link.clone(),
-            Box::new(TestFramer),
+            Box::<mi_proto::NativeFramer>::default(),
             Arc::new(ReadOnlySchema),
             SessionConfig {
                 timeout: Duration::from_millis(200),
@@ -744,7 +738,7 @@ mod tests {
         tokio::pin!(fut);
         let req_bytes = tokio::select! {
             _ = &mut fut => panic!("read_identity_info returned before receiving reply"),
-            b = out_rx.recv() => b.unwrap(),
+            b = recv_request(out_rx) => b.unwrap(),
         };
         let req: Value = serde_json::from_slice(&req_bytes).unwrap();
         link.push_reply(json!({
@@ -772,7 +766,7 @@ mod tests {
 
         let link_responder = link.clone();
         let responder = tokio::spawn(async move {
-            while let Some(raw) = out_rx.recv().await {
+            while let Some(raw) = recv_request(&mut out_rx).await {
                 let req: Value = serde_json::from_slice(&raw).unwrap();
                 let id = req["id"].clone();
                 let method = req["method"].as_str().unwrap();
@@ -874,6 +868,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn v070_capability_requires_a_live_numbered_backend_even_when_exclusive() {
+        for backend in [LinkBackend::Unverified, LinkBackend::MacHidapi267Numbered] {
+            let (session, link, mut requests) = setup_session(true, backend);
+            read_identity(&session, &link, &mut requests, "0.7.0-rc.16").await;
+            assert!(session.has_exclusive_vendor_link());
+            if backend == LinkBackend::Unverified {
+                assert!(session.require_v070_capable().is_err());
+                assert!(session.read_pm_state().await.is_err());
+                assert!(session.write_joystick_deadzone(0.2).await.is_err());
+                assert!(requests.try_recv().is_err());
+            } else {
+                assert_eq!(session.require_v070_capable().unwrap(), "0.7.0-rc.16");
+            }
+            session.shutdown().await;
+            assert!(session.require_v070_capable().is_err());
+        }
+    }
+
+    #[tokio::test]
     async fn v070_methods_fail_closed_on_v063_missing_version_or_non_exclusive_links_with_zero_frames(
     ) {
         let (session_063, link_063, mut out_063) =
@@ -946,7 +959,6 @@ mod tests {
             );
             session_syn.shutdown().await;
         }
-        let _ = NativeFramer::default();
     }
 
     #[tokio::test]
@@ -995,7 +1007,7 @@ mod tests {
         read_identity(&session_min, &link_min, &mut out_min, "0.7.0-rc.16").await;
         let link_resp = link_min.clone();
         let responder = tokio::spawn(async move {
-            while let Some(raw) = out_min.recv().await {
+            while let Some(raw) = recv_request(&mut out_min).await {
                 let req: Value = serde_json::from_slice(&raw).unwrap();
                 link_resp.push_reply(json!({
                     "id": req["id"],
@@ -1044,7 +1056,7 @@ mod tests {
         let responder = tokio::spawn(async move {
             let mut keymap = initial;
             let mut staged = Vec::new();
-            while let Some(raw) = out_rx.recv().await {
+            while let Some(raw) = recv_request(&mut out_rx).await {
                 let req: Value = serde_json::from_slice(&raw).unwrap();
                 let id = req["id"].clone();
                 let method = req["method"].as_str().unwrap().to_string();

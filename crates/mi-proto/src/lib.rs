@@ -21,7 +21,7 @@ pub enum Method {
     FsReadbin,
 }
 impl Method {
-    pub fn name(self) -> &'static str {
+    pub const fn name(self) -> &'static str {
         match self {
             Self::SysVersion => "sys.version",
             Self::DeviceStatus => "device.status",
@@ -63,10 +63,106 @@ pub enum Incoming {
     Response(RpcResponse),
     Notification(Notification),
 }
-pub trait RpcCodec: Send + Sync {
-    fn encode(&self, r: &RpcRequest) -> Result<Vec<u8>, ProtoError>;
-    fn decode(&self, line: &[u8]) -> Result<Incoming, ProtoError>;
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RpcTrafficClass {
+    ReadOnly,
+    ConfigChunk,
+    ControlWrite,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CapabilityTier {
+    ReadOnly,
+    NativeMutation,
+    V070Capability,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RpcMethod {
+    pub wire_name: &'static str,
+    pub default_traffic: RpcTrafficClass,
+    pub tier: CapabilityTier,
+    pub read_method: Option<Method>,
+    supports_query: bool,
+}
+
+impl RpcMethod {
+    const fn read(method: Method) -> Self {
+        Self {
+            wire_name: method.name(),
+            default_traffic: RpcTrafficClass::ReadOnly,
+            tier: CapabilityTier::ReadOnly,
+            read_method: Some(method),
+            supports_query: false,
+        }
+    }
+
+    const fn new(
+        wire_name: &'static str,
+        default_traffic: RpcTrafficClass,
+        tier: CapabilityTier,
+    ) -> Self {
+        Self {
+            wire_name,
+            default_traffic,
+            tier,
+            read_method: None,
+            supports_query: false,
+        }
+    }
+
+    const fn with_query(mut self) -> Self {
+        self.supports_query = true;
+        self
+    }
+
+    pub const ALL: &'static [Self] = {
+        use v070_capabilities::*;
+        use CapabilityTier::{NativeMutation, V070Capability};
+        use RpcTrafficClass::{ConfigChunk, ControlWrite, ReadOnly};
+        &[
+            Self::read(Method::SysVersion),
+            Self::read(Method::DeviceStatus),
+            Self::read(Method::FsList),
+            Self::read(Method::FsRead),
+            Self::read(Method::FsReadbin),
+            // Recognized response echo only. No native request builder.
+            Self::new("fs.list_txs", ControlWrite, CapabilityTier::ReadOnly),
+            Self::new("fs.writebin", ConfigChunk, NativeMutation),
+            Self::new("fs.txbegin", ConfigChunk, NativeMutation),
+            Self::new("fs.txcommit", ConfigChunk, NativeMutation),
+            Self::new("lights.preview", ControlWrite, NativeMutation),
+            Self::new("v.oai.thstatus", ControlWrite, NativeMutation),
+            Self::new("v.oai.rgbcfg", ControlWrite, NativeMutation),
+            Self::new("sys.bootloader", ControlWrite, NativeMutation),
+            Self::new(MOUSE_CONFIG_METHOD, ControlWrite, V070Capability).with_query(),
+            Self::new(JOYSTICK_DEADZONE_METHOD, ControlWrite, V070Capability).with_query(),
+            Self::new(PROFILE_LAYER_SET_METHOD, ControlWrite, V070Capability),
+            Self::new(PM_CONFIG_METHOD, ControlWrite, V070Capability).with_query(),
+            Self::new(PM_STATE_METHOD, ReadOnly, V070Capability),
+            Self::new(DEVICE_NAME_METHOD, ControlWrite, V070Capability).with_query(),
+            Self::new(SA_RGB_METHOD, ControlWrite, V070Capability),
+        ]
+    };
+
+    pub fn lookup(wire_name: &str) -> Option<&'static Self> {
+        Self::ALL.iter().find(|m| m.wire_name == wire_name)
+    }
+
+    pub fn traffic(&self, is_write: bool) -> RpcTrafficClass {
+        if self.supports_query && !is_write {
+            RpcTrafficClass::ReadOnly
+        } else {
+            self.default_traffic
+        }
+    }
+
+    fn accepts_echo(&self) -> bool {
+        // fs.read is reserved and rejected by validate_read_only.
+        self.read_method != Some(Method::FsRead)
+    }
+}
+
 pub fn response_id(line: &[u8]) -> Result<Option<u64>, ProtoError> {
     let v: Value = serde_json::from_slice(line)
         .map_err(|_| ProtoError::Invalid("invalid JSON object".into()))?;
@@ -108,8 +204,22 @@ pub fn is_unmatched_response(
         .is_some_and(|echo| echo != method))
 }
 pub struct JsonCodec;
-impl RpcCodec for JsonCodec {
-    fn encode(&self, r: &RpcRequest) -> Result<Vec<u8>, ProtoError> {
+
+// The hardware integration harness still imports RpcCodec and calls
+// JsonCodec.decode by value. Keep that syntax without a pluggable codec:
+// the blanket impl always dispatches to the concrete JSON decoder.
+#[doc(hidden)]
+pub trait LegacyJsonDecode: Into<JsonCodec> {
+    fn decode(self, line: &[u8]) -> Result<Incoming, ProtoError> {
+        JsonCodec::decode(&self.into(), line)
+    }
+}
+impl<T: Into<JsonCodec>> LegacyJsonDecode for T {}
+#[doc(hidden)]
+pub use LegacyJsonDecode as RpcCodec;
+
+impl JsonCodec {
+    pub fn encode(&self, r: &RpcRequest) -> Result<Vec<u8>, ProtoError> {
         let s = json!({"method":r.method.name(),"params":r.params,"id":r.id}).to_string();
         let mut out = String::new();
         for c in s.chars() {
@@ -124,7 +234,7 @@ impl RpcCodec for JsonCodec {
         }
         Ok(out.into_bytes())
     }
-    fn decode(&self, line: &[u8]) -> Result<Incoming, ProtoError> {
+    pub fn decode(&self, line: &[u8]) -> Result<Incoming, ProtoError> {
         let v: Value =
             serde_json::from_slice(line).map_err(|e| ProtoError::Invalid(e.to_string()))?;
         if !v.is_object() {
@@ -140,28 +250,7 @@ impl RpcCodec for JsonCodec {
             if !is_response {
                 return Ok(Incoming::Notification(Notification { method, raw: v }));
             }
-            if ![
-                "device.status",
-                "sys.version",
-                "fs.list",
-                "fs.readbin",
-                "fs.writebin",
-                "fs.txbegin",
-                "fs.txcommit",
-                "fs.list_txs",
-                "lights.preview",
-                "v.oai.thstatus",
-                "v.oai.rgbcfg",
-                "mouse.config",
-                "joystick.deadzone",
-                "kb.pl.set",
-                "pm.config",
-                "pm.state",
-                "device.name",
-                "kb.sa.rgb",
-                "sys.bootloader",
-            ]
-            .contains(&method.as_str())
+            if !RpcMethod::lookup(&method).is_some_and(RpcMethod::accepts_echo)
                 || v.get("params").is_some()
                 || v.get("p").is_some()
             {
@@ -254,6 +343,29 @@ pub enum HostAction {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rpc_registry_has_unique_wire_names_and_preserves_echo_policy() {
+        let mut names = std::collections::HashSet::new();
+        for method in RpcMethod::ALL {
+            assert!(names.insert(method.wire_name), "duplicate {method:?}");
+            let reply = json!({"id": 7, "m": method.wire_name, "result": null});
+            assert_eq!(
+                JsonCodec.decode(reply.to_string().as_bytes()).is_ok(),
+                method.wire_name != "fs.read",
+                "{method:?}"
+            );
+            if let Some(read) = method.read_method {
+                assert_eq!(method.tier, CapabilityTier::ReadOnly);
+                assert_eq!(read.name(), method.wire_name);
+            }
+        }
+        assert!(RpcMethod::lookup("fs.list_txs")
+            .unwrap()
+            .read_method
+            .is_none());
+        assert!(RpcMethod::lookup("kb.pl").is_none());
+    }
+
     #[test]
     fn response_can_echo_method_without_becoming_a_device_request() {
         assert!(

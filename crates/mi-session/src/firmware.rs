@@ -84,7 +84,7 @@ impl DeviceSession {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mi_proto::{Line, Report};
+    use crate::test_support::{recv_request, send_frames};
     use mi_transport::{LinkBackend, MockLink};
     use serde_json::json;
 
@@ -110,16 +110,6 @@ mod tests {
             self.inner.close();
         }
     }
-    struct TestFramer;
-    impl Framer for TestFramer {
-        fn encode(&self, bytes: &[u8]) -> Result<Vec<Report>, ProtoError> {
-            Ok(vec![bytes.to_vec()])
-        }
-        fn feed(&mut self, bytes: &[u8]) -> Result<Vec<Line>, ProtoError> {
-            Ok(vec![bytes.to_vec()])
-        }
-        fn clear(&mut self) {}
-    }
     fn setup(
         exclusive: bool,
     ) -> (
@@ -133,7 +123,7 @@ mod tests {
                 inner: link.clone(),
                 exclusive,
             }),
-            Box::new(TestFramer),
+            Box::<mi_proto::NativeFramer>::default(),
             Arc::new(ReadOnlySchema),
             SessionConfig {
                 timeout: Duration::from_millis(100),
@@ -149,13 +139,13 @@ mod tests {
         assert_eq!(session.observed_firmware_version(), None);
         let reading = session.clone();
         let task = tokio::spawn(async move { reading.read_identity_info().await });
-        let request: Value = serde_json::from_slice(&rx.recv().await.unwrap()).unwrap();
-        link.inject
-            .send(
-                serde_json::to_vec(&json!({"id":request["id"],"result":{"version":"0.7.0-rc.16"}}))
-                    .unwrap(),
-            )
-            .unwrap();
+        let request: Value = serde_json::from_slice(&recv_request(&mut rx).await.unwrap()).unwrap();
+        send_frames(
+            &link.inject,
+            serde_json::to_vec(&json!({"id":request["id"],"result":{"version":"0.7.0-rc.16"}}))
+                .unwrap(),
+        )
+        .unwrap();
         task.await.unwrap().unwrap();
         assert_eq!(
             session.observed_firmware_version().as_deref(),
@@ -181,15 +171,17 @@ mod tests {
         }
         let task_session = session.clone();
         let task = tokio::spawn(async move { task_session.enter_firmware_bootloader().await });
-        let bytes = rx.recv().await.unwrap();
+        let bytes = recv_request(&mut rx).await.unwrap();
         let request: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(
             request,
             json!({"id":request["id"], "method":"sys.bootloader", "params":null})
         );
-        link.inject
-            .send(serde_json::to_vec(&json!({"id":request["id"],"result":null})).unwrap())
-            .unwrap();
+        send_frames(
+            &link.inject,
+            serde_json::to_vec(&json!({"id":request["id"],"result":null})).unwrap(),
+        )
+        .unwrap();
         task.await.unwrap().unwrap();
         assert!(session
             .validate_firmware_bootloader_request(

@@ -338,7 +338,7 @@ mod tests {
     use std::time::Duration;
 
     use mi_model::SaId;
-    use mi_proto::{Framer, ProtoError};
+    use mi_session::test_support::{send_frames, NativeRequests};
     use mi_session::{ReadOnlySchema, SessionConfig};
     use mi_transport::{HidLink, LinkBackend, TransportError};
     use serde_json::{json, Value};
@@ -349,23 +349,10 @@ mod tests {
         map_session_kind_to_sa_lighting, DesiredSaLighting, SESSION_SA_RGB_MIN_INTERVAL,
     };
 
-    struct IdentityFramer;
-
-    impl Framer for IdentityFramer {
-        fn encode(&self, payload: &[u8]) -> Result<Vec<Vec<u8>>, ProtoError> {
-            Ok(vec![payload.to_vec()])
-        }
-
-        fn feed(&mut self, report: &[u8]) -> Result<Vec<Vec<u8>>, ProtoError> {
-            Ok(vec![report.to_vec()])
-        }
-
-        fn clear(&mut self) {}
-    }
-
     struct GatedSaRgbLink {
         in_tx: Mutex<Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>>,
         in_rx: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>>,
+        requests: NativeRequests,
         out_tx: tokio::sync::mpsc::UnboundedSender<Value>,
         sa_rgb_count: Mutex<usize>,
     }
@@ -378,6 +365,7 @@ mod tests {
                 Arc::new(Self {
                     in_tx: Mutex::new(Some(in_tx)),
                     in_rx: tokio::sync::Mutex::new(in_rx),
+                    requests: NativeRequests::default(),
                     out_tx,
                     sa_rgb_count: Mutex::new(0),
                 }),
@@ -392,7 +380,7 @@ mod tests {
                     "method": req["method"],
                     "result": result,
                 });
-                let _ = tx.send(serde_json::to_vec(&wire).unwrap());
+                let _ = send_frames(tx, wire.to_string());
             }
         }
     }
@@ -416,11 +404,13 @@ mod tests {
             Self: 'b,
         {
             Box::pin(async move {
-                let req: Value = serde_json::from_slice(report).unwrap();
-                if req.get("method").and_then(Value::as_str) == Some("kb.sa.rgb") {
-                    *self.sa_rgb_count.lock().unwrap() += 1;
+                for line in self.requests.feed(report) {
+                    let req: Value = serde_json::from_slice(&line).unwrap();
+                    if req.get("method").and_then(Value::as_str) == Some("kb.sa.rgb") {
+                        *self.sa_rgb_count.lock().unwrap() += 1;
+                    }
+                    let _ = self.out_tx.send(req);
                 }
-                let _ = self.out_tx.send(req);
                 Ok(())
             })
         }
@@ -456,7 +446,7 @@ mod tests {
         let session = rt.block_on(async {
             let session = DeviceSession::new(
                 link.clone(),
-                Box::new(IdentityFramer),
+                Box::<mi_proto::NativeFramer>::default(),
                 Arc::new(ReadOnlySchema),
                 SessionConfig {
                     timeout: Duration::from_secs(2),
@@ -565,7 +555,7 @@ mod tests {
         let session = rt.block_on(async {
             let session = DeviceSession::new_with_budget(
                 link.clone(),
-                Box::new(IdentityFramer),
+                Box::<mi_proto::NativeFramer>::default(),
                 Arc::new(ReadOnlySchema),
                 SessionConfig {
                     timeout: Duration::from_secs(2),

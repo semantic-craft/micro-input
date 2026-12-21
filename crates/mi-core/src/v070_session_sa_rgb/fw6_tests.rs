@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use mi_model::slot_table::SLOT_COUNT;
 use mi_model::{Binding, Joystick, Layer, Lights, SaId, Token};
 use mi_proto::v070_capabilities::{SaRgbEffect, SaRgbUpdate};
-use mi_proto::{Framer, ProtoError};
+use mi_session::test_support::{send_frames, NativeRequests};
 use mi_session::{DeviceSession, ReadOnlySchema, SessionConfig};
 use mi_transport::{HidLink, LinkBackend, TransportError};
 use serde_json::{json, Value};
@@ -67,23 +67,10 @@ fn error_style() -> SaRgbLitStyle {
     }
 }
 
-struct TestFramer;
-
-impl Framer for TestFramer {
-    fn encode(&self, payload: &[u8]) -> Result<Vec<Vec<u8>>, ProtoError> {
-        Ok(vec![payload.to_vec()])
-    }
-
-    fn feed(&mut self, report: &[u8]) -> Result<Vec<Vec<u8>>, ProtoError> {
-        Ok(vec![report.to_vec()])
-    }
-
-    fn clear(&mut self) {}
-}
-
 struct GatedMockLink {
     in_tx: Mutex<Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>>,
     in_rx: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>>,
+    requests: NativeRequests,
     out_tx: tokio::sync::mpsc::UnboundedSender<Value>,
     sa_rgb_frames: Mutex<Vec<Value>>,
 }
@@ -96,6 +83,7 @@ impl GatedMockLink {
             Arc::new(Self {
                 in_tx: Mutex::new(Some(in_tx)),
                 in_rx: tokio::sync::Mutex::new(in_rx),
+                requests: NativeRequests::default(),
                 out_tx,
                 sa_rgb_frames: Mutex::new(Vec::new()),
             }),
@@ -110,7 +98,7 @@ impl GatedMockLink {
                 "method": req["method"],
                 "result": {}
             });
-            let _ = tx.send(serde_json::to_vec(&reply).unwrap());
+            let _ = send_frames(tx, reply.to_string());
         }
     }
 
@@ -138,14 +126,16 @@ impl HidLink for GatedMockLink {
         Self: 'b,
     {
         Box::pin(async move {
-            let req: Value = serde_json::from_slice(report).unwrap();
-            if req.get("method").and_then(Value::as_str) == Some("kb.sa.rgb") {
-                self.sa_rgb_frames
-                    .lock()
-                    .unwrap()
-                    .push(req["params"].clone());
+            for line in self.requests.feed(report) {
+                let req: Value = serde_json::from_slice(&line).unwrap();
+                if req.get("method").and_then(Value::as_str) == Some("kb.sa.rgb") {
+                    self.sa_rgb_frames
+                        .lock()
+                        .unwrap()
+                        .push(req["params"].clone());
+                }
+                let _ = self.out_tx.send(req);
             }
-            let _ = self.out_tx.send(req);
             Ok(())
         })
     }
@@ -179,7 +169,7 @@ fn build_session(
     rt.block_on(async {
         let session = DeviceSession::new(
             link.clone(),
-            Box::new(TestFramer),
+            Box::<mi_proto::NativeFramer>::default(),
             Arc::new(ReadOnlySchema),
             SessionConfig {
                 timeout,
@@ -200,7 +190,7 @@ fn build_session(
                         "is_charging": false
                     }
                 });
-                let _ = tx.send(serde_json::to_vec(&reply).unwrap());
+                let _ = send_frames(tx, reply.to_string());
             }
         };
         let (res, _) = tokio::join!(session.read_identity_info(), reply_fut);

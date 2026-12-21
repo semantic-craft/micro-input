@@ -1,17 +1,7 @@
 use super::*;
-use mi_proto::{Line, Report};
+use crate::test_support::{recv_request, send_frames};
 use mi_transport::MockLink;
 use serde_json::json;
-struct TestFramer;
-impl Framer for TestFramer {
-    fn encode(&self, p: &[u8]) -> Result<Vec<Report>, ProtoError> {
-        Ok(vec![p.to_vec()])
-    }
-    fn feed(&mut self, r: &[u8]) -> Result<Vec<Line>, ProtoError> {
-        Ok(vec![r.to_vec()])
-    }
-    fn clear(&mut self) {}
-}
 
 fn setup(
     timeout: u64,
@@ -24,7 +14,7 @@ fn setup(
     (
         DeviceSession::new(
             l.clone(),
-            Box::new(TestFramer),
+            Box::<mi_proto::NativeFramer>::default(),
             Arc::new(ReadOnlySchema),
             SessionConfig {
                 timeout: Duration::from_millis(timeout),
@@ -41,38 +31,26 @@ async fn queue_interval_notifications_and_id_matching() {
     let mut notices = s.notifications();
     let a = s.clone();
     let first = tokio::spawn(async move { a.request(Method::SysVersion, Value::Null).await });
-    let req: Value = serde_json::from_slice(&rx.recv().await.unwrap()).unwrap();
+    let req: Value = serde_json::from_slice(&recv_request(&mut rx).await.unwrap()).unwrap();
     let a = s.clone();
     let second = tokio::spawn(async move { a.request(Method::DeviceStatus, Value::Null).await });
     assert!(tokio::time::timeout(Duration::from_millis(15), rx.recv())
         .await
         .is_err());
-    l.inject
-        .send(json!({"result":null,"id":998}).to_string().into_bytes())
-        .unwrap();
-    l.inject
-        .send(br#"{"m":"kb.sa.exec","params":"never execute"}"#.to_vec())
-        .unwrap();
-    l.inject
-        .send(
-            json!({"result":null,"id":req["id"],"test_ok":true})
-                .to_string()
-                .into_bytes(),
-        )
-        .unwrap();
+    send_frames(&l.inject, json!({"result":null,"id":998}).to_string()).unwrap();
+    send_frames(&l.inject, br#"{"m":"kb.sa.exec","params":"never execute"}"#).unwrap();
+    send_frames(
+        &l.inject,
+        json!({"result":null,"id":req["id"],"test_ok":true}).to_string(),
+    )
+    .unwrap();
     assert!(first.await.unwrap().is_ok());
     assert!(matches!(
         notices.recv().await.unwrap().notification,
         HostNotification::Exec(_)
     ));
-    let req: Value = serde_json::from_slice(&rx.recv().await.unwrap()).unwrap();
-    l.inject
-        .send(
-            json!({"result":null,"id":req["id"]})
-                .to_string()
-                .into_bytes(),
-        )
-        .unwrap();
+    let req: Value = serde_json::from_slice(&recv_request(&mut rx).await.unwrap()).unwrap();
+    send_frames(&l.inject, json!({"result":null,"id":req["id"]}).to_string()).unwrap();
     assert!(second.await.unwrap().is_ok());
     let w = l.writes.lock().unwrap();
     assert!(w[1].0.duration_since(w[0].0) >= Duration::from_millis(49));
@@ -83,7 +61,7 @@ async fn malformed_timeout_disconnect_and_new_connection() {
     let a = s.clone();
     let f = tokio::spawn(async move { a.request(Method::FsList, json!({"checksum":true})).await });
     rx.recv().await;
-    l.inject.send(b"invalid".to_vec()).unwrap();
+    send_frames(&l.inject, b"invalid").unwrap();
     assert!(matches!(f.await.unwrap(), Err(SessionError::Protocol(_))));
     assert!(matches!(
         s.request(Method::FsList, json!({"checksum":true})).await,
@@ -109,22 +87,18 @@ async fn malformed_timeout_disconnect_and_new_connection() {
     assert_ne!(s.id, new.id);
     let a = new.clone();
     let f = tokio::spawn(async move { a.read_identity().await });
-    let req: Value = serde_json::from_slice(&new_rx.recv().await.unwrap()).unwrap();
-    let _ = l.inject.send(
-        json!({"result":null,"id":req["id"],"old":true})
-            .to_string()
-            .into_bytes(),
+    let req: Value = serde_json::from_slice(&recv_request(&mut new_rx).await.unwrap()).unwrap();
+    let _ = send_frames(
+        &l.inject,
+        json!({"result":null,"id":req["id"],"old":true}).to_string(),
     );
     tokio::time::sleep(Duration::from_millis(10)).await;
     assert!(!f.is_finished());
-    new_link
-        .inject
-        .send(
-            json!({"result":null,"id":req["id"],"new":true})
-                .to_string()
-                .into_bytes(),
-        )
-        .unwrap();
+    send_frames(
+        &new_link.inject,
+        json!({"result":null,"id":req["id"],"new":true}).to_string(),
+    )
+    .unwrap();
     assert_eq!(f.await.unwrap().unwrap()["new"], true);
 }
 #[tokio::test]
@@ -148,37 +122,27 @@ async fn real_framer_never_writes() {
 }
 #[tokio::test]
 async fn notification_after_response_in_same_report_is_not_lost() {
-    struct BatchFramer;
-    impl Framer for BatchFramer {
-        fn encode(&self, p: &[u8]) -> Result<Vec<Report>, ProtoError> {
-            Ok(vec![p.to_vec()])
-        }
-        fn feed(&mut self, r: &[u8]) -> Result<Vec<Line>, ProtoError> {
-            Ok(r.split(|b| *b == b'\n').map(Vec::from).collect())
-        }
-        fn clear(&mut self) {}
-    }
     let (l, mut rx) = MockLink::new();
     let s = DeviceSession::new(
         l.clone(),
-        Box::new(BatchFramer),
+        Box::<mi_proto::NativeFramer>::default(),
         Arc::new(ReadOnlySchema),
         SessionConfig::default(),
     );
     let mut notices = s.notifications();
     let a = s.clone();
     let f = tokio::spawn(async move { a.read_identity().await });
-    let r: Value = serde_json::from_slice(&rx.recv().await.unwrap()).unwrap();
-    l.inject
-        .send(
-            format!(
-                "{}\n{}",
-                json!({"result":null,"id":r["id"]}),
-                json!({"method":"kb.radial"})
-            )
-            .into_bytes(),
+    let r: Value = serde_json::from_slice(&recv_request(&mut rx).await.unwrap()).unwrap();
+    send_frames(
+        &l.inject,
+        format!(
+            "{}\n{}",
+            json!({"result":null,"id":r["id"]}),
+            json!({"method":"kb.radial"})
         )
-        .unwrap();
+        .into_bytes(),
+    )
+    .unwrap();
     assert!(f.await.unwrap().is_ok());
     assert!(matches!(
         notices.try_recv().unwrap(),
@@ -193,9 +157,7 @@ async fn notification_after_response_in_same_report_is_not_lost() {
 async fn idle_notifications_are_received_without_a_request() {
     let (s, l, _) = setup(100);
     let mut notices = s.notifications();
-    l.inject
-        .send(br#"{"method":"kb.radial"}"#.to_vec())
-        .unwrap();
+    send_frames(&l.inject, br#"{"method":"kb.radial"}"#).unwrap();
     assert!(matches!(
         tokio::time::timeout(Duration::from_millis(100), notices.recv())
             .await
@@ -279,7 +241,7 @@ async fn exhausted_request_ids_end_the_session_and_require_reconnect() {
     let (link, mut requests) = MockLink::new();
     let s = DeviceSession::new(
         link.clone(),
-        Box::new(TestFramer),
+        Box::<mi_proto::NativeFramer>::default(),
         Arc::new(ReadOnlySchema),
         SessionConfig {
             timeout: Duration::from_secs(1),
@@ -288,11 +250,9 @@ async fn exhausted_request_ids_end_the_session_and_require_reconnect() {
     );
     let inject = link.inject.clone();
     let server = tokio::spawn(async move {
-        while let Some(r) = requests.recv().await {
+        while let Some(r) = recv_request(&mut requests).await {
             let v: Value = serde_json::from_slice(&r).unwrap();
-            inject
-                .send(json!({"id":v["id"],"result":null}).to_string().into_bytes())
-                .unwrap();
+            send_frames(&inject, json!({"id":v["id"],"result":null}).to_string()).unwrap();
         }
     });
     for _ in 0..999 {
@@ -346,7 +306,7 @@ async fn exhausted_request_preserves_reader_join_for_lifecycle_shutdown() {
     });
     let session = DeviceSession::new(
         delayed.clone(),
-        Box::new(TestFramer),
+        Box::<mi_proto::NativeFramer>::default(),
         Arc::new(ReadOnlySchema),
         SessionConfig::default(),
     );
@@ -376,7 +336,7 @@ async fn bounded_device_files_are_verified_before_snapshot_publication() {
     let (link, mut requests) = MockLink::new();
     let s = DeviceSession::new(
         link.clone(),
-        Box::new(TestFramer),
+        Box::<mi_proto::NativeFramer>::default(),
         Arc::new(ReadOnlySchema),
         SessionConfig {
             interval: Duration::ZERO,
@@ -387,7 +347,7 @@ async fn bounded_device_files_are_verified_before_snapshot_publication() {
     let inject = link.inject.clone();
     let server = tokio::spawn(async move {
         let mut offsets = vec![];
-        while let Some(r) = requests.recv().await {
+        while let Some(r) = recv_request(&mut requests).await {
             let r: Value = serde_json::from_slice(&r).unwrap();
             let result = if r["method"] == "device.status" {
                 json!({"version":"0.6.3"})
@@ -403,13 +363,7 @@ async fn bounded_device_files_are_verified_before_snapshot_publication() {
                 offsets.push(offset);
                 json!({"total_size":12466,"data":base64::engine::general_purpose::STANDARD.encode(&bytes[offset..offset+len])})
             };
-            inject
-                .send(
-                    json!({"id":r["id"],"result":result})
-                        .to_string()
-                        .into_bytes(),
-                )
-                .unwrap();
+            send_frames(&inject, json!({"id":r["id"],"result":result}).to_string()).unwrap();
             if r["method"] == "fs.list" && !offsets.is_empty() {
                 return offsets;
             }
@@ -428,9 +382,11 @@ async fn bounded_device_files_are_verified_before_snapshot_publication() {
 async fn input_monitor_observes_idle_notifications_without_requests_or_payloads() {
     let (s, l, mut requests) = setup(500);
     let mut monitor = s.subscribe_input();
-    l.inject
-        .send(br#"{"m":"kb.sa.inserttext","params":"private text"}"#.to_vec())
-        .unwrap();
+    send_frames(
+        &l.inject,
+        br#"{"m":"kb.sa.inserttext","params":"private text"}"#,
+    )
+    .unwrap();
     let event = tokio::time::timeout(Duration::from_secs(1), monitor.next())
         .await
         .unwrap()
@@ -453,13 +409,11 @@ async fn vendor_binding_candidate_is_readable_without_claiming_physical_input() 
         (1, crate::InputEventKind::CandidatePressed),
         (0, crate::InputEventKind::CandidateReleased),
     ] {
-        link.inject
-            .send(
-                json!({"m":"v.oai.hid","p":{"k":"AG00","act":act}})
-                    .to_string()
-                    .into_bytes(),
-            )
-            .unwrap();
+        send_frames(
+            &link.inject,
+            json!({"m":"v.oai.hid","p":{"k":"AG00","act":act}}).to_string(),
+        )
+        .unwrap();
         let event = monitor.next().await.unwrap();
         assert_eq!(event.kind, expected);
         assert_eq!(event.binding_id.as_deref(), Some("AG00"));
@@ -492,13 +446,12 @@ async fn candidate_variants_preserve_binding_identity_and_do_not_merge_or_count_
         ("AG12", 1),
     ];
     for (index, (binding, act)) in inputs.into_iter().enumerate() {
-        link.inject
-            .send(
-                json!({"method":"v.oai.hid","params":{"k":binding,"act":act,"future":"private"}})
-                    .to_string()
-                    .into_bytes(),
-            )
-            .unwrap();
+        send_frames(
+            &link.inject,
+            json!({"method":"v.oai.hid","params":{"k":binding,"act":act,"future":"private"}})
+                .to_string(),
+        )
+        .unwrap();
         let event = monitor.next().await.unwrap();
         assert_eq!(event.sequence, index as u64 + 1);
         assert_eq!(event.binding_id.as_deref(), Some(binding));
@@ -562,7 +515,7 @@ async fn malformed_and_other_generation_inputs_remain_unknown_without_false_rele
         json!({"m":"kb.sa.exec","p":{"k":"AG00","act":1}}),
     ]);
     for raw in inputs {
-        link.inject.send(raw.to_string().into_bytes()).unwrap();
+        send_frames(&link.inject, raw.to_string()).unwrap();
         let event = monitor.next().await.unwrap();
         assert_eq!(event.kind, crate::InputEventKind::UnknownNotification);
         assert_eq!(event.binding_id, None);
@@ -583,30 +536,25 @@ impl crate::InputDecoder for SyntheticInputDecoder {
 async fn input_gap_clears_pressed_state_and_requires_new_subscription() {
     let (s, l, mut requests) = setup(1000);
     let mut monitor = s.subscribe_input_with_decoder(Box::new(SyntheticInputDecoder));
-    l.inject
-        .send(br#"{"m":"test.synthetic"}"#.to_vec())
-        .unwrap();
+    send_frames(&l.inject, br#"{"m":"test.synthetic"}"#).unwrap();
     assert_eq!(
         monitor.next().await.unwrap().kind,
         crate::InputEventKind::Pressed
     );
     assert_eq!(monitor.pressed_switches(), ["synthetic-switch-a"]);
     for _ in 0..300 {
-        l.inject
-            .send(br#"{"m":"test.synthetic"}"#.to_vec())
-            .unwrap();
+        send_frames(&l.inject, br#"{"m":"test.synthetic"}"#).unwrap();
     }
     let session = s.clone();
     let barrier =
         tokio::spawn(async move { session.request(Method::SysVersion, Value::Null).await });
-    let request: Value = serde_json::from_slice(&requests.recv().await.unwrap()).unwrap();
-    l.inject
-        .send(
-            json!({"id":request["id"],"result":{}})
-                .to_string()
-                .into_bytes(),
-        )
-        .unwrap();
+    let request: Value =
+        serde_json::from_slice(&recv_request(&mut requests).await.unwrap()).unwrap();
+    send_frames(
+        &l.inject,
+        json!({"id":request["id"],"result":{}}).to_string(),
+    )
+    .unwrap();
     barrier.await.unwrap().unwrap();
     let gap = monitor.next().await.unwrap();
     assert_eq!(gap.kind, crate::InputEventKind::InputStreamGap);
@@ -617,9 +565,7 @@ async fn input_gap_clears_pressed_state_and_requires_new_subscription() {
     assert!(monitor.next().await.is_none());
     let mut rebuilt = s.subscribe_input();
     assert!(rebuilt.pressed_switches().is_empty());
-    l.inject
-        .send(br#"{"m":"unknown.current.firmware"}"#.to_vec())
-        .unwrap();
+    send_frames(&l.inject, br#"{"m":"unknown.current.firmware"}"#).unwrap();
     assert_eq!(
         rebuilt.next().await.unwrap().kind,
         crate::InputEventKind::UnknownNotification
@@ -631,16 +577,12 @@ async fn input_gap_clears_pressed_state_and_requires_new_subscription() {
 async fn disconnected_monitor_drops_buffered_old_session_events() {
     let (s, l, _) = setup(500);
     let mut monitor = s.subscribe_input();
-    l.inject
-        .send(br#"{"m":"test.synthetic"}"#.to_vec())
-        .unwrap();
+    send_frames(&l.inject, br#"{"m":"test.synthetic"}"#).unwrap();
     s.shutdown().await;
     assert!(monitor.next().await.is_none());
     let (new_session, link, _) = setup(500);
     let mut fresh = new_session.subscribe_input();
-    link.inject
-        .send(br#"{"m":"test.synthetic"}"#.to_vec())
-        .unwrap();
+    send_frames(&link.inject, br#"{"m":"test.synthetic"}"#).unwrap();
     assert_eq!(fresh.next().await.unwrap().session_id, new_session.id);
     assert_ne!(s.id, new_session.id);
     new_session.shutdown().await;
@@ -711,13 +653,11 @@ async fn unassociated_response_cannot_complete_request_or_become_notification() 
     let task =
         tokio::spawn(async move { pending.request(Method::DeviceStatus, Value::Null).await });
     requests.recv().await.unwrap();
-    link.inject
-        .send(
-            json!({"method":"kb.radial","result":{}})
-                .to_string()
-                .into_bytes(),
-        )
-        .unwrap();
+    send_frames(
+        &link.inject,
+        json!({"method":"kb.radial","result":{}}).to_string(),
+    )
+    .unwrap();
     assert!(matches!(task.await.unwrap(), Err(SessionError::Timeout)));
     assert!(notices.try_recv().is_err());
     assert!(session.terminal_failure().is_none());
@@ -781,29 +721,26 @@ async fn cancelled_read_retries_with_fresh_request_and_rejects_late_response() {
     let (session, link, mut requests) = setup(500);
     let first = session.clone();
     let cancelled = tokio::spawn(async move { first.read_identity_info().await });
-    let old: Value = serde_json::from_slice(&requests.recv().await.unwrap()).unwrap();
+    let old: Value = serde_json::from_slice(&recv_request(&mut requests).await.unwrap()).unwrap();
     cancelled.abort();
     assert!(cancelled.await.unwrap_err().is_cancelled());
     let next = session.clone();
     let retry = tokio::spawn(async move { next.read_identity_info().await });
-    let current: Value = serde_json::from_slice(&requests.recv().await.unwrap()).unwrap();
+    let current: Value =
+        serde_json::from_slice(&recv_request(&mut requests).await.unwrap()).unwrap();
     assert_ne!(old["id"], current["id"]);
-    link.inject
-        .send(
-            json!({"id": old["id"], "result": {"version": "old"}})
-                .to_string()
-                .into_bytes(),
-        )
-        .unwrap();
+    send_frames(
+        &link.inject,
+        json!({"id": old["id"], "result": {"version": "old"}}).to_string(),
+    )
+    .unwrap();
     tokio::task::yield_now().await;
     assert!(!retry.is_finished());
-    link.inject
-        .send(
-            json!({"id": current["id"], "result": {"version": "new"}})
-                .to_string()
-                .into_bytes(),
-        )
-        .unwrap();
+    send_frames(
+        &link.inject,
+        json!({"id": current["id"], "result": {"version": "new"}}).to_string(),
+    )
+    .unwrap();
     assert_eq!(
         retry.await.unwrap().unwrap().version.as_deref(),
         Some("new")
@@ -830,7 +767,7 @@ async fn stalled_report_write_is_bounded_and_requires_a_new_session() {
     let (link, _) = MockLink::new();
     let session = DeviceSession::new(
         Arc::new(StalledWriteLink(link, Arc::new(Notify::new()))),
-        Box::new(TestFramer),
+        Box::<mi_proto::NativeFramer>::default(),
         Arc::new(ReadOnlySchema),
         SessionConfig {
             timeout: Duration::from_millis(20),
@@ -856,7 +793,7 @@ async fn cancelling_incomplete_send_invalidates_session() {
     let started = Arc::new(Notify::new());
     let session = DeviceSession::new(
         Arc::new(StalledWriteLink(link, started.clone())),
-        Box::new(TestFramer),
+        Box::<mi_proto::NativeFramer>::default(),
         Arc::new(ReadOnlySchema),
         SessionConfig::default(),
     );
@@ -887,7 +824,7 @@ async fn verified_input_maps_observed_row0_order_joystick_sectors_and_merges_wid
         json!({"m":"v.oai.hid","p":{"k":"AG10","act":0}}),
         json!({"m":"v.oai.hid","p":{"k":"AG15","act":1}}),
     ] {
-        link.inject.send(raw.to_string().into_bytes()).unwrap();
+        send_frames(&link.inject, raw.to_string()).unwrap();
     }
     let e1 = monitor.next().await.unwrap();
     assert_eq!(e1.kind, crate::InputEventKind::Pressed);
@@ -978,7 +915,7 @@ async fn verified_input_decodes_stock_codex_act_enc_and_radial_joystick() {
         json!({"m":"v.oai.rad","p":{"a":0.75,"d":0.05}}),
         json!({"m":"v.oai.rad","p":{"a":5.0,"d":0.95}}),
     ] {
-        link.inject.send(raw.to_string().into_bytes()).unwrap();
+        send_frames(&link.inject, raw.to_string()).unwrap();
     }
 
     let wide_press = monitor.next().await.unwrap();
@@ -1047,7 +984,7 @@ async fn verified_input_decodes_stock_codex_act_enc_and_radial_joystick() {
         json!({"m":"v.oai.rad","p":{"a":0.0,"d":0.9}}),
         json!({"m":"v.oai.rad","p":{"a":0.0,"d":0.25}}),
     ] {
-        link.inject.send(raw.to_string().into_bytes()).unwrap();
+        send_frames(&link.inject, raw.to_string()).unwrap();
     }
     let roll_north = monitor.next().await.unwrap();
     assert_eq!(roll_north.kind, crate::InputEventKind::Pressed);
@@ -1082,7 +1019,7 @@ async fn ingress_watermark_precedes_decode_and_preserves_unread_radial_state() {
         json!({"m":"v.oai.rad","p":{"a":0.0,"d":0.0}}),
         json!({"m":"v.oai.rad","p":{"a":0.75,"d":0.9}}),
     ] {
-        link.inject.send(raw.to_string().into_bytes()).unwrap();
+        send_frames(&link.inject, raw.to_string()).unwrap();
     }
     tokio::time::timeout(Duration::from_secs(1), async {
         while session.input_watermark() < 2 {
@@ -1097,13 +1034,11 @@ async fn ingress_watermark_precedes_decode_and_preserves_unread_radial_state() {
     let unread_north = monitor.next().await.unwrap();
     assert_eq!(unread_north.ingress_sequence, cutoff);
     assert_eq!(unread_north.radial_center, Some(false));
-    link.inject
-        .send(
-            json!({"m":"v.oai.rad","p":{"a":0.0,"d":0.9}})
-                .to_string()
-                .into_bytes(),
-        )
-        .unwrap();
+    send_frames(
+        &link.inject,
+        json!({"m":"v.oai.rad","p":{"a":0.0,"d":0.9}}).to_string(),
+    )
+    .unwrap();
     let east = monitor.next().await.unwrap();
     assert!(east.ingress_sequence > cutoff);
     assert_eq!(east.radial_center, Some(false));
@@ -1150,7 +1085,7 @@ async fn encoded_readonly_requests_never_forward_ambiguous_original_bytes() {
             .exchange_encoded(&mut queue, "device.status", bytes)
             .await
     });
-    let bytes = tokio::time::timeout(Duration::from_millis(500), requests.recv())
+    let bytes = tokio::time::timeout(Duration::from_millis(500), recv_request(&mut requests))
         .await
         .unwrap()
         .unwrap();
@@ -1167,13 +1102,11 @@ async fn encoded_readonly_requests_never_forward_ambiguous_original_bytes() {
         .unwrap();
     assert_eq!(bytes, expected);
     assert!(!String::from_utf8(bytes).unwrap().contains("bootloader"));
-    link.inject
-        .send(
-            json!({"id":request["id"],"result":{}})
-                .to_string()
-                .into_bytes(),
-        )
-        .unwrap();
+    send_frames(
+        &link.inject,
+        json!({"id":request["id"],"result":{}}).to_string(),
+    )
+    .unwrap();
     assert!(task.await.unwrap().is_ok());
     session.shutdown().await;
 }
@@ -1260,13 +1193,11 @@ async fn radial_positions_preserve_continuous_motion_without_upgrading_candidate
         (0.125, 0.4, InputEventKind::UnknownNotification),
         (1.0, 0.0, InputEventKind::Released),
     ] {
-        link.inject
-            .send(
-                json!({"m":"v.oai.rad","p":{"a":angle,"d":distance}})
-                    .to_string()
-                    .into_bytes(),
-            )
-            .unwrap();
+        send_frames(
+            &link.inject,
+            json!({"m":"v.oai.rad","p":{"a":angle,"d":distance}}).to_string(),
+        )
+        .unwrap();
         let event = verified.next().await.unwrap();
         let position = event.radial_position.unwrap();
         assert_eq!(position.angle_turns, angle % 1.0);
@@ -1280,7 +1211,7 @@ async fn radial_positions_preserve_continuous_motion_without_upgrading_candidate
         json!({"m":"v.oai.rad","p":{"a":null,"d":0.9}}),
         json!({"m":"kb.radial","p":{"a":0.1,"d":0.9}}),
     ] {
-        link.inject.send(raw.to_string().into_bytes()).unwrap();
+        send_frames(&link.inject, raw.to_string()).unwrap();
         let event = verified.next().await.unwrap();
         assert!(event.radial_position.is_none());
         assert!(!event.action_eligible);
@@ -1311,7 +1242,7 @@ async fn verified_input_split_mode_emits_ag10_and_ag11_independently_and_toggles
         json!({"m":"v.oai.hid","p":{"k":"AG11","act":0}}),
         json!({"m":"v.oai.rad","p":{"a":0.25,"d":0.8}}),
     ] {
-        link.inject.send(raw.to_string().into_bytes()).unwrap();
+        send_frames(&link.inject, raw.to_string()).unwrap();
     }
 
     let p10 = monitor.next().await.unwrap();
@@ -1350,7 +1281,7 @@ async fn verified_input_split_mode_emits_ag10_and_ag11_independently_and_toggles
         json!({"m":"v.oai.hid","p":{"k":"AG11","act":0}}),
         json!({"m":"v.oai.hid","p":{"k":"AG10","act":0}}),
     ] {
-        link.inject.send(raw.to_string().into_bytes()).unwrap();
+        send_frames(&link.inject, raw.to_string()).unwrap();
     }
 
     let merged_press = monitor.next().await.unwrap();
@@ -1505,7 +1436,7 @@ async fn control_write_exhaustion_returns_device_rate_limited_without_disconnect
     ));
     let session = DeviceSession::new_with_budget(
         Arc::new(ExclusiveNativeLink(raw.clone())),
-        Box::new(TestFramer),
+        Box::<mi_proto::NativeFramer>::default(),
         Arc::new(ReadOnlySchema),
         SessionConfig {
             timeout: Duration::from_millis(200),
@@ -1516,7 +1447,7 @@ async fn control_write_exhaustion_returns_device_rate_limited_without_disconnect
 
     let responder_link = Arc::clone(&raw);
     let responder = tokio::spawn(async move {
-        while let Some(raw_req) = rx.recv().await {
+        while let Some(raw_req) = recv_request(&mut rx).await {
             let req: Value = serde_json::from_slice(&raw_req).unwrap();
             let id = req["id"].clone();
             let method = req["method"].as_str().unwrap();
@@ -1528,17 +1459,16 @@ async fn control_write_exhaustion_returns_device_rate_limited_without_disconnect
                 }),
                 _ => json!({}),
             };
-            responder_link
-                .inject
-                .send(
-                    serde_json::to_vec(&json!({
-                        "id": id,
-                        "method": method,
-                        "result": result
-                    }))
-                    .unwrap(),
-                )
-                .unwrap();
+            send_frames(
+                &responder_link.inject,
+                serde_json::to_vec(&json!({
+                    "id": id,
+                    "method": method,
+                    "result": result
+                }))
+                .unwrap(),
+            )
+            .unwrap();
         }
     });
 
@@ -1619,7 +1549,7 @@ async fn ble_spacing_wait_does_not_block_reads_and_urgent_clear_bypasses_soft_sp
     ));
     let session = DeviceSession::new_with_budget(
         Arc::new(ExclusiveNativeLink(raw.clone())),
-        Box::new(TestFramer),
+        Box::<mi_proto::NativeFramer>::default(),
         Arc::new(ReadOnlySchema),
         SessionConfig {
             timeout: Duration::from_millis(600),
@@ -1630,7 +1560,7 @@ async fn ble_spacing_wait_does_not_block_reads_and_urgent_clear_bypasses_soft_sp
 
     let responder_link = Arc::clone(&raw);
     let responder = tokio::spawn(async move {
-        while let Some(raw_req) = rx.recv().await {
+        while let Some(raw_req) = recv_request(&mut rx).await {
             let req: Value = serde_json::from_slice(&raw_req).unwrap();
             let id = req["id"].clone();
             let method = req["method"].as_str().unwrap();
@@ -1642,17 +1572,16 @@ async fn ble_spacing_wait_does_not_block_reads_and_urgent_clear_bypasses_soft_sp
                 }),
                 _ => json!({}),
             };
-            responder_link
-                .inject
-                .send(
-                    serde_json::to_vec(&json!({
-                        "id": id,
-                        "method": method,
-                        "result": result
-                    }))
-                    .unwrap(),
-                )
-                .unwrap();
+            send_frames(
+                &responder_link.inject,
+                serde_json::to_vec(&json!({
+                    "id": id,
+                    "method": method,
+                    "result": result
+                }))
+                .unwrap(),
+            )
+            .unwrap();
         }
     });
 
@@ -1720,7 +1649,7 @@ async fn multi_chunk_config_write_is_not_charged_per_chunk() {
     ));
     let session = DeviceSession::new_with_budget(
         Arc::new(ExclusiveNativeLink(raw.clone())),
-        Box::new(TestFramer),
+        Box::<mi_proto::NativeFramer>::default(),
         Arc::new(ReadOnlySchema),
         SessionConfig {
             timeout: Duration::from_millis(500),
@@ -1731,7 +1660,7 @@ async fn multi_chunk_config_write_is_not_charged_per_chunk() {
 
     let responder_link = Arc::clone(&raw);
     let responder = tokio::spawn(async move {
-        while let Some(raw_req) = rx.recv().await {
+        while let Some(raw_req) = recv_request(&mut rx).await {
             let req: Value = serde_json::from_slice(&raw_req).unwrap();
             let id = req["id"].clone();
             let method = req["method"].as_str().unwrap();
@@ -1739,17 +1668,16 @@ async fn multi_chunk_config_write_is_not_charged_per_chunk() {
                 "fs.txbegin" => json!({"tx": 7}),
                 _ => json!({"ok": true}),
             };
-            responder_link
-                .inject
-                .send(
-                    serde_json::to_vec(&json!({
-                        "id": id,
-                        "method": method,
-                        "result": result
-                    }))
-                    .unwrap(),
-                )
-                .unwrap();
+            send_frames(
+                &responder_link.inject,
+                serde_json::to_vec(&json!({
+                    "id": id,
+                    "method": method,
+                    "result": result
+                }))
+                .unwrap(),
+            )
+            .unwrap();
         }
     });
 

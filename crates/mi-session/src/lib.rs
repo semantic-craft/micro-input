@@ -4,7 +4,8 @@ mod input;
 pub use input::*;
 use mi_model::{DeviceConfig, Source};
 use mi_proto::{
-    Framer, HostNotification, Incoming, JsonCodec, Method, ProtoError, RpcCodec, RpcRequest,
+    CapabilityTier, Framer, HostNotification, Incoming, JsonCodec, Method, ProtoError, RpcMethod,
+    RpcRequest,
 };
 use mi_transport::{
     budget::{BudgetAcquireError, DeviceWriteBudget, WriteBudgetPolicy, WritePriority},
@@ -21,30 +22,10 @@ use std::{
 use tokio::sync::{broadcast, oneshot, Mutex as AsyncMutex, Notify};
 static SESSION_ID: AtomicU64 = AtomicU64::new(1);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum RpcTrafficClass {
-    ReadOnly,
-    ConfigChunk,
-    ControlWrite,
-}
+pub use mi_proto::RpcTrafficClass;
 
 pub fn classify_rpc_call(method: &str, is_write: bool) -> RpcTrafficClass {
-    match method {
-        "sys.version" | "device.status" | "fs.list" | "fs.read" | "fs.readbin" | "pm.state" => {
-            RpcTrafficClass::ReadOnly
-        }
-        "fs.writebin" | "fs.txbegin" | "fs.txcommit" => RpcTrafficClass::ConfigChunk,
-        "mouse.config" | "joystick.deadzone" | "pm.config" | "device.name" => {
-            if is_write {
-                RpcTrafficClass::ControlWrite
-            } else {
-                RpcTrafficClass::ReadOnly
-            }
-        }
-        "kb.pl.set" | "kb.sa.rgb" | "v.oai.thstatus" | "v.oai.rgbcfg" | "lights.preview"
-        | "sys.bootloader" => RpcTrafficClass::ControlWrite,
-        _ => RpcTrafficClass::ControlWrite,
-    }
+    RpcMethod::lookup(method).map_or(RpcTrafficClass::ControlWrite, |m| m.traffic(is_write))
 }
 
 pub fn classify_rpc_method(method: &str) -> RpcTrafficClass {
@@ -719,63 +700,27 @@ impl DeviceSession {
                 false
             }
         };
-        let is_native_mutation_method = matches!(
-            method,
-            "fs.writebin"
-                | "fs.txbegin"
-                | "fs.txcommit"
-                | "lights.preview"
-                | "v.oai.thstatus"
-                | "v.oai.rgbcfg"
-                | "sys.bootloader"
-        );
-        let native_mutation = mutation == Some(method)
-            && is_native_mutation_method
-            && self.link.backend() == mi_transport::LinkBackend::MacHidapi267Numbered
-            && self.link.is_exclusive_vendor();
-        if !synthetic && mutation == Some(method) && is_native_mutation_method && !native_mutation {
-            return Err(ProtoError::Unverified(
-                "native mutations require exclusive 267-byte vendor link",
-            )
-            .into());
-        }
-        let is_v070_method = matches!(
-            method,
-            "mouse.config"
-                | "joystick.deadzone"
-                | "kb.pl.set"
-                | "pm.config"
-                | "pm.state"
-                | "device.name"
-                | "kb.sa.rgb"
-        );
-        let v070_capability = is_v070_method
-            && mutation == Some(method)
-            && self.link.is_exclusive_vendor()
-            && self.link.backend() == mi_transport::LinkBackend::MacHidapi267Numbered
-            && self
-                .observed_firmware_version()
-                .as_deref()
-                .is_some_and(mi_model::supports_v070_hardware_capabilities);
-        if is_v070_method && !v070_capability {
-            return Err(ProtoError::Unverified(
-                "0.7.0 hardware capabilities require exclusive 267-byte vendor link on >= 0.7.0-rc.16 firmware",
-            )
-            .into());
-        }
-        if native_mutation && method == "sys.bootloader" {
-            self.validate_firmware_bootloader_request(q.next_id, &encoded)?;
-        }
-        if !synthetic && !native_mutation && !v070_capability {
+        let descriptor = RpcMethod::lookup(method);
+        let tier = descriptor.map(|m| m.tier);
+        let v070_capability = tier == Some(CapabilityTier::V070Capability);
+        let native_mutation =
+            tier == Some(CapabilityTier::NativeMutation) && mutation == Some(method);
+        if v070_capability {
+            if mutation != Some(method) {
+                return Err(ProtoError::Unverified("expected typed 0.7.0 command").into());
+            }
+            self.require_v070_capable()?;
+        } else if native_mutation {
+            self.require_native_mutation_link()?;
+            if method == "sys.bootloader" {
+                self.validate_firmware_bootloader_request(q.next_id, &encoded)?;
+            }
+        } else if !synthetic {
+            let readonly = descriptor
+                .and_then(|m| m.read_method)
+                .ok_or(ProtoError::Unverified("native mutations remain disabled"))?;
             let request: Value = serde_json::from_slice(&encoded)
                 .map_err(|_| ProtoError::Invalid("invalid encoded request".into()))?;
-            let readonly = match method {
-                "sys.version" => Method::SysVersion,
-                "device.status" => Method::DeviceStatus,
-                "fs.list" => Method::FsList,
-                "fs.readbin" => Method::FsReadbin,
-                _ => return Err(ProtoError::Unverified("native mutations remain disabled").into()),
-            };
             if request
                 != serde_json::json!({"id":q.next_id,"method":method,"params":request["params"]})
             {
@@ -1116,3 +1061,47 @@ pub use config_write::SixLayerSnapshotCheck;
 
 pub mod lighting_preview;
 pub mod v070_hardware;
+
+// Shared by the session and workbench test devices. Keep HID reports on
+// the link and expose complete JSON messages only to the mock responders.
+#[doc(hidden)]
+pub mod test_support {
+    use mi_proto::{Framer, NativeFramer};
+    use tokio::sync::mpsc::{error::SendError, UnboundedSender};
+
+    pub fn send_frames(
+        tx: &UnboundedSender<Vec<u8>>,
+        payload: impl AsRef<[u8]>,
+    ) -> Result<(), SendError<Vec<u8>>> {
+        for report in NativeFramer::default().encode(payload.as_ref()).unwrap() {
+            assert_eq!(report.len(), 64);
+            tx.send(report)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn recv_request(
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+    ) -> Option<Vec<u8>> {
+        let requests = NativeRequests::default();
+        while let Some(report) = rx.recv().await {
+            let mut lines = requests.feed(&report);
+            if let Some(line) = lines.pop() {
+                assert!(lines.is_empty(), "expected one request per batch");
+                return Some(line);
+            }
+        }
+        None
+    }
+
+    #[derive(Default)]
+    pub struct NativeRequests(std::sync::Mutex<NativeFramer>);
+
+    impl NativeRequests {
+        pub fn feed(&self, report: &[u8]) -> Vec<Vec<u8>> {
+            assert_eq!(report.len(), 64);
+            self.0.lock().unwrap().feed(report).unwrap()
+        }
+    }
+}

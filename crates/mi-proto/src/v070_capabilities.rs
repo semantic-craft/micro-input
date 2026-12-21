@@ -647,7 +647,7 @@ mod tests {
     use super::*;
     use crate::{
         validate_read_only, Framer, HostNotification, Incoming, JsonCodec, Method, NativeFramer,
-        RpcCodec, RpcRequest,
+        RpcRequest,
     };
     use serde_json::json;
 
