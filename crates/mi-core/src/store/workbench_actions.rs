@@ -573,6 +573,7 @@ impl WorkbenchStore {
         self.document_store
             .update(|draft| draft.undo(redo))
             .map_err(WorkbenchError::Storage)?;
+        self.slot_role_overrides.clear();
         self.ensure_selected_profile_visible();
         self.normalize_surface_for_current_layer();
         self.sync_lighting_preview_after_document_change();
@@ -765,6 +766,7 @@ impl WorkbenchStore {
                         Ok(())
                     })
                     .map_err(WorkbenchError::Storage)?;
+                self.slot_role_overrides.clear();
                 self.end_lighting_preview(LightingPreviewStopReason::ContextChanged);
                 self.sync_routing_snapshot();
                 self.prepare_desktop_profiles()?;
@@ -780,6 +782,7 @@ impl WorkbenchStore {
             }
             BackupCommand::ReturnToHostDocument => {
                 self.document_store.return_to_host();
+                self.slot_role_overrides.clear();
                 self.sync_routing_snapshot();
                 self.v070_hardware.device_layer_override = None;
                 self.ensure_selected_profile_visible();

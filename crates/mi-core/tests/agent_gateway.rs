@@ -2569,3 +2569,117 @@ fn background_binding_preserves_explicit_roles_across_layer_switches() {
         assert_slot_zero(&store, layer, role);
     }
 }
+
+#[test]
+fn undo_and_redo_background_binding_restore_canvas_and_inspector_roles() {
+    use mi_core::{CanvasAction, InspectorAction, KeycapRole};
+
+    fn act(store: &mut WorkbenchStore, intent: &str, args: Value) -> Value {
+        let response = store.handle_agent_rpc(AgentRpcRequest::new(act_req(
+            intent, args, None, false, None,
+        )));
+        assert!(response.ok, "{intent}: {:?}", response.error);
+        response.result.unwrap()["outcome"].clone()
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = WorkbenchStore::open_isolated(dir.path()).unwrap();
+    let doc = &store.document_store.draft.document;
+    let codex = doc
+        .editable
+        .graph
+        .profiles
+        .iter()
+        .find(|(_, p)| p.name == mi_model::preset::LOCAL_CODEX_PROFILE_NAME)
+        .map(|(id, _)| id.clone())
+        .unwrap();
+    act(&mut store, "switch_profile", json!({"profile_id":codex}));
+    let a = act(&mut store, "create_layer", json!({"name":"Layer A"}));
+    let first = a["created_layer_id"].as_str().unwrap();
+    store
+        .dispatch_canvas_action(CanvasAction::SelectLayer(first.to_owned()))
+        .unwrap();
+    let b = act(&mut store, "create_layer", json!({"name":"Layer B"}));
+    let second = b["created_layer_id"].as_str().unwrap();
+
+    let bind_and_undo = |store: &mut WorkbenchStore| {
+        assert_eq!(store.selected_layer_id(), Some(first));
+        act(
+            store,
+            "bind_slot_action",
+            json!({"layer_id":second,"slot":0,"action_id":"slot-open-0"}),
+        );
+        assert_eq!(store.selected_layer_id(), Some(first));
+        act(store, "undo", json!({}));
+        act(
+            store,
+            "bind_slot_action",
+            json!({"layer_id":first,"slot":0,"action_id":"save"}),
+        );
+        store
+            .dispatch_canvas_action(CanvasAction::SelectLayer(second.to_owned()))
+            .unwrap();
+        store
+            .dispatch_inspector_action(InspectorAction::SelectSlot(0))
+            .unwrap();
+        let view = store.projection();
+        assert_eq!(view.canvas.selected_layer_id.as_deref(), Some(second));
+        let inspector = view.inspector.editable().unwrap();
+        assert_eq!(inspector.selected_logical_slot, 0);
+        assert_eq!(inspector.bound_action_id, None);
+        assert_eq!(view.canvas.keycap_cells[0].slot_role, "ActionKey");
+        assert_eq!(inspector.slot_role, KeycapRole::ActionKey);
+    };
+    bind_and_undo(&mut store);
+
+    // The first save edit clears redo. Repeating it is a no-op, preserving B's redo.
+    store
+        .dispatch_canvas_action(CanvasAction::SelectLayer(first.to_owned()))
+        .unwrap();
+    bind_and_undo(&mut store);
+    act(&mut store, "redo", json!({}));
+    let view = store.projection();
+    assert_eq!(view.canvas.selected_layer_id.as_deref(), Some(second));
+    let inspector = view.inspector.editable().unwrap();
+    assert_eq!(inspector.selected_logical_slot, 0);
+    assert_eq!(inspector.bound_action_id.as_deref(), Some("slot-open-0"));
+    assert_eq!(view.canvas.keycap_cells[0].slot_role, "TaskKey");
+    assert_eq!(inspector.slot_role, KeycapRole::TaskKey);
+}
+
+#[test]
+fn binding_session_action_by_graph_id_keeps_task_role() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = WorkbenchStore::open_isolated(dir.path()).unwrap();
+    let bind = |store: &mut WorkbenchStore, id: &str| {
+        let response = store.handle_agent_rpc(AgentRpcRequest::new(act_req(
+            "bind_slot_action",
+            json!({"slot":0,"action_id":id}),
+            None,
+            false,
+            None,
+        )));
+        assert!(response.ok, "{:?}", response.error);
+    };
+    store
+        .dispatch_inspector_action(mi_core::InspectorAction::SelectSlot(0))
+        .unwrap();
+    bind(&mut store, "slot-open-0");
+    let graph = &store.document_store.draft.document.editable.graph;
+    let layer = &graph.layers[store.selected_layer_id().unwrap()];
+    let graph_id = layer
+        .controls
+        .values()
+        .find(|binding| binding.logical_control == "logical-0")
+        .unwrap()
+        .action_id
+        .clone()
+        .unwrap();
+    bind(&mut store, &graph_id);
+    let view = store.projection();
+    assert_eq!(view.canvas.keycap_cells[0].slot_role, "TaskKey");
+    assert_eq!(
+        view.inspector.editable().unwrap().slot_role,
+        mi_core::KeycapRole::TaskKey
+    );
+}

@@ -623,6 +623,15 @@ impl WorkbenchStore {
         let action = action_id
             .map(|id| self.resolve_action_by_id(id))
             .transpose()?;
+        let is_session_action = slot < 6
+            && action.as_ref().is_some_and(|a| {
+                a.id.starts_with("slot-open-")
+                    || a.id.starts_with("cockpit-slot-")
+                    || a.payload
+                        .get("command")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|c| c.starts_with("slot-open:"))
+            });
         self.document_store
             .update(|draft| match (hold, action) {
                 (true, Some(_))
@@ -639,7 +648,7 @@ impl WorkbenchStore {
             })
             .map_err(WorkbenchError::Storage)?;
         if !hold {
-            let role = if slot < 6 && action_id.is_some_and(|id| id.starts_with("slot-open-")) {
+            let role = if is_session_action {
                 KeycapRole::TaskKey
             } else {
                 KeycapRole::ActionKey
