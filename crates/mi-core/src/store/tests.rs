@@ -474,31 +474,31 @@ mod store_unit_tests {
             .expect("idle CCW turn enters model picker");
         assert_eq!(turn_receipt.detail, "antigravity/model-picker-prev");
 
-        let closed_receipt = HostActionReceipt {
-            action_type: "agent_command".into(),
-            binding_id: "ENC_CLK".into(),
-            detail: "antigravity/model-picker-already-closed".into(),
-            outcome: "executed".into(),
-            profile_id: ag_id.clone(),
-            target: "antigravity".into(),
-            text_byte_len: None,
-            timestamp_ms: 1,
-        };
-        assert_eq!(
-            store.finalize_encoder_confirm_outcome(Some(&closed_receipt)),
-            crate::encoder_model_picker::ConfirmExecutionDisposition::FallbackToShortPress
-        );
-
-        let fallback_search = store
-            .execute_encoder_short_press(&ag_id, 1, t0 + Duration::from_millis(680))
-            .expect("already-closed confirm falls through to slot 15 search");
-        assert_eq!(fallback_search.detail, "antigravity/search");
-        assert_eq!(
-            store
-                .encoder_model_picker
-                .active_kind(t0 + Duration::from_millis(680)),
-            Some(crate::encoder_model_picker::EncoderOverlayKind::SearchConversations)
-        );
+        for marker in [
+            "model-picker-already-closed",
+            "subagent-picker-already-closed",
+        ] {
+            // The isolated executor echoes the command as a simulated receipt detail.
+            let step = crate::encoder_model_picker::EncoderStep::Confirm(
+                ag_id.clone(),
+                ResolvedHostAction::AgentCommand {
+                    adapter: "antigravity".into(),
+                    command: marker.into(),
+                },
+            );
+            let before = store.dispatched_receipts().len();
+            let now = t0 + Duration::from_millis(680);
+            let fallback = store
+                .run_encoder_step(step, &ag_id, "ENC_CLK", 1, now, true)
+                .expect("closed confirm falls through to short press");
+            assert_eq!(fallback.detail, "antigravity/search");
+            assert_eq!(fallback.outcome, "simulated");
+            assert_eq!(store.dispatched_receipts().len(), before + 1);
+            assert_eq!(
+                store.encoder_model_picker.active_kind(now),
+                Some(crate::encoder_model_picker::EncoderOverlayKind::SearchConversations)
+            );
+        }
     }
 
     #[test]
@@ -579,7 +579,7 @@ mod store_unit_tests {
 
         let t1 = t0 + Duration::from_millis(200);
         let direct_search = store
-            .execute_resolved_physical_action_with_session(
+            .execute_resolved_physical_action_with_session_commit(
                 &dsh_id,
                 "AG00",
                 1,
@@ -587,6 +587,7 @@ mod store_unit_tests {
                     adapter: "host".into(),
                     command: "search".into(),
                 },
+                true,
             )
             .expect("host/search resolves via profile target adapter");
         assert_eq!(direct_search.detail, "dsh-desktop/search");

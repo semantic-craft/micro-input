@@ -189,65 +189,9 @@ pub(super) fn execute_clicks(
     }
 }
 
-struct PendingSixLayerEncoderHold {
-    hold_generation: u64,
-    control_layer: u8,
-    profile_id: String,
-    hold_action: ResolvedHostAction,
-    adapter: Option<String>,
-    target_overlay_kind: Option<crate::encoder_model_picker::EncoderOverlayKind>,
+struct PressAdmission {
     admission: ExecutionAdmission,
     input_generation: String,
-}
-
-#[allow(clippy::too_many_arguments)]
-fn dispatch_hold_action(
-    picker: &mut crate::encoder_model_picker::EncoderModelPicker,
-    overlay_kind: Option<crate::encoder_model_picker::EncoderOverlayKind>,
-    profile_id: &str,
-    hold_action: &ResolvedHostAction,
-    action_adapter: Option<String>,
-    admission: ExecutionAdmission,
-    control_layer: u8,
-    at: Instant,
-    routing: &Mutex<RoutingContext>,
-    receipts: &std::sync::mpsc::SyncSender<mi_macos::HostActionReceipt>,
-    receiver: &UserCommandReceiver,
-    active_picker_context: &mut Option<(u8, String, Option<String>)>,
-    execute: &mut dyn FnMut(
-        &str,
-        &str,
-        &ResolvedHostAction,
-        ExecutionAdmission,
-    ) -> mi_macos::HostActionReceipt,
-) -> bool {
-    let must_esc = picker.prepare_for_hold_action(overlay_kind);
-    if must_esc {
-        if let Some(ref adapter) = action_adapter {
-            let cancel_action = crate::encoder_model_picker::ModelPickerCommand::ModelPickerCancel
-                .into_host_action(adapter.clone());
-            let _ = execute(profile_id, "ENC_CLK", &cancel_action, admission);
-        }
-    }
-    let receipt = execute(profile_id, "ENC_CLK", hold_action, admission);
-    let executed_ok = receipt.outcome == "executed";
-    if receipts.try_send(receipt).is_err() {
-        receiver.invalidate("执行回执积压，输入已暂停");
-        return false;
-    }
-    let adapter = action_adapter.unwrap_or_else(|| "antigravity".to_string());
-    let transition = picker.apply_hold_execution_outcome(adapter, overlay_kind, executed_ok, at);
-    match transition {
-        crate::encoder_model_picker::OverlayTransition::Entered(_) => {
-            let current_bundle = routing.lock().unwrap().bundle_id.clone();
-            *active_picker_context = Some((control_layer, profile_id.to_string(), current_bundle));
-        }
-        crate::encoder_model_picker::OverlayTransition::Cancelled
-        | crate::encoder_model_picker::OverlayTransition::None => {
-            *active_picker_context = None;
-        }
-    }
-    true
 }
 
 struct CursorHold {
@@ -331,12 +275,10 @@ pub(super) fn execute_clicks_with_encoder_picker_wait(
     wake: impl Fn(),
 ) {
     use crate::encoder_model_picker::{
-        ConfirmExecutionDisposition, EncoderHoldTimerOutcome, EncoderModelPicker,
-        EncoderOverlayKind, EncoderReleaseOutcome, EncoderTurnOutcome, OverlayTransition,
-        ENCODER_HOLD_THRESHOLD,
+        EncoderModelPicker, EncoderResult, EncoderRoute, EncoderStep,
     };
 
-    let mut picker = EncoderModelPicker::new();
+    let mut picker = EncoderModelPicker::<PressAdmission>::default();
     let mut cursor_hold: Option<CursorHold> = None;
     let cursor_release = ResolvedHostAction::AgentCommand {
         adapter: "cursor".into(),
@@ -346,8 +288,50 @@ pub(super) fn execute_clicks_with_encoder_picker_wait(
         adapter: "cursor".into(),
         command: "push-to-talk".into(),
     };
-    let mut pending_hold: Option<PendingSixLayerEncoderHold> = None;
-    let mut active_picker_context: Option<(u8, String, Option<String>)> = None;
+
+    let dispatch = |picker: &mut EncoderModelPicker<PressAdmission>,
+                    step: EncoderStep,
+                    binding: &str,
+                    at: Instant,
+                    admission: ExecutionAdmission,
+                    check: &mut dyn FnMut() -> Result<(), String>,
+                    execute: &mut dyn FnMut(
+        &str,
+        &str,
+        &ResolvedHostAction,
+        ExecutionAdmission,
+    ) -> mi_macos::HostActionReceipt| {
+        if let Some(action) = step.action() {
+            if !policy.admits(admission, action) {
+                if matches!(step, EncoderStep::Hold(..)) {
+                    picker.cancel();
+                }
+                return Ok(false);
+            }
+            if let Err(error) = check() {
+                receiver.invalidate(&error);
+                return Err(());
+            }
+            if stop.load(Ordering::Acquire) || receiver.failure().is_some() {
+                return Err(());
+            }
+        }
+        match picker.run(step, at, |profile, action| {
+            Some(execute(profile, binding, action, admission))
+        }) {
+            EncoderResult::Slot => Ok(true),
+            EncoderResult::Handled(receipt, _) => {
+                if let Some(receipt) = receipt {
+                    if receipts.try_send(receipt).is_err() {
+                        receiver.invalidate("执行回执积压，输入已暂停");
+                        wake();
+                        return Err(());
+                    }
+                }
+                Ok(false)
+            }
+        }
+    };
 
     let mut needs_wake = false;
     while !stop.load(Ordering::Acquire) {
@@ -378,95 +362,36 @@ pub(super) fn execute_clicks_with_encoder_picker_wait(
             }
             needs_wake = true;
         }
-        if !policy.state.lock().unwrap().enabled {
-            if picker.hold_state().is_some()
-                || picker.active_session().is_some()
-                || pending_hold.is_some()
-            {
+        if !policy.state.lock().unwrap().enabled
+            || picker.active_route().is_some_and(|route| {
+                let ctx = routing.lock().unwrap();
+                ctx.effective_profile_id_str(plan, route.layer) != Some(&route.profile_id)
+                    || ctx.bundle_id != route.bundle_id
+            })
+        {
+            picker.cancel();
+        }
+        picker.expire_if_idle(loop_now);
+        if let Some((_, _, token)) = picker.due_hold(loop_now) {
+            if token.input_generation != receiver.generation() {
                 picker.cancel();
-                pending_hold = None;
-                active_picker_context = None;
-            }
-        } else {
-            if let Some((active_layer, ref active_profile, ref active_bundle)) =
-                active_picker_context
-            {
-                let (current_eff_profile, current_bundle) = {
-                    let ctx = routing.lock().unwrap();
-                    (
-                        ctx.effective_profile_id(plan, active_layer),
-                        ctx.bundle_id.clone(),
-                    )
-                };
-                if current_eff_profile.as_deref() != Some(active_profile.as_str())
-                    || &current_bundle != active_bundle
+            } else {
+                let admission = token.admission;
+                let step = picker.timer(loop_now);
+                if dispatch(
+                    &mut picker,
+                    step,
+                    "ENC_CLK",
+                    loop_now,
+                    admission,
+                    &mut check_connection,
+                    &mut execute,
+                )
+                .is_err()
                 {
-                    picker.cancel();
-                    pending_hold = None;
-                    active_picker_context = None;
+                    return;
                 }
-            }
-            if picker.expire_if_idle(loop_now).is_some() {
-                active_picker_context = None;
-            }
-            let due_hold = pending_hold.as_ref().is_some_and(|ctx| {
-                picker.hold_state().is_some_and(|hold| {
-                    hold.hold_generation == ctx.hold_generation
-                        && !hold.hold_fired
-                        && !hold.turned_while_pressed
-                        && loop_now.saturating_duration_since(hold.pressed_at)
-                            >= ENCODER_HOLD_THRESHOLD
-                })
-            });
-            if due_hold {
-                let hold_ctx = pending_hold.take().unwrap();
-                if hold_ctx.input_generation == receiver.generation() {
-                    if let EncoderHoldTimerOutcome::FiredHold { overlay_kind, .. } = picker
-                        .on_hold_timer_with_picker_mode(
-                            hold_ctx.hold_generation,
-                            hold_ctx.adapter.as_deref(),
-                            true,
-                            hold_ctx.target_overlay_kind,
-                            loop_now,
-                        )
-                    {
-                        let hold_action = hold_ctx.hold_action;
-                        if policy.admits(hold_ctx.admission, &hold_action) {
-                            if let Err(error) = check_connection() {
-                                receiver.invalidate(&error);
-                                return;
-                            }
-                            if stop.load(Ordering::Acquire) || receiver.failure().is_some() {
-                                return;
-                            }
-                            if !dispatch_hold_action(
-                                &mut picker,
-                                overlay_kind,
-                                &hold_ctx.profile_id,
-                                &hold_action,
-                                hold_ctx.adapter,
-                                hold_ctx.admission,
-                                hold_ctx.control_layer,
-                                loop_now,
-                                routing,
-                                receipts,
-                                receiver,
-                                &mut active_picker_context,
-                                &mut execute,
-                            ) {
-                                wake();
-                                return;
-                            }
-                            needs_wake = true;
-                        } else {
-                            picker.cancel();
-                            active_picker_context = None;
-                        }
-                    }
-                } else {
-                    picker.cancel();
-                    active_picker_context = None;
-                }
+                needs_wake = true;
             }
         }
 
@@ -476,7 +401,6 @@ pub(super) fn execute_clicks_with_encoder_picker_wait(
         }
 
         let has_active_timers = cursor_hold.is_some()
-            || pending_hold.is_some()
             || picker.hold_state().is_some()
             || picker.active_session().is_some();
         let wait_timeout = has_active_timers.then_some(Duration::from_millis(5));
@@ -564,249 +488,69 @@ pub(super) fn execute_clicks_with_encoder_picker_wait(
             }
         }
 
-        let current_eff_profile = context.effective_profile_id(plan, control_layer);
-        if let Some((active_layer, ref active_profile, _)) = active_picker_context {
-            if active_layer != control_layer
-                || current_eff_profile.as_deref() != Some(active_profile.as_str())
-            {
-                picker.cancel();
-                pending_hold = None;
-                active_picker_context = None;
-            }
+        let profile = context.effective_profile_id_str(plan, control_layer);
+        if picker
+            .active_route()
+            .is_some_and(|route| route.layer != control_layer || profile != Some(&route.profile_id))
+        {
+            picker.cancel();
         }
-
+        let route = |profile_id: String| EncoderRoute {
+            profile_id,
+            layer: control_layer,
+            bundle_id: context.bundle_id.clone(),
+        };
         let layer_adapter = context.resolve_layer_adapter(plan, control_layer);
-        let resolved_hold = context.resolve_encoder_hold(plan, control_layer);
-
-        if binding == "ENC_CLK" {
+        let adapter = layer_adapter.map(|(_, a)| a);
+        let at = event.received_at;
+        let step = if binding == "ENC_CLK" {
             match input_event.kind {
                 mi_session::InputEventKind::Pressed => {
                     if event.is_expired_at(Instant::now()) {
                         continue;
                     }
-                    if resolved_hold.is_some() || picker.is_active(event.received_at) {
-                        let hold_gen = picker.on_encoder_press(0, event.received_at);
-                        pending_hold = resolved_hold.map(|(prof_id, hold_action)| {
-                            let target_overlay_kind = EncoderOverlayKind::from_action(&hold_action);
-                            let action_adapter = match &hold_action {
-                                ResolvedHostAction::AgentCommand { adapter, .. }
-                                    if matches!(
-                                        adapter.as_str(),
-                                        "antigravity" | "codex" | "dsh-desktop"
-                                    ) =>
-                                {
-                                    Some(adapter.clone())
-                                }
-                                _ => layer_adapter.map(|(_, a)| a.to_owned()),
-                            };
-                            PendingSixLayerEncoderHold {
-                                hold_generation: hold_gen,
-                                control_layer,
-                                profile_id: prof_id,
-                                hold_action,
-                                adapter: action_adapter,
-                                target_overlay_kind,
-                                admission,
-                                input_generation: event.generation.clone(),
-                            }
-                        });
-                        continue;
-                    }
-                }
-                mi_session::InputEventKind::Released => {
-                    if picker.hold_state().is_none() {
-                        pending_hold = None;
-                        continue;
-                    }
-                    let saved_hold = pending_hold.take();
-                    let hold_entry = saved_hold
-                        .map(|h| {
-                            (
-                                h.profile_id,
-                                h.hold_action,
-                                h.adapter,
-                                h.target_overlay_kind,
-                            )
-                        })
-                        .or_else(|| {
-                            resolved_hold.map(|(prof_id, act)| {
-                                let target_kind = EncoderOverlayKind::from_action(&act);
-                                let ad = match &act {
-                                    ResolvedHostAction::AgentCommand { adapter, .. }
-                                        if matches!(
-                                            adapter.as_str(),
-                                            "antigravity" | "codex" | "dsh-desktop"
-                                        ) =>
-                                    {
-                                        Some(adapter.clone())
-                                    }
-                                    _ => layer_adapter.map(|(_, a)| a.to_owned()),
-                                };
-                                (prof_id, act, ad, target_kind)
-                            })
-                        });
-                    let release_adapter = hold_entry
-                        .as_ref()
-                        .and_then(|(_, _, ad, _)| ad.as_deref())
-                        .or_else(|| layer_adapter.map(|(_, a)| a));
-                    let has_hold_action = hold_entry.is_some();
-                    let target_overlay_kind = hold_entry.as_ref().and_then(|(_, _, _, k)| *k);
-                    match picker.on_encoder_release_with_picker_mode(
+                    let (profile_id, action) =
+                        match context.resolve_encoder_hold(plan, control_layer) {
+                            Some((id, action)) => (id, Some(action)),
+                            None => (profile.unwrap_or_default().into(), None),
+                        };
+                    picker.press(
                         0,
-                        release_adapter,
-                        has_hold_action,
-                        target_overlay_kind,
-                        event.received_at,
-                    ) {
-                        EncoderReleaseOutcome::Consumed => continue,
-                        EncoderReleaseOutcome::FiredHold { overlay_kind, .. } => {
-                            let Some((profile_id, hold_action, action_adapter, _)) = hold_entry
-                            else {
-                                continue;
-                            };
-                            if !policy.admits(admission, &hold_action) {
-                                picker.cancel();
-                                active_picker_context = None;
-                                continue;
-                            }
-                            if let Err(error) = check_connection() {
-                                receiver.invalidate(&error);
-                                return;
-                            }
-                            if stop.load(Ordering::Acquire) || receiver.failure().is_some() {
-                                return;
-                            }
-                            if !dispatch_hold_action(
-                                &mut picker,
-                                overlay_kind,
-                                &profile_id,
-                                &hold_action,
-                                action_adapter,
-                                admission,
-                                control_layer,
-                                event.received_at,
-                                routing,
-                                receipts,
-                                receiver,
-                                &mut active_picker_context,
-                                &mut execute,
-                            ) {
-                                return;
-                            }
-                            continue;
-                        }
-                        EncoderReleaseOutcome::ModelPickerConfirm { adapter, command } => {
-                            let profile_id = active_picker_context
-                                .take()
-                                .map(|(_, p, _)| p)
-                                .or_else(|| layer_adapter.map(|(p, _)| p.to_owned()))
-                                .or_else(|| current_eff_profile.clone());
-                            let Some(profile_id) = profile_id else {
-                                continue;
-                            };
-                            let confirm_action = command.into_host_action(adapter);
-                            if !policy.admits(admission, &confirm_action) {
-                                continue;
-                            }
-                            if let Err(error) = check_connection() {
-                                receiver.invalidate(&error);
-                                return;
-                            }
-                            if stop.load(Ordering::Acquire) || receiver.failure().is_some() {
-                                return;
-                            }
-                            let receipt =
-                                execute(&profile_id, "ENC_CLK", &confirm_action, admission);
-                            let disposition = picker.apply_confirm_execution_outcome(
-                                receipt.succeeded(),
-                                &receipt.detail,
-                            );
-                            if disposition != ConfirmExecutionDisposition::FallbackToShortPress {
-                                if receipts.try_send(receipt).is_err() {
-                                    receiver.invalidate("执行回执积压，输入已暂停");
-                                    return;
-                                }
-                                continue;
-                            }
-                        }
-                        EncoderReleaseOutcome::ShortPress => {}
-                    }
+                        at,
+                        route(profile_id),
+                        action,
+                        adapter,
+                        PressAdmission {
+                            admission,
+                            input_generation: event.generation.clone(),
+                        },
+                    )
                 }
+                mi_session::InputEventKind::Released => picker.release(0, at),
                 _ => continue,
             }
         } else if event.released {
             continue;
-        }
-
-        if matches!(binding, "AG13" | "AG14") {
-            let clockwise = binding == "AG14";
-            match picker.on_encoder_turn(clockwise, event.received_at) {
-                EncoderTurnOutcome::NormalSlot => {}
-                EncoderTurnOutcome::FastScroll { clockwise } => {
-                    pending_hold = None;
-                    let (profile_id, adapter) = match layer_adapter {
-                        Some((p, a)) => (p.to_owned(), a.to_owned()),
-                        None => match current_eff_profile.clone() {
-                            Some(p) => (p, "host".to_owned()),
-                            None => continue,
-                        },
-                    };
-                    let scroll_action = ResolvedHostAction::AgentCommand {
-                        adapter,
-                        command: if clockwise {
-                            "scroll-down-fast".into()
-                        } else {
-                            "scroll-up-fast".into()
-                        },
-                    };
-                    if !policy.admits(admission, &scroll_action) {
-                        continue;
-                    }
-                    if let Err(error) = check_connection() {
-                        receiver.invalidate(&error);
-                        return;
-                    }
-                    if stop.load(Ordering::Acquire) || receiver.failure().is_some() {
-                        return;
-                    }
-                    let receipt = execute(&profile_id, binding, &scroll_action, admission);
-                    if receipts.try_send(receipt).is_err() {
-                        receiver.invalidate("执行回执积压，输入已暂停");
-                        return;
-                    }
-                    continue;
-                }
-                EncoderTurnOutcome::ModelPicker(cmd) => {
-                    let Some(adapter) = picker.active_adapter(event.received_at).map(str::to_owned)
-                    else {
-                        continue;
-                    };
-                    let Some(profile_id) = active_picker_context
-                        .as_ref()
-                        .map(|(_, p, _)| p.clone())
-                        .or_else(|| layer_adapter.map(|(p, _)| p.to_owned()))
-                    else {
-                        continue;
-                    };
-                    let nav_action = cmd.into_host_action(adapter);
-                    if !policy.admits(admission, &nav_action) {
-                        continue;
-                    }
-                    if let Err(error) = check_connection() {
-                        receiver.invalidate(&error);
-                        return;
-                    }
-                    if stop.load(Ordering::Acquire) || receiver.failure().is_some() {
-                        return;
-                    }
-                    let receipt = execute(&profile_id, binding, &nav_action, admission);
-                    if receipts.try_send(receipt).is_err() {
-                        receiver.invalidate("执行回执积压，输入已暂停");
-                        return;
-                    }
-                    continue;
-                }
-            }
+        } else if matches!(binding, "AG13" | "AG14") {
+            let Some(profile) = layer_adapter.map(|(id, _)| id).or(profile) else {
+                continue;
+            };
+            picker.turn(binding == "AG14", at, profile, adapter.unwrap_or("host"))
+        } else {
+            EncoderStep::Slot
+        };
+        match dispatch(
+            &mut picker,
+            step,
+            binding,
+            at,
+            admission,
+            &mut check_connection,
+            &mut execute,
+        ) {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(()) => return,
         }
 
         let Some((profile_id, action)) =
@@ -816,8 +560,6 @@ pub(super) fn execute_clicks_with_encoder_picker_wait(
         };
         if picker.is_active(event.received_at) {
             picker.cancel();
-            pending_hold = None;
-            active_picker_context = None;
         }
         if !policy.admits(admission, action) {
             continue;
@@ -864,35 +606,17 @@ pub(super) fn execute_clicks_with_encoder_picker_wait(
             }
             continue;
         }
-        let receipt = execute(profile_id, binding, action, admission);
-        if receipt.succeeded() {
-            let resolved_adapter = match action {
-                ResolvedHostAction::AgentCommand { adapter, .. }
-                    if matches!(adapter.as_str(), "host" | "active-agent") =>
-                {
-                    layer_adapter.map(|(_, a)| a).unwrap_or("antigravity")
-                }
-                ResolvedHostAction::AgentCommand { adapter, .. } => adapter.as_str(),
-                _ => layer_adapter.map(|(_, a)| a).unwrap_or("antigravity"),
-            };
-            let transition = picker.activate_overlay_after_action_with_detail(
-                resolved_adapter,
-                action,
-                &receipt.detail,
-                event.received_at,
-            );
-            match transition {
-                OverlayTransition::Entered(_) => {
-                    let current_bundle = routing.lock().unwrap().bundle_id.clone();
-                    active_picker_context =
-                        Some((control_layer, profile_id.to_owned(), current_bundle));
-                }
-                OverlayTransition::Cancelled => {
-                    active_picker_context = None;
-                }
-                OverlayTransition::None => {}
-            }
-        }
+        let (receipt, _) = picker.run_slot(
+            route(profile_id.into()),
+            binding,
+            action.clone(),
+            adapter,
+            at,
+            |action| Some(execute(profile_id, binding, action, admission)),
+        );
+        let Some(receipt) = receipt else {
+            continue;
+        };
         if receipts.try_send(receipt).is_err() {
             receiver.invalidate("执行回执积压，输入已暂停");
             wake();

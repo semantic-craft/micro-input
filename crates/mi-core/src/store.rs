@@ -561,9 +561,6 @@ pub struct WorkbenchStore {
     pub(crate) host_caution: Option<HostActionCaution>,
     pub live_executor: Arc<LiveHostActionExecutor<MacOsSystemDriver>>,
     pub encoder_model_picker: crate::encoder_model_picker::EncoderModelPicker,
-    encoder_hold_profile_id: Option<String>,
-    dial_pressed: bool,
-    dial_turned_while_pressed: bool,
     held_dictation: Option<HeldDictation>,
     selected_profile_id: Option<String>,
     selected_layer_id: Option<String>,
@@ -717,9 +714,6 @@ impl WorkbenchStore {
                 MacOsSystemDriver::default()
             })),
             encoder_model_picker: crate::encoder_model_picker::EncoderModelPicker::new(),
-            encoder_hold_profile_id: None,
-            dial_pressed: false,
-            dial_turned_while_pressed: false,
             held_dictation: None,
             board_routing: BoardRouting::Legacy,
             board_decoder: Arc::new(AtomicBool::new(false)),
@@ -1338,14 +1332,13 @@ impl WorkbenchStore {
 
     pub(crate) fn cancel_encoder_model_picker(&mut self) {
         self.encoder_model_picker.cancel();
-        self.encoder_hold_profile_id = None;
     }
 
     fn poll_encoder_model_picker(&mut self, now: Instant) -> bool {
         if self.system_lifecycle != SystemLifecycle::Awake
             || !self.document_store.host_execution_enabled()
         {
-            if self.encoder_model_picker.hold_state().is_some()
+            if self.encoder_model_picker.is_encoder_pressed()
                 || self.encoder_model_picker.active_session().is_some()
             {
                 self.cancel_encoder_model_picker();
@@ -1355,20 +1348,10 @@ impl WorkbenchStore {
         }
 
         let mut dirty = self.encoder_model_picker.expire_if_idle(now).is_some();
-        if let Some(hold) = self.encoder_model_picker.hold_state().cloned() {
-            if !hold.hold_fired
-                && !hold.turned_while_pressed
-                && now.saturating_duration_since(hold.pressed_at)
-                    >= crate::encoder_model_picker::ENCODER_HOLD_THRESHOLD
-            {
-                let (_, hold_dirty) = self.fire_due_encoder_hold_with_commit(
-                    hold.session_id,
-                    hold.hold_generation,
-                    now,
-                    false,
-                );
-                dirty |= hold_dirty;
-            }
+        if let Some((session, generation, _)) = self.encoder_model_picker.due_hold(now) {
+            let (_, hold_dirty) =
+                self.fire_due_encoder_hold_with_commit(session, generation, now, false);
+            dirty |= hold_dirty;
         }
 
         dirty

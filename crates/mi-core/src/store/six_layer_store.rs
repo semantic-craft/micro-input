@@ -550,8 +550,6 @@ impl WorkbenchStore {
         let stopped = self.live_executor.stop_owned_actions();
         self.finish_host_cleanup(stopped)
             .map_err(WorkbenchError::Routing)?;
-        self.dial_pressed = false;
-        self.dial_turned_while_pressed = false;
         self.radial_state.cancel();
         if let Some(session) = self.device_session.take() {
             self.tokio_runtime.block_on(session.shutdown());

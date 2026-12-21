@@ -1,3 +1,4 @@
+use mi_macos::HostActionReceipt;
 use mi_model::host_router::ResolvedHostAction;
 use std::time::{Duration, Instant};
 
@@ -44,6 +45,12 @@ pub struct ActiveModelPickerSession {
     pub kind: EncoderOverlayKind,
     pub opened_at: Instant,
     pub last_activity_at: Instant,
+}
+
+#[derive(Clone, Debug)]
+struct ActiveOverlay {
+    session: ActiveModelPickerSession,
+    route: Option<EncoderRoute>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -141,61 +148,380 @@ pub enum ConfirmExecutionDisposition {
     FallbackToShortPress,
 }
 
-#[derive(Clone, Debug, Default)]
-pub struct EncoderModelPicker {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct EncoderRoute {
+    pub profile_id: String,
+    pub layer: u8,
+    pub bundle_id: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct Press<T> {
+    state: EncoderHoldState,
+    context: Option<HoldContext<T>>,
+}
+
+// T carries the caller's admission token without coupling the picker to a transport.
+#[derive(Clone, Debug)]
+struct HoldContext<T> {
+    route: EncoderRoute,
+    hold_action: Option<ResolvedHostAction>,
+    adapter: Option<String>,
+    target_overlay_kind: Option<EncoderOverlayKind>,
+    token: T,
+}
+
+pub(crate) enum EncoderStep {
+    Slot,
+    Consumed,
+    Hold(
+        EncoderRoute,
+        ResolvedHostAction,
+        Option<String>,
+        Option<EncoderOverlayKind>,
+    ),
+    Confirm(String, ResolvedHostAction),
+    Turn(String, ResolvedHostAction),
+}
+
+impl EncoderStep {
+    pub(crate) fn action(&self) -> Option<&ResolvedHostAction> {
+        match self {
+            Self::Slot | Self::Consumed => None,
+            Self::Hold(_, action, ..) | Self::Confirm(_, action) | Self::Turn(_, action) => {
+                Some(action)
+            }
+        }
+    }
+}
+
+pub(crate) enum EncoderResult {
+    Slot,
+    Handled(Option<HostActionReceipt>, OverlayTransition),
+}
+
+#[derive(Clone, Debug)]
+pub struct EncoderModelPicker<T = ()> {
     next_hold_generation: u64,
-    hold: Option<EncoderHoldState>,
-    active: Option<ActiveModelPickerSession>,
+    hold: Option<Press<T>>,
+    // With no hold binding the slot runs on press, but scroll still accelerates until release.
+    immediate_press: Option<u64>,
+    active: Option<ActiveOverlay>,
 }
 
 pub type EncoderModelPickerState = EncoderModelPicker;
+
+impl<T> Default for EncoderModelPicker<T> {
+    fn default() -> Self {
+        Self {
+            next_hold_generation: 0,
+            hold: None,
+            immediate_press: None,
+            active: None,
+        }
+    }
+}
 
 impl EncoderModelPicker {
     pub fn new() -> Self {
         Self::default()
     }
+}
+
+fn already_closed(detail: &str) -> bool {
+    detail.ends_with("/model-picker-already-closed")
+        || detail.ends_with("/subagent-picker-already-closed")
+}
+
+pub(crate) fn is_closed_confirmation(receipt: &HostActionReceipt) -> bool {
+    receipt.succeeded() && already_closed(&receipt.detail)
+}
+
+impl EncoderHoldState {
+    fn due(&self, now: Instant) -> bool {
+        !self.hold_fired
+            && !self.turned_while_pressed
+            && now.saturating_duration_since(self.pressed_at) >= ENCODER_HOLD_THRESHOLD
+    }
+}
+
+impl<T> EncoderModelPicker<T> {
+    pub(crate) fn press(
+        &mut self,
+        session_id: u64,
+        now: Instant,
+        route: EncoderRoute,
+        hold_action: Option<ResolvedHostAction>,
+        adapter: Option<&str>,
+        token: T,
+    ) -> EncoderStep {
+        self.expire_if_idle(now);
+        if hold_action.is_none() && self.active.is_none() {
+            self.hold = None;
+            self.immediate_press = Some(session_id);
+            return EncoderStep::Slot;
+        }
+        let adapter = match &hold_action {
+            Some(ResolvedHostAction::AgentCommand { adapter, .. })
+                if matches!(adapter.as_str(), "antigravity" | "codex" | "dsh-desktop") =>
+            {
+                Some(adapter.clone())
+            }
+            _ => adapter
+                .map(str::trim)
+                .filter(|a| !a.is_empty())
+                .map(str::to_owned),
+        };
+        let target_overlay_kind = hold_action
+            .as_ref()
+            .and_then(EncoderOverlayKind::from_action);
+        self.on_encoder_press(session_id, now);
+        self.hold.as_mut().unwrap().context = Some(HoldContext {
+            route,
+            hold_action,
+            adapter,
+            target_overlay_kind,
+            token,
+        });
+        EncoderStep::Consumed
+    }
+
+    pub(crate) fn hold_route(&self) -> Option<&EncoderRoute> {
+        Some(&self.hold.as_ref()?.context.as_ref()?.route)
+    }
+
+    pub(crate) fn active_route(&self) -> Option<&EncoderRoute> {
+        self.active.as_ref()?.route.as_ref()
+    }
+
+    pub(crate) fn due_hold(&self, now: Instant) -> Option<(u64, u64, &T)> {
+        let press = self.hold.as_ref()?;
+        let state = &press.state;
+        let ctx = press.context.as_ref()?;
+        (ctx.hold_action.is_some() && state.due(now)).then_some((
+            state.session_id,
+            state.hold_generation,
+            &ctx.token,
+        ))
+    }
+
+    pub(crate) fn timer(&mut self, now: Instant) -> EncoderStep {
+        self.expire_if_idle(now);
+        let Some(press) = self.hold.as_mut().filter(|p| p.state.due(now)) else {
+            return EncoderStep::Consumed;
+        };
+        let Some(ctx) = press.context.as_mut() else {
+            return EncoderStep::Consumed;
+        };
+        let Some(action) = ctx.hold_action.take() else {
+            return EncoderStep::Consumed;
+        };
+        press.state.hold_fired = true;
+        EncoderStep::Hold(
+            ctx.route.clone(),
+            action,
+            ctx.adapter.take(),
+            ctx.target_overlay_kind,
+        )
+    }
+
+    pub(crate) fn release(&mut self, session_id: u64, now: Instant) -> EncoderStep {
+        if self.immediate_press == Some(session_id) {
+            self.immediate_press = None;
+        }
+        if self.hold_state().is_none_or(|h| h.session_id != session_id) {
+            return EncoderStep::Consumed;
+        }
+        // A delayed timer and the first release after the threshold fire exactly the same step.
+        if self.due_hold(now).is_some() {
+            let step = self.timer(now);
+            self.hold = None;
+            return step;
+        }
+        let profile = self.hold_route().map(|route| route.profile_id.clone());
+        match self.on_encoder_release(session_id, None, false, now) {
+            EncoderReleaseOutcome::ShortPress => EncoderStep::Slot,
+            EncoderReleaseOutcome::ModelPickerConfirm { adapter, command } => EncoderStep::Confirm(
+                profile.unwrap_or_default(),
+                command.into_host_action(adapter),
+            ),
+            _ => EncoderStep::Consumed,
+        }
+    }
+
+    pub(crate) fn turn(
+        &mut self,
+        clockwise: bool,
+        now: Instant,
+        profile: &str,
+        adapter: &str,
+    ) -> EncoderStep {
+        match self.on_encoder_turn(clockwise, now) {
+            EncoderTurnOutcome::NormalSlot => EncoderStep::Slot,
+            EncoderTurnOutcome::FastScroll { clockwise } => EncoderStep::Turn(
+                profile.into(),
+                ResolvedHostAction::AgentCommand {
+                    adapter: adapter.into(),
+                    command: if clockwise {
+                        "scroll-down-fast"
+                    } else {
+                        "scroll-up-fast"
+                    }
+                    .into(),
+                },
+            ),
+            EncoderTurnOutcome::ModelPicker(cmd) => {
+                let active = self.active.as_ref().unwrap();
+                let profile = active.route.as_ref().map_or(profile, |r| &r.profile_id);
+                EncoderStep::Turn(
+                    profile.into(),
+                    cmd.into_host_action(&active.session.adapter),
+                )
+            }
+        }
+    }
+
+    fn prepare_slot(&self, binding: &str, action: &mut ResolvedHostAction, adapter: Option<&str>) {
+        if let ResolvedHostAction::AgentCommand {
+            adapter: target,
+            command,
+        } = action
+        {
+            if binding == "ENC_CLK"
+                && matches!(target.as_str(), "host" | "active-agent")
+                && !mi_model::is_host_mouse_command(command)
+            {
+                if let Some(adapter) = adapter {
+                    *target = adapter.into();
+                }
+            }
+            if self.is_encoder_pressed()
+                && matches!(binding, "AG13" | "AG14" | "ENC_CC" | "ENC_CCW" | "ENC_CW")
+                && matches!(command.as_str(), "scroll-up" | "scroll-down")
+            {
+                command.push_str("-fast");
+            }
+        }
+    }
+
+    pub(crate) fn run_slot(
+        &mut self,
+        route: EncoderRoute,
+        binding: &str,
+        mut action: ResolvedHostAction,
+        adapter: Option<&str>,
+        now: Instant,
+        execute: impl FnOnce(&ResolvedHostAction) -> Option<HostActionReceipt>,
+    ) -> (Option<HostActionReceipt>, OverlayTransition) {
+        self.prepare_slot(binding, &mut action, adapter);
+        let receipt = execute(&action);
+        let Some(ok) = receipt.as_ref().filter(|r| r.succeeded()) else {
+            return (receipt, OverlayTransition::None);
+        };
+        let adapter = match &action {
+            ResolvedHostAction::AgentCommand { adapter, .. }
+                if !matches!(adapter.as_str(), "host" | "active-agent") =>
+            {
+                adapter.as_str()
+            }
+            _ => adapter.unwrap_or("antigravity"),
+        };
+        let transition =
+            self.activate_overlay_after_action_with_detail(adapter, &action, &ok.detail, now);
+        if let (OverlayTransition::Entered(_), Some(active)) = (transition, &mut self.active) {
+            active.route = Some(route);
+        }
+        (receipt, transition)
+    }
+
+    pub(crate) fn run(
+        &mut self,
+        step: EncoderStep,
+        now: Instant,
+        mut execute: impl FnMut(&str, &ResolvedHostAction) -> Option<HostActionReceipt>,
+    ) -> EncoderResult {
+        match step {
+            EncoderStep::Slot => EncoderResult::Slot,
+            EncoderStep::Consumed => EncoderResult::Handled(None, OverlayTransition::None),
+            EncoderStep::Turn(profile, action) => {
+                EncoderResult::Handled(execute(&profile, &action), OverlayTransition::None)
+            }
+            EncoderStep::Confirm(profile, action) => {
+                let receipt = execute(&profile, &action);
+                let disposition = self.apply_confirm_execution_outcome(
+                    receipt.as_ref().is_some_and(HostActionReceipt::succeeded),
+                    receipt.as_ref().map_or("", |r| &r.detail),
+                );
+                if disposition == ConfirmExecutionDisposition::FallbackToShortPress {
+                    EncoderResult::Slot
+                } else {
+                    EncoderResult::Handled(receipt, OverlayTransition::None)
+                }
+            }
+            EncoderStep::Hold(route, mut action, adapter, kind) => {
+                let kind = kind.filter(|_| adapter.is_some());
+                if let (true, Some(target)) =
+                    (self.prepare_for_hold_action(kind), adapter.as_deref())
+                {
+                    let cancel = ModelPickerCommand::ModelPickerCancel.into_host_action(target);
+                    execute(&route.profile_id, &cancel);
+                }
+                self.prepare_slot("ENC_CLK", &mut action, adapter.as_deref());
+                let receipt = execute(&route.profile_id, &action);
+                let transition = self.apply_hold_execution_outcome(
+                    adapter.unwrap_or_default(),
+                    kind,
+                    receipt.as_ref().is_some_and(HostActionReceipt::succeeded),
+                    now,
+                );
+                if let Some(active) = self.active.as_mut() {
+                    active.route = Some(route);
+                }
+                EncoderResult::Handled(receipt, transition)
+            }
+        }
+    }
 
     pub fn hold_state(&self) -> Option<&EncoderHoldState> {
-        self.hold.as_ref()
+        self.hold.as_ref().map(|p| &p.state)
     }
 
     pub fn is_encoder_pressed(&self) -> bool {
-        self.hold.is_some()
+        self.hold.is_some() || self.immediate_press.is_some()
     }
 
     pub fn turned_while_pressed(&self) -> bool {
-        self.hold
-            .as_ref()
+        self.hold_state()
             .is_some_and(|hold| hold.turned_while_pressed)
     }
 
     pub fn active_session(&self) -> Option<&ActiveModelPickerSession> {
-        self.active.as_ref()
+        self.active.as_ref().map(|active| &active.session)
     }
 
     pub fn is_active(&self, now: Instant) -> bool {
-        self.active.as_ref().is_some_and(|session| {
+        self.active_session().is_some_and(|session| {
             now.saturating_duration_since(session.last_activity_at) <= MODEL_PICKER_IDLE_TIMEOUT
         })
     }
 
     pub fn active_adapter(&self, now: Instant) -> Option<&str> {
         self.is_active(now)
-            .then(|| self.active.as_ref().map(|s| s.adapter.as_str()))
+            .then(|| self.active_session().map(|s| s.adapter.as_str()))
             .flatten()
     }
 
     pub fn active_kind(&self, now: Instant) -> Option<EncoderOverlayKind> {
         self.is_active(now)
-            .then(|| self.active.as_ref().map(|s| s.kind))
+            .then(|| self.active_session().map(|s| s.kind))
             .flatten()
     }
 
     pub fn expire_if_idle(&mut self, now: Instant) -> Option<ActiveModelPickerSession> {
-        if self.active.as_ref().is_some_and(|session| {
+        if self.active_session().is_some_and(|session| {
             now.saturating_duration_since(session.last_activity_at) > MODEL_PICKER_IDLE_TIMEOUT
         }) {
-            return self.active.take();
+            return self.active.take().map(|a| a.session);
         }
         None
     }
@@ -204,18 +530,22 @@ impl EncoderModelPicker {
         self.expire_if_idle(now);
         self.next_hold_generation = self.next_hold_generation.wrapping_add(1).max(1);
         let generation = self.next_hold_generation;
-        self.hold = Some(EncoderHoldState {
-            session_id,
-            pressed_at: now,
-            hold_generation: generation,
-            turned_while_pressed: false,
-            hold_fired: false,
+        self.immediate_press = None;
+        self.hold = Some(Press {
+            context: None,
+            state: EncoderHoldState {
+                session_id,
+                pressed_at: now,
+                hold_generation: generation,
+                turned_while_pressed: false,
+                hold_fired: false,
+            },
         });
         generation
     }
 
     pub fn prepare_for_hold_action(&mut self, next_kind: Option<EncoderOverlayKind>) -> bool {
-        let was_popup_overlay = self.active.as_ref().is_some_and(|s| {
+        let was_popup_overlay = self.active_session().is_some_and(|s| {
             matches!(
                 s.kind,
                 EncoderOverlayKind::ModelPicker | EncoderOverlayKind::SubagentPicker
@@ -235,12 +565,7 @@ impl EncoderModelPicker {
     ) -> OverlayTransition {
         if succeeded {
             if let Some(kind) = kind {
-                self.active = Some(ActiveModelPickerSession {
-                    adapter: adapter.into(),
-                    kind,
-                    opened_at: now,
-                    last_activity_at: now,
-                });
+                self.enter_active_session(adapter, kind, now);
                 return OverlayTransition::Entered(kind);
             }
             OverlayTransition::None
@@ -256,10 +581,7 @@ impl EncoderModelPicker {
         detail: &str,
     ) -> ConfirmExecutionDisposition {
         self.cancel();
-        if succeeded
-            && (detail.ends_with("/model-picker-already-closed")
-                || detail.ends_with("/subagent-picker-already-closed"))
-        {
+        if succeeded && already_closed(detail) {
             ConfirmExecutionDisposition::FallbackToShortPress
         } else {
             ConfirmExecutionDisposition::Completed
@@ -297,12 +619,7 @@ impl EncoderModelPicker {
             return OverlayTransition::None;
         }
         if let Some(kind) = EncoderOverlayKind::from_action(action) {
-            self.active = Some(ActiveModelPickerSession {
-                adapter: adapter.into(),
-                kind,
-                opened_at: now,
-                last_activity_at: now,
-            });
+            self.enter_active_session(adapter, kind, now);
             return OverlayTransition::Entered(kind);
         }
         OverlayTransition::None
@@ -338,15 +655,10 @@ impl EncoderModelPicker {
         now: Instant,
     ) -> EncoderHoldTimerOutcome {
         self.expire_if_idle(now);
-        let Some(hold) = self.hold.as_mut() else {
+        let Some(hold) = self.hold.as_mut().map(|p| &mut p.state) else {
             return EncoderHoldTimerOutcome::Ignored;
         };
-        if hold.hold_generation != hold_generation
-            || hold.turned_while_pressed
-            || hold.hold_fired
-            || !has_hold_action
-            || now.saturating_duration_since(hold.pressed_at) < ENCODER_HOLD_THRESHOLD
-        {
+        if hold.hold_generation != hold_generation || !has_hold_action || !hold.due(now) {
             return EncoderHoldTimerOutcome::Ignored;
         }
         hold.hold_fired = true;
@@ -368,11 +680,11 @@ impl EncoderModelPicker {
     pub fn on_encoder_turn(&mut self, clockwise: bool, now: Instant) -> EncoderTurnOutcome {
         self.expire_if_idle(now);
         if let Some(active) = self.active.as_mut() {
-            if let Some(hold) = self.hold.as_mut() {
+            if let Some(hold) = self.hold.as_mut().map(|p| &mut p.state) {
                 hold.turned_while_pressed = true;
             }
-            active.last_activity_at = now;
-            let cmd = match (active.kind, clockwise) {
+            active.session.last_activity_at = now;
+            let cmd = match (active.session.kind, clockwise) {
                 (EncoderOverlayKind::SearchConversations, true) => ModelPickerCommand::SearchNext,
                 (EncoderOverlayKind::SearchConversations, false) => ModelPickerCommand::SearchPrev,
                 (EncoderOverlayKind::SubagentPicker, true) => ModelPickerCommand::SubagentNext,
@@ -382,7 +694,7 @@ impl EncoderModelPicker {
             };
             return EncoderTurnOutcome::ModelPicker(cmd);
         }
-        if let Some(hold) = self.hold.as_mut() {
+        if let Some(hold) = self.hold.as_mut().map(|p| &mut p.state) {
             if !hold.hold_fired {
                 hold.turned_while_pressed = true;
                 return EncoderTurnOutcome::FastScroll { clockwise };
@@ -421,18 +733,17 @@ impl EncoderModelPicker {
         now: Instant,
     ) -> EncoderReleaseOutcome {
         self.expire_if_idle(now);
-        let Some(current) = self.hold.as_ref() else {
+        let Some(current) = self.hold_state() else {
             return EncoderReleaseOutcome::Consumed;
         };
         if current.session_id != session_id {
             return EncoderReleaseOutcome::Consumed;
         }
-        let hold = self.hold.take().unwrap();
+        let hold = self.hold.take().unwrap().state;
         if hold.hold_fired || hold.turned_while_pressed {
             return EncoderReleaseOutcome::Consumed;
         }
-        let elapsed = now.saturating_duration_since(hold.pressed_at);
-        if has_hold_action && elapsed >= ENCODER_HOLD_THRESHOLD {
+        if has_hold_action && hold.due(now) {
             let normalized_adapter = adapter
                 .map(str::trim)
                 .filter(|a| !a.is_empty())
@@ -448,13 +759,13 @@ impl EncoderModelPicker {
             };
         }
         if let Some(active) = self.active.take() {
-            let command = match active.kind {
+            let command = match active.session.kind {
                 EncoderOverlayKind::ModelPicker => ModelPickerCommand::ModelPickerConfirm,
                 EncoderOverlayKind::SearchConversations => ModelPickerCommand::SearchConfirm,
                 EncoderOverlayKind::SubagentPicker => ModelPickerCommand::SubagentConfirm,
             };
             return EncoderReleaseOutcome::ModelPickerConfirm {
-                adapter: active.adapter,
+                adapter: active.session.adapter,
                 command,
             };
         }
@@ -467,23 +778,137 @@ impl EncoderModelPicker {
         kind: EncoderOverlayKind,
         now: Instant,
     ) {
-        self.active = Some(ActiveModelPickerSession {
-            adapter: adapter.into(),
-            kind,
-            opened_at: now,
-            last_activity_at: now,
+        self.active = Some(ActiveOverlay {
+            session: ActiveModelPickerSession {
+                adapter: adapter.into(),
+                kind,
+                opened_at: now,
+                last_activity_at: now,
+            },
+            route: None,
         });
     }
 
     pub fn cancel(&mut self) -> Option<ActiveModelPickerSession> {
         self.hold = None;
-        self.active.take()
+        self.immediate_press = None;
+        self.active.take().map(|a| a.session)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn route() -> EncoderRoute {
+        EncoderRoute {
+            profile_id: "profile".into(),
+            layer: 2,
+            bundle_id: Some("bundle".into()),
+        }
+    }
+
+    #[test]
+    fn timed_and_release_holds_use_the_same_press_context_and_transition() {
+        for timed in [true, false] {
+            let mut picker = EncoderModelPicker::<u64>::default();
+            let start = Instant::now();
+            let now = start + ENCODER_HOLD_THRESHOLD;
+            picker.enter_active_session("codex", EncoderOverlayKind::ModelPicker, start);
+            let search = ResolvedHostAction::AgentCommand {
+                adapter: "active-agent".into(),
+                command: "search".into(),
+            };
+            picker.press(7, start, route(), Some(search), Some("codex"), 42);
+            assert!(matches!(picker.release(8, now), EncoderStep::Consumed));
+            assert_eq!(picker.due_hold(now), Some((7, 1, &42)));
+            let step = if timed {
+                picker.timer(now)
+            } else {
+                picker.release(7, now)
+            };
+            let mut calls = vec![];
+            let result = picker.run(step, now, |profile, action| {
+                assert_eq!(profile, "profile");
+                let receipt = mi_macos::SimulatedHostActionExecutor::new()
+                    .execute(profile, "ENC_CLK", action);
+                calls.push(receipt.detail.clone());
+                Some(receipt)
+            });
+            assert_eq!(calls, ["codex/model-picker-cancel", "codex/search"]);
+            assert!(matches!(
+                result,
+                EncoderResult::Handled(
+                    Some(_),
+                    OverlayTransition::Entered(EncoderOverlayKind::SearchConversations)
+                )
+            ));
+            assert_eq!(picker.active_route(), Some(&route()));
+            assert!(picker.due_hold(now).is_none());
+            assert!(matches!(picker.release(7, now), EncoderStep::Consumed));
+        }
+    }
+
+    #[test]
+    fn immediate_slot_scroll_accelerates_only_until_release_or_cancel() {
+        let mut picker = EncoderModelPicker::new();
+        let now = Instant::now();
+        let scroll = |picker: &mut EncoderModelPicker| {
+            let action = ResolvedHostAction::AgentCommand {
+                adapter: "host".into(),
+                command: "scroll-up".into(),
+            };
+            picker
+                .run_slot(route(), "AG13", action, None, now, |action| {
+                    Some(
+                        mi_macos::SimulatedHostActionExecutor::new()
+                            .execute("profile", "AG13", action),
+                    )
+                })
+                .0
+                .unwrap()
+                .detail
+        };
+        for cancel in [false, true] {
+            assert!(matches!(
+                picker.press(1, now, route(), None, None, ()),
+                EncoderStep::Slot
+            ));
+            assert_eq!(scroll(&mut picker), "host/scroll-up-fast");
+            if cancel {
+                picker.cancel();
+            } else {
+                picker.release(1, now);
+            }
+            assert_eq!(scroll(&mut picker), "host/scroll-up");
+        }
+    }
+
+    #[test]
+    fn failed_closed_confirm_is_reported_without_replaying_short_press() {
+        let mut picker = EncoderModelPicker::new();
+        let now = Instant::now();
+        for marker in [
+            "model-picker-already-closed",
+            "subagent-picker-already-closed",
+        ] {
+            picker.enter_active_session("codex", EncoderOverlayKind::SubagentPicker, now);
+            picker.press(1, now, route(), None, None, ());
+            let step = picker.release(1, now);
+            let result = picker.run(step, now, |profile, action| {
+                let mut receipt = mi_macos::SimulatedHostActionExecutor::new()
+                    .execute(profile, "ENC_CLK", action);
+                receipt.outcome = "failed".into();
+                receipt.detail = format!("codex/{marker}");
+                Some(receipt)
+            });
+            assert!(matches!(
+                result,
+                EncoderResult::Handled(Some(_), OverlayTransition::None)
+            ));
+            assert!(!picker.is_active(now));
+        }
+    }
 
     #[test]
     fn hold_timer_fires_while_still_held_and_consumes_subsequent_release_without_short_press() {

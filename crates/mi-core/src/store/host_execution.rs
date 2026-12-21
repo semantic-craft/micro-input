@@ -1,5 +1,8 @@
 use super::inspector_editor_actions::fallback_unbridged_oai_action;
 use super::*;
+use crate::encoder_model_picker::{
+    is_closed_confirmation, EncoderResult, EncoderRoute, EncoderStep, OverlayTransition,
+};
 
 impl WorkbenchStore {
     pub(super) fn route_board_input(
@@ -87,8 +90,6 @@ impl WorkbenchStore {
         self.update_now = now;
         self.cancel_physical_session_navigation();
         self.cancel_encoder_model_picker();
-        self.dial_pressed = false;
-        self.dial_turned_while_pressed = false;
         self.radial_state.cancel();
         let stopped = self.live_executor.stop_owned_actions();
         let _ = self.finish_host_cleanup(stopped);
@@ -461,6 +462,7 @@ impl WorkbenchStore {
             .device_session
             .as_ref()
             .is_some_and(|s| s.id != session_id || s.is_disconnected())
+            || self.encoder_profile_changed(self.resolved_active_profile_id().as_deref())
         {
             self.cancel_encoder_model_picker();
             if commit {
@@ -468,50 +470,20 @@ impl WorkbenchStore {
             }
             return (None, !commit);
         }
-        let hold_profile = self
-            .encoder_hold_profile_id
-            .clone()
-            .or_else(|| self.resolved_active_profile_id())
-            .unwrap_or_default();
-        if let Some(active_pid) = self.resolved_active_profile_id() {
-            if !hold_profile.is_empty() && active_pid != hold_profile {
-                self.cancel_encoder_model_picker();
-                if commit {
-                    self.commit_runtime_update();
-                }
-                return (None, !commit);
-            }
+        let step = self.encoder_model_picker.timer(now);
+        if matches!(step, EncoderStep::Consumed) {
+            return (None, false);
         }
-        let hold_action = self.resolve_encoder_hold_physical_action(&hold_profile);
-        let target_adapter =
-            self.resolve_model_picker_target_adapter(&hold_profile, hold_action.as_ref());
-        let target_kind = hold_action
-            .as_ref()
-            .and_then(crate::encoder_model_picker::EncoderOverlayKind::from_action);
-        match self.encoder_model_picker.on_hold_timer_with_picker_mode(
-            hold_generation,
-            target_adapter.as_deref(),
-            hold_action.is_some(),
-            target_kind,
-            now,
-        ) {
-            crate::encoder_model_picker::EncoderHoldTimerOutcome::Ignored => (None, false),
-            crate::encoder_model_picker::EncoderHoldTimerOutcome::FiredHold {
-                overlay_kind,
-                ..
-            } => (
-                self.execute_encoder_hold_outcome_with_commit(
-                    overlay_kind,
-                    &hold_profile,
-                    session_id,
-                    hold_action,
-                    target_adapter,
-                    now,
-                    commit,
-                ),
-                !commit,
-            ),
-        }
+        (
+            self.run_encoder_step(step, "", "ENC_CLK", session_id, now, commit),
+            !commit,
+        )
+    }
+
+    fn encoder_profile_changed(&self, current: Option<&str>) -> bool {
+        self.encoder_model_picker
+            .hold_route()
+            .is_some_and(|route| current.is_some_and(|id| !id.is_empty() && id != route.profile_id))
     }
 
     fn format_overlay_status_message(
@@ -531,169 +503,70 @@ impl WorkbenchStore {
         }
     }
 
-    fn apply_overlay_transition(
+    pub(super) fn run_encoder_step(
         &mut self,
-        transition: crate::encoder_model_picker::OverlayTransition,
-        receipt: Option<&HostActionReceipt>,
-    ) {
-        self.apply_overlay_transition_with_commit(transition, receipt, true);
-    }
-
-    fn apply_overlay_transition_with_commit(
-        &mut self,
-        transition: crate::encoder_model_picker::OverlayTransition,
-        receipt: Option<&HostActionReceipt>,
+        step: EncoderStep,
+        profile: &str,
+        binding: &str,
+        session_id: u64,
+        now: Instant,
         commit: bool,
-    ) {
-        match transition {
-            crate::encoder_model_picker::OverlayTransition::Entered(kind) => {
-                if let Some(r) = receipt {
-                    self.status_message = Self::format_overlay_status_message(kind, &r.detail);
+    ) -> Option<HostActionReceipt> {
+        // The executor borrows the store. Restore the picker before publishing the update.
+        let mut picker = std::mem::take(&mut self.encoder_model_picker);
+        let result = picker.run(step, now, |profile, action| {
+            self.execute_resolved_physical_action_with_session_commit(
+                profile,
+                binding,
+                session_id,
+                action.clone(),
+                false,
+            )
+        });
+        let (receipt, transition) = match result {
+            EncoderResult::Slot => {
+                let layout = self.current_bottom_row_layout();
+                if let Some(action) = self.resolve_physical_action(profile, binding, layout) {
+                    if picker.is_active(now) {
+                        picker.cancel();
+                    }
+                    let adapter = self
+                        .resolve_model_picker_target_adapter(profile, Some(&action))
+                        .or_else(|| self.active_desktop_agent_adapter());
+                    picker.run_slot(
+                        EncoderRoute {
+                            profile_id: profile.into(),
+                            layer: 0,
+                            bundle_id: None,
+                        },
+                        binding,
+                        action,
+                        adapter.as_deref(),
+                        now,
+                        |action| {
+                            self.execute_resolved_physical_action_with_session_commit(
+                                profile,
+                                binding,
+                                session_id,
+                                action.clone(),
+                                false,
+                            )
+                        },
+                    )
+                } else {
+                    self.status_message = format!("已按下 {binding}（当前槽位未绑定动作）");
+                    (None, OverlayTransition::None)
                 }
             }
-            crate::encoder_model_picker::OverlayTransition::Cancelled => {
-                self.cancel_encoder_model_picker();
-            }
-            crate::encoder_model_picker::OverlayTransition::None => {}
+            EncoderResult::Handled(receipt, transition) => (receipt, transition),
+        };
+        self.encoder_model_picker = picker;
+        if let (OverlayTransition::Entered(kind), Some(r)) = (transition, &receipt) {
+            self.status_message = Self::format_overlay_status_message(kind, &r.detail);
         }
         if commit {
             self.commit_runtime_update();
         }
-    }
-
-    pub(crate) fn finalize_encoder_confirm_outcome(
-        &mut self,
-        receipt: Option<&HostActionReceipt>,
-    ) -> crate::encoder_model_picker::ConfirmExecutionDisposition {
-        let disposition = self.encoder_model_picker.apply_confirm_execution_outcome(
-            receipt.is_some_and(|r| r.succeeded()),
-            receipt.map_or("", |r| r.detail.as_str()),
-        );
-        self.commit_runtime_update();
-        disposition
-    }
-
-    pub(super) fn execute_encoder_short_press(
-        &mut self,
-        hold_profile: &str,
-        session_id: u64,
-        now: Instant,
-    ) -> Option<HostActionReceipt> {
-        let layout = self.current_bottom_row_layout();
-        let Some(short_action) = self.resolve_physical_action(hold_profile, "ENC_CLK", layout)
-        else {
-            self.status_message = "已按下 ENC_CLK（当前槽位未绑定动作）".to_string();
-            self.commit_runtime_update();
-            return None;
-        };
-        let target_adapter =
-            self.resolve_model_picker_target_adapter(hold_profile, Some(&short_action));
-        let mut action = short_action;
-        if let ResolvedHostAction::AgentCommand { adapter, .. } = &mut action {
-            if matches!(adapter.as_str(), "host" | "active-agent") {
-                if let Some(ref resolved) = target_adapter {
-                    *adapter = resolved.clone();
-                }
-            }
-        }
-        let receipt = self.execute_resolved_physical_action_with_session(
-            hold_profile,
-            "ENC_CLK",
-            session_id,
-            action.clone(),
-        );
-        if let Some(ok_receipt) = receipt.as_ref().filter(|r| r.succeeded()) {
-            let eff_adapter = target_adapter.unwrap_or_else(|| "antigravity".to_string());
-            let transition = self
-                .encoder_model_picker
-                .activate_overlay_after_action_with_detail(
-                    eff_adapter,
-                    &action,
-                    &ok_receipt.detail,
-                    now,
-                );
-            self.apply_overlay_transition(transition, receipt.as_ref());
-        }
-        receipt
-    }
-
-    fn execute_encoder_hold_outcome(
-        &mut self,
-        overlay_kind: Option<crate::encoder_model_picker::EncoderOverlayKind>,
-        hold_profile: &str,
-        session_id: u64,
-        hold_action: Option<ResolvedHostAction>,
-        target_adapter: Option<String>,
-        now: Instant,
-    ) -> Option<HostActionReceipt> {
-        self.execute_encoder_hold_outcome_with_commit(
-            overlay_kind,
-            hold_profile,
-            session_id,
-            hold_action,
-            target_adapter,
-            now,
-            true,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn execute_encoder_hold_outcome_with_commit(
-        &mut self,
-        overlay_kind: Option<crate::encoder_model_picker::EncoderOverlayKind>,
-        hold_profile: &str,
-        session_id: u64,
-        hold_action: Option<ResolvedHostAction>,
-        target_adapter: Option<String>,
-        now: Instant,
-        commit: bool,
-    ) -> Option<HostActionReceipt> {
-        let must_esc = self
-            .encoder_model_picker
-            .prepare_for_hold_action(overlay_kind);
-        if must_esc {
-            if let Some(ref adapter) = target_adapter {
-                let cancel_action =
-                    crate::encoder_model_picker::ModelPickerCommand::ModelPickerCancel
-                        .into_host_action(adapter.clone());
-                let _ = self.execute_resolved_physical_action_with_session_commit(
-                    hold_profile,
-                    "ENC_CLK",
-                    session_id,
-                    cancel_action,
-                    false,
-                );
-            }
-        }
-        let Some(mut action) = hold_action else {
-            if commit {
-                self.commit_runtime_update();
-            }
-            return None;
-        };
-        if let ResolvedHostAction::AgentCommand { adapter, .. } = &mut action {
-            if matches!(adapter.as_str(), "host" | "active-agent") {
-                if let Some(ref resolved) = target_adapter {
-                    *adapter = resolved.clone();
-                }
-            }
-        }
-        let receipt = self.execute_resolved_physical_action_with_session_commit(
-            hold_profile,
-            "ENC_CLK",
-            session_id,
-            action,
-            false,
-        );
-        let succeeded = receipt.as_ref().is_some_and(|r| r.succeeded());
-        let adapter = target_adapter.unwrap_or_else(|| "antigravity".to_string());
-        let transition = self.encoder_model_picker.apply_hold_execution_outcome(
-            adapter,
-            overlay_kind,
-            succeeded,
-            now,
-        );
-        self.apply_overlay_transition_with_commit(transition, receipt.as_ref(), commit);
         receipt
     }
 
@@ -764,81 +637,25 @@ impl WorkbenchStore {
         match event.kind {
             InputEventKind::Released => {
                 if binding_id == "ENC_CLK" {
-                    self.dial_pressed = false;
-                    self.dial_turned_while_pressed = false;
-                    if self.encoder_model_picker.hold_state().is_some() {
-                        let hold_profile = self
-                            .encoder_hold_profile_id
-                            .take()
-                            .unwrap_or_else(|| profile_id.clone());
-                        if !self.document_store.host_execution_enabled()
-                            || (!profile_id.is_empty() && hold_profile != profile_id)
-                        {
-                            self.cancel_encoder_model_picker();
-                            self.commit_runtime_update();
-                            return None;
-                        }
-                        let hold_action = self.resolve_encoder_hold_physical_action(&hold_profile);
-                        let target_adapter = self.resolve_model_picker_target_adapter(
-                            &hold_profile,
-                            hold_action.as_ref(),
-                        );
-                        let target_kind = hold_action
-                            .as_ref()
-                            .and_then(crate::encoder_model_picker::EncoderOverlayKind::from_action);
-                        match self.encoder_model_picker.on_encoder_release_with_picker_mode(
+                    let deferred = self.encoder_model_picker.hold_state().is_some();
+                    if deferred
+                        && (!self.document_store.host_execution_enabled()
+                            || self.encoder_profile_changed(Some(&profile_id)))
+                    {
+                        self.cancel_encoder_model_picker();
+                        self.commit_runtime_update();
+                        return None;
+                    }
+                    let step = self.encoder_model_picker.release(event.session_id, now);
+                    if deferred {
+                        return self.run_encoder_step(
+                            step,
+                            &profile_id,
+                            &binding_id,
                             event.session_id,
-                            target_adapter.as_deref(),
-                            hold_action.is_some(),
-                            target_kind,
                             now,
-                        ) {
-                            crate::encoder_model_picker::EncoderReleaseOutcome::Consumed => {
-                                return None;
-                            }
-                            crate::encoder_model_picker::EncoderReleaseOutcome::FiredHold {
-                                overlay_kind,
-                                ..
-                            } => {
-                                return self.execute_encoder_hold_outcome(
-                                    overlay_kind,
-                                    &hold_profile,
-                                    event.session_id,
-                                    hold_action,
-                                    target_adapter,
-                                    now,
-                                );
-                            }
-                            crate::encoder_model_picker::EncoderReleaseOutcome::ModelPickerConfirm {
-                                adapter,
-                                command,
-                            } => {
-                                let confirm_action = command.into_host_action(adapter);
-                                let receipt = self.execute_resolved_physical_action_with_session(
-                                    &hold_profile,
-                                    "ENC_CLK",
-                                    event.session_id,
-                                    confirm_action,
-                                );
-                                if self.finalize_encoder_confirm_outcome(receipt.as_ref())
-                                    == crate::encoder_model_picker::ConfirmExecutionDisposition::FallbackToShortPress
-                                {
-                                    return self.execute_encoder_short_press(
-                                        &hold_profile,
-                                        event.session_id,
-                                        now,
-                                    );
-                                }
-                                return receipt;
-                            }
-                            crate::encoder_model_picker::EncoderReleaseOutcome::ShortPress => {
-                                return self.execute_encoder_short_press(
-                                    &hold_profile,
-                                    event.session_id,
-                                    now,
-                                );
-                            }
-                        }
+                            true,
+                        );
                     }
                 }
                 let input = HeldInputId {
@@ -920,139 +737,66 @@ impl WorkbenchStore {
 
                 self.encoder_model_picker.expire_if_idle(now);
 
-                if binding_id == "ENC_CLK" {
-                    self.dial_pressed = true;
-                    self.dial_turned_while_pressed = false;
+                let step = if binding_id == "ENC_CLK" {
                     let hold_action = self.resolve_encoder_hold_physical_action(&profile_id);
-                    let picker_active = self.encoder_model_picker.is_active(now);
-                    if hold_action.is_some() || picker_active {
-                        let hold_gen = self
+                    let adapter =
+                        self.resolve_model_picker_target_adapter(&profile_id, hold_action.as_ref());
+                    let timed = hold_action.is_some();
+                    let step = self.encoder_model_picker.press(
+                        event.session_id,
+                        now,
+                        EncoderRoute {
+                            profile_id: profile_id.clone(),
+                            layer: 0,
+                            bundle_id: None,
+                        },
+                        hold_action,
+                        adapter.as_deref(),
+                        (),
+                    );
+                    if timed {
+                        let tx = self.hardware_event_tx.clone();
+                        let session_id = event.session_id;
+                        let hold_generation = self
                             .encoder_model_picker
-                            .on_encoder_press(event.session_id, now);
-                        self.encoder_hold_profile_id = Some(profile_id);
-                        if hold_action.is_some() {
-                            let tx = self.hardware_event_tx.clone();
-                            let session_id = event.session_id;
-                            self.tokio_runtime.spawn(async move {
-                                tokio::time::sleep(
-                                    crate::encoder_model_picker::ENCODER_HOLD_THRESHOLD,
-                                )
+                            .hold_state()
+                            .unwrap()
+                            .hold_generation;
+                        self.tokio_runtime.spawn(async move {
+                            tokio::time::sleep(crate::encoder_model_picker::ENCODER_HOLD_THRESHOLD)
                                 .await;
-                                let _ = tx.send(HardwareLoopEvent::EncoderHoldTimer {
-                                    session_id,
-                                    hold_generation: hold_gen,
-                                });
+                            let _ = tx.send(HardwareLoopEvent::EncoderHoldTimer {
+                                session_id,
+                                hold_generation,
                             });
-                        }
-                        self.commit_runtime_update();
-                        return None;
+                        });
                     }
+                    step
                 } else if matches!(
                     binding_id.as_str(),
                     "AG13" | "ENC_CC" | "ENC_CCW" | "AG14" | "ENC_CW"
                 ) {
-                    let clockwise = matches!(binding_id.as_str(), "AG14" | "ENC_CW");
-                    match self.encoder_model_picker.on_encoder_turn(clockwise, now) {
-                        crate::encoder_model_picker::EncoderTurnOutcome::ModelPicker(cmd) => {
-                            if let Some(adapter) = self
-                                .encoder_model_picker
-                                .active_adapter(now)
-                                .map(str::to_owned)
-                            {
-                                let action = cmd.into_host_action(adapter);
-                                return self.execute_resolved_physical_action_with_session(
-                                    &profile_id,
-                                    &binding_id,
-                                    event.session_id,
-                                    action,
-                                );
-                            }
-                        }
-                        crate::encoder_model_picker::EncoderTurnOutcome::FastScroll {
-                            clockwise,
-                        } => {
-                            self.dial_turned_while_pressed = true;
-                            self.encoder_hold_profile_id = None;
-                            let adapter = self
-                                .resolve_model_picker_target_adapter(&profile_id, None)
-                                .or_else(|| self.active_desktop_agent_adapter())
-                                .unwrap_or_else(|| "antigravity".to_string());
-                            let scroll_action = ResolvedHostAction::AgentCommand {
-                                adapter,
-                                command: if clockwise {
-                                    "scroll-down-fast".to_string()
-                                } else {
-                                    "scroll-up-fast".to_string()
-                                },
-                            };
-                            return self.execute_resolved_physical_action_with_session(
-                                &profile_id,
-                                &binding_id,
-                                event.session_id,
-                                scroll_action,
-                            );
-                        }
-                        crate::encoder_model_picker::EncoderTurnOutcome::NormalSlot => {}
+                    let adapter = self
+                        .resolve_model_picker_target_adapter(&profile_id, None)
+                        .or_else(|| self.active_desktop_agent_adapter());
+                    self.encoder_model_picker.turn(
+                        matches!(binding_id.as_str(), "AG14" | "ENC_CW"),
+                        now,
+                        &profile_id,
+                        adapter.as_deref().unwrap_or("antigravity"),
+                    )
+                } else {
+                    if !matches!(binding_id.as_str(), "AG15" | "AG16" | "AG17" | "AG18")
+                        && self.encoder_model_picker.is_active(now)
+                    {
+                        self.cancel_encoder_model_picker();
                     }
-                } else if !matches!(binding_id.as_str(), "AG15" | "AG16" | "AG17" | "AG18")
-                    && self.encoder_model_picker.is_active(now)
-                {
-                    self.cancel_encoder_model_picker();
-                }
-
-                let layout = self.current_bottom_row_layout();
-                let Some(action) = self.resolve_physical_action(&profile_id, &binding_id, layout)
-                else {
-                    self.status_message = format!("已按下 {binding_id}（当前槽位未绑定动作）");
-                    self.commit_runtime_update();
-                    return None;
+                    EncoderStep::Slot
                 };
-                if matches!(binding_id.as_str(), "AG15" | "AG16" | "AG17" | "AG18")
-                    && self.encoder_model_picker.is_active(now)
-                {
-                    self.cancel_encoder_model_picker();
-                }
-
-                let target_adapter =
-                    self.resolve_model_picker_target_adapter(&profile_id, Some(&action));
-                let receipt = self.execute_resolved_physical_action_with_session(
-                    &profile_id,
-                    &binding_id,
-                    event.session_id,
-                    action.clone(),
-                );
-                if let Some(ok_receipt) = receipt.as_ref().filter(|r| r.succeeded()) {
-                    let eff_adapter = target_adapter
-                        .or_else(|| self.active_desktop_agent_adapter())
-                        .unwrap_or_else(|| "antigravity".to_string());
-                    let transition = self
-                        .encoder_model_picker
-                        .activate_overlay_after_action_with_detail(
-                            eff_adapter,
-                            &action,
-                            &ok_receipt.detail,
-                            now,
-                        );
-                    if transition != crate::encoder_model_picker::OverlayTransition::None {
-                        self.apply_overlay_transition(transition, receipt.as_ref());
-                    }
-                }
-                receipt
+                self.run_encoder_step(step, &profile_id, &binding_id, event.session_id, now, true)
             }
             _ => None,
         }
-    }
-
-    pub(super) fn execute_resolved_physical_action_with_session(
-        &mut self,
-        profile_id: &str,
-        binding_id: &str,
-        session_id: u64,
-        action: ResolvedHostAction,
-    ) -> Option<HostActionReceipt> {
-        self.execute_resolved_physical_action_with_session_commit(
-            profile_id, binding_id, session_id, action, true,
-        )
     }
 
     pub(super) fn execute_resolved_physical_action_with_session_commit(
@@ -1063,21 +807,6 @@ impl WorkbenchStore {
         mut action: ResolvedHostAction,
         commit: bool,
     ) -> Option<HostActionReceipt> {
-        if matches!(
-            binding_id,
-            "AG13" | "AG14" | "ENC_CC" | "ENC_CCW" | "ENC_CW"
-        ) && self.dial_pressed
-        {
-            self.dial_turned_while_pressed = true;
-            if let ResolvedHostAction::AgentCommand { command, .. } = &mut action {
-                if command == "scroll-up" {
-                    *command = "scroll-up-fast".to_string();
-                } else if command == "scroll-down" {
-                    *command = "scroll-down-fast".to_string();
-                }
-            }
-        }
-
         if let ResolvedHostAction::Shortcut {
             key_code,
             modifiers,
@@ -1216,7 +945,7 @@ impl WorkbenchStore {
         } else {
             self.live_executor.execute(profile_id, binding_id, &action)
         };
-        if receipt.succeeded() && receipt.detail.ends_with("/model-picker-already-closed") {
+        if is_closed_confirmation(&receipt) {
             return Some(receipt);
         }
 

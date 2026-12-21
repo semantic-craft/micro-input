@@ -2906,7 +2906,7 @@ fn six_layer_encoder_hold_opens_model_picker_navigates_and_confirms_without_shor
                 action_type: "agent_command".into(),
                 binding_id: binding.into(),
                 detail: cmd,
-                outcome: "executed".into(),
+                outcome: "delivered".into(),
                 profile_id: profile.into(),
                 target: "antigravity".into(),
                 text_byte_len: None,
@@ -3683,9 +3683,30 @@ fn six_layer_sector_press_during_search_overlay_cancels_overlay() {
 
 #[test]
 fn six_layer_idle_turn_activates_model_picker_and_reopened_confirm_preserves_session() {
+    assert_closed_picker_fallback(
+        "model-picker-prev",
+        "model-picker-confirm",
+        "model-picker-already-closed",
+    );
+}
+
+#[test]
+fn six_layer_closed_subagent_confirm_falls_back_once() {
+    assert_closed_picker_fallback(
+        "subagent-prev",
+        "subagent-confirm",
+        "subagent-picker-already-closed",
+    );
+}
+
+fn assert_closed_picker_fallback(open: &str, confirm: &str, closed: &str) {
     let receiver = UserCommandReceiver::bind().unwrap();
     receiver.arm().unwrap();
-    let plan = test_plan();
+    let mut plan = test_plan();
+    plan.hosts[0].actions[13] = Some(ResolvedHostAction::AgentCommand {
+        adapter: "antigravity".into(),
+        command: open.into(),
+    });
     let ag_profile_id = plan.hosts[0].profile_id.clone();
 
     let base = Instant::now() - Duration::from_millis(200);
@@ -3695,7 +3716,7 @@ fn six_layer_idle_turn_activates_model_picker_and_reopened_confirm_preserves_ses
     let observed = AtomicU8::new(1);
     let first = AtomicBool::new(false);
     let stop = AtomicBool::new(false);
-    let (tx, _rx) = std::sync::mpsc::sync_channel(16);
+    let (tx, rx) = std::sync::mpsc::sync_channel(16);
 
     let gen: String = receiver.generation().into();
     let mk_ev = |seq: u64, control: u8, released: bool, at: Instant| mi_transport::Activation {
@@ -3746,13 +3767,12 @@ fn six_layer_idle_turn_activates_model_picker_and_reopened_confirm_preserves_ses
             let (cmd, detail) = match action {
                 ResolvedHostAction::AgentCommand { adapter, command } => {
                     let logged = format!("{adapter}:{command}");
-                    let receipt_detail =
-                        if command == "model-picker-confirm" && already_closed_first_confirm {
-                            already_closed_first_confirm = false;
-                            format!("{adapter}/model-picker-already-closed")
-                        } else {
-                            format!("{adapter}/{command}")
-                        };
+                    let receipt_detail = if command == confirm && already_closed_first_confirm {
+                        already_closed_first_confirm = false;
+                        format!("{adapter}/{closed}")
+                    } else {
+                        format!("{adapter}/{command}")
+                    };
                     (logged, receipt_detail)
                 }
                 other => {
@@ -3765,7 +3785,7 @@ fn six_layer_idle_turn_activates_model_picker_and_reopened_confirm_preserves_ses
                 action_type: "agent_command".into(),
                 binding_id: binding.into(),
                 detail,
-                outcome: "executed".into(),
+                outcome: "simulated".into(),
                 profile_id: profile.into(),
                 target: "antigravity".into(),
                 text_byte_len: None,
@@ -3780,12 +3800,12 @@ fn six_layer_idle_turn_activates_model_picker_and_reopened_confirm_preserves_ses
             (
                 ag_profile_id.clone(),
                 "AG13".into(),
-                "antigravity:model-picker-prev".into(),
+                format!("antigravity:{open}"),
             ),
             (
                 ag_profile_id.clone(),
                 "ENC_CLK".into(),
-                "antigravity:model-picker-confirm".into(),
+                format!("antigravity:{confirm}"),
             ),
             (
                 ag_profile_id.clone(),
@@ -3809,6 +3829,7 @@ fn six_layer_idle_turn_activates_model_picker_and_reopened_confirm_preserves_ses
             ),
         ]
     );
+    assert_eq!(rx.try_iter().count(), dispatched.len() - 1);
 }
 
 #[cfg(test)]
