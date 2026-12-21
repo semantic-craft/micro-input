@@ -1,71 +1,8 @@
 use mi_ipc::agent_protocol::{AgentQueryTarget, AgentSection, AGENT_API_VERSION};
+pub use mi_ipc::{CONFIRM_REQUIRED_INTENTS, DENIED_INTENTS, SAFE_INTENTS};
 use serde_json::{json, Value};
 
 pub const CLI_VERSION: &str = env!("CARGO_PKG_VERSION");
-
-pub const SAFE_INTENTS: &[&str] = &[
-    "switch_profile",
-    "browse_profile",
-    "select_layer",
-    "select_slot",
-    "create_profile",
-    "rename_profile",
-    "duplicate_profile",
-    "create_layer",
-    "rename_layer",
-    "duplicate_layer",
-    "bind_slot_action",
-    "unbind_slot",
-    "set_lighting",
-    "toggle_execution",
-    "set_profile_locked",
-    "set_ui_language",
-    "set_bottom_row_layout",
-    "toggle_quick_switch_profile",
-    "acknowledge_sessions",
-    "undo",
-    "redo",
-    "refresh_device",
-    "export_diagnostics",
-];
-
-pub const CONFIRM_REQUIRED_INTENTS: &[&str] = &[
-    "delete_profile",
-    "delete_layer",
-    "delete_macro",
-    "delete_multi",
-    "reset_board_layer_plan",
-    "restore_default_layout",
-    "reset_layer_lighting",
-    "confirm_staged_preset_import",
-];
-
-pub const DENIED_INTENTS: &[&str] = &[
-    "firmware_install",
-    "firmware_prepare",
-    "firmware_download",
-    "firmware_check",
-    "enable_shell_execution",
-    "set_command_execution_enabled",
-    "raw_shell_command",
-    "paste_text",
-    "assign_custom_text",
-    "simulate_key_press",
-    "send_agent_prompt",
-    "v070_write_config",
-    "v070_rename_device",
-    "v070_set_deadzone",
-    "v070_set_pm",
-    "v070_set_joystick_mode",
-    "v070_apply_mouse_config",
-    "v070_apply_mouse_preset",
-    "v070_apply_sa_rgb",
-    "provision_board_layers",
-    "restore_board_layers",
-    "take_prepared_candidate",
-    "import_preset",
-    "stage_preset_import",
-];
 
 pub fn mcp_tools() -> Vec<Value> {
     let sections: Vec<&str> = AgentSection::ALL.iter().map(|s| s.as_str()).collect();
@@ -183,8 +120,8 @@ pub fn build_manifest() -> Value {
             },
             {
                 "name": "doctor",
-                "description": "Run local diagnostics on instance.lock, agent.sock, CLI symlink, and versions.",
-                "flags": ["--doc-dir <path>", "--app-path <path>", "--cli-link <path>", "--json"]
+                "description": "Run local diagnostics on instance.lock, agent.sock, CLI symlink, versions, and runtime performance (optional sampling window of 1-60 seconds).",
+                "flags": ["--doc-dir <path>", "--app-path <path>", "--cli-link <path>", "--perf-window <secs>", "--json"]
             },
             {
                 "name": "manifest",

@@ -11,11 +11,11 @@ use mi_ipc::agent_protocol::{
     agent_client_transport, agent_socket_path, call_agent_rpc, AgentActRequest, AgentErrorCode,
     AgentQuery, AgentQueryTarget, AgentRpcOp, AgentRpcRequest, AgentRpcResponse, AgentSection,
 };
-use mi_ipc::UnixTransportError;
+pub use mi_ipc::{parse_query_target, parse_section};
+use mi_ipc::{redact_user_paths, UnixTransportError};
 use serde_json::json;
 
 use crate::doctor::{run_doctor, DoctorOptions};
-use crate::sanitize::redact_user_paths;
 
 pub fn live_instance_lock_owner_pid(doc_dir: &Path) -> Option<i32> {
     mi_macos::DocumentInstanceLock::owner_pid(doc_dir)
@@ -60,37 +60,6 @@ pub fn exit_code_for_response(resp: &AgentRpcResponse) -> i32 {
             .as_ref()
             .map(|e| exit_code_for_error(e.code))
             .unwrap_or(6)
-    }
-}
-
-pub fn parse_section(raw: &str) -> Result<AgentSection, String> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "status" => Ok(AgentSection::Status),
-        "profiles" => Ok(AgentSection::Profiles),
-        "board" => Ok(AgentSection::Board),
-        "sessions" => Ok(AgentSection::Sessions),
-        "lighting" => Ok(AgentSection::Lighting),
-        "device" => Ok(AgentSection::Device),
-        "capabilities" => Ok(AgentSection::Capabilities),
-        other => Err(format!(
-            "unknown section '{other}' (expected one of: status, profiles, board, sessions, lighting, device, capabilities)"
-        )),
-    }
-}
-
-pub fn parse_query_target(raw: &str) -> Result<AgentQueryTarget, String> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "profile" => Ok(AgentQueryTarget::Profile),
-        "layer" => Ok(AgentQueryTarget::Layer),
-        "slot" => Ok(AgentQueryTarget::Slot),
-        "actions" => Ok(AgentQueryTarget::Actions),
-        "sessions" => Ok(AgentQueryTarget::Sessions),
-        "device" => Ok(AgentQueryTarget::Device),
-        "diagnostics_summary" => Ok(AgentQueryTarget::DiagnosticsSummary),
-        "capabilities" => Ok(AgentQueryTarget::Capabilities),
-        other => Err(format!(
-            "unknown query target '{other}' (expected one of: profile, layer, slot, actions, sessions, device, diagnostics_summary, capabilities)"
-        )),
     }
 }
 

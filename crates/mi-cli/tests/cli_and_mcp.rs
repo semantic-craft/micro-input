@@ -45,6 +45,23 @@ fn make_private_doc_dir(root: &TempDir) -> std::path::PathBuf {
 }
 
 #[test]
+fn manifest_advertises_doctor_perf_window() {
+    let out = run_mi(&["manifest", "--json"]);
+    assert!(out.status.success());
+    let manifest: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let doctor = manifest["result"]["subcommands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|cmd| cmd["name"] == "doctor")
+        .unwrap();
+    assert!(doctor["flags"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("--perf-window <secs>")));
+}
+
+#[test]
 fn offline_status_snapshot_query_and_act_exit_codes_are_deterministic() {
     let tmp = TempDir::new().unwrap();
     let doc_dir = make_private_doc_dir(&tmp);

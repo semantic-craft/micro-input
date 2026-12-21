@@ -7,6 +7,10 @@ use std::path::{Path, PathBuf};
 use mi_ipc::agent_protocol::{
     AgentErrorCode, AgentQuery, AgentQueryTarget, AgentRpcResponse, AgentSection, AGENT_API_VERSION,
 };
+use mi_ipc::{
+    redact_user_paths, sanitize_external_text, CONFIRM_REQUIRED_INTENTS, DENIED_INTENTS,
+    SAFE_INTENTS,
+};
 use mi_model::board_layers::{BoardLayer, BoardLayerPlan};
 use mi_model::document::LayerNode;
 use mi_model::draft::{Action, Draft};
@@ -14,8 +18,8 @@ use mi_model::host_router::{canonical_desktop_agent_rank, BottomRowLayout};
 use mi_model::lighting::Zone as LightingZone;
 use serde_json::{json, Map, Value};
 
-use crate::manifest::{CLI_VERSION, CONFIRM_REQUIRED_INTENTS, DENIED_INTENTS, SAFE_INTENTS};
-use crate::sanitize::{redact_user_paths, sanitize_external_text, summarize_action_safe};
+use crate::manifest::CLI_VERSION;
+use crate::sanitize::summarize_action_safe;
 
 const MAX_OFFLINE_FILE_BYTES: u64 = 4 * 1024 * 1024;
 const QUERY_DEFAULT_LIMIT: usize = 50;

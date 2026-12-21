@@ -1,4 +1,5 @@
 pub mod agent_protocol;
+pub mod sanitize;
 pub mod server;
 mod ws;
 
@@ -10,6 +11,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+pub use agent_protocol::{
+    classify_intent, parse_query_target, parse_section, AgentQueryTarget, AgentSection, AllowTier,
+    IntentPolicy, CONFIRM_REQUIRED_INTENTS, DENIED_INTENTS, SAFE_INTENTS,
+};
+pub use sanitize::{
+    is_prompt_or_paste_command, redact_user_paths, redact_user_paths_with_home,
+    sanitize_external_text, strip_ansi_sequences, UntrustedExternalText, EXTERNAL_TEXT_MAX_CHARS,
+    TRUST_UNTRUSTED_EXTERNAL,
+};
 pub use ws::{UnixWebSocketConfig, UnixWebSocketStream};
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]

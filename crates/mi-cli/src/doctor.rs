@@ -8,14 +8,13 @@ use mi_ipc::agent_protocol::{
     agent_client_transport, agent_socket_path, call_agent_rpc, AgentRpcOp, AgentRpcRequest,
     AgentRpcResponse,
 };
-use mi_ipc::UnixTransportError;
+use mi_ipc::{redact_user_paths, sanitize_external_text, UnixTransportError};
 use mi_macos::perf::{PerfCounterSnapshot, ProcessTaskInfoSnapshot};
 use mi_macos::DocumentInstanceLock;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::manifest::CLI_VERSION;
-use crate::sanitize::{redact_user_paths, sanitize_external_text};
 
 const MAX_INFO_PLIST_BYTES: u64 = 128 * 1024;
 const COMPETING_INPUT_BUNDLE_ID: &str = "com.worklouder.input";
