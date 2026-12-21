@@ -59,7 +59,7 @@ pub(super) struct ProjectionInputs<'a> {
     pub acknowledged_watermarks: &'a BTreeMap<String, String>,
     pub full_keypad_feedback: &'a [crate::lighting_arbiter::PerKeyLightingFeedback],
     pub dual_zone_feedback: &'a Option<crate::lighting_arbiter::DualZoneLightingFeedback>,
-    pub lighting_popover: &'a SimpleLightingPopoverProjection,
+    pub lighting_settings: &'a crate::lighting_arbiter::LightingSettings,
     pub navigation_history: &'a NavigationHistory,
     pub open_drawers: &'a Vec<InspectorDrawer>,
     pub overlay_controller: &'a OverlayController,
@@ -617,14 +617,14 @@ impl ProjectionInputs<'_> {
                 KeycapRole::ActionKey => "ActionKey".to_string(),
             };
             let binding_id = surface.binding_id().to_string();
-            let per_key_led_hex = if is_protected || !self.lighting_popover.lighting_enabled {
+            let per_key_led_hex = if is_protected || !self.lighting_settings.lighting_enabled {
                 "#000000".to_string()
             } else {
                 self.full_keypad_feedback
                     .iter()
                     .find(|item| item.binding_id == binding_id)
                     .map(|item| item.color.clone())
-                    .unwrap_or_else(|| self.lighting_popover.ambient_color.hex().to_string())
+                    .unwrap_or_else(|| self.lighting_settings.ambient_color.hex().to_string())
             };
 
             keycap_cells.push(ControlCellProjection {
@@ -650,13 +650,13 @@ impl ProjectionInputs<'_> {
             });
         }
 
-        let underglow_hex = if is_protected || !self.lighting_popover.lighting_enabled {
+        let underglow_hex = if is_protected || !self.lighting_settings.lighting_enabled {
             "#000000".to_string()
         } else {
             self.dual_zone_feedback
                 .as_ref()
                 .map(|d| d.underglow_color.clone())
-                .unwrap_or_else(|| self.lighting_popover.ambient_color.hex().to_string())
+                .unwrap_or_else(|| self.lighting_settings.ambient_color.hex().to_string())
         };
 
         let selected_logical_slot = self
@@ -1531,7 +1531,7 @@ impl ProjectionInputs<'_> {
             let is_bound_to_top_key = resolve_indexed_slot(doc, &indexed_controls, idx as u32)
                 .1
                 .is_some_and(|a| is_session_slot_action(a, idx));
-            let led_color_hex = if is_lighting_protected || !self.lighting_popover.lighting_enabled
+            let led_color_hex = if is_lighting_protected || !self.lighting_settings.lighting_enabled
             {
                 "#000000".to_string()
             } else {
@@ -1574,8 +1574,20 @@ impl ProjectionInputs<'_> {
             }
         });
 
-        let mut lighting_popover = self.lighting_popover.clone();
-        lighting_popover.suspended_by_protected_layer = is_lighting_protected;
+        let settings = self.lighting_settings;
+        let lighting_popover = SimpleLightingPopoverProjection {
+            is_open: settings.is_open,
+            lighting_enabled: settings.lighting_enabled,
+            auto_session_color: settings.session_lighting_linked,
+            only_glow_on_attention_or_completed: settings.only_glow_on_attention_or_completed,
+            glow_on_working: settings.glow_on_working_sessions,
+            ambient_color: settings.ambient_color,
+            working_color: settings.working_color,
+            brightness: settings.brightness(),
+            auto_off_timeout: settings.auto_off_timeout,
+            manual_preview_phase: settings.manual_preview_phase,
+            suspended_by_protected_layer: is_lighting_protected,
+        };
 
         SessionStripProjection {
             slots,
@@ -1722,7 +1734,7 @@ impl ProjectionInputs<'_> {
             can_retry_host_cleanup: self.can_retry_host_cleanup,
             radial_menu_enabled: self.radial_state.enabled(),
             radial_confirm_mode: self.radial_state.confirm_mode(),
-            lighting_enabled: self.lighting_popover.lighting_enabled,
+            lighting_enabled: self.lighting_settings.lighting_enabled,
             cheat_sheet_preview,
             cheat_sheet_visible: self.overlay_controller.is_cheat_sheet_visible(),
             can_export_profile: can_edit_draft && self.selected_profile_id.is_some(),
@@ -2882,5 +2894,14 @@ fn format_assigned_slot_range(plan: &BoardLayerPlan) -> String {
             .map(|n| n.to_string())
             .collect::<Vec<_>>()
             .join("/")
+    }
+}
+
+// Keep legacy unit-test field reads pointed at the actual projection.
+#[cfg(test)]
+impl std::ops::Deref for WorkbenchStore {
+    type Target = SessionStripProjection;
+    fn deref(&self) -> &Self::Target {
+        &self.projection().session_strip
     }
 }

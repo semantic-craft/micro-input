@@ -638,10 +638,10 @@ impl WorkbenchStore {
     }
 
     fn resolve_v070_session_sa_rgb_target(&self) -> DesiredTarget {
-        if !self.lighting_arbiter.lighting_enabled {
+        if !self.lighting_arbiter.settings().lighting_enabled {
             return DesiredTarget::UrgentClear(UrgentClearReason::OptInDisabled);
         }
-        let glow_on_working = self.lighting_arbiter.glow_on_working_sessions;
+        let glow_on_working = self.lighting_arbiter.settings().glow_on_working_sessions;
         let slot_kinds_for_source = |source: crate::store::LiveSessionSource| {
             self.slot_table_for_source(source)
                 .slot_session_kinds(&self.lighting_arbiter.acknowledged_watermarks)

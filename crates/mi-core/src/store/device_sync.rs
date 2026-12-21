@@ -1,4 +1,5 @@
 use super::*;
+use crate::lighting_arbiter::HardwareLightingSyncPayload;
 
 pub(super) fn sorted_verified_usb_candidates(
     candidates: &[mi_transport::HidCandidate],
@@ -597,16 +598,12 @@ impl WorkbenchStore {
         let accept_session = Arc::clone(&session);
         let accept_target = target.clone();
         let accept_tx = self.hardware_event_tx.clone();
-        let initial_lighting_json = self
-            .lighting_arbiter
-            .last_hardware_sync_json
-            .clone()
-            .unwrap_or_default();
+        let initial_lighting = self.lighting_arbiter.hardware_payload().cloned();
         self.tokio_runtime.spawn(async move {
             if let Some(receipt) = run_automatic_hardware_acceptance(
                 &accept_session,
                 &accept_target,
-                &initial_lighting_json,
+                initial_lighting.as_deref(),
             )
             .await
             {
@@ -1044,105 +1041,7 @@ impl WorkbenchStore {
     }
 }
 
-fn parse_hex_rgb(hex: &str) -> Option<u32> {
-    let trimmed = hex.trim().strip_prefix('#').unwrap_or(hex.trim());
-    if trimmed.len() != 6 {
-        return None;
-    }
-    u32::from_str_radix(trimmed, 16).ok()
-}
-
-fn parse_zone_candidate(
-    zone: Option<&Value>,
-) -> mi_proto::lighting_candidate::LightingZoneCandidate {
-    let Some(z) = zone else {
-        return mi_proto::lighting_candidate::LightingZoneCandidate::default();
-    };
-    mi_proto::lighting_candidate::LightingZoneCandidate {
-        effect: z
-            .get("effect")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned),
-        brightness: z
-            .get("brightness")
-            .and_then(Value::as_f64)
-            .map(|v| v.clamp(0.0, 1.0)),
-        speed: z
-            .get("speed")
-            .and_then(Value::as_f64)
-            .map(|v| v.clamp(0.0, 1.0)),
-        magic: z
-            .get("magic")
-            .and_then(Value::as_f64)
-            .map(|v| v.clamp(0.0, 1.0)),
-        color: z
-            .get("color")
-            .and_then(Value::as_str)
-            .and_then(parse_hex_rgb),
-    }
-}
-
-pub(super) fn parse_hardware_lighting_payload(
-    payload_str: &str,
-) -> Result<
-    (
-        mi_proto::lighting_candidate::LightingPreviewCandidate,
-        Vec<mi_proto::lighting_candidate::OaiKeyStatusEntry>,
-    ),
-    String,
-> {
-    let parsed: Value = serde_json::from_str(payload_str).map_err(|e| e.to_string())?;
-    let preview = mi_proto::lighting_candidate::LightingPreviewCandidate {
-        backlight: parse_zone_candidate(parsed.get("backlight")),
-        underglow: parse_zone_candidate(parsed.get("underglow")),
-    };
-    mi_proto::lighting_candidate::encode_oai_rgbcfg_candidate(&preview, 0)
-        .map_err(|e| e.to_string())?;
-    mi_proto::lighting_candidate::encode_lighting_preview_candidate(&preview, 0)
-        .map_err(|e| e.to_string())?;
-    let mut entries = Vec::new();
-    if let Some(items) = parsed.get("per_key").and_then(Value::as_array) {
-        for item in items {
-            let Some(k) = item.get("k").and_then(Value::as_str) else {
-                continue;
-            };
-            let color = item
-                .get("color")
-                .and_then(Value::as_str)
-                .and_then(parse_hex_rgb)
-                .unwrap_or(0);
-            let brightness = item
-                .get("brightness")
-                .and_then(Value::as_f64)
-                .unwrap_or(0.0)
-                .clamp(0.0, 1.0);
-            let effect = item
-                .get("e")
-                .and_then(Value::as_u64)
-                .and_then(|v| u8::try_from(v).ok())
-                .unwrap_or(1)
-                .min(6);
-            let speed = item
-                .get("s")
-                .and_then(Value::as_f64)
-                .unwrap_or(0.65)
-                .clamp(0.0, 1.0);
-            entries.push(mi_proto::lighting_candidate::OaiKeyStatusEntry::with_style(
-                k, color, brightness, effect, speed,
-            ));
-        }
-    }
-    if !entries.is_empty() {
-        mi_proto::lighting_candidate::encode_oai_thstatus_candidate(&entries, 0)
-            .map_err(|e| e.to_string())?;
-    }
-    Ok((preview, entries))
-}
-
-fn default_acceptance_lighting_payload() -> (
-    mi_proto::lighting_candidate::LightingPreviewCandidate,
-    Vec<mi_proto::lighting_candidate::OaiKeyStatusEntry>,
-) {
+fn default_acceptance_lighting_payload() -> HardwareLightingSyncPayload {
     let off_zone = mi_proto::lighting_candidate::LightingZoneCandidate {
         effect: Some("off".to_string()),
         brightness: Some(0.0),
@@ -1162,14 +1061,14 @@ fn default_acceptance_lighting_payload() -> (
         .into_iter()
         .map(|k| mi_proto::lighting_candidate::OaiKeyStatusEntry::with_style(k, 0, 0.0, 0, 0.65))
         .collect();
-    (preview, entries)
+    HardwareLightingSyncPayload { preview, entries }
 }
 
 pub(super) async fn sync_hardware_lighting_to_session(
     session: &DeviceSession,
-    preview: &mi_proto::lighting_candidate::LightingPreviewCandidate,
-    entries: &[mi_proto::lighting_candidate::OaiKeyStatusEntry],
+    payload: &HardwareLightingSyncPayload,
 ) -> (bool, bool, bool) {
+    let HardwareLightingSyncPayload { preview, entries } = payload;
     let rgbcfg_ok = session.send_oai_rgbcfg(preview).await.is_ok();
     let preview_ok = session.send_lights_preview(preview).await.is_ok();
     let thstatus_ok = if entries.is_empty() {
@@ -1183,7 +1082,7 @@ pub(super) async fn sync_hardware_lighting_to_session(
 async fn run_automatic_hardware_acceptance(
     session: &DeviceSession,
     target: &mi_transport::HidCandidate,
-    initial_lighting_json: &str,
+    initial_lighting: Option<&HardwareLightingSyncPayload>,
 ) -> Option<HardwareAutoAcceptanceReceipt> {
     let identity = session.read_identity_info().await.ok()?;
     let _config = session.read_config_snapshot().await.ok()?;
@@ -1198,14 +1097,16 @@ async fn run_automatic_hardware_acceptance(
         .smart_actions
         .as_ref()
         .map(|f| f.meta.checksum_hex());
-    let (preview, entries) = if initial_lighting_json.trim().is_empty() {
-        default_acceptance_lighting_payload()
-    } else {
-        parse_hardware_lighting_payload(initial_lighting_json)
-            .unwrap_or_else(|_| default_acceptance_lighting_payload())
+    let fallback;
+    let payload = match initial_lighting {
+        Some(frame) if frame.validated_digest().is_ok() => frame,
+        _ => {
+            fallback = default_acceptance_lighting_payload();
+            &fallback
+        }
     };
     let (rgbcfg_ok, preview_ok, thstatus_ok) =
-        sync_hardware_lighting_to_session(session, &preview, &entries).await;
+        sync_hardware_lighting_to_session(session, payload).await;
     let receipt = HardwareAutoAcceptanceReceipt {
         schema_version: 1,
         status: "PASS".to_string(),

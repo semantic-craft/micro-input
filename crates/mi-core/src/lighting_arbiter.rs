@@ -1,7 +1,9 @@
+use crate::session_strip::{AmbientColorPreset, LightingBrightnessPreset, LightingTimeoutPreset};
 use mi_model::navigation_history::NavigationPlace;
-use mi_proto::lighting_candidate::OaiKeyStatusEntry;
+use mi_proto::lighting_candidate::{
+    self, LightingPreviewCandidate, LightingZoneCandidate, OaiKeyStatusEntry,
+};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -112,23 +114,115 @@ struct DesiredFrame {
     digest: Arc<str>,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct LightingSettings {
+    pub lighting_enabled: bool,
+    pub session_lighting_linked: bool,
+    pub only_glow_on_attention_or_completed: bool,
+    pub glow_on_working_sessions: bool,
+    pub(crate) brightness_scale: f64,
+    pub ambient_color: AmbientColorPreset,
+    pub working_color: AmbientColorPreset,
+    pub manual_preview_phase: Option<FourAppAgentPhase>,
+    pub auto_off_timeout: LightingTimeoutPreset,
+    pub is_open: bool,
+}
+
+impl Default for LightingSettings {
+    fn default() -> Self {
+        Self {
+            lighting_enabled: true,
+            session_lighting_linked: true,
+            only_glow_on_attention_or_completed: true,
+            glow_on_working_sessions: false,
+            brightness_scale: LightingBrightnessPreset::Standard.scale(),
+            ambient_color: AmbientColorPreset::OceanBlue,
+            working_color: AmbientColorPreset::EmeraldGreen,
+            manual_preview_phase: None,
+            auto_off_timeout: LightingTimeoutPreset::ThreeMinutes,
+            is_open: false,
+        }
+    }
+}
+
+impl LightingSettings {
+    pub fn brightness(&self) -> LightingBrightnessPreset {
+        LightingBrightnessPreset::ALL
+            .into_iter()
+            .find(|preset| preset.scale() == self.brightness_scale)
+            .unwrap_or(LightingBrightnessPreset::Standard)
+    }
+
+    pub(crate) fn set_brightness(&mut self, preset: LightingBrightnessPreset) {
+        self.brightness_scale = preset.scale();
+    }
+}
+
+// Legacy unit tests exercise raw frame modes (including zero brightness).
+#[cfg(test)]
+impl std::ops::Deref for FourAppLightingArbiter {
+    type Target = LightingSettings;
+    fn deref(&self) -> &Self::Target {
+        self.settings()
+    }
+}
+
+#[cfg(test)]
+impl std::ops::DerefMut for FourAppLightingArbiter {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.settings_mut()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct HardwareLightingSyncPayload {
+    pub preview: LightingPreviewCandidate,
+    pub entries: Vec<OaiKeyStatusEntry>,
+}
+
+impl HardwareLightingSyncPayload {
+    // Use the protocol encoders for both preflight and device-independent identity.
+    pub(crate) fn validated_digest(&self) -> Result<String, mi_proto::ProtoError> {
+        let mut digest = Sha256::new();
+        digest.update(lighting_candidate::encode_oai_rgbcfg_candidate(
+            &self.preview,
+            0,
+        )?);
+        digest.update(lighting_candidate::encode_lighting_preview_candidate(
+            &self.preview,
+            0,
+        )?);
+        if !self.entries.is_empty() {
+            digest.update(lighting_candidate::encode_oai_thstatus_candidate(
+                &self.entries,
+                0,
+            )?);
+        }
+        Ok(format!("{:x}", digest.finalize()))
+    }
+}
+
+struct HardwareFrame {
+    // Six-layer ambient sync overrides the displayed zones, not this base frame.
+    base_zones: DualZoneLightingFeedback,
+    key_brightness: f64,
+    payload: Arc<HardwareLightingSyncPayload>,
+    digest: Option<String>,
+}
+
 pub struct FourAppLightingArbiter {
     pub active_phase: FourAppAgentPhase,
     pub dual_zone_feedback: Option<DualZoneLightingFeedback>,
     pub per_key_feedback: Vec<PerKeyLightingFeedback>,
     pub full_keypad_feedback: Vec<PerKeyLightingFeedback>,
     pub last_update_result: LightingUpdateResult,
-    pub lighting_enabled: bool,
-    pub session_lighting_linked: bool,
-    pub only_glow_on_attention_or_completed: bool,
-    pub glow_on_working_sessions: bool,
-    pub brightness_scale: f64,
-    pub idle_color_hex: String,
-    pub working_color_hex: String,
-    pub manual_preview_phase: Option<FourAppAgentPhase>,
+    settings: LightingSettings,
     pub acknowledged_watermarks: BTreeMap<String, String>,
     pub hardware_synced: bool,
-    pub last_hardware_sync_json: Option<String>,
+    hardware_frame: Option<HardwareFrame>,
+    // The daemon unit test compares snapshots under this legacy name.
+    #[cfg(test)]
+    pub(crate) last_hardware_sync_json: Option<Arc<HardwareLightingSyncPayload>>,
     pub last_synced_payload_digest: Option<String>,
     pub last_synced_device_id: Option<String>,
     pub hardware_write_count: usize,
@@ -151,16 +245,11 @@ impl FourAppLightingArbiter {
             per_key_feedback: Vec::new(),
             full_keypad_feedback: Vec::new(),
             last_update_result: LightingUpdateResult::Released,
-            lighting_enabled: true,
-            session_lighting_linked: true,
-            only_glow_on_attention_or_completed: true,
-            glow_on_working_sessions: false,
-            brightness_scale: 0.85,
-            idle_color_hex: "#0088FF".into(),
-            working_color_hex: "#00FF66".into(),
-            manual_preview_phase: None,
+            settings: LightingSettings::default(),
             acknowledged_watermarks: BTreeMap::new(),
             hardware_synced: false,
+            hardware_frame: None,
+            #[cfg(test)]
             last_hardware_sync_json: None,
             last_synced_payload_digest: None,
             last_synced_device_id: None,
@@ -169,6 +258,14 @@ impl FourAppLightingArbiter {
             last_six_layer_entries: None,
             desired_frame: None,
         }
+    }
+
+    pub fn settings(&self) -> &LightingSettings {
+        &self.settings
+    }
+
+    pub(crate) fn settings_mut(&mut self) -> &mut LightingSettings {
+        &mut self.settings
     }
 
     pub fn is_slot_attention_needed(&self, slot: &FourAppSlotSnapshot) -> bool {
@@ -208,8 +305,8 @@ impl FourAppLightingArbiter {
             return false;
         }
         if self.is_slot_working(slot) {
-            self.glow_on_working_sessions
-        } else if self.only_glow_on_attention_or_completed {
+            self.settings.glow_on_working_sessions
+        } else if self.settings.only_glow_on_attention_or_completed {
             self.is_slot_attention_needed(slot)
         } else {
             true
@@ -226,8 +323,8 @@ impl FourAppLightingArbiter {
         phase: FourAppAgentPhase,
         dictation_active: bool,
     ) -> DualZoneLightingFeedback {
-        let idle_hex = self.idle_color_hex.as_str();
-        let working_hex = self.working_color_hex.as_str();
+        let idle_hex = self.settings.ambient_color.hex();
+        let working_hex = self.settings.working_color.hex();
         let (bl_color, bl_effect, bl_brightness, bl_speed) = match phase {
             FourAppAgentPhase::Idle => (idle_hex, "solid", 0.72, 0.5),
             FourAppAgentPhase::Thinking => (working_hex, "breath", 0.85, 0.7),
@@ -268,11 +365,11 @@ impl FourAppLightingArbiter {
     ) -> Vec<PerKeyLightingFeedback> {
         let mut result = Vec::with_capacity(8);
         let key_ids = ["AG00", "AG01", "AG02", "AG03", "AG04", "AG05"];
-        let idle_hex = self.idle_color_hex.as_str();
-        let working_hex = self.working_color_hex.as_str();
+        let idle_hex = self.settings.ambient_color.hex();
+        let working_hex = self.settings.working_color.hex();
         for (i, key_id) in key_ids.iter().enumerate() {
             if let Some(slot) = slots.get(i).filter(|s| s.place.is_some()) {
-                let (phase, color) = if !self.session_lighting_linked {
+                let (phase, color) = if !self.settings.session_lighting_linked {
                     (FourAppAgentPhase::Idle, idle_hex)
                 } else {
                     match slot.status.as_str() {
@@ -469,9 +566,9 @@ impl FourAppLightingArbiter {
         preview_busy: bool,
         is_bottom_row_split: bool,
     ) -> LightingUpdateResult {
-        let phase = if let Some(manual) = self.manual_preview_phase {
+        let phase = if let Some(manual) = self.settings.manual_preview_phase {
             manual
-        } else if !self.session_lighting_linked {
+        } else if !self.settings.session_lighting_linked {
             FourAppAgentPhase::Idle
         } else {
             live_phase
@@ -488,7 +585,7 @@ impl FourAppLightingArbiter {
             return LightingUpdateResult::DeviceBusy;
         }
 
-        let clamped_scale = self.brightness_scale.clamp(0.15, 1.0);
+        let clamped_scale = self.settings.brightness_scale.clamp(0.15, 1.0);
         self.last_recomputed_slots = slots.to_vec();
         let attention_slots: Vec<&FourAppSlotSnapshot> = slots
             .iter()
@@ -509,7 +606,7 @@ impl FourAppLightingArbiter {
         let has_any_attention = !attention_slots.is_empty();
 
         let mut dual_zone = self.derive_dual_zone_feedback(phase, dictation_active);
-        if !self.lighting_enabled {
+        if !self.settings.lighting_enabled {
             dual_zone = DualZoneLightingFeedback {
                 backlight_color: "#000000".into(),
                 backlight_effect: "off".into(),
@@ -520,7 +617,9 @@ impl FourAppLightingArbiter {
                 underglow_brightness: 0.0,
                 underglow_speed: 0.0,
             };
-        } else if self.only_glow_on_attention_or_completed && self.manual_preview_phase.is_none() {
+        } else if self.settings.only_glow_on_attention_or_completed
+            && self.settings.manual_preview_phase.is_none()
+        {
             dual_zone.backlight_color = "#000000".into();
             dual_zone.backlight_effect = "off".into();
             dual_zone.backlight_brightness = 0.0;
@@ -535,12 +634,12 @@ impl FourAppLightingArbiter {
                 dual_zone.underglow_brightness = (1.0 * clamped_scale).min(1.0);
                 dual_zone.underglow_speed = 0.5;
             } else if phase == FourAppAgentPhase::AwaitingInput || has_awaiting_slot {
-                let color = if self.session_lighting_linked {
+                let color = if self.settings.session_lighting_linked {
                     "#FFAA00".into()
                 } else {
-                    self.idle_color_hex.clone()
+                    self.settings.ambient_color.hex().to_string()
                 };
-                let effect = if self.session_lighting_linked {
+                let effect = if self.settings.session_lighting_linked {
                     "breath"
                 } else {
                     "solid"
@@ -548,7 +647,7 @@ impl FourAppLightingArbiter {
                 dual_zone.backlight_color = color.clone();
                 dual_zone.backlight_effect = effect.into();
                 dual_zone.backlight_brightness = (0.85 * clamped_scale).min(1.0);
-                dual_zone.backlight_speed = if self.session_lighting_linked {
+                dual_zone.backlight_speed = if self.settings.session_lighting_linked {
                     0.75
                 } else {
                     0.5
@@ -556,18 +655,18 @@ impl FourAppLightingArbiter {
                 dual_zone.underglow_color = color;
                 dual_zone.underglow_effect = effect.into();
                 dual_zone.underglow_brightness = (0.95 * clamped_scale).min(1.0);
-                dual_zone.underglow_speed = if self.session_lighting_linked {
+                dual_zone.underglow_speed = if self.settings.session_lighting_linked {
                     0.75
                 } else {
                     0.5
                 };
             } else if phase == FourAppAgentPhase::Error || has_error_slot {
-                let color = if self.session_lighting_linked {
+                let color = if self.settings.session_lighting_linked {
                     "#FF2200".into()
                 } else {
-                    self.idle_color_hex.clone()
+                    self.settings.ambient_color.hex().to_string()
                 };
-                let effect = if self.session_lighting_linked {
+                let effect = if self.settings.session_lighting_linked {
                     "breath"
                 } else {
                     "solid"
@@ -575,7 +674,7 @@ impl FourAppLightingArbiter {
                 dual_zone.backlight_color = color.clone();
                 dual_zone.backlight_effect = effect.into();
                 dual_zone.backlight_brightness = (0.90 * clamped_scale).min(1.0);
-                dual_zone.backlight_speed = if self.session_lighting_linked {
+                dual_zone.backlight_speed = if self.settings.session_lighting_linked {
                     0.85
                 } else {
                     0.5
@@ -583,26 +682,26 @@ impl FourAppLightingArbiter {
                 dual_zone.underglow_color = color;
                 dual_zone.underglow_effect = effect.into();
                 dual_zone.underglow_brightness = (1.0 * clamped_scale).min(1.0);
-                dual_zone.underglow_speed = if self.session_lighting_linked {
+                dual_zone.underglow_speed = if self.settings.session_lighting_linked {
                     0.85
                 } else {
                     0.5
                 };
-            } else if self.glow_on_working_sessions
+            } else if self.settings.glow_on_working_sessions
                 && (phase == FourAppAgentPhase::Thinking || !working_slots.is_empty())
             {
-                dual_zone.backlight_color = if self.session_lighting_linked {
-                    self.working_color_hex.clone()
+                dual_zone.backlight_color = if self.settings.session_lighting_linked {
+                    self.settings.working_color.hex().to_string()
                 } else {
-                    self.idle_color_hex.clone()
+                    self.settings.ambient_color.hex().to_string()
                 };
-                dual_zone.backlight_effect = if self.session_lighting_linked {
+                dual_zone.backlight_effect = if self.settings.session_lighting_linked {
                     "breath".into()
                 } else {
                     "solid".into()
                 };
                 dual_zone.backlight_brightness = (0.80 * clamped_scale).min(1.0);
-                dual_zone.backlight_speed = if self.session_lighting_linked {
+                dual_zone.backlight_speed = if self.settings.session_lighting_linked {
                     0.65
                 } else {
                     0.5
@@ -610,8 +709,8 @@ impl FourAppLightingArbiter {
             }
         } else {
             if phase == FourAppAgentPhase::Idle && !dictation_active {
-                dual_zone.backlight_color = self.idle_color_hex.clone();
-                dual_zone.underglow_color = self.idle_color_hex.clone();
+                dual_zone.backlight_color = self.settings.ambient_color.hex().to_string();
+                dual_zone.underglow_color = self.settings.ambient_color.hex().to_string();
                 dual_zone.backlight_brightness = 0.72;
                 dual_zone.underglow_brightness = 0.78;
             }
@@ -629,9 +728,9 @@ impl FourAppLightingArbiter {
             has_any_attention,
             is_bottom_row_split,
         );
-        if self.manual_preview_phase.is_none() {
+        if self.settings.manual_preview_phase.is_none() {
             let slot_ids = ["AG00", "AG01", "AG02", "AG03", "AG04", "AG05"];
-            if self.only_glow_on_attention_or_completed {
+            if self.settings.only_glow_on_attention_or_completed {
                 full_keys = full_keys
                     .into_iter()
                     .map(|item| {
@@ -647,15 +746,15 @@ impl FourAppLightingArbiter {
                             };
                         }
                         if item.binding_id == "AG06" && has_any_attention {
-                            let attn_color = if !self.session_lighting_linked {
-                                self.idle_color_hex.as_str()
+                            let attn_color = if !self.settings.session_lighting_linked {
+                                self.settings.ambient_color.hex()
                             } else if phase == FourAppAgentPhase::AwaitingInput || has_awaiting_slot
                             {
                                 "#FFAA00"
                             } else if phase == FourAppAgentPhase::Error || has_error_slot {
                                 "#FF2200"
                             } else {
-                                self.idle_color_hex.as_str()
+                                self.settings.ambient_color.hex()
                             };
                             return PerKeyLightingFeedback {
                                 binding_id: item.binding_id,
@@ -697,66 +796,78 @@ impl FourAppLightingArbiter {
             }
         }
 
-        if self.dual_zone_feedback.as_ref() == Some(&dual_zone)
-            && self.full_keypad_feedback == full_keys
-            && self.last_hardware_sync_json.is_some()
+        // Completed keys can stay lit while both zones remain off.
+        let key_brightness = if self.settings.lighting_enabled {
+            (0.85 * clamped_scale).max(0.35)
+        } else {
+            0.0
+        };
+        if self.full_keypad_feedback == full_keys
+            && self.hardware_frame.as_ref().is_some_and(|frame| {
+                frame.key_brightness == key_brightness && frame.base_zones == dual_zone
+            })
         {
+            self.dual_zone_feedback = Some(dual_zone);
             self.last_update_result = LightingUpdateResult::Applied;
             return LightingUpdateResult::Applied;
         }
 
-        let per_key_json: Vec<serde_json::Value> = full_keys
+        let entries = full_keys
             .iter()
             .map(|item| {
-                let hex = if !self.lighting_enabled {
-                    "#000000"
-                } else {
-                    item.color.as_str()
-                };
-                let is_lit = self.lighting_enabled && hex != "#000000" && hex != "#222222";
-                let key_brightness = if is_lit {
-                    (0.85 * clamped_scale).max(0.35)
-                } else {
-                    0.0
-                };
-                let (key_effect, key_speed) = if !is_lit {
-                    (0, 0.65)
-                } else {
-                    Self::phase_effect_and_speed(item.phase)
-                };
-                json!({
-                    "k": item.binding_id,
-                    "color": if is_lit { hex } else { "#000000" },
-                    "brightness": key_brightness,
-                    "e": key_effect,
-                    "s": key_speed,
-                })
+                let hex = item.color.as_str();
+                if key_brightness == 0.0 || matches!(hex, "#000000" | "#222222") {
+                    return OaiKeyStatusEntry::with_style(&item.binding_id, 0, 0.0, 0, 0.65);
+                }
+                let (effect, speed) = Self::phase_effect_and_speed(item.phase);
+                OaiKeyStatusEntry::with_style(
+                    &item.binding_id,
+                    parse_hex_rgb(hex).unwrap_or(0),
+                    key_brightness,
+                    effect,
+                    speed,
+                )
             })
             .collect();
-
-        let payload = json!({
-            "backlight": {
-                "effect": dual_zone.backlight_effect,
-                "color": dual_zone.backlight_color,
-                "brightness": dual_zone.backlight_brightness,
-                "speed": dual_zone.backlight_speed,
-                "magic": 0.5,
-            },
-            "underglow": {
-                "effect": dual_zone.underglow_effect,
-                "color": dual_zone.underglow_color,
-                "brightness": dual_zone.underglow_brightness,
-                "speed": dual_zone.underglow_speed,
-                "magic": 0.5,
-            },
-            "per_key": per_key_json,
-        });
-        let payload_str = serde_json::to_string(&payload).unwrap_or_default();
-        self.dual_zone_feedback = Some(dual_zone);
+        let zone = |effect: &str, color: &str, brightness: f64, speed: f64| LightingZoneCandidate {
+            effect: Some(effect.to_owned()),
+            color: parse_hex_rgb(color),
+            brightness: Some(brightness.clamp(0.0, 1.0)),
+            speed: Some(speed.clamp(0.0, 1.0)),
+            magic: Some(0.5),
+        };
+        let preview = LightingPreviewCandidate {
+            backlight: zone(
+                &dual_zone.backlight_effect,
+                &dual_zone.backlight_color,
+                dual_zone.backlight_brightness,
+                dual_zone.backlight_speed,
+            ),
+            underglow: zone(
+                &dual_zone.underglow_effect,
+                &dual_zone.underglow_color,
+                dual_zone.underglow_brightness,
+                dual_zone.underglow_speed,
+            ),
+        };
+        self.dual_zone_feedback = Some(dual_zone.clone());
         self.full_keypad_feedback = full_keys;
-        self.last_hardware_sync_json = Some(payload_str);
+        self.hardware_frame = Some(HardwareFrame {
+            base_zones: dual_zone,
+            key_brightness,
+            payload: Arc::new(HardwareLightingSyncPayload { preview, entries }),
+            digest: None,
+        });
+        #[cfg(test)]
+        {
+            self.last_hardware_sync_json = self.hardware_payload().cloned();
+        }
         self.last_update_result = LightingUpdateResult::Applied;
         LightingUpdateResult::Applied
+    }
+
+    pub fn hardware_payload(&self) -> Option<&Arc<HardwareLightingSyncPayload>> {
+        self.hardware_frame.as_ref().map(|frame| &frame.payload)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -769,10 +880,10 @@ impl FourAppLightingArbiter {
         preview_busy: bool,
         is_bottom_row_split: bool,
         connected_device_id: Option<&str>,
-        mut write_hardware: F,
+        write_hardware: F,
     ) -> LightingUpdateResult
     where
-        F: FnMut(&str) -> Result<String, String>,
+        F: FnOnce(Arc<HardwareLightingSyncPayload>) -> Result<bool, String>,
     {
         let result = self.recompute_feedback(
             live_phase,
@@ -786,15 +897,24 @@ impl FourAppLightingArbiter {
             return result;
         }
         if let Some(device_id) = connected_device_id {
-            let payload_str = self.last_hardware_sync_json.as_deref().unwrap_or_default();
-            let digest = format!("{:x}", Sha256::digest(payload_str.as_bytes()));
+            let frame = self
+                .hardware_frame
+                .as_mut()
+                .expect("applied lighting frame");
+            if frame.digest.is_none() {
+                frame.digest = frame.payload.validated_digest().ok();
+            }
+            let Some(digest) = &frame.digest else {
+                self.invalidate_hardware_cache();
+                return result;
+            };
             let needs_sync = !self.hardware_synced
-                || self.last_synced_payload_digest.as_deref() != Some(digest.as_str())
+                || self.last_synced_payload_digest.as_ref() != Some(digest)
                 || self.last_synced_device_id.as_deref() != Some(device_id);
             if needs_sync {
-                match write_hardware(payload_str) {
-                    Ok(resp) if resp.contains("\"synced\":true") => {
-                        self.last_synced_payload_digest = Some(digest);
+                match write_hardware(Arc::clone(&frame.payload)) {
+                    Ok(true) => {
+                        self.last_synced_payload_digest = Some(digest.clone());
                         self.last_synced_device_id = Some(device_id.to_owned());
                         self.hardware_synced = true;
                         self.hardware_write_count += 1;
@@ -841,8 +961,8 @@ impl FourAppLightingArbiter {
         let Some(slot) = slot.filter(|s| s.place.is_some()) else {
             return (OaiKeyStatusEntry::with_style(key, 0, 0.0, 0, 0.65), None);
         };
-        let (phase, hex) = if !self.session_lighting_linked {
-            (FourAppAgentPhase::Idle, self.idle_color_hex.as_str())
+        let (phase, hex) = if !self.settings.session_lighting_linked {
+            (FourAppAgentPhase::Idle, self.settings.ambient_color.hex())
         } else {
             match slot.status.as_str() {
                 "waiting" | "waiting_approval" | "needs-interaction" | "needs_interaction" => {
@@ -851,16 +971,18 @@ impl FourAppLightingArbiter {
                 "error" | "failed" if self.is_slot_attention_needed(slot) => {
                     (FourAppAgentPhase::Error, "#FF2200")
                 }
-                "completed" if self.is_slot_attention_needed(slot) => {
-                    (FourAppAgentPhase::Completed, self.idle_color_hex.as_str())
-                }
-                "running" | "runningTool" | "generating" | "busy" | "active" => {
-                    (FourAppAgentPhase::Thinking, self.working_color_hex.as_str())
-                }
+                "completed" if self.is_slot_attention_needed(slot) => (
+                    FourAppAgentPhase::Completed,
+                    self.settings.ambient_color.hex(),
+                ),
+                "running" | "runningTool" | "generating" | "busy" | "active" => (
+                    FourAppAgentPhase::Thinking,
+                    self.settings.working_color.hex(),
+                ),
                 "background_active" | "backgroundActive" => {
                     (FourAppAgentPhase::BackgroundActive, "#AA44FF")
                 }
-                _ => (FourAppAgentPhase::Idle, self.idle_color_hex.as_str()),
+                _ => (FourAppAgentPhase::Idle, self.settings.ambient_color.hex()),
             }
         };
         if !self.should_light_slot(slot) {
@@ -884,22 +1006,22 @@ impl FourAppLightingArbiter {
         layer3_slots: &[FourAppSlotSnapshot],
         preferred_layer: u8,
     ) -> Vec<OaiKeyStatusEntry> {
-        if !self.lighting_enabled
+        if !self.settings.lighting_enabled
             || self.last_update_result == LightingUpdateResult::SuspendedByProtectedLayer
-            || self.brightness_scale <= 0.0
+            || self.settings.brightness_scale <= 0.0
         {
             return Self::six_layer_off_entries();
         }
-        let clamped_scale = self.brightness_scale.clamp(0.15, 1.0);
+        let clamped_scale = self.settings.brightness_scale.clamp(0.15, 1.0);
         let lit_brightness = (0.85 * clamped_scale).max(0.35);
-        if let Some(preview_phase) = self.manual_preview_phase {
+        if let Some(preview_phase) = self.settings.manual_preview_phase {
             let hex = match preview_phase {
-                FourAppAgentPhase::Thinking => self.working_color_hex.as_str(),
+                FourAppAgentPhase::Thinking => self.settings.working_color.hex(),
                 FourAppAgentPhase::AwaitingInput => "#FFAA00",
                 FourAppAgentPhase::Error => "#FF2200",
                 FourAppAgentPhase::BackgroundActive => "#AA44FF",
                 FourAppAgentPhase::Completed | FourAppAgentPhase::Idle => {
-                    self.idle_color_hex.as_str()
+                    self.settings.ambient_color.hex()
                 }
             };
             let color = parse_hex_rgb(hex).unwrap_or(0);
@@ -969,8 +1091,8 @@ impl FourAppLightingArbiter {
         digest: &str,
         confirmed_digest: Option<&str>,
     ) -> bool {
-        let should_be_lit_active = self.lighting_enabled
-            && self.brightness_scale > 0.0
+        let should_be_lit_active = self.settings.lighting_enabled
+            && self.settings.brightness_scale > 0.0
             && self.last_update_result != LightingUpdateResult::SuspendedByProtectedLayer;
 
         if !should_be_lit_active {
@@ -1039,6 +1161,7 @@ impl FourAppLightingArbiter {
     where
         F: FnOnce(&str, &[OaiKeyStatusEntry]) -> Result<Option<String>, String>,
     {
+        self.apply_six_layer_underglow(&entries);
         let entries = Arc::from(entries);
         self.last_six_layer_entries = Some(Arc::clone(&entries));
         let digest = self.frame_digest(self.frame_mode(), entries.clone());
@@ -1047,12 +1170,39 @@ impl FourAppLightingArbiter {
         self.hardware_synced
     }
 
+    fn apply_six_layer_underglow(&mut self, entries: &[OaiKeyStatusEntry]) {
+        let Some(frame) = &self.hardware_frame else {
+            return;
+        };
+        let Some(dual) = &mut self.dual_zone_feedback else {
+            return;
+        };
+        let ambient = entries.iter().find(|e| e.sa && e.c != 0 && e.b > 0.0);
+        // Disabled, protected and zero-brightness frames already contain only off entries.
+        let Some(key) = ambient.filter(|_| self.settings.manual_preview_phase.is_none()) else {
+            if *dual != frame.base_zones {
+                dual.clone_from(&frame.base_zones);
+            }
+            return;
+        };
+        let scale = self.settings.brightness_scale.clamp(0.15, 1.0);
+        let (brightness, speed) = if key.c == 0xFF2200 {
+            (scale, 0.85)
+        } else {
+            (0.95 * scale, 0.75)
+        };
+        dual.underglow_color = format!("#{:06X}", key.c & 0xFF_FFFF);
+        dual.underglow_effect = "breath".into();
+        dual.underglow_brightness = brightness;
+        dual.underglow_speed = speed;
+    }
+
     fn frame_mode(&self) -> FrameMode {
         if self.last_update_result == LightingUpdateResult::SuspendedByProtectedLayer {
             FrameMode::Protected
-        } else if !self.lighting_enabled {
+        } else if !self.settings.lighting_enabled {
             FrameMode::Disabled
-        } else if self.brightness_scale <= 0.0 {
+        } else if self.settings.brightness_scale <= 0.0 {
             FrameMode::ZeroBrightness
         } else if self.last_update_result == LightingUpdateResult::Released
             && self.last_six_layer_entries.is_none()
@@ -1105,6 +1255,11 @@ impl FourAppLightingArbiter {
     }
 
     pub fn release(&mut self) {
+        self.hardware_frame = None;
+        #[cfg(test)]
+        {
+            self.last_hardware_sync_json = None;
+        }
         self.dual_zone_feedback = None;
         self.last_recomputed_slots.clear();
         self.last_six_layer_entries = None;
@@ -1122,6 +1277,86 @@ impl FourAppLightingArbiter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn six_layer_underglow_follows_ambient_key_across_layers() {
+        let mut arbiter = FourAppLightingArbiter::new();
+        for (status, color, brightness, speed) in [
+            ("error", "#FF2200", 0.65, 0.85),
+            ("waiting", "#FFAA00", 0.95 * 0.65, 0.75),
+        ] {
+            let other_layer = [FourAppSlotSnapshot {
+                app: "antigravity".into(),
+                title: "Task".into(),
+                status: status.into(),
+                place: Some(NavigationPlace::antigravity("conv-1", "/tmp/ws")),
+                watermark: "1".into(),
+            }];
+            arbiter.recompute_feedback(FourAppAgentPhase::Idle, &[], false, false, false, false);
+            arbiter.sync_six_layer_hardware_for_layers(&[], &other_layer, &[], 1, |_, _| Ok(None));
+            let dual = arbiter.dual_zone_feedback.as_ref().unwrap();
+            assert_eq!(dual.underglow_color, color);
+            assert_eq!(dual.underglow_effect, "breath");
+            assert_eq!(dual.underglow_brightness, brightness);
+            assert_eq!(dual.underglow_speed, speed);
+            arbiter.sync_six_layer_hardware_for_layers(&[], &[], &[], 1, |_, _| Ok(None));
+            assert_eq!(
+                arbiter.dual_zone_feedback.as_ref().unwrap().underglow_color,
+                "#000000"
+            );
+        }
+    }
+
+    #[test]
+    fn protected_layer_releases_the_frame_used_for_device_acceptance() {
+        let mut arbiter = FourAppLightingArbiter::new();
+        arbiter.recompute_feedback(FourAppAgentPhase::Error, &[], false, false, false, false);
+        assert_eq!(
+            arbiter.hardware_payload().unwrap().preview.underglow.color,
+            Some(0xFF2200)
+        );
+        arbiter.recompute_feedback(FourAppAgentPhase::Idle, &[], false, true, false, false);
+        assert!(arbiter.hardware_payload().is_none());
+    }
+
+    #[test]
+    fn typed_sync_retries_rejected_frames_and_refreshes_completed_key_brightness() {
+        let mut arbiter = FourAppLightingArbiter::new();
+        let slots = [FourAppSlotSnapshot {
+            app: "antigravity".into(),
+            title: "Done".into(),
+            status: "completed".into(),
+            place: Some(NavigationPlace::antigravity("conv-1", "/tmp/ws")),
+            watermark: "done".into(),
+        }];
+        let sync = |arbiter: &mut FourAppLightingArbiter, response, brightness| {
+            arbiter.update_feedback(
+                FourAppAgentPhase::Completed,
+                &slots,
+                false,
+                false,
+                false,
+                false,
+                Some("device"),
+                |frame| {
+                    assert_eq!(frame.entries[0].b, brightness);
+                    response
+                },
+            );
+        };
+        for response in [Ok(false), Err("offline".into())] {
+            sync(&mut arbiter, response, 0.85 * 0.65);
+            assert!(!arbiter.hardware_synced);
+            assert_eq!(arbiter.hardware_write_count, 0);
+        }
+        sync(&mut arbiter, Ok(true), 0.85 * 0.65);
+        assert_eq!(arbiter.hardware_write_count, 1);
+        arbiter
+            .settings_mut()
+            .set_brightness(LightingBrightnessPreset::Soft);
+        sync(&mut arbiter, Ok(true), 0.35);
+        assert_eq!(arbiter.hardware_write_count, 2);
+    }
 
     #[test]
     fn test_lighting_arbiter_deduplicates_identical_hardware_payload_digest() {
@@ -1142,7 +1377,7 @@ mod tests {
             false,
             false,
             Some("dev-1"),
-            |_| Ok("{\"synced\":true}".into()),
+            |_| Ok(true),
         );
         assert_eq!(r1, LightingUpdateResult::Applied);
         assert_eq!(arbiter.hardware_write_count, 1);
@@ -1156,7 +1391,7 @@ mod tests {
             false,
             false,
             Some("dev-1"),
-            |_| Ok("{\"synced\":true}".into()),
+            |_| Ok(true),
         );
         assert_eq!(r2, LightingUpdateResult::Applied);
         assert_eq!(arbiter.hardware_write_count, 1);
@@ -1176,7 +1411,7 @@ mod tests {
             false,
             false,
             Some("dev-1"),
-            |_| Ok("{\"synced\":true}".into()),
+            |_| Ok(true),
         );
         assert_eq!(r3, LightingUpdateResult::Applied);
         assert_eq!(arbiter.hardware_write_count, 2);
@@ -1190,7 +1425,7 @@ mod tests {
             false,
             false,
             Some("dev-1"),
-            |_| Ok("{\"synced\":true}".into()),
+            |_| Ok(true),
         );
         assert_eq!(r4, LightingUpdateResult::Applied);
         assert_eq!(arbiter.hardware_write_count, 3);
@@ -1199,9 +1434,9 @@ mod tests {
     #[test]
     fn test_response_driven_defaults_keep_running_dark_completed_solid_without_underglow() {
         let mut arbiter = FourAppLightingArbiter::new();
-        assert!(!arbiter.glow_on_working_sessions);
-        assert_eq!(arbiter.idle_color_hex, "#0088FF");
-        assert_eq!(arbiter.working_color_hex, "#00FF66");
+        assert!(!arbiter.settings.glow_on_working_sessions);
+        assert_eq!(arbiter.settings.ambient_color.hex(), "#0088FF");
+        assert_eq!(arbiter.settings.working_color.hex(), "#00FF66");
 
         let running_slot = FourAppSlotSnapshot {
             app: "antigravity".into(),
@@ -1218,7 +1453,7 @@ mod tests {
             false,
             false,
             Some("dev-1"),
-            |_| Ok("{\"synced\":true}".into()),
+            |_| Ok(true),
         );
         let dz_running = arbiter.dual_zone_feedback.as_ref().unwrap();
         assert_eq!(dz_running.underglow_color, "#000000");
@@ -1226,7 +1461,7 @@ mod tests {
         assert_eq!(dz_running.backlight_color, "#000000");
         assert_eq!(arbiter.full_keypad_feedback[0].color, "#000000");
 
-        arbiter.glow_on_working_sessions = true;
+        arbiter.settings.glow_on_working_sessions = true;
         let _ = arbiter.update_feedback(
             FourAppAgentPhase::Thinking,
             &[running_slot],
@@ -1235,7 +1470,7 @@ mod tests {
             false,
             false,
             Some("dev-1"),
-            |_| Ok("{\"synced\":true}".into()),
+            |_| Ok(true),
         );
         let dz_opt_in = arbiter.dual_zone_feedback.as_ref().unwrap();
         assert_eq!(dz_opt_in.backlight_color, "#00FF66");
@@ -1243,7 +1478,7 @@ mod tests {
         assert_eq!(dz_opt_in.underglow_effect, "off");
         assert_eq!(arbiter.full_keypad_feedback[0].color, "#00FF66");
 
-        arbiter.glow_on_working_sessions = false;
+        arbiter.settings.glow_on_working_sessions = false;
         let completed_slot = FourAppSlotSnapshot {
             app: "antigravity".into(),
             title: "Completed Unread Task".into(),
@@ -1259,24 +1494,26 @@ mod tests {
             false,
             false,
             Some("dev-1"),
-            |_| Ok("{\"synced\":true}".into()),
+            |_| Ok(true),
         );
         let dz_done = arbiter.dual_zone_feedback.as_ref().unwrap();
         assert_eq!(dz_done.underglow_color, "#000000");
         assert_eq!(dz_done.underglow_effect, "off");
         assert_eq!(dz_done.backlight_color, "#000000");
         assert_eq!(arbiter.full_keypad_feedback[0].color, "#0088FF");
-        let parsed: serde_json::Value =
-            serde_json::from_str(arbiter.last_hardware_sync_json.as_deref().unwrap()).unwrap();
-        assert_eq!(parsed["per_key"][0]["e"], 1);
-        assert_eq!(parsed["per_key"][0]["s"], 0.5);
+        let frame = arbiter.hardware_payload().unwrap();
+        assert_eq!(frame.preview.underglow.effect.as_deref(), Some("off"));
+        assert_eq!(
+            frame.entries[0],
+            OaiKeyStatusEntry::with_style("AG00", 0x0088FF, 0.85 * 0.65, 1, 0.5)
+        );
     }
 
     #[test]
     fn six_layer_thstatus_entries_maps_running_green_completed_solid_blue_and_all_eighteen_keys() {
         let mut arbiter = FourAppLightingArbiter::new();
-        arbiter.only_glow_on_attention_or_completed = false;
-        arbiter.glow_on_working_sessions = true;
+        arbiter.settings.only_glow_on_attention_or_completed = false;
+        arbiter.settings.glow_on_working_sessions = true;
         let slots = vec![
             FourAppSlotSnapshot {
                 app: "antigravity".into(),
@@ -1412,7 +1649,7 @@ mod tests {
     #[test]
     fn sync_six_layer_hardware_waits_for_wire_ack_and_prevents_stale_replay_on_offline_disable() {
         let mut arbiter = FourAppLightingArbiter::new();
-        arbiter.manual_preview_phase = Some(FourAppAgentPhase::AwaitingInput);
+        arbiter.settings.manual_preview_phase = Some(FourAppAgentPhase::AwaitingInput);
         arbiter.recompute_feedback(FourAppAgentPhase::Idle, &[], false, false, false, false);
         let preview_entries = arbiter.six_layer_thstatus_entries();
         assert_eq!(preview_entries.len(), 18);
@@ -1422,12 +1659,12 @@ mod tests {
         assert!(preview_entries[0].sa);
         assert!(preview_entries[1..].iter().all(|e| !e.sa));
 
-        arbiter.manual_preview_phase = Some(FourAppAgentPhase::Completed);
+        arbiter.settings.manual_preview_phase = Some(FourAppAgentPhase::Completed);
         let completed_preview = arbiter.six_layer_thstatus_entries();
         assert!(completed_preview.iter().all(|e| e.e == 1 && !e.sa));
-        arbiter.manual_preview_phase = None;
+        arbiter.settings.manual_preview_phase = None;
 
-        arbiter.glow_on_working_sessions = true;
+        arbiter.settings.glow_on_working_sessions = true;
         let slots = vec![FourAppSlotSnapshot {
             app: "antigravity".into(),
             title: "Running".into(),
@@ -1466,7 +1703,7 @@ mod tests {
         assert!(!arbiter.hardware_synced);
         assert!(arbiter.last_synced_payload_digest.is_none());
 
-        arbiter.lighting_enabled = false;
+        arbiter.settings.lighting_enabled = false;
         arbiter.recompute_feedback(
             FourAppAgentPhase::Thinking,
             &slots,
@@ -1497,7 +1734,7 @@ mod tests {
     #[test]
     fn unlinked_session_lighting_and_error_watermark_acknowledgement_align_ui_and_hardware() {
         let mut arbiter = FourAppLightingArbiter::new();
-        arbiter.session_lighting_linked = false;
+        arbiter.settings.session_lighting_linked = false;
         let err_place = NavigationPlace::antigravity("conv-err", "/tmp/ws");
         let run_place = NavigationPlace::antigravity("conv-run", "/tmp/ws");
         let slots = vec![
@@ -1528,7 +1765,7 @@ mod tests {
         assert_eq!(unlinked_entries[6].c, 0x0088FF);
         assert_eq!(unlinked_entries[7].c, 0);
 
-        arbiter.session_lighting_linked = true;
+        arbiter.settings.session_lighting_linked = true;
         arbiter.acknowledge_slot(&err_place, "err:1");
         assert!(!arbiter.is_slot_attention_needed(&slots[0]));
         arbiter.recompute_feedback(FourAppAgentPhase::Idle, &slots, false, false, false, false);

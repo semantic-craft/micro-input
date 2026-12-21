@@ -1,4 +1,4 @@
-use super::device_sync::{parse_hardware_lighting_payload, sync_hardware_lighting_to_session};
+use super::device_sync::sync_hardware_lighting_to_session;
 use super::inspector_editor_actions::bundle_id_for_place;
 use super::*;
 
@@ -1400,8 +1400,7 @@ impl WorkbenchStore {
                 self.slot_table.refresh_with_watermarks(&acks);
                 self.codex_slot_table.refresh_with_watermarks(&acks);
                 self.refresh_navigation_revision();
-                self.lighting_popover.manual_preview_phase = None;
-                self.lighting_arbiter.manual_preview_phase = None;
+                self.lighting_arbiter.settings_mut().manual_preview_phase = None;
                 self.refresh_four_app_lighting();
                 self.commit_runtime_update();
                 Ok(())
@@ -1534,61 +1533,59 @@ impl WorkbenchStore {
                 Ok(())
             }
             SessionStripAction::ToggleLightingPopover => {
-                self.lighting_popover.is_open = !self.lighting_popover.is_open;
+                let settings = self.lighting_arbiter.settings_mut();
+                settings.is_open = !settings.is_open;
                 self.commit_runtime_update();
                 Ok(())
             }
             SessionStripAction::SetLightingEnabled(enabled) => {
-                self.lighting_popover.lighting_enabled = enabled;
-                self.lighting_arbiter.lighting_enabled = enabled;
+                self.lighting_arbiter.settings_mut().lighting_enabled = enabled;
                 self.refresh_four_app_lighting();
                 self.commit_runtime_update();
                 Ok(())
             }
             SessionStripAction::SetAutoSessionColor(auto_col) => {
-                self.lighting_popover.auto_session_color = auto_col;
-                self.lighting_arbiter.session_lighting_linked = auto_col;
+                self.lighting_arbiter.settings_mut().session_lighting_linked = auto_col;
                 self.refresh_four_app_lighting();
                 self.commit_runtime_update();
                 Ok(())
             }
             SessionStripAction::SetOnlyGlowOnAttentionOrCompleted(only_done) => {
-                self.lighting_popover.only_glow_on_attention_or_completed = only_done;
-                self.lighting_arbiter.only_glow_on_attention_or_completed = only_done;
+                self.lighting_arbiter
+                    .settings_mut()
+                    .only_glow_on_attention_or_completed = only_done;
                 self.refresh_four_app_lighting();
                 self.commit_runtime_update();
                 Ok(())
             }
             SessionStripAction::SetGlowOnWorking(glow_working) => {
-                self.lighting_popover.glow_on_working = glow_working;
-                self.lighting_arbiter.glow_on_working_sessions = glow_working;
+                self.lighting_arbiter
+                    .settings_mut()
+                    .glow_on_working_sessions = glow_working;
                 self.refresh_four_app_lighting();
                 self.commit_runtime_update();
                 Ok(())
             }
             SessionStripAction::SetAmbientColor(preset) => {
-                self.lighting_popover.ambient_color = preset;
-                self.lighting_arbiter.idle_color_hex = preset.hex().to_string();
+                self.lighting_arbiter.settings_mut().ambient_color = preset;
                 self.refresh_four_app_lighting();
                 self.commit_runtime_update();
                 Ok(())
             }
             SessionStripAction::SetWorkingColor(preset) => {
-                self.lighting_popover.working_color = preset;
-                self.lighting_arbiter.working_color_hex = preset.hex().to_string();
+                self.lighting_arbiter.settings_mut().working_color = preset;
                 self.refresh_four_app_lighting();
                 self.commit_runtime_update();
                 Ok(())
             }
             SessionStripAction::SetBrightnessPreset(preset) => {
-                self.lighting_popover.brightness = preset;
-                self.lighting_arbiter.brightness_scale = preset.scale();
+                self.lighting_arbiter.settings_mut().set_brightness(preset);
                 self.refresh_four_app_lighting();
                 self.commit_runtime_update();
                 Ok(())
             }
             SessionStripAction::SetAutoOffTimeout(preset) => {
-                self.lighting_popover.auto_off_timeout = preset;
+                self.lighting_arbiter.settings_mut().auto_off_timeout = preset;
                 self.commit_runtime_update();
                 Ok(())
             }
@@ -1596,8 +1593,7 @@ impl WorkbenchStore {
                 if self.is_active_lighting_protected() {
                     return Err(WorkbenchError::ProtectedLayerLocked);
                 }
-                self.lighting_popover.manual_preview_phase = phase;
-                self.lighting_arbiter.manual_preview_phase = phase;
+                self.lighting_arbiter.settings_mut().manual_preview_phase = phase;
                 self.refresh_four_app_lighting();
                 self.commit_runtime_update();
                 Ok(())
@@ -1763,31 +1759,6 @@ impl WorkbenchStore {
                             .and_then(|r| r.queue_session_lighting(digest, entries)))
                     },
                 );
-                if self.lighting_arbiter.manual_preview_phase.is_none()
-                    && self.lighting_arbiter.lighting_enabled
-                    && !is_protected
-                    && self.lighting_arbiter.brightness_scale > 0.0
-                {
-                    if let Some(sa_color) = self
-                        .lighting_arbiter
-                        .last_six_layer_entries()
-                        .and_then(|entries| entries.iter().find(|e| e.sa && e.c != 0 && e.b > 0.0))
-                        .map(|e| e.c)
-                    {
-                        let clamped = self.lighting_arbiter.brightness_scale.clamp(0.15, 1.0);
-                        let (ug_brightness, ug_speed) = if sa_color == 0xFF2200 {
-                            ((1.0 * clamped).min(1.0), 0.85)
-                        } else {
-                            ((0.95 * clamped).min(1.0), 0.75)
-                        };
-                        if let Some(dz) = self.lighting_arbiter.dual_zone_feedback.as_mut() {
-                            dz.underglow_color = format!("#{:06X}", sa_color & 0xFF_FFFF);
-                            dz.underglow_effect = "breath".into();
-                            dz.underglow_brightness = ug_brightness;
-                            dz.underglow_speed = ug_speed;
-                        }
-                    }
-                }
             }
             self.sync_v070_session_sa_rgb();
             return;
@@ -1810,15 +1781,14 @@ impl WorkbenchStore {
             preview_busy,
             is_split,
             connected_device_id.as_deref(),
-            |payload_str| {
+            |payload| {
                 let Some(session) = verified_session.clone() else {
                     return Err("no_verified_device_session".to_string());
                 };
-                let (preview, entries) = parse_hardware_lighting_payload(payload_str)?;
                 runtime_for_lighting.spawn(async move {
-                    let _ = sync_hardware_lighting_to_session(&session, &preview, &entries).await;
+                    let _ = sync_hardware_lighting_to_session(&session, &payload).await;
                 });
-                Ok("{\"synced\":true}".to_string())
+                Ok(true)
             },
         );
         if result == LightingUpdateResult::DeviceBusy {

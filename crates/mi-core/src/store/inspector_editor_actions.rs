@@ -12,8 +12,7 @@ impl WorkbenchStore {
             }
             self.shortcut_recorder.is_recording = false;
             self.end_lighting_preview(LightingPreviewStopReason::LayerProtected);
-            self.lighting_popover.manual_preview_phase = None;
-            self.lighting_arbiter.manual_preview_phase = None;
+            self.lighting_arbiter.settings_mut().manual_preview_phase = None;
         }
     }
 

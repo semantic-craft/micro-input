@@ -580,28 +580,37 @@ fn four_app_six_slot_session_strip_sorting_pinning_mark_read_lighting_and_quick_
         store.projection().session_strip.lighting_popover.brightness,
         LightingBrightnessPreset::Soft
     );
-    assert!((store.lighting_arbiter.brightness_scale - 0.35).abs() < 1e-6);
+    assert!((store.lighting_arbiter.settings().brightness().scale() - 0.35).abs() < 1e-6);
 
     store
         .dispatch_session_strip_action(SessionStripAction::SetAmbientColor(
             AmbientColorPreset::EmeraldGreen,
         ))
         .unwrap();
-    assert_eq!(store.lighting_arbiter.idle_color_hex, "#00FF66");
+    assert_eq!(
+        store.lighting_arbiter.settings().ambient_color.hex(),
+        "#00FF66"
+    );
 
     store
         .dispatch_session_strip_action(SessionStripAction::SetWorkingColor(
             AmbientColorPreset::AmberGold,
         ))
         .unwrap();
-    assert_eq!(store.lighting_arbiter.working_color_hex, "#FFAA00");
+    assert_eq!(
+        store.lighting_arbiter.settings().working_color.hex(),
+        "#FFAA00"
+    );
 
     store
         .dispatch_session_strip_action(SessionStripAction::SetAmbientColor(
             AmbientColorPreset::OceanBlue,
         ))
         .unwrap();
-    assert_eq!(store.lighting_arbiter.idle_color_hex, "#0088FF");
+    assert_eq!(
+        store.lighting_arbiter.settings().ambient_color.hex(),
+        "#0088FF"
+    );
 
     store
         .dispatch_session_strip_action(SessionStripAction::SetAutoOffTimeout(
@@ -620,22 +629,27 @@ fn four_app_six_slot_session_strip_sorting_pinning_mark_read_lighting_and_quick_
     store
         .dispatch_session_strip_action(SessionStripAction::SetGlowOnWorking(true))
         .unwrap();
-    assert!(store.lighting_arbiter.glow_on_working_sessions);
+    assert!(store.lighting_arbiter.settings().glow_on_working_sessions);
 
     store
         .dispatch_session_strip_action(SessionStripAction::SetOnlyGlowOnAttentionOrCompleted(false))
         .unwrap();
-    assert!(!store.lighting_arbiter.only_glow_on_attention_or_completed);
+    assert!(
+        !store
+            .lighting_arbiter
+            .settings()
+            .only_glow_on_attention_or_completed
+    );
 
     store
         .dispatch_session_strip_action(SessionStripAction::SetAutoSessionColor(false))
         .unwrap();
-    assert!(!store.lighting_arbiter.session_lighting_linked);
+    assert!(!store.lighting_arbiter.settings().session_lighting_linked);
 
     store
         .dispatch_session_strip_action(SessionStripAction::SetLightingEnabled(false))
         .unwrap();
-    assert!(!store.lighting_arbiter.lighting_enabled);
+    assert!(!store.lighting_arbiter.settings().lighting_enabled);
     store
         .dispatch_session_strip_action(SessionStripAction::SetLightingEnabled(true))
         .unwrap();
@@ -649,7 +663,7 @@ fn four_app_six_slot_session_strip_sorting_pinning_mark_read_lighting_and_quick_
         )))
         .unwrap();
     assert_eq!(
-        store.lighting_arbiter.manual_preview_phase,
+        store.lighting_arbiter.settings().manual_preview_phase,
         Some(FourAppAgentPhase::AwaitingInput)
     );
 
