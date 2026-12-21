@@ -419,3 +419,116 @@ fn held_instance_lock_without_socket_and_non_private_doc_dir_report_socket_unava
     let empty_json: Value = serde_json::from_slice(&empty_doc_dir.stdout).unwrap();
     assert_eq!(empty_json["error"]["code"], "invalid_request");
 }
+
+#[test]
+fn doctor_validates_perf_window_even_offline() {
+    let tmp = make_short_tempdir();
+    let doc = make_private_doc_dir(&tmp);
+    for value in ["0", "61", "-1", "1.5", "abc", "60"] {
+        let out = run_mi(&[
+            "doctor",
+            "--doc-dir",
+            doc.to_str().unwrap(),
+            "--json",
+            "--perf-window",
+            value,
+        ]);
+        assert_eq!(out.status.success(), value == "60", "{value}");
+        let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
+        if value == "60" {
+            assert_eq!(reply["result"]["mode"], "offline");
+            assert!(reply["result"]["runtime_perf"].is_null());
+        } else {
+            assert!(reply["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("--perf-window"));
+        }
+    }
+}
+
+#[test]
+fn doctor_reports_live_perf_and_reclassifies_window_deltas() {
+    use mi_ipc::agent_protocol::AgentQueryTarget;
+    use mi_macos::perf::{PerfCounterSnapshot, ProcessTaskInfoSnapshot};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let tmp = make_short_tempdir();
+    let doc = make_private_doc_dir(&tmp);
+    let count = AtomicU64::new(0);
+    let _server = UnixJsonServer::bind(agent_socket_path(&doc), UnixServerConfig::default(), move |raw| {
+        let result = match decode_agent_request(raw).unwrap().op {
+            AgentRpcOp::Status => json!({"competing_input_app_running": false}),
+            AgentRpcOp::Query(q) if q.target == AgentQueryTarget::DiagnosticsSummary => {
+                let n = count.fetch_add(1, Ordering::SeqCst);
+                let task = ProcessTaskInfoSnapshot {
+                    user_time_ns: 500_000_000 + n * 20_000_000,
+                    system_time_ns: n * 10_000_000,
+                    syscalls_mach: 100 + n * 20, syscalls_unix: n * 30,
+                    faults: n * 40, csw: n * 50, messages_sent: n * 60,
+                    resident_bytes: 2_097_152, thread_num: 4, ..Default::default()
+                };
+                let counters = PerfCounterSnapshot { codex_db_opens: 900 + n * 40, store_polls: 50 - n, ..Default::default() };
+                json!({"runtime_perf": {
+                    "pid": if n == 4 { 456 } else { 123 }, "uptime_secs": 100+n, "window_secs": 100+n,
+                    "task_info": task, "counters": counters, "rates": {"cpu_percent": 70.0},
+                    "perf_health": if n == 0 { "critical" } else { "ok" }, "top_culprit": "poller", "perf_anomalies": ["poller_ticks_per_sec"]
+                }})
+            }
+            _ => panic!("unexpected doctor request"),
+        };
+        serde_json::to_vec(&AgentRpcResponse::ok(result)).unwrap()
+    }).unwrap();
+    let args = ["doctor", "--doc-dir", doc.to_str().unwrap(), "--json"];
+    let single: Value = serde_json::from_slice(&run_mi(&args).stdout).unwrap();
+    let result = &single["result"];
+    assert_eq!(result["runtime_perf"]["rates"]["cpu_percent"], 70.0);
+    assert!(result["issues"].as_array().unwrap().iter().any(|v| {
+        let msg = v.as_str().unwrap();
+        msg.contains("critical") && msg.contains("poller") && msg.contains("poller_ticks_per_sec")
+    }));
+
+    let out = run_mi(&[&args[..], &["--perf-window", "1"]].concat());
+    let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let perf = &reply["result"]["runtime_perf"];
+    let elapsed = perf["window_secs"].as_f64().unwrap();
+    assert!(elapsed >= 1.0);
+    assert_eq!(perf["counters"]["codex_db_opens"], 980);
+    assert_eq!(perf["perf_health"], "critical");
+    assert_eq!(perf["top_culprit"], "codex_sqlite");
+    assert_eq!(perf["perf_anomalies"], json!(["codex_db_opens_per_sec"]));
+    let rates = &perf["rates"];
+    for (key, delta) in [
+        ("cpu_percent", 3.),
+        ("mach_syscalls_per_sec", 20.),
+        ("unix_syscalls_per_sec", 30.),
+        ("faults_per_sec", 40.),
+        ("csw_per_sec", 50.),
+        ("mach_msg_sent_per_sec", 60.),
+        ("codex_db_opens_per_sec", 40.),
+        ("store_polls_per_sec", 0.),
+    ] {
+        assert!(
+            (rates[key].as_f64().unwrap() * elapsed - delta).abs() < 1e-6,
+            "{key}"
+        );
+    }
+    assert_eq!(rates["rss_mb"], 2.0);
+    assert_eq!(rates["threads"], 4);
+    assert!(reply["result"]["issues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|issue| issue.as_str().unwrap().contains("codex_sqlite")));
+
+    let restarted = run_mi(&[&args[..], &["--perf-window=1"]].concat());
+    let reply: Value = serde_json::from_slice(&restarted.stdout).unwrap();
+    let result = &reply["result"];
+    assert!(result["runtime_perf"].is_null());
+    assert_eq!(result["healthy"], false);
+    assert!(result["issues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|issue| issue.as_str().unwrap().contains("window")));
+}

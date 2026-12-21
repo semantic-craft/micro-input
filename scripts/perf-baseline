@@ -7,6 +7,7 @@ import os
 import platform
 import signal
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -37,21 +38,22 @@ class _ProcTaskInfo(ctypes.Structure):
         ("pti_threads_user", ctypes.c_uint64),
         ("pti_threads_system", ctypes.c_uint64),
         ("pti_policy", ctypes.c_int32),
-        ("pti_faults", ctypes.c_int32),
+        # Read cumulative counters as unsigned bit patterns, like mi-macos.
+        ("pti_faults", ctypes.c_uint32),
         ("pti_pageins", ctypes.c_int32),
         ("pti_cow_faults", ctypes.c_int32),
-        ("pti_messages_sent", ctypes.c_int32),
+        ("pti_messages_sent", ctypes.c_uint32),
         ("pti_messages_received", ctypes.c_int32),
-        ("pti_syscalls_mach", ctypes.c_int32),
-        ("pti_syscalls_unix", ctypes.c_int32),
-        ("pti_csw", ctypes.c_int32),
+        ("pti_syscalls_mach", ctypes.c_uint32),
+        ("pti_syscalls_unix", ctypes.c_uint32),
+        ("pti_csw", ctypes.c_uint32),
         ("pti_threadnum", ctypes.c_int32),
         ("pti_numrunning", ctypes.c_int32),
         ("pti_priority", ctypes.c_int32),
     ]
 
 
-def read_process_csw(pid):
+def read_task_info(pid):
     libproc = ctypes.CDLL("/usr/lib/libproc.dylib")
     libproc.proc_pidinfo.argtypes = [
         ctypes.c_int,
@@ -65,7 +67,7 @@ def read_process_csw(pid):
     rc = libproc.proc_pidinfo(pid, 4, 0, ctypes.byref(info), ctypes.sizeof(info))
     if rc != ctypes.sizeof(info):
         return None
-    return info.pti_csw
+    return info
 
 
 def read_process(pid):
@@ -76,7 +78,7 @@ def read_process(pid):
         capture_output=True,
     ).stdout.strip()
     cpu_time, rss_kb = raw.split(None, 1)
-    return parse_ps_cpu_time(cpu_time), int(rss_kb), read_process_csw(pid)
+    return parse_ps_cpu_time(cpu_time), int(rss_kb), read_task_info(pid)
 
 
 def machine_metadata():
@@ -122,24 +124,105 @@ def qa_timeout_for(seconds):
     return max(45, math.ceil(seconds + 35))
 
 
+KERNEL_COUNTERS = {
+    "csw": "pti_csw",
+    "mach_syscalls": "pti_syscalls_mach",
+    "unix_syscalls": "pti_syscalls_unix",
+    "faults": "pti_faults",
+    "mach_msg_sent": "pti_messages_sent",
+}
+BUDGETS = {
+    "csw_per_sec_avg": 15,
+    "mach_syscalls_per_sec_avg": 150,
+    "unix_syscalls_per_sec_avg": 150,
+    "faults_per_sec_avg": 50,
+    "mach_msg_sent_per_sec_avg": 20,
+    "cpu_percent_avg": 2.0,
+}
+
+
 def summary(samples):
-    rss = [sample["rss_kb"] for sample in samples]
-    cpu_percent = [sample["cpu_percent"] for sample in samples]
-    result = {
-        "sample_count": len(samples),
-        "rss_kb_min": min(rss),
-        "rss_kb_max": max(rss),
-        "rss_kb_avg": sum(rss) / len(rss),
-        "cpu_percent_min": min(cpu_percent),
-        "cpu_percent_max": max(cpu_percent),
-        "cpu_percent_avg": sum(cpu_percent) / len(cpu_percent),
-    }
-    csw_rates = [sample["csw_per_sec"] for sample in samples if sample.get("csw_per_sec") is not None]
-    if csw_rates:
-        result["csw_per_sec_min"] = min(csw_rates)
-        result["csw_per_sec_max"] = max(csw_rates)
-        result["csw_per_sec_avg"] = sum(csw_rates) / len(csw_rates)
+    result = {"sample_count": len(samples)}
+    metrics = ["rss_kb", "rss_mb", "cpu_percent", "threads"]
+    metrics.extend(f"{name}_per_sec" for name in KERNEL_COUNTERS)
+    for key in metrics:
+        values = [sample[key] for sample in samples if sample.get(key) is not None]
+        if len(values) == len(samples):
+            result[key + "_min"] = min(values)
+            result[key + "_max"] = max(values)
+            result[key + "_avg"] = sum(values) / len(values)
     return result
+
+
+def measure_idle(pid, seconds, interval):
+    samples = []
+    previous_cpu, _, previous = read_process(pid)
+    last = time.monotonic()
+    for _ in range(round(seconds / interval)):
+        time.sleep(interval)
+        cpu, rss_kb, task = read_process(pid)
+        now = time.monotonic()
+        elapsed = now - last
+        sample = {
+            "at_unix_ms": int(time.time() * 1000),
+            "rss_kb": rss_kb,
+            "rss_mb": rss_kb / 1024,
+            "cpu_percent": (cpu - previous_cpu) / elapsed * 100,
+        }
+        if task is not None:
+            sample["threads"] = task.pti_threadnum
+            if previous is not None:
+                for name, field in KERNEL_COUNTERS.items():
+                    delta = max(0, getattr(task, field) - getattr(previous, field))
+                    sample[name + "_per_sec"] = delta / elapsed
+                    if name == "csw":
+                        sample["csw_delta"] = delta
+        samples.append(sample)
+        previous_cpu, previous, last = cpu, task, now
+    return {
+        "duration_seconds": seconds,
+        "interval_seconds": interval,
+        "cpu_metric": "macOS ps cputime delta / elapsed seconds",
+        "rss_metric": "macOS ps resident set size in KiB",
+        "samples": samples,
+        "summary": summary(samples),
+    }
+
+
+def live_baseline(pid, seconds, interval):
+    result = {
+        "mode": "live",
+        "status": "MEASURED",
+        "scenario": "performance-baseline",
+        "app_pid": pid,
+        "idle": measure_idle(pid, seconds, interval),
+        "timestamp_ms": int(time.time() * 1000),
+        "environment": machine_metadata(),
+        "boundaries": {"acceptance_budget": "NOT_SET"},
+    }
+    # Query after sampling so doctor itself does not count against idle budgets.
+    try:
+        output = subprocess.check_output(["mi", "doctor", "--json"], text=True,
+                                         stderr=subprocess.DEVNULL, timeout=5)
+        perf = json.loads(output)["result"]["runtime_perf"]
+        if perf["pid"] == pid:
+            result["runtime_perf"] = perf
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+        pass
+    return result
+
+
+def check_budget(result):
+    metrics = result["idle"]["summary"]
+    violations = []
+    for key, limit in BUDGETS.items():
+        if key not in metrics:
+            violations.append(f"{key} unavailable (limit {limit})")
+        elif metrics[key] > limit:
+            violations.append(f"{key}={metrics[key]:.6g} > {limit}")
+    result["boundaries"]["acceptance_budget"] = "FAILED" if violations else "PASSED"
+    result["budget_violations"] = violations
+    return violations
 
 
 def baseline(process, run_dir, seconds, interval):
@@ -166,22 +249,7 @@ def baseline(process, run_dir, seconds, interval):
         stop_launcher(process)
         raise RuntimeError("unexpected QA bundle identity")
 
-    samples = []
-    previous_cpu_time, _, previous_csw = read_process(launcher["pid"])
-    for _ in range(round(seconds / interval)):
-        time.sleep(interval)
-        cpu_time, rss_kb, csw = read_process(launcher["pid"])
-        sample = {
-            "at_unix_ms": int(time.time() * 1000),
-            "rss_kb": rss_kb,
-            "cpu_percent": (cpu_time - previous_cpu_time) / interval * 100,
-        }
-        if csw is not None and previous_csw is not None:
-            sample["csw_delta"] = max(0, csw - previous_csw)
-            sample["csw_per_sec"] = sample["csw_delta"] / interval
-        samples.append(sample)
-        previous_cpu_time = cpu_time
-        previous_csw = csw
+    idle = measure_idle(launcher["pid"], seconds, interval)
 
     stop_launcher(process)
     if process.returncode not in (0, -signal.SIGTERM, 128 + signal.SIGTERM):
@@ -204,14 +272,8 @@ def baseline(process, run_dir, seconds, interval):
             "in_process_workbench_ready_ms": ready["monotonic_ready_ms"],
             "trigger": ready["trigger"],
         },
-        "idle": {
-            "duration_seconds": seconds,
-            "interval_seconds": interval,
-            "cpu_metric": "macOS ps cputime delta / interval",
-            "rss_metric": "macOS ps resident set size in KiB",
-            "samples": samples,
-            "summary": summary(samples),
-        },
+        "mode": "isolated",
+        "idle": idle,
         "boundaries": {
             "device_connection": "NOT_RUN",
             "physical_key": "NOT_RUN",
@@ -227,16 +289,7 @@ def baseline(process, run_dir, seconds, interval):
     }
 
 
-def main():
-    parser = argparse.ArgumentParser(
-        description="Measure isolated QA startup and idle CPU/RSS; record a baseline, not an acceptance verdict."
-    )
-    parser.add_argument("--seconds", type=float, default=10, help="idle observation duration")
-    parser.add_argument("--interval", type=float, default=1, help="sampling interval")
-    args = parser.parse_args()
-    if args.seconds <= 0 or args.interval <= 0 or args.seconds < args.interval:
-        parser.error("--seconds and --interval must be positive, with seconds >= interval")
-
+def isolated_baseline(args):
     subprocess.run(["scripts/build"], cwd=ROOT, check=True)
     env = dict(os.environ, MI_AUTO_HOST_READY="0")
     env.pop("MI_SYNTHETIC_SCENARIO", None)
@@ -262,14 +315,45 @@ def main():
             raise RuntimeError("launcher did not identify exactly one QA run")
         result = baseline(process, run_dir, args.seconds, args.interval)
         result["run_started_ms"] = started_ms
-        write_json(run_dir / "evidence/result.json", result)
         print("".join(output), end="", flush=True)
-        print(f"performance baseline: MEASURED ({run_dir / 'evidence/result.json'})", flush=True)
+        return result, run_dir / "evidence/result.json"
     except BaseException:
         if process.poll() is None:
             stop_launcher(process)
         print("".join(output), end="", flush=True)
         raise
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Measure isolated QA startup or live process idle performance.")
+    parser.add_argument("--seconds", type=float, default=10, help="idle observation duration")
+    parser.add_argument("--interval", type=float, default=1, help="sampling interval")
+    parser.add_argument("--live-pid", type=int, help="sample an existing PID and print JSON without launching QA")
+    parser.add_argument("--enforce-budget", action="store_true", help="fail on missing or excessive idle metrics")
+    args = parser.parse_args()
+    if not 0 < args.interval <= args.seconds < math.inf:
+        parser.error("--seconds and --interval must be positive, with seconds >= interval")
+
+    if args.live_pid is not None:
+        if not 0 < args.live_pid <= 2**31 - 1:
+            parser.error("--live-pid must be a positive process ID")
+        try:
+            result = live_baseline(args.live_pid, args.seconds, args.interval)
+        except (OSError, subprocess.CalledProcessError) as exc:
+            parser.error(f"cannot sample PID {args.live_pid}: {exc}")
+        path = None
+    else:
+        result, path = isolated_baseline(args)
+
+    violations = check_budget(result) if args.enforce_budget else []
+    if path is None:
+        print(json.dumps(result, indent=2, sort_keys=True))
+    else:
+        write_json(path, result)
+        print(f"performance baseline: MEASURED ({path})", flush=True)
+    if violations:
+        print("Idle budget failed: " + "; ".join(violations), file=sys.stderr)
+        sys.exit(1)
 
 
 if __name__ == "__main__":

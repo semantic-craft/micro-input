@@ -2,14 +2,16 @@ use std::fs::OpenOptions;
 use std::io::Read;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use mi_ipc::agent_protocol::{
     agent_client_transport, agent_socket_path, call_agent_rpc, AgentRpcOp, AgentRpcRequest,
     AgentRpcResponse,
 };
 use mi_ipc::UnixTransportError;
+use mi_macos::perf::{PerfCounterSnapshot, ProcessTaskInfoSnapshot};
 use mi_macos::DocumentInstanceLock;
+use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::manifest::CLI_VERSION;
@@ -23,6 +25,7 @@ pub struct DoctorOptions {
     pub doc_dir: PathBuf,
     pub app_path: PathBuf,
     pub cli_link: PathBuf,
+    pub perf_window: Option<u64>,
 }
 
 impl DoctorOptions {
@@ -34,6 +37,7 @@ impl DoctorOptions {
         Self {
             doc_dir,
             app_path: app_path.unwrap_or_else(|| PathBuf::from("/Applications/Micro Input.app")),
+            perf_window: None,
             cli_link: cli_link.unwrap_or_else(default_cli_link_path),
         }
     }
@@ -249,6 +253,111 @@ fn inspect_cli_link(cli_link: &Path, app_path: &Path) -> Value {
     }
 }
 
+#[derive(Deserialize)]
+struct PerfSnapshot {
+    pid: u32,
+    uptime_secs: f64,
+    task_info: Option<ProcessTaskInfoSnapshot>,
+    counters: PerfCounterSnapshot,
+}
+
+fn window_report(first: &Value, mut last: Value, seconds: f64) -> Option<Value> {
+    let start = PerfSnapshot::deserialize(first).ok()?;
+    let end = PerfSnapshot::deserialize(&last).ok()?;
+    if start.pid != end.pid || end.uptime_secs < start.uptime_secs {
+        return None;
+    }
+    let task = end.task_info.unwrap_or_default();
+    let before = start.task_info.unwrap_or(task);
+    let diff = |a: u64, b: u64| a.saturating_sub(b) as f64 / seconds;
+    let cpu = (diff(task.user_time_ns, before.user_time_ns)
+        + diff(task.system_time_ns, before.system_time_ns))
+        / 10_000_000.0;
+    let delta = end.counters.saturating_delta_since(&start.counters);
+    let mut rates =
+        json!({"rss_mb": task.resident_bytes as f64 / 1_048_576.0, "threads": task.thread_num});
+    let mut anomalies = Vec::new();
+    let mut peak = 0.0_f64;
+    let mut top = None;
+    let mut top_ratio = 0.0;
+    // Keep budgets and tie handling aligned with mi-core's perf_telemetry::classify.
+    // Kernel pressure affects severity but cannot identify a subsystem.
+    let mut record = |metric: &'static str, rate: f64, limit: f64, source: Option<&'static str>| {
+        rates[metric] = json!(rate);
+        let ratio = rate / limit;
+        if ratio <= 1.0 {
+            return;
+        }
+        anomalies.push(metric);
+        peak = peak.max(ratio);
+        if source.is_some() && ratio > top_ratio {
+            top_ratio = ratio;
+            top = source;
+        } else if source.is_some() && ratio == top_ratio {
+            top = None;
+        }
+    };
+    record("cpu_percent", cpu, 10.0, None);
+    for (metric, rate, limit) in [
+        (
+            "mach_syscalls_per_sec",
+            diff(task.syscalls_mach, before.syscalls_mach),
+            5000.0,
+        ),
+        (
+            "unix_syscalls_per_sec",
+            diff(task.syscalls_unix, before.syscalls_unix),
+            5000.0,
+        ),
+        ("faults_per_sec", diff(task.faults, before.faults), 1000.0),
+        ("csw_per_sec", diff(task.csw, before.csw), 500.0),
+        (
+            "mach_msg_sent_per_sec",
+            diff(task.messages_sent, before.messages_sent),
+            1000.0,
+        ),
+    ] {
+        record(metric, rate, limit, None);
+    }
+    macro_rules! counter {
+        ($field:ident, $limit:expr, $source:literal) => {
+            record(
+                concat!(stringify!($field), "_per_sec"),
+                delta.$field as f64 / seconds,
+                $limit,
+                Some($source),
+            )
+        };
+    }
+    counter!(codex_db_opens, 2.0, "codex_sqlite");
+    counter!(codex_stamp_file_reads, 10.0, "codex_stamp");
+    counter!(codex_priority_scans, 2.0, "codex_priority");
+    counter!(codex_ax_crawls, 1.0, "codex_ax");
+    counter!(ag_http_requests, 5.0, "antigravity_http");
+    counter!(ag_ax_crawls, 1.0, "antigravity_ax");
+    counter!(ag_keepalive_emits, 2.0, "antigravity_keepalive");
+    counter!(keymap_joystick_parses, 10.0, "keymap_parse");
+    counter!(six_layer_plan_compiles, 5.0, "six_layer_compile");
+    counter!(lighting_reconcile_hashes, 30.0, "lighting_reconcile");
+    counter!(ffi_projection_serializes, 30.0, "ffi_projection");
+    counter!(store_polls, 60.0, "store_poll");
+    counter!(store_commits, 30.0, "store_commit");
+    counter!(poller_ticks, 30.0, "poller");
+
+    last["window_secs"] = json!(seconds);
+    last["rates"] = rates;
+    last["perf_health"] = json!(if peak >= 5.0 {
+        "critical"
+    } else if peak > 1.0 {
+        "degraded"
+    } else {
+        "ok"
+    });
+    last["top_culprit"] = json!((peak > 1.0).then(|| top.unwrap_or("unknown")));
+    last["perf_anomalies"] = json!(anomalies);
+    Some(last)
+}
+
 pub fn run_doctor(options: &DoctorOptions) -> AgentRpcResponse {
     let uid = unsafe { libc::getuid() };
     let doc_dir_info = inspect_doc_dir(&options.doc_dir, uid);
@@ -404,7 +513,42 @@ pub fn run_doctor(options: &DoctorOptions) -> AgentRpcResponse {
         ));
     }
 
+    let mut perf = if mode == "live" {
+        crate::live_runtime_perf(&transport)
+    } else {
+        None
+    };
+    let mut perf_ok = true;
+    if let (Some(first), Some(seconds)) = (&perf, options.perf_window) {
+        let started = Instant::now();
+        std::thread::sleep(Duration::from_secs(seconds));
+        perf = crate::live_runtime_perf(&transport)
+            .and_then(|last| window_report(first, last, started.elapsed().as_secs_f64()));
+        if perf.is_none() {
+            perf_ok = false;
+            issues.push("Performance window interrupted: missing or inconsistent snapshots".into());
+        }
+    }
+    if let Some(report) = perf.as_ref().filter(|p| p["perf_health"] == "critical") {
+        perf_ok = false;
+        let culprit = report["top_culprit"].as_str().unwrap_or("unknown");
+        let anomalies = report["perf_anomalies"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .take(3)
+            .collect::<Vec<_>>()
+            .join(", ");
+        issues.push(
+            sanitize_external_text(&format!(
+                "Runtime performance critical (top_culprit={culprit}, anomalies=[{anomalies}])"
+            ))
+            .0,
+        );
+    }
     let healthy = mode == "live"
+        && perf_ok
         && doc_dir_private_ok
         && sock_mode_ok
         && !competing_running
@@ -439,6 +583,7 @@ pub fn run_doctor(options: &DoctorOptions) -> AgentRpcResponse {
         "competing_input_app_running": competing_running,
         "accessibility_trusted": accessibility_trusted,
         "live_status": live_status,
+        "runtime_perf": perf,
         "issues": issues,
     }))
 }
@@ -478,6 +623,7 @@ mod tests {
         let opts = DoctorOptions {
             doc_dir: doc_dir.clone(),
             app_path: app_dir.clone(),
+            perf_window: None,
             cli_link: cli_link.clone(),
         };
 

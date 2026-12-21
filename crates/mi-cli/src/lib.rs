@@ -203,6 +203,25 @@ pub fn execute_act(doc_dir: &Path, act: AgentActRequest) -> AgentRpcResponse {
     }
 }
 
+fn live_runtime_perf(transport: &mi_ipc::UnixJsonTransport) -> Option<serde_json::Value> {
+    let query = AgentQuery {
+        target: AgentQueryTarget::DiagnosticsSummary,
+        profile_id: None,
+        layer_id: None,
+        slot: None,
+        filter: None,
+        limit: None,
+    };
+    let response =
+        call_agent_rpc(transport, &AgentRpcRequest::new(AgentRpcOp::Query(query))).ok()?;
+    if !response.ok {
+        return None;
+    }
+    let mut result = response.result?;
+    let perf = result.get_mut("runtime_perf")?;
+    perf.is_object().then(|| perf.take())
+}
+
 pub fn execute_doctor(options: &DoctorOptions) -> AgentRpcResponse {
     run_doctor(options)
 }

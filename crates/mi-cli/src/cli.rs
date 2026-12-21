@@ -408,6 +408,7 @@ pub fn parse_args(args: &[String]) -> Result<Command, (String, bool)> {
         "doctor" => {
             let mut app_path: Option<PathBuf> = None;
             let mut cli_link: Option<PathBuf> = None;
+            let mut perf_window = None;
             let mut idx = 0usize;
             while idx < rest.len() {
                 if let Err(err) = reject_boolean_flag_value(&rest[idx], "--json") {
@@ -425,6 +426,21 @@ pub fn parse_args(args: &[String]) -> Result<Command, (String, bool)> {
                             .map_err(|e| (e, wants_json))?;
                         app_path = Some(path);
                     }
+                    "--perf-window" => {
+                        let raw = next_flag_value(&rest, &mut idx, "--perf-window")
+                            .map_err(|e| (e, wants_json))?;
+                        let seconds = raw
+                            .parse::<u64>()
+                            .ok()
+                            .filter(|n| (1..=60).contains(n))
+                            .ok_or_else(|| {
+                                (
+                                    "--perf-window must be an integer from 1 to 60".to_string(),
+                                    wants_json,
+                                )
+                            })?;
+                        perf_window = Some(seconds);
+                    }
                     "--cli-link" => {
                         let path = next_non_empty_path(&rest, &mut idx, "--cli-link")
                             .map_err(|e| (e, wants_json))?;
@@ -439,12 +455,14 @@ pub fn parse_args(args: &[String]) -> Result<Command, (String, bool)> {
                 }
                 idx += 1;
             }
+            let mut options = DoctorOptions::with_defaults(
+                doc_dir.unwrap_or_else(default_doc_dir),
+                app_path,
+                cli_link,
+            );
+            options.perf_window = perf_window;
             Ok(Command::Doctor {
-                options: DoctorOptions::with_defaults(
-                    doc_dir.unwrap_or_else(default_doc_dir),
-                    app_path,
-                    cli_link,
-                ),
+                options,
                 json: json_flag,
             })
         }
@@ -506,7 +524,7 @@ fn help_text() -> &'static str {
         "  snapshot           Read bounded multi-section snapshot [--sections status,profiles,...]\n",
         "  query <target>     Query profile|layer|slot|actions|sessions|device|diagnostics_summary|capabilities\n",
         "  act <intent>       Execute high-level intent on live app [--args-json|--params-json] [--dry-run] [--confirm-token] [--expected-revision]\n",
-        "  doctor             Inspect instance.lock, agent.sock, CLI symlink, competing Input app, and versions\n",
+        "  doctor             Inspect instance.lock, agent.sock, CLI symlink, competing Input app, versions and runtime performance [--perf-window <secs> (1-60)]\n",
         "  manifest           Emit machine-readable CLI and 4-tool MCP manifest JSON\n",
         "  mcp                Run 4-tool stdio JSON-RPC 2.0 MCP server\n",
         "  draft <cmd>        Legacy v1 stdin JSON draft tool (read|validate|patch)\n",
