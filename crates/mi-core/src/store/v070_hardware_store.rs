@@ -107,9 +107,27 @@ fn sync_six_layer_backup_after_joystick_write(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PlannedKeymapModeCache {
     pub path: std::path::PathBuf,
+    pub profile: Option<u8>,
     pub len: u64,
     pub modified: Option<std::time::SystemTime>,
     pub modes: [Option<String>; 6],
+}
+
+fn record_keymap_parses(session: &DeviceSession) {
+    let count = session.take_keymap_joystick_parses();
+    if count != 0 {
+        mi_macos::perf::add_keymap_joystick_parses(count);
+    }
+}
+
+fn cached_active_mode(
+    session: &DeviceSession,
+    profile: Option<u8>,
+    layer: Option<u8>,
+) -> Option<String> {
+    let mode = session.cached_joystick_hardware_mode(profile, layer);
+    record_keymap_parses(session);
+    mode
 }
 
 pub(crate) fn resolve_transport_layer_for_joystick_mode(
@@ -423,8 +441,9 @@ pub(crate) async fn fetch_v070_snapshot_on_session(
         .map_err(|e| e.to_string())?;
     let active_joystick_mode = session
         .read_active_joystick_hardware_mode(active_profile, active_layer)
-        .await
-        .map_err(|e| e.to_string())?;
+        .await;
+    record_keymap_parses(session);
+    let active_joystick_mode = active_joystick_mode.map_err(|e| e.to_string())?;
     Ok(V070SnapshotPayload {
         session_id: session.id,
         version,
@@ -475,8 +494,9 @@ pub(crate) async fn execute_v070_command_on_session(
         ValidatedV070DeviceCommand::ApplyJoystickHardwareMode { mode } => {
             let receipt = session
                 .apply_joystick_hardware_mode(&cmd.document_dir, mode)
-                .await
-                .map_err(|e| e.to_string())?;
+                .await;
+            record_keymap_parses(session);
+            let receipt = receipt.map_err(|e| e.to_string())?;
             if receipt.changed {
                 if let Some(ref backup_dir) = cmd.active_six_layer_backup {
                     sync_six_layer_backup_after_joystick_write(
@@ -898,42 +918,59 @@ impl WorkbenchStore {
         });
     }
 
-    pub(crate) fn installed_board_layer_joystick_modes(&self) -> [Option<String>; 6] {
-        if let Some(session) = self.live_v070_session() {
-            let live_modes: [Option<String>; 6] = std::array::from_fn(|idx| {
-                session.cached_joystick_hardware_mode(
-                    self.v070_hardware.projection.active_profile,
-                    Some((idx + 1) as u8),
-                )
-            });
-            if live_modes.iter().any(Option::is_some) {
-                return live_modes;
-            }
-        }
-        if let Some(inst) = self
+    pub(crate) fn installed_board_layer_joystick_modes(&mut self) -> [Option<String>; 6] {
+        let installation = self
             .six_layer_running
             .as_ref()
             .map(|running| &running.installation)
-            .or(self.six_layer_state.installation.as_ref())
-        {
+            .or(self.six_layer_state.installation.as_ref());
+        let live = self.live_v070_session();
+        // A direct session's verified snapshot is also the fallback without an installation.
+        let session = live.as_ref().or_else(|| {
+            self.device_session
+                .as_ref()
+                .filter(|_| installation.is_none())
+        });
+        if let Some(session) = session {
+            let modes =
+                session.cached_joystick_layer_modes(self.v070_hardware.projection.active_profile);
+            record_keymap_parses(session);
+            if modes.iter().any(Option::is_some) {
+                return modes;
+            }
+        }
+        if let Some(inst) = installation {
+            let profile = u8::try_from(inst.profile_index).ok();
             let planned_path = inst.backup.join("planned-keymap.json");
             if let Ok(meta) = std::fs::metadata(&planned_path) {
                 if meta.is_file() {
                     let len = meta.len();
                     let modified = meta.modified().ok();
-                    if let Some(cache) = &self.v070_hardware.planned_mode_cache {
-                        if cache.path == planned_path
-                            && cache.len == len
-                            && cache.modified == modified
-                        {
+                    let hit = self
+                        .v070_hardware
+                        .planned_mode_cache
+                        .as_ref()
+                        .filter(|cache| {
+                            cache.path == planned_path
+                                && cache.profile == profile
+                                && cache.len == len
+                                && cache.modified == modified
+                        });
+                    if let Some(cache) = hit {
+                        if cache.modes.iter().any(Option::is_some) {
                             return cache.modes.clone();
                         }
-                    }
-                    if let Ok(bytes) = std::fs::read(&planned_path) {
-                        let modes = mi_model::apply::extract_keymap_layer_joystick_modes(
-                            &bytes,
-                            u8::try_from(inst.profile_index).ok(),
-                        );
+                    } else if let Ok(bytes) = std::fs::read(&planned_path) {
+                        mi_macos::perf::inc_keymap_joystick_parses();
+                        let modes =
+                            mi_model::apply::extract_keymap_layer_joystick_modes(&bytes, profile);
+                        self.v070_hardware.planned_mode_cache = Some(PlannedKeymapModeCache {
+                            path: planned_path,
+                            profile,
+                            len,
+                            modified,
+                            modes: modes.clone(),
+                        });
                         if modes.iter().any(Option::is_some) {
                             return modes;
                         }
@@ -947,95 +984,16 @@ impl WorkbenchStore {
                 None => Some("radial".to_string()),
             });
         }
-        if let Some(snapshot) = self.device_session.as_ref().and_then(|s| s.snapshot()) {
-            let modes = mi_model::apply::extract_keymap_layer_joystick_modes(
-                &snapshot.files.keymap.bytes,
-                self.v070_hardware.projection.active_profile,
-            );
-            if modes.iter().any(Option::is_some) {
-                return modes;
-            }
-        }
-        std::array::from_fn(|_| None)
+        Default::default()
     }
 
     pub(crate) fn refresh_installed_board_layer_mode_cache(&mut self) {
-        let mut modes = None;
-        if let Some(session) = self.live_v070_session() {
-            let live_modes: [Option<String>; 6] = std::array::from_fn(|idx| {
-                session.cached_joystick_hardware_mode(
-                    self.v070_hardware.projection.active_profile,
-                    Some((idx + 1) as u8),
-                )
-            });
-            if live_modes.iter().any(Option::is_some) {
-                modes = Some(live_modes);
-            }
-        }
-        if modes.is_none() {
-            if let Some(inst) = self
-                .six_layer_running
-                .as_ref()
-                .map(|running| &running.installation)
-                .or(self.six_layer_state.installation.as_ref())
-            {
-                let planned_path = inst.backup.join("planned-keymap.json");
-                if let Ok(meta) = std::fs::metadata(&planned_path) {
-                    if meta.is_file() {
-                        let len = meta.len();
-                        let modified = meta.modified().ok();
-                        let cache_hit = self
-                            .v070_hardware
-                            .planned_mode_cache
-                            .as_ref()
-                            .filter(|c| {
-                                c.path == planned_path && c.len == len && c.modified == modified
-                            })
-                            .map(|c| c.modes.clone());
-                        if let Some(cached) = cache_hit {
-                            modes = Some(cached);
-                        } else if let Ok(bytes) = std::fs::read(&planned_path) {
-                            let parsed = mi_model::apply::extract_keymap_layer_joystick_modes(
-                                &bytes,
-                                u8::try_from(inst.profile_index).ok(),
-                            );
-                            if parsed.iter().any(Option::is_some) {
-                                self.v070_hardware.planned_mode_cache =
-                                    Some(PlannedKeymapModeCache {
-                                        path: planned_path,
-                                        len,
-                                        modified,
-                                        modes: parsed.clone(),
-                                    });
-                                modes = Some(parsed);
-                            }
-                        }
-                    }
-                }
-                if modes.is_none() {
-                    let raw = inst.plan.board_layer_joystick_modes();
-                    modes = Some(std::array::from_fn(|idx| match raw[idx] {
-                        Some(mode) => Some(mode.to_ascii_lowercase()),
-                        None if idx == 0 => Some("vendor".to_string()),
-                        None => Some("radial".to_string()),
-                    }));
-                }
-            } else if let Some(snapshot) = self.device_session.as_ref().and_then(|s| s.snapshot()) {
-                let parsed = mi_model::apply::extract_keymap_layer_joystick_modes(
-                    &snapshot.files.keymap.bytes,
-                    self.v070_hardware.projection.active_profile,
-                );
-                if parsed.iter().any(Option::is_some) {
-                    modes = Some(parsed);
-                }
-            }
-        }
-        let resolved = modes.unwrap_or_else(|| std::array::from_fn(|_| None));
+        let resolved = self.installed_board_layer_joystick_modes();
         self.v070_hardware.scroll_channel_available =
             resolve_transport_layer_for_joystick_mode("scroll", &resolved, None).is_some();
     }
 
-    pub(crate) fn resolve_safe_auto_sync_board_layer(&self) -> Option<u8> {
+    pub(crate) fn resolve_safe_auto_sync_board_layer(&mut self) -> Option<u8> {
         if self.system_lifecycle != SystemLifecycle::Awake
             || self.firmware_update.reserved()
             || self.six_layer_job.is_some()
@@ -1073,10 +1031,11 @@ impl WorkbenchStore {
                 .and_then(|lid| doc.editable.graph.layers.get(lid))
                 .and_then(|layer| layer.control_settings.as_ref())
                 .map(|settings| settings.joystick_mode.as_str())
-                .unwrap_or("logical_sectors");
+                .unwrap_or("logical_sectors")
+                .to_owned();
             let layer_modes = self.installed_board_layer_joystick_modes();
             return resolve_transport_layer_for_joystick_mode(
-                desired_mode,
+                &desired_mode,
                 &layer_modes,
                 self.v070_hardware.projection.active_layer,
             );
@@ -1424,7 +1383,8 @@ impl WorkbenchStore {
         self.v070_hardware.apply_outcome(seq, result);
         if is_profile_layer {
             if let Some(session) = self.live_v070_session() {
-                if let Some(cached_mode) = session.cached_joystick_hardware_mode(
+                if let Some(cached_mode) = cached_active_mode(
+                    &session,
                     self.v070_hardware.projection.active_profile,
                     self.v070_hardware.projection.active_layer,
                 ) {
@@ -1468,7 +1428,7 @@ impl WorkbenchStore {
             .apply_profile_layer_notification(profile_index, layer_index);
         if let Some(session) = self.live_v070_session() {
             if let Some(cached_mode) =
-                session.cached_joystick_hardware_mode(Some(profile_index), Some(layer_index))
+                cached_active_mode(&session, Some(profile_index), Some(layer_index))
             {
                 self.v070_hardware.projection.active_joystick_mode = Some(cached_mode);
             }

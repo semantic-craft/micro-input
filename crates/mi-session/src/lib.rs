@@ -211,6 +211,8 @@ pub struct DeviceSession {
     snapshot: Arc<Mutex<Option<Snapshot>>>,
     notifications: broadcast::Sender<ReceivedNotification>,
     ingress_sequence: Arc<AtomicU64>,
+    keymap_cache: Mutex<Option<v070_hardware::SessionKeymapCache>>,
+    keymap_joystick_parses: AtomicU64,
     sent_requests: AtomicU64,
     firmware_bootloader_requested: AtomicBool,
     write_budget: Arc<DeviceWriteBudget>,
@@ -369,6 +371,8 @@ impl DeviceSession {
             snapshot,
             notifications,
             ingress_sequence,
+            keymap_cache: Mutex::new(None),
+            keymap_joystick_parses: AtomicU64::new(0),
             sent_requests: AtomicU64::new(0),
             firmware_bootloader_requested: AtomicBool::new(false),
             write_budget,
@@ -602,6 +606,7 @@ impl DeviceSession {
         tx: Option<u32>,
     ) -> Result<Value, SessionError> {
         let encoded = mi_proto::mutation::keymap_chunk_with_tx(candidate, offset, tx, q.next_id)?;
+        self.invalidate_keymap();
         self.exchange_authorized(q, "fs.writebin", encoded, Some("fs.writebin"))
             .await
     }
@@ -977,6 +982,16 @@ impl DeviceSession {
         })
     }
     async fn read_files_locked(&self, q: &mut Queue) -> Result<DeviceFiles, SessionError> {
+        let files = self.read_files_for_verification_locked(q).await?;
+        self.cache_verified_keymap(&files.keymap);
+        Ok(files)
+    }
+
+    // Writes must also compare the readback to the candidate before publishing it.
+    async fn read_files_for_verification_locked(
+        &self,
+        q: &mut Queue,
+    ) -> Result<DeviceFiles, SessionError> {
         let (m, p) = self.schema.list_request()?;
         let first = self.schema.files(&self.exchange(q, m, p).await?)?;
         let key = first

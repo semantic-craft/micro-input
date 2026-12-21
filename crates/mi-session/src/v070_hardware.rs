@@ -3,7 +3,7 @@ use std::io::{Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::Arc;
 
 use mi_model::private_fs::{
     ensure_private_dir, open_private_file, open_verified_readonly_file,
@@ -40,28 +40,9 @@ pub struct JoystickHardwareModeReceipt {
     pub changed: bool,
 }
 
-type SessionKeymapCache = OnceLock<Mutex<Vec<(u64, Vec<u8>)>>>;
-static SESSION_KEYMAP_CACHE: SessionKeymapCache = OnceLock::new();
-
-fn cache_session_keymap(session_id: u64, keymap_bytes: Vec<u8>) {
-    let cache = SESSION_KEYMAP_CACHE.get_or_init(|| Mutex::new(Vec::new()));
-    let mut guard = cache.lock().unwrap();
-    if let Some(pos) = guard.iter().position(|(id, _)| *id == session_id) {
-        guard.remove(pos);
-    }
-    if guard.len() >= 8 {
-        guard.remove(0);
-    }
-    guard.push((session_id, keymap_bytes));
-}
-
-fn load_cached_session_keymap(session_id: u64) -> Option<Vec<u8>> {
-    let cache = SESSION_KEYMAP_CACHE.get()?;
-    let guard = cache.lock().unwrap();
-    guard
-        .iter()
-        .find(|(id, _)| *id == session_id)
-        .map(|(_, bytes)| bytes.clone())
+pub(crate) struct SessionKeymapCache {
+    bytes: Arc<[u8]>,
+    parsed: Option<(Option<u8>, [Option<String>; 6])>,
 }
 
 struct V070KeymapMutationGuard<'a> {
@@ -395,16 +376,60 @@ impl DeviceSession {
         Ok(version)
     }
 
+    pub(crate) fn invalidate_keymap(&self) {
+        *self.keymap_cache.lock().unwrap() = None;
+        if let Some(snapshot) = self.snapshot.lock().unwrap().as_mut() {
+            snapshot.stale = true;
+        }
+    }
+
+    pub(crate) fn cache_verified_keymap(&self, keymap: &crate::VerifiedFile) {
+        let mut cache = self.keymap_cache.lock().unwrap();
+        if cache.as_ref().is_none_or(|c| c.bytes != keymap.bytes) {
+            *cache = Some(SessionKeymapCache {
+                bytes: keymap.bytes.clone(),
+                parsed: None,
+            });
+        }
+    }
+
+    /// Drain actual parser calls, including those made by active-layer reads and writes.
+    pub fn take_keymap_joystick_parses(&self) -> u64 {
+        self.keymap_joystick_parses
+            .swap(0, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn cached_joystick_layer_modes(&self, active_profile: Option<u8>) -> [Option<String>; 6] {
+        let profile = active_profile.or_else(|| self.observed_profile_layer().map(|(p, _)| p));
+        let mut cache = self.keymap_cache.lock().unwrap();
+        let Some(entry) = cache.as_mut().filter(|_| !self.is_disconnected()) else {
+            return Default::default();
+        };
+        if let Some((cached_profile, modes)) = &entry.parsed {
+            if *cached_profile == profile {
+                return modes.clone();
+            }
+        }
+        let modes = mi_model::apply::extract_keymap_layer_joystick_modes(&entry.bytes, profile);
+        self.keymap_joystick_parses
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        entry.parsed = Some((profile, modes.clone()));
+        modes
+    }
+
     pub fn cached_joystick_hardware_mode(
         &self,
         active_profile: Option<u8>,
         active_layer: Option<u8>,
     ) -> Option<String> {
-        let bytes = load_cached_session_keymap(self.id)?;
         let observed = self.observed_profile_layer();
-        let p = active_profile.or_else(|| observed.map(|(cp, _)| cp));
-        let l = active_layer.or_else(|| observed.map(|(_, cl)| cl));
-        mi_model::apply::extract_keymap_joystick_hardware_mode(&bytes, p, l)
+        let profile = active_profile.or_else(|| observed.map(|(p, _)| p));
+        let layer = active_layer
+            .or_else(|| observed.map(|(_, l)| l))
+            .unwrap_or(1);
+        self.cached_joystick_layer_modes(profile)
+            .get_mut(usize::from(layer.saturating_sub(1)))?
+            .take()
     }
 
     pub async fn read_active_joystick_hardware_mode(
@@ -419,15 +444,7 @@ impl DeviceSession {
                 return Ok(self.cached_joystick_hardware_mode(active_profile, active_layer));
             }
             match self.read_files_locked(&mut q).await {
-                Ok(files) => {
-                    let bytes = files.keymap.bytes.to_vec();
-                    let observed = self.observed_profile_layer();
-                    let p = active_profile.or_else(|| observed.map(|(cp, _)| cp));
-                    let l = active_layer.or_else(|| observed.map(|(_, cl)| cl));
-                    let mode = mi_model::apply::extract_keymap_joystick_hardware_mode(&bytes, p, l);
-                    cache_session_keymap(self.id, bytes);
-                    Ok(mode)
-                }
+                Ok(_) => Ok(self.cached_joystick_hardware_mode(active_profile, active_layer)),
                 Err(SessionError::Config(_) | SessionError::Protocol(_)) => Ok(None),
                 Err(err) => Err(err),
             }
@@ -556,9 +573,7 @@ impl DeviceSession {
                     ));
                 }
                 self.charge_logical_config_write("fs.txbegin")?;
-                if let Some(snapshot) = self.snapshot.lock().unwrap().as_mut() {
-                    snapshot.stale = true;
-                }
+                self.invalidate_keymap();
                 let mut guard = V070KeymapMutationGuard {
                     session: self,
                     sent: true,
@@ -573,7 +588,7 @@ impl DeviceSession {
                     mi_proto::mutation::validate_mutation_response_candidate(&reply, expected_id)?;
                 }
                 self.exchange_tx_commit(&mut q, tx).await?;
-                let actual = self.read_files_locked(&mut q).await?;
+                let actual = self.read_files_for_verification_locked(&mut q).await?;
                 let actual_smart = actual.smart_actions.as_ref().map(|f| f.bytes.as_ref());
                 if actual.keymap.bytes.as_ref() != patched_bytes.as_slice()
                     || actual_smart != smart_ref
@@ -582,10 +597,11 @@ impl DeviceSession {
                         "摇杆硬件模式写入后 SHA-1 / 原字节读回不一致".into(),
                     ));
                 }
+                self.cache_verified_keymap(&actual.keymap);
                 guard.verified = true;
             }
 
-            cache_session_keymap(self.id, patched_bytes.clone());
+            let resolved_mode = self.cached_joystick_hardware_mode(active_profile, active_layer);
             drop(q);
 
             if let Some(layer) = active_layer.filter(|&l| l >= 1) {
@@ -593,12 +609,7 @@ impl DeviceSession {
                     .await?;
             }
 
-            let resolved_mode = mi_model::apply::extract_keymap_joystick_hardware_mode(
-                &patched_bytes,
-                active_profile,
-                active_layer,
-            )
-            .unwrap_or_else(|| match normalized_requested {
+            let resolved_mode = resolved_mode.unwrap_or_else(|| match normalized_requested {
                 "mouse" => "mouse".into(),
                 "scroll" => "scroll".into(),
                 _ => "radial".into(),
@@ -1004,21 +1015,24 @@ mod tests {
         responder.abort();
     }
 
-    #[tokio::test]
-    async fn apply_joystick_hardware_mode_backs_up_verifies_sha1_patches_six_layers_and_reloads_pl()
-    {
+    const SIX_SOURCE: &[u8] =
+        include_bytes!("../../mi-model/fixtures/device/synthetic-six-layer-source.json");
+
+    struct KeymapDevice {
+        session: Arc<DeviceSession>,
+        recorded_methods: Arc<std::sync::Mutex<Vec<(String, Value)>>>,
+        corrupt_readback: Arc<std::sync::atomic::AtomicBool>,
+        responder: tokio::task::JoinHandle<()>,
+    }
+
+    async fn keymap_device(
+        initial: Vec<u8>,
+        mut active_profile: u64,
+        mut active_layer: u64,
+    ) -> KeymapDevice {
         use base64::engine::general_purpose::STANDARD as B64;
         use base64::Engine as _;
         use sha1::{Digest, Sha1};
-        use std::os::unix::fs::PermissionsExt;
-
-        const SIX_SOURCE: &[u8] =
-            include_bytes!("../../mi-model/fixtures/device/synthetic-six-layer-source.json");
-        let initial_six = mi_model::apply::compile_six_layer_profile(SIX_SOURCE, None)
-            .unwrap()
-            .keymap;
-
-        let dir = tempfile::tempdir().unwrap();
         let (session, link, mut out_rx) = setup_session(true, LinkBackend::MacHidapi267Numbered);
         read_identity(&session, &link, &mut out_rx, "0.7.0-rc.16").await;
 
@@ -1026,14 +1040,10 @@ mod tests {
         let methods_clone = recorded_methods.clone();
         let corrupt_readback = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let corrupt_clone = corrupt_readback.clone();
-        let link_resp = link.clone();
-        let initial_for_task = initial_six.clone();
-
+        let link_resp = link;
         let responder = tokio::spawn(async move {
-            let mut keymap = initial_for_task;
+            let mut keymap = initial;
             let mut staged = Vec::new();
-            let mut active_profile = 1_u64;
-            let mut active_layer = 2_u64;
             while let Some(raw) = out_rx.recv().await {
                 let req: Value = serde_json::from_slice(&raw).unwrap();
                 let id = req["id"].clone();
@@ -1044,14 +1054,6 @@ mod tests {
                     .unwrap()
                     .push((method.clone(), params.clone()));
 
-                let visible_keymap = if corrupt_clone.load(std::sync::atomic::Ordering::SeqCst) {
-                    let mut bad = keymap.clone();
-                    bad.push(b' ');
-                    bad
-                } else {
-                    keymap.clone()
-                };
-
                 let result = match method.as_str() {
                     "device.status" => json!({
                         "version": "0.7.0-rc.16",
@@ -1059,20 +1061,20 @@ mod tests {
                         "layer_index": active_layer
                     }),
                     "fs.list" => {
-                        let sha1 = format!("{:x}", Sha1::digest(&visible_keymap));
+                        let sha1 = format!("{:x}", Sha1::digest(&keymap));
                         json!([{
                             "name": "keymap.json",
-                            "size": visible_keymap.len(),
+                            "size": keymap.len(),
                             "checksum": sha1
                         }])
                     }
                     "fs.readbin" => {
                         let offset = params["offset"].as_u64().unwrap() as usize;
                         let len = params["len"].as_u64().unwrap() as usize;
-                        let end = (offset + len).min(visible_keymap.len());
+                        let end = (offset + len).min(keymap.len());
                         json!({
-                            "total_size": visible_keymap.len(),
-                            "data": B64.encode(&visible_keymap[offset..end])
+                            "total_size": keymap.len(),
+                            "data": B64.encode(&keymap[offset..end])
                         })
                     }
                     "fs.txbegin" => {
@@ -1080,14 +1082,24 @@ mod tests {
                         json!({"tx": 42})
                     }
                     "fs.writebin" => {
-                        assert_eq!(params["tx"], json!(42));
                         let chunk = B64.decode(params["data"].as_str().unwrap()).unwrap();
-                        staged.extend_from_slice(&chunk);
+                        if params.get("tx").is_none() {
+                            if params["offset"] == 0 {
+                                keymap.clear();
+                            }
+                            keymap.extend_from_slice(&chunk);
+                        } else {
+                            assert_eq!(params["tx"], json!(42));
+                            staged.extend_from_slice(&chunk);
+                        }
                         Value::Null
                     }
                     "fs.txcommit" => {
                         assert_eq!(params["tx"], json!(42));
                         keymap = std::mem::take(&mut staged);
+                        if corrupt_clone.load(std::sync::atomic::Ordering::SeqCst) {
+                            keymap.push(b' ');
+                        }
                         Value::Null
                     }
                     "kb.pl.set" => {
@@ -1109,6 +1121,200 @@ mod tests {
                 }));
             }
         });
+
+        KeymapDevice {
+            session,
+            recorded_methods,
+            corrupt_readback,
+            responder,
+        }
+    }
+
+    #[tokio::test]
+    async fn keymap_cache_parses_once_per_verified_snapshot_and_profile() {
+        let initial = mi_model::apply::compile_six_layer_profile(SIX_SOURCE, None)
+            .unwrap()
+            .keymap;
+        let KeymapDevice {
+            session, responder, ..
+        } = keymap_device(initial, 1, 2).await;
+        session.read_config_snapshot().await.unwrap();
+        let modes = session.cached_joystick_layer_modes(Some(1));
+        assert_eq!(modes[0].as_deref(), Some("vendor"));
+        assert_eq!(modes[1].as_deref(), Some("radial"));
+        assert_eq!(session.take_keymap_joystick_parses(), 1);
+        for _ in 0..10 {
+            assert_eq!(session.cached_joystick_layer_modes(Some(1)), modes);
+        }
+        session
+            .read_active_joystick_hardware_mode(Some(1), Some(2))
+            .await
+            .unwrap();
+        assert_eq!(session.take_keymap_joystick_parses(), 0);
+        assert_eq!(session.cached_joystick_layer_modes(Some(0))[1], None);
+        assert_eq!(session.take_keymap_joystick_parses(), 1);
+        session.shutdown().await;
+        responder.abort();
+    }
+
+    #[tokio::test]
+    async fn keymap_cache_is_empty_during_config_write_and_refilled_after_verification() {
+        use crate::config_write::{Checkpoint, ConfigWriter, Outcome};
+        use mi_model::{
+            document::LocalDocumentV2,
+            lighting::{Edit, Zone},
+            storage::DocumentStore,
+        };
+        let raw = include_str!("../../mi-model/fixtures/device/synthetic-keymap-lighting.json")
+            .replace(
+                r#""layout":{"#,
+                r#""layout":{"joystick":{"type":"MOUSE","sectors":[]},"#,
+            );
+        let KeymapDevice {
+            session, responder, ..
+        } = keymap_device(raw.as_bytes().to_vec(), 0, 1).await;
+        let writer = ConfigWriter::native(session.clone(), "fixture".into()).unwrap();
+        let base = writer.inspect().await.unwrap();
+        let config = mi_model::parse_device_files(raw.as_bytes(), None).unwrap();
+        let doc =
+            LocalDocumentV2::from_config(&config, Some(base.clone()), "device-snapshot").unwrap();
+        let p = doc.editable.graph.profile_order[0].clone();
+        let l = doc.editable.graph.profiles[&p].layer_order[0].clone();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("draft.json");
+        std::fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+        let mut store = DocumentStore::default();
+        store.open(path).unwrap();
+        store
+            .update(|d| d.edit_lighting(&p, &l, Zone::Backlight, Edit::Color(0x123457), false))
+            .unwrap();
+        let preview = store.preview_apply(&base).unwrap();
+        store.prepare_apply_backup(&preview.token, &base).unwrap();
+        let plan = store
+            .take_prepared_candidate(&preview.token, &base)
+            .unwrap();
+        let mode = || session.cached_joystick_hardware_mode(Some(0), Some(1));
+        assert_eq!(mode().as_deref(), Some("mouse"));
+        let outcome = writer
+            .apply_observed(&plan, |at, _| {
+                if matches!(at, Checkpoint::BeforeWrite(_) | Checkpoint::AfterAck(_)) {
+                    assert_eq!(mode(), None);
+                }
+            })
+            .await;
+        assert_eq!(outcome, Outcome::Verified);
+        assert_eq!(mode().as_deref(), Some("mouse"));
+        assert_eq!(session.take_keymap_joystick_parses(), 2);
+        session.shutdown().await;
+        responder.abort();
+    }
+
+    #[tokio::test]
+    async fn keymap_cache_rejects_unrecognized_rollback_readback() {
+        let dir = tempfile::tempdir().unwrap();
+        let KeymapDevice {
+            session,
+            corrupt_readback,
+            responder,
+            ..
+        } = keymap_device(SIX_SOURCE.to_vec(), 1, 2).await;
+        let prepared = session.prepare_six_layer_write(dir.path()).await.unwrap();
+        corrupt_readback.store(true, std::sync::atomic::Ordering::SeqCst);
+        let failure = session.apply_six_layer_write(prepared).await.unwrap_err();
+        assert!(!failure.original_verified);
+        assert_eq!(
+            session.cached_joystick_hardware_mode(Some(1), Some(1)),
+            None
+        );
+        session.shutdown().await;
+        responder.abort();
+    }
+
+    #[tokio::test]
+    async fn keymap_cache_rollback_replaces_the_verified_candidate() {
+        let dir = tempfile::tempdir().unwrap();
+        let KeymapDevice {
+            session, responder, ..
+        } = keymap_device(SIX_SOURCE.to_vec(), 0, 1).await;
+        let prepared = session.prepare_six_layer_write(dir.path()).await.unwrap();
+        // The simulated board stays on P0, so activation of P1 times out.
+        let failure = session.apply_six_layer_write(prepared).await.unwrap_err();
+        assert!(failure.original_verified);
+        assert_eq!(
+            session.cached_joystick_hardware_mode(Some(1), Some(1)),
+            None
+        );
+        assert_eq!(
+            session
+                .cached_joystick_hardware_mode(Some(0), Some(1))
+                .as_deref(),
+            Some("vendor")
+        );
+        session.shutdown().await;
+        responder.abort();
+    }
+
+    #[tokio::test]
+    async fn keymap_cache_tracks_install_restore_and_raw_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let KeymapDevice {
+            session, responder, ..
+        } = keymap_device(SIX_SOURCE.to_vec(), 1, 2).await;
+        session.read_config_snapshot().await.unwrap();
+        let mode = |profile| session.cached_joystick_hardware_mode(Some(profile), Some(1));
+        assert_eq!(mode(0).as_deref(), Some("vendor"));
+
+        let prepared = session
+            .prepare_six_layer_write_with_layer_modes(dir.path(), Some([Some("mouse"); 6]))
+            .await
+            .unwrap();
+        let receipt = session.apply_six_layer_write(prepared).await.unwrap();
+        assert_eq!(mode(1).as_deref(), Some("mouse"));
+        assert_eq!(
+            session.cached_joystick_hardware_mode(None, None).as_deref(),
+            Some("mouse")
+        );
+        session
+            .restore_six_layer_backup(&receipt.backup)
+            .await
+            .unwrap();
+        assert_eq!(mode(1), None);
+        assert_eq!(
+            session.cached_joystick_hardware_mode(None, None).as_deref(),
+            Some("vendor")
+        );
+        assert_eq!(mode(0).as_deref(), Some("vendor"));
+
+        let fresh = String::from_utf8(SIX_SOURCE.to_vec())
+            .unwrap()
+            .replace("VENDOR", "SCROLL");
+        let mut queue = session.queue.lock().await;
+        session
+            .exchange_keymap_with_tx(&mut queue, fresh.as_bytes(), 0, None)
+            .await
+            .unwrap();
+        assert_eq!(mode(0), None);
+        drop(queue);
+        session.read_config_snapshot().await.unwrap();
+        assert_eq!(mode(0).as_deref(), Some("scroll"));
+        session.shutdown().await;
+        responder.abort();
+    }
+
+    #[tokio::test]
+    async fn apply_joystick_hardware_mode_backs_up_verifies_sha1_patches_six_layers_and_reloads_pl()
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let initial_six = mi_model::apply::compile_six_layer_profile(SIX_SOURCE, None)
+            .unwrap()
+            .keymap;
+        let dir = tempfile::tempdir().unwrap();
+        let KeymapDevice {
+            session,
+            recorded_methods,
+            corrupt_readback,
+            responder,
+        } = keymap_device(initial_six.clone(), 1, 2).await;
 
         assert_eq!(
             session

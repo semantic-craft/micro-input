@@ -193,9 +193,7 @@ impl ConfigWriter {
                     return Err(SessionError::Config("request budget insufficient".into()));
                 }
                 self.session.charge_logical_config_write("fs.writebin")?;
-                if let Some(snapshot) = self.session.snapshot.lock().unwrap().as_mut() {
-                    snapshot.stale = true;
-                }
+                self.session.invalidate_keymap();
                 for (n, offset) in (0..plan.candidate().len()).step_by(3072).enumerate() {
                     let expected_id = q.next_id;
 
@@ -221,7 +219,10 @@ impl ConfigWriter {
                     .advance(Phase::Verifying, chunks)
                     .map_err(SessionError::Config)?;
                 failure = Failure::Transport;
-                let actual = self.session.read_files_locked(&mut q).await?;
+                let actual = self
+                    .session
+                    .read_files_for_verification_locked(&mut q)
+                    .await?;
                 failure = Failure::Readback;
                 if actual.keymap.bytes.as_ref() != plan.candidate()
                     || actual.smart_actions.as_ref().map(|f| f.bytes.as_ref())
@@ -244,6 +245,7 @@ impl ConfigWriter {
                         ));
                     }
                 }
+                self.session.cache_verified_keymap(&actual.keymap);
                 guard.verified = true;
                 observe(Checkpoint::BeforeVerifiedSave, record.path());
                 failure = Failure::Persistence;
@@ -379,6 +381,9 @@ impl DeviceSession {
             layer_index: index("layer_index")?,
         };
         *self.firmware.lock().unwrap() = result["version"].as_str().map(str::to_owned);
+        *self.profile_layer.lock().unwrap() = u8::try_from(position.profile_index)
+            .ok()
+            .zip(u8::try_from(position.layer_index).ok());
         Ok(position)
     }
 
@@ -388,6 +393,10 @@ impl DeviceSession {
         keymap: &[u8],
         smart: Option<&[u8]>,
     ) -> Result<(), SessionError> {
+        // Install, automatic rollback and both backup restores share this transaction.
+        self.invalidate_keymap();
+        // A whole-board replacement can remove the previously observed profile.
+        *self.profile_layer.lock().unwrap() = None;
         let tx = self.exchange_tx_begin(queue).await?;
         for offset in (0..keymap.len()).step_by(CHUNK_BYTES) {
             let id = queue.next_id;
@@ -397,10 +406,11 @@ impl DeviceSession {
             validate_mutation_response_candidate(&reply, id)?;
         }
         self.exchange_tx_commit(queue, tx).await?;
-        let actual = self.read_files_locked(queue).await?;
+        let actual = self.read_files_for_verification_locked(queue).await?;
         if !exact_files(&actual, keymap, smart) {
             return Err(SessionError::Config("板载配置读回不一致".into()));
         }
+        self.cache_verified_keymap(&actual.keymap);
         Ok(())
     }
 }
@@ -586,8 +596,10 @@ impl DeviceSession {
                     self.guarded(async {
                         let mut queue = self.queue.lock().await;
                         let smart = smart_bytes(&prepared.original);
-                        let current = self.read_files_locked(&mut queue).await?;
+                        self.invalidate_keymap();
+                        let current = self.read_files_for_verification_locked(&mut queue).await?;
                         if exact_files(&current, &prepared.original.keymap.bytes, smart) {
+                            self.cache_verified_keymap(&current.keymap);
                             return Ok(());
                         }
                         if !exact_files(&current, &prepared.candidate, smart) {
