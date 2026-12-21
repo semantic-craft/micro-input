@@ -942,6 +942,7 @@ impl WorkbenchStore {
             .map(|(pid, _)| pid.clone())
     }
 
+    #[cfg(test)]
     pub(super) fn local_codex_profile_id(&self) -> Option<String> {
         self.document_store
             .draft

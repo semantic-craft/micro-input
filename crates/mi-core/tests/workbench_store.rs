@@ -3540,12 +3540,6 @@ fn open_isolated_migrates_persisted_v2_local_codex_and_lights_six_layer_session_
             Ok(())
         })
         .unwrap();
-    assert!(
-        mi_model::preset::local_codex_profile_needs_starter_slot_migration(
-            &initial.document_store.draft.document,
-            &local_codex_pid
-        )
-    );
     assert!(!initial.has_all_desktop_agent_presets());
 
     let desired =

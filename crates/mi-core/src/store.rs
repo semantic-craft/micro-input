@@ -64,10 +64,7 @@ use mi_model::{
     },
     document::{LayerNode, LocalDocumentV2},
     draft::{Action, ActionKind, Draft},
-    host_router::{
-        resolve_host_action_with_layout, BottomRowLayout, ResolvedHostAction,
-        CANONICAL_DESKTOP_AGENT_PROFILES,
-    },
+    host_router::{resolve_host_action_with_layout, BottomRowLayout, ResolvedHostAction},
     lighting::{Edit as LightingEdit, Effect as LightingEffect, Lighting, Zone as LightingZone},
     macro_sequence::{LocalMacro, MacroEvent},
     multi::{ActionReference, LocalMulti},
@@ -1529,84 +1526,7 @@ impl WorkbenchStore {
     }
 
     pub fn has_all_desktop_agent_presets(&self) -> bool {
-        let doc = &self.document_store.draft.document;
-        if mi_model::preset::has_retired_unmodified_starter_profiles(doc) {
-            return false;
-        }
-        let profiles = &doc.editable.graph.profiles;
-        let Some(local_codex_id) = self.local_codex_profile_id() else {
-            return false;
-        };
-        if mi_model::preset::local_codex_profile_needs_starter_slot_migration(doc, &local_codex_id)
-        {
-            return false;
-        }
-        if profiles
-            .get(&local_codex_id)
-            .and_then(|p| p.layer_order.first())
-            .is_some_and(|lid| {
-                mi_model::preset::coding_agent_layer_needs_encoder_migration(
-                    doc,
-                    mi_model::preset::LOCAL_CODEX_PROFILE_NAME,
-                    lid,
-                )
-            })
-        {
-            return false;
-        }
-        if profiles.keys().any(|pid| {
-            mi_model::preset::starter_profile_needs_hardware_mouse_migration(doc, pid)
-                || mi_model::preset::starter_profile_needs_legacy_spec_migration(doc, pid)
-        }) {
-            return false;
-        }
-        CANONICAL_DESKTOP_AGENT_PROFILES
-            .iter()
-            .all(|canonical_name| {
-                profiles.iter().any(|(pid, p)| {
-                    if p.name.trim() != *canonical_name {
-                        return false;
-                    }
-
-                    if *canonical_name == "Rex" {
-                        return mi_model::preset::rex_starter_profile_id(doc) == Some(pid);
-                    }
-                    if *canonical_name == "Codex" {
-                        return p
-                            .layer_order
-                            .iter()
-                            .any(|lid| doc.is_protected_oai_layer(lid));
-                    }
-                    if mi_model::preset::starter_profile_needs_hardware_mouse_migration(doc, pid)
-                        || mi_model::preset::starter_profile_needs_legacy_spec_migration(doc, pid)
-                    {
-                        return false;
-                    }
-                    if *canonical_name == "Antigravity" {
-                        return p.layer_order.first().is_some_and(|lid| {
-                            !mi_model::preset::antigravity_layer_needs_starter_slot_migration(
-                                doc, lid,
-                            ) && !mi_model::preset::antigravity_layer_needs_sidebar_scroll_joystick_migration(
-                                doc, lid,
-                            ) && !mi_model::preset::coding_agent_layer_needs_encoder_migration(
-                                doc,
-                                canonical_name,
-                                lid,
-                            )
-                        });
-                    }
-                    if *canonical_name == "DeepSeek Coder (DSH)" {
-                        return p.layer_order.first().is_some_and(|lid| {
-                            !mi_model::preset::coding_agent_layer_needs_encoder_migration(
-                                doc,
-                                canonical_name,
-                                lid,
-                            )
-                        });
-                    }
-                    true
-                })
-            })
+        mi_model::preset::starter_profiles_up_to_date(&self.document_store.draft.document)
     }
 
     pub fn prepare_desktop_profiles(&mut self) -> Result<(), WorkbenchError> {

@@ -280,10 +280,7 @@ fn local_codex_top_six_route_to_session_open_slots_and_migrate_v2_subagent_start
             .unwrap();
         assert!(binding.action_id.is_none());
     }
-    assert!(!preset::local_codex_profile_needs_starter_slot_migration(
-        &draft.document,
-        &pid
-    ));
+    assert!(preset::starter_profiles_up_to_date(&draft.document));
 
     let mut legacy_v2 = v2_subagent_local_codex_starter();
     let (v2_pid, _) = local_codex_ids(&legacy_v2);
@@ -297,15 +294,9 @@ fn local_codex_top_six_route_to_session_open_slots_and_migrate_v2_subagent_start
         .unwrap()
         .0
         .clone();
-    assert!(preset::local_codex_profile_needs_starter_slot_migration(
-        &legacy_v2.document,
-        &v2_pid
-    ));
+    assert!(!preset::starter_profiles_up_to_date(&legacy_v2.document));
     preset::install_agent_starter_profiles(&mut legacy_v2).unwrap();
-    assert!(!preset::local_codex_profile_needs_starter_slot_migration(
-        &legacy_v2.document,
-        &v2_pid
-    ));
+    assert!(preset::starter_profiles_up_to_date(&legacy_v2.document));
     for slot in 0..6u32 {
         assert_eq!(
             resolve_host_action(
@@ -412,10 +403,7 @@ fn unchanged_local_codex_starters_migrate_top_six_and_bottom_seven_preserving_na
         previous_local_codex_starter(),
     ] {
         let (pid, _) = local_codex_ids(&draft);
-        assert!(preset::local_codex_profile_needs_starter_slot_migration(
-            &draft.document,
-            &pid
-        ));
+        assert!(!preset::starter_profiles_up_to_date(&draft.document));
         let native_pid = draft
             .document
             .editable
@@ -462,10 +450,7 @@ fn unchanged_local_codex_starters_migrate_top_six_and_bottom_seven_preserving_na
                 })
             );
         }
-        assert!(!preset::local_codex_profile_needs_starter_slot_migration(
-            &draft.document,
-            &pid
-        ));
+        assert!(preset::starter_profiles_up_to_date(&draft.document));
         let migrated = draft.document.editable.clone();
         preset::install_agent_starter_profiles(&mut draft).unwrap();
         assert!(draft.document.editable == migrated);
@@ -490,10 +475,7 @@ fn customized_local_codex_assignments_are_never_migrated() {
                 payload: json!({"type": "shortcut", "key": "X", "modifiers": ["command"], "target": "com.openai.codex"}),
             }).unwrap();
             let before = copy.document.editable.clone();
-            assert!(!preset::local_codex_profile_needs_starter_slot_migration(
-                &copy.document,
-                &pid
-            ));
+            assert!(preset::starter_profiles_up_to_date(&copy.document));
             preset::install_agent_starter_profiles(&mut copy).unwrap();
             assert!(copy.document.editable == before, "customized slot {slot}");
         }
@@ -572,7 +554,7 @@ fn local_codex_migration_preserves_customized_profile_structure_and_action_metad
                 .unwrap(),
         }
         assert!(
-            !preset::local_codex_profile_needs_starter_slot_migration(&draft.document, &pid),
+            preset::starter_profiles_up_to_date(&draft.document),
             "{customization}"
         );
         let before = draft.document.editable.clone();
@@ -990,17 +972,11 @@ fn antigravity_legacy_bottom_row_dictation_upgrades_to_focus_input_and_push_to_t
     )
     .unwrap();
 
-    assert!(preset::antigravity_layer_needs_starter_slot_migration(
-        &d.document,
-        &ag_lid
-    ));
+    assert!(!preset::starter_profiles_up_to_date(&d.document));
 
     preset::install_agent_starter_profiles(&mut d).unwrap();
 
-    assert!(!preset::antigravity_layer_needs_starter_slot_migration(
-        &d.document,
-        &ag_lid
-    ));
+    assert!(preset::starter_profiles_up_to_date(&d.document));
 
     let layer = &d.document.editable.graph.layers[&ag_lid];
     let action_for = |slot: &str| {
@@ -1074,17 +1050,11 @@ fn antigravity_slot_9_unmodified_split_right_migrates_to_side_question_and_is_id
     )
     .unwrap();
 
-    assert!(preset::antigravity_layer_needs_starter_slot_migration(
-        &d.document,
-        &ag_lid
-    ));
+    assert!(!preset::starter_profiles_up_to_date(&d.document));
 
     preset::install_agent_starter_profiles(&mut d).unwrap();
 
-    assert!(!preset::antigravity_layer_needs_starter_slot_migration(
-        &d.document,
-        &ag_lid
-    ));
+    assert!(preset::starter_profiles_up_to_date(&d.document));
 
     let action_for = |draft: &Draft, slot: &str| {
         let layer = &draft.document.editable.graph.layers[&ag_lid];
@@ -1128,6 +1098,71 @@ fn antigravity_slot_9_unmodified_split_right_migrates_to_side_question_and_is_id
     preset::install_agent_starter_profiles(&mut d).unwrap();
     let a9_custom = action_for(&d, "logical-9");
     assert_eq!(a9_custom.id, "user-assigned-slot-9");
+}
+
+#[test]
+fn saved_plan_upgrades_only_unmodified_encoder_defaults_once() {
+    use mi_model::{
+        apply::AppliedSixLayerPlan,
+        board_layers::BoardLayerPlan,
+        host_router::{BottomRowLayout, ResolvedHostAction},
+    };
+
+    let mut draft = Draft::default();
+    assert!(!preset::starter_profiles_up_to_date(&draft.document));
+    preset::install_agent_starter_profiles(&mut draft).unwrap();
+    assert!(preset::starter_profiles_up_to_date(&draft.document));
+    let profile_id = |name: &str| {
+        draft
+            .document
+            .editable
+            .graph
+            .profiles
+            .iter()
+            .find(|(_, profile)| profile.name == name)
+            .unwrap()
+            .0
+            .clone()
+    };
+    let desired = BoardLayerPlan::recommended(
+        profile_id("Codex"),
+        profile_id("Antigravity"),
+        profile_id("DeepSeek Coder (DSH)"),
+    );
+    let mut plan =
+        AppliedSixLayerPlan::compile(&desired, &draft.document, BottomRowLayout::Split, true)
+            .unwrap();
+    let command = |adapter: &str, command: &str| {
+        Some(ResolvedHostAction::AgentCommand {
+            adapter: adapter.into(),
+            command: command.into(),
+        })
+    };
+    for host in &mut plan.hosts {
+        host.actions[13] = command(&host.adapter, "model-picker-prev");
+        host.actions[14] = command(&host.adapter, "model-picker-next");
+        host.actions[15] = command(&host.adapter, "model-picker-confirm");
+        host.encoder_hold_action = command(
+            &host.adapter,
+            if host.adapter == "antigravity" {
+                "model-picker-open"
+            } else {
+                "submit"
+            },
+        );
+    }
+    let mut expected = plan.clone();
+    let ag = expected
+        .hosts
+        .iter_mut()
+        .find(|host| host.adapter == "antigravity")
+        .unwrap();
+    ag.actions[15] = command("antigravity", "search");
+    ag.encoder_hold_action = command("antigravity", "search");
+    assert!(plan.migrate_starter_defaults(&draft.document));
+    assert_eq!(plan, expected);
+    assert!(!plan.migrate_starter_defaults(&draft.document));
+    assert_eq!(plan, expected);
 }
 
 #[test]
@@ -1185,24 +1220,11 @@ fn coding_agent_legacy_encoder_upgrades_losslessly_and_preserves_custom_encoder_
     )
     .unwrap();
 
-    assert!(preset::coding_agent_layer_needs_encoder_migration(
-        &d.document,
-        "Antigravity",
-        &ag_lid
-    ));
-    assert!(!preset::coding_agent_layer_needs_encoder_migration(
-        &d.document,
-        "Codex · Micro Input",
-        &codex_lid
-    ));
+    assert!(!preset::starter_profiles_up_to_date(&d.document));
 
     preset::install_agent_starter_profiles(&mut d).unwrap();
 
-    assert!(!preset::coding_agent_layer_needs_encoder_migration(
-        &d.document,
-        "Antigravity",
-        &ag_lid
-    ));
+    assert!(preset::starter_profiles_up_to_date(&d.document));
     assert_eq!(
         mi_model::host_router::resolve_encoder_hold_action(&d.document, Some(&ag_pid), true),
         Some(mi_model::host_router::ResolvedHostAction::AgentCommand {
@@ -1293,24 +1315,11 @@ fn coding_agent_v080_encoder_defaults_upgrade_to_v090_and_preserve_custom_hold()
     )
     .unwrap();
 
-    assert!(preset::coding_agent_layer_needs_encoder_migration(
-        &d.document,
-        "Antigravity",
-        &ag_lid
-    ));
-    assert!(!preset::coding_agent_layer_needs_encoder_migration(
-        &d.document,
-        "DeepSeek Coder (DSH)",
-        &dsh_lid
-    ));
+    assert!(!preset::starter_profiles_up_to_date(&d.document));
 
     preset::install_agent_starter_profiles(&mut d).unwrap();
 
-    assert!(!preset::coding_agent_layer_needs_encoder_migration(
-        &d.document,
-        "Antigravity",
-        &ag_lid
-    ));
+    assert!(preset::starter_profiles_up_to_date(&d.document));
     assert_eq!(
         mi_model::host_router::resolve_encoder_hold_action(&d.document, Some(&ag_pid), true),
         Some(mi_model::host_router::ResolvedHostAction::AgentCommand {
@@ -1396,24 +1405,11 @@ fn coding_agent_v090_encoder_defaults_upgrade_to_v0100_and_preserve_custom_slots
     )
     .unwrap();
 
-    assert!(preset::coding_agent_layer_needs_encoder_migration(
-        &d.document,
-        "Antigravity",
-        &ag_lid
-    ));
-    assert!(!preset::coding_agent_layer_needs_encoder_migration(
-        &d.document,
-        "DeepSeek Coder (DSH)",
-        &dsh_lid
-    ));
+    assert!(!preset::starter_profiles_up_to_date(&d.document));
 
     preset::install_agent_starter_profiles(&mut d).unwrap();
 
-    assert!(!preset::coding_agent_layer_needs_encoder_migration(
-        &d.document,
-        "Antigravity",
-        &ag_lid
-    ));
+    assert!(preset::starter_profiles_up_to_date(&d.document));
     assert_eq!(
         mi_model::host_router::resolve_host_action(&d.document, Some(&ag_pid), "ENC_CLK", true),
         Some(mi_model::host_router::ResolvedHostAction::AgentCommand {
@@ -1683,12 +1679,7 @@ fn antigravity_v160_migrates_back_to_session_top_six_and_side_panel_joystick_whi
             },
         )
         .unwrap();
-    assert!(
-        preset::antigravity_layer_needs_side_panel_joystick_migration(
-            &legacy_nav.document,
-            &legacy_ag_lid
-        )
-    );
+    assert!(!preset::starter_profiles_up_to_date(&legacy_nav.document));
     preset::install_agent_starter_profiles(&mut legacy_nav).unwrap();
     assert_eq!(
         mi_model::host_router::resolve_host_action(
@@ -1775,12 +1766,9 @@ fn antigravity_v160_migrates_back_to_session_top_six_and_side_panel_joystick_whi
             )
             .unwrap();
     }
-    assert!(
-        preset::antigravity_layer_needs_side_panel_joystick_migration(
-            &mouse_leftover.document,
-            &ml_lid
-        )
-    );
+    assert!(!preset::starter_profiles_up_to_date(
+        &mouse_leftover.document
+    ));
     preset::install_agent_starter_profiles(&mut mouse_leftover).unwrap();
     let ml_cs = mouse_leftover.document.editable.graph.layers[&ml_lid]
         .control_settings
@@ -1838,12 +1826,12 @@ fn antigravity_v160_migrates_back_to_session_top_six_and_side_panel_joystick_whi
             },
         )
         .unwrap();
-    assert!(
-        !preset::antigravity_layer_needs_side_panel_joystick_migration(
-            &mouse_leftover.document,
-            &ml_lid
-        )
-    );
+    assert!(preset::starter_profiles_up_to_date(
+        &mouse_leftover.document
+    ));
+    let before = mouse_leftover.document.editable.clone();
+    preset::install_agent_starter_profiles(&mut mouse_leftover).unwrap();
+    assert!(mouse_leftover.document.editable == before);
 }
 
 #[test]
@@ -1960,27 +1948,11 @@ fn antigravity_archive_slot7_and_sidebar_scroll_joystick_migrate_in_place_preser
     )
     .unwrap();
 
-    assert!(preset::antigravity_layer_needs_starter_slot_migration(
-        &d.document,
-        &ag_lid
-    ));
-    assert!(
-        preset::antigravity_layer_needs_sidebar_scroll_joystick_migration(&d.document, &ag_lid)
-    );
-    assert!(preset::starter_profile_needs_legacy_spec_migration(
-        &d.document,
-        &ag_pid
-    ));
+    assert!(!preset::starter_profiles_up_to_date(&d.document));
 
     preset::install_agent_starter_profiles(&mut d).unwrap();
 
-    assert!(!preset::antigravity_layer_needs_starter_slot_migration(
-        &d.document,
-        &ag_lid
-    ));
-    assert!(
-        !preset::antigravity_layer_needs_sidebar_scroll_joystick_migration(&d.document, &ag_lid)
-    );
+    assert!(preset::starter_profiles_up_to_date(&d.document));
     assert_eq!(
         mi_model::host_router::resolve_host_action(&d.document, Some(&ag_pid), "AG07", true),
         Some(mi_model::host_router::ResolvedHostAction::AgentCommand {
@@ -2136,18 +2108,12 @@ fn antigravity_pre_v2_archive_slot7_migrates_once_and_post_v2_manual_archive_is_
         })
         .unwrap();
 
-        assert!(preset::antigravity_layer_needs_starter_slot_migration(
-            &d.document,
-            &ag_lid
-        ));
+        assert!(!preset::starter_profiles_up_to_date(&d.document));
 
         let rev_before = d.revision;
         preset::install_agent_starter_profiles(&mut d).unwrap();
         assert_eq!(d.revision, rev_before + 1);
-        assert!(!preset::antigravity_layer_needs_starter_slot_migration(
-            &d.document,
-            &ag_lid
-        ));
+        assert!(preset::starter_profiles_up_to_date(&d.document));
         assert_eq!(
             mi_model::host_router::resolve_host_action(&d.document, Some(&ag_pid), "AG07", true),
             Some(mi_model::host_router::ResolvedHostAction::AgentCommand {
@@ -2177,14 +2143,7 @@ fn antigravity_pre_v2_archive_slot7_migrates_once_and_post_v2_manual_archive_is_
 
         d.assign(&json!(ag_pid), &json!(ag_lid), 7, archive_action.clone())
             .unwrap();
-        assert!(!preset::antigravity_layer_needs_starter_slot_migration(
-            &d.document,
-            &ag_lid
-        ));
-        assert!(!preset::starter_profile_needs_legacy_spec_migration(
-            &d.document,
-            &ag_pid
-        ));
+        assert!(preset::starter_profiles_up_to_date(&d.document));
         let rev_after_rebind = d.revision;
         preset::install_agent_starter_profiles(&mut d).unwrap();
         assert_eq!(d.revision, rev_after_rebind);
@@ -2299,24 +2258,12 @@ fn antigravity_v2_sidebar_scroll_joystick_migrates_once_and_preserves_v3_rebinds
     })
     .unwrap();
 
-    assert!(
-        preset::antigravity_layer_needs_sidebar_scroll_joystick_migration(&d.document, &ag_lid)
-    );
-    assert!(preset::starter_profile_needs_legacy_spec_migration(
-        &d.document,
-        &ag_pid
-    ));
+    assert!(!preset::starter_profiles_up_to_date(&d.document));
 
     let rev_before = d.revision;
     preset::install_agent_starter_profiles(&mut d).unwrap();
     assert_eq!(d.revision, rev_before + 1);
-    assert!(
-        !preset::antigravity_layer_needs_sidebar_scroll_joystick_migration(&d.document, &ag_lid)
-    );
-    assert!(!preset::starter_profile_needs_legacy_spec_migration(
-        &d.document,
-        &ag_pid
-    ));
+    assert!(preset::starter_profiles_up_to_date(&d.document));
     assert_eq!(
         d.document.editable.source_refs.get(&ag_pid),
         Some(&v3_source)
@@ -2344,13 +2291,7 @@ fn antigravity_v2_sidebar_scroll_joystick_migrates_once_and_preserves_v3_rebinds
         .unwrap();
     d.assign(&json!(ag_pid), &json!(ag_lid), 18, scroll_down.clone())
         .unwrap();
-    assert!(
-        !preset::antigravity_layer_needs_sidebar_scroll_joystick_migration(&d.document, &ag_lid)
-    );
-    assert!(!preset::starter_profile_needs_legacy_spec_migration(
-        &d.document,
-        &ag_pid
-    ));
+    assert!(preset::starter_profiles_up_to_date(&d.document));
     let rev_after_rebind = d.revision;
     preset::install_agent_starter_profiles(&mut d).unwrap();
     assert_eq!(d.revision, rev_after_rebind);

@@ -1,6 +1,7 @@
 use crate::{
     document::{new_id, LocalDocumentV2},
     draft::{ActionKind, Draft},
+    host_router::{ResolvedHostAction, CANONICAL_DESKTOP_AGENT_PROFILES},
     multi::ActionReference,
 };
 use serde::{Deserialize, Serialize};
@@ -2680,8 +2681,63 @@ fn retired_unmodified_starter_profile_ids(doc: &LocalDocumentV2) -> Vec<String> 
         .collect()
 }
 
-pub fn has_retired_unmodified_starter_profiles(doc: &LocalDocumentV2) -> bool {
+fn has_retired_unmodified_starter_profiles(doc: &LocalDocumentV2) -> bool {
     !retired_unmodified_starter_profile_ids(doc).is_empty()
+}
+
+/// Whether desktop startup can skip installing and migrating the starter profiles.
+/// Customized bindings do not need to match the current defaults.
+pub fn starter_profiles_up_to_date(doc: &LocalDocumentV2) -> bool {
+    if has_retired_unmodified_starter_profiles(doc) {
+        return false;
+    }
+    let profiles = &doc.editable.graph.profiles;
+    let Some((local_id, local)) = profiles
+        .iter()
+        .find(|(_, p)| p.name == LOCAL_CODEX_PROFILE_NAME)
+    else {
+        return false;
+    };
+    if local_codex_profile_needs_starter_slot_migration(doc, local_id)
+        || local.layer_order.first().is_some_and(|lid| {
+            coding_agent_layer_needs_encoder_migration(doc, LOCAL_CODEX_PROFILE_NAME, lid)
+        })
+    {
+        return false;
+    }
+
+    // Check every profile, including duplicates that a canonical name lookup could skip.
+    if profiles.keys().any(|pid| {
+        starter_profile_needs_hardware_mouse_migration(doc, pid)
+            || starter_profile_needs_legacy_spec_migration(doc, pid)
+    }) {
+        return false;
+    }
+
+    CANONICAL_DESKTOP_AGENT_PROFILES.into_iter().all(|name| {
+        profiles.iter().any(|(pid, profile)| {
+            if profile.name.trim() != name {
+                return false;
+            }
+            match name {
+                "Rex" => rex_starter_profile_id(doc) == Some(pid),
+                "Codex" => profile
+                    .layer_order
+                    .iter()
+                    .any(|lid| doc.is_protected_oai_layer(lid)),
+                "Antigravity" => profile.layer_order.first().is_some_and(|lid| {
+                    !antigravity_layer_needs_starter_slot_migration(doc, lid)
+                        && !antigravity_layer_needs_sidebar_scroll_joystick_migration(doc, lid)
+                        && !coding_agent_layer_needs_encoder_migration(doc, name, lid)
+                }),
+                "DeepSeek Coder (DSH)" => profile
+                    .layer_order
+                    .first()
+                    .is_some_and(|lid| !coding_agent_layer_needs_encoder_migration(doc, name, lid)),
+                _ => true,
+            }
+        })
+    })
 }
 
 pub fn install_agent_starter_profiles(draft: &mut Draft) -> Result<Vec<String>, String> {
@@ -3498,7 +3554,7 @@ fn layer_matches_starter_assignments(
             })
 }
 
-pub fn local_codex_profile_needs_starter_slot_migration(
+fn local_codex_profile_needs_starter_slot_migration(
     doc: &LocalDocumentV2,
     profile_id: &str,
 ) -> bool {
@@ -3546,10 +3602,7 @@ fn layer_has_expected_starter_joystick(
     })
 }
 
-pub fn starter_profile_needs_hardware_mouse_migration(
-    doc: &LocalDocumentV2,
-    profile_id: &str,
-) -> bool {
+fn starter_profile_needs_hardware_mouse_migration(doc: &LocalDocumentV2, profile_id: &str) -> bool {
     let Some(profile) = doc.editable.graph.profiles.get(profile_id) else {
         return false;
     };
@@ -3577,10 +3630,7 @@ pub fn starter_profile_needs_hardware_mouse_migration(
         .any(|(_, assignments)| layer_matches_starter_assignments(doc, layer, assignments))
 }
 
-pub fn starter_profile_needs_legacy_spec_migration(
-    doc: &LocalDocumentV2,
-    profile_id: &str,
-) -> bool {
+fn starter_profile_needs_legacy_spec_migration(doc: &LocalDocumentV2, profile_id: &str) -> bool {
     let Some(profile) = doc.editable.graph.profiles.get(profile_id) else {
         return false;
     };
@@ -3754,10 +3804,7 @@ fn is_unmodified_antigravity_split_slot9(action: &crate::draft::Action) -> bool 
         && action.payload.get("command").and_then(Value::as_str) == Some("split-right")
 }
 
-pub fn antigravity_layer_needs_starter_slot_migration(
-    doc: &LocalDocumentV2,
-    layer_id: &str,
-) -> bool {
+fn antigravity_layer_needs_starter_slot_migration(doc: &LocalDocumentV2, layer_id: &str) -> bool {
     let Some(layer) = doc.editable.graph.layers.get(layer_id) else {
         return false;
     };
@@ -3803,7 +3850,7 @@ pub fn antigravity_layer_needs_starter_slot_migration(
     legacy_2u_dictation || previous_starter_slots
 }
 
-pub fn antigravity_layer_needs_session_top_six_migration(
+fn antigravity_layer_needs_session_top_six_migration(
     doc: &LocalDocumentV2,
     layer_id: &str,
 ) -> bool {
@@ -3838,7 +3885,7 @@ pub fn antigravity_layer_needs_session_top_six_migration(
         && (2..=5u32).all(|slot| slot_action(&format!("logical-{slot}")).is_none())
 }
 
-pub fn antigravity_layer_needs_side_panel_joystick_migration(
+fn antigravity_layer_needs_side_panel_joystick_migration(
     doc: &LocalDocumentV2,
     layer_id: &str,
 ) -> bool {
@@ -3963,7 +4010,7 @@ fn antigravity_layer_needs_sidebar_scroll_joystick_migration_with_pending(
                 || a18.is_some_and(is_unmodified_antigravity_sidebar_scroll_down_slot18)))
 }
 
-pub fn antigravity_layer_needs_sidebar_scroll_joystick_migration(
+fn antigravity_layer_needs_sidebar_scroll_joystick_migration(
     doc: &LocalDocumentV2,
     layer_id: &str,
 ) -> bool {
@@ -3979,7 +4026,7 @@ pub fn antigravity_layer_needs_sidebar_scroll_joystick_migration(
     )
 }
 
-pub fn coding_agent_layer_needs_encoder_migration(
+fn coding_agent_layer_needs_encoder_migration(
     doc: &LocalDocumentV2,
     profile_name: &str,
     layer_id: &str,
@@ -4035,7 +4082,7 @@ pub fn coding_agent_layer_needs_encoder_migration(
     pre_v080 || unmodified_v080 || unmodified_v090
 }
 
-pub fn coding_agent_layer_needs_cockpit_top_six_migration(
+fn coding_agent_layer_needs_cockpit_top_six_migration(
     doc: &LocalDocumentV2,
     profile_name: &str,
     layer_id: &str,
@@ -4074,6 +4121,396 @@ pub fn coding_agent_layer_needs_cockpit_top_six_migration(
         }
     }
     has_legacy_session_marker
+}
+
+impl crate::apply::AppliedSixLayerPlan {
+    /// Reconcile saved host defaults with the migrated document. Returns whether
+    /// the caller needs to persist the plan.
+    pub fn migrate_starter_defaults(&mut self, doc: &LocalDocumentV2) -> bool {
+        let mut changed = false;
+        for host in &mut self.hosts {
+            if !matches!(
+                host.adapter.as_str(),
+                "antigravity" | "codex" | "dsh-desktop"
+            ) {
+                continue;
+            }
+            let Some(profile) = doc.editable.graph.profiles.get(&host.profile_id) else {
+                continue;
+            };
+            let Some(first_lid) = profile.layer_order.first() else {
+                continue;
+            };
+            let Some(layer) = doc.editable.graph.layers.get(first_lid) else {
+                continue;
+            };
+            if doc.is_protected_oai_layer(first_lid) {
+                continue;
+            }
+
+            let hold_action_id = layer
+                .control_settings
+                .as_ref()
+                .and_then(|cs| cs.encoder_hold_action_id.as_ref());
+            let hold_action = hold_action_id.and_then(|aid| doc.editable.graph.actions.get(aid));
+
+            let slot_action = |slot: &str| {
+                layer
+                    .controls
+                    .values()
+                    .find(|b| b.logical_control == slot)
+                    .and_then(|b| b.action_id.as_ref())
+                    .and_then(|id| doc.editable.graph.actions.get(id))
+            };
+            let is_action_cmd =
+                |action: Option<&crate::draft::Action>, expected_id: &str, cmd: &str| -> bool {
+                    action.is_some_and(|a| {
+                        a.id == expected_id
+                            && a.payload.get("command").and_then(Value::as_str) == Some(cmd)
+                    })
+                };
+            let d0 = slot_action("logical-0");
+            let d1 = slot_action("logical-1");
+            let d2 = slot_action("logical-2");
+            let d3 = slot_action("logical-3");
+            let d4 = slot_action("logical-4");
+            let d5 = slot_action("logical-5");
+            let doc_has_v2_top_six = is_action_cmd(d0, "agent-subagent", "subagent")
+                && is_action_cmd(d1, "host-mouse-click-left", "mouse-click:left")
+                && d2.is_none()
+                && d3.is_none()
+                && d4.is_none()
+                && d5.is_none();
+            if doc_has_v2_top_six && host.actions.len() >= 6 {
+                let b0 = host.actions[0].as_ref();
+                let b1 = host.actions[1].as_ref();
+                let already_v2 = matches!(
+                    b0,
+                    Some(ResolvedHostAction::AgentCommand { command, .. }) if command == "subagent"
+                ) && matches!(
+                    b1,
+                    Some(ResolvedHostAction::AgentCommand { adapter, command })
+                        if adapter == "host" && command == "mouse-click:left"
+                ) && host.actions[2..6].iter().all(Option::is_none);
+                let baked_session_top_six = (0..6).all(|slot| {
+                    matches!(
+                        host.actions[slot].as_ref(),
+                        Some(ResolvedHostAction::AgentCommand { command, .. })
+                            if command == &format!("slot-open:{slot}")
+                    )
+                });
+                let baked_legacy_starter_top_six =
+                    matches!(b0, Some(ResolvedHostAction::OpenApp { .. }))
+                        && matches!(
+                            b1,
+                            Some(ResolvedHostAction::AgentCommand { command, .. })
+                                if command == "focus-input"
+                        );
+                if !already_v2 && (baked_session_top_six || baked_legacy_starter_top_six) {
+                    host.actions[0] = Some(ResolvedHostAction::AgentCommand {
+                        adapter: host.adapter.clone(),
+                        command: "subagent".into(),
+                    });
+                    host.actions[1] = Some(ResolvedHostAction::AgentCommand {
+                        adapter: "host".into(),
+                        command: "mouse-click:left".into(),
+                    });
+                    for item in host.actions.iter_mut().take(6).skip(2) {
+                        *item = None;
+                    }
+                    changed = true;
+                }
+            }
+            let doc_has_session_top_six = (0..6usize).all(|slot| {
+                let logical = format!("logical-{slot}");
+                is_action_cmd(
+                    slot_action(&logical),
+                    &format!("slot-open-{slot}"),
+                    &format!("slot-open:{slot}"),
+                )
+            });
+            if matches!(host.adapter.as_str(), "antigravity" | "codex")
+                && doc_has_session_top_six
+                && host.actions.len() >= 6
+            {
+                let b0 = host.actions[0].as_ref();
+                let b1 = host.actions[1].as_ref();
+                let baked_v2_top_six = matches!(
+                    b0,
+                    Some(ResolvedHostAction::AgentCommand { command, .. }) if command == "subagent"
+                ) && matches!(
+                    b1,
+                    Some(ResolvedHostAction::AgentCommand { adapter, command })
+                        if adapter == "host" && command == "mouse-click:left"
+                ) && host.actions[2..6].iter().all(Option::is_none);
+                let baked_legacy_starter_top_six =
+                    matches!(b0, Some(ResolvedHostAction::OpenApp { .. }))
+                        && matches!(
+                            b1,
+                            Some(ResolvedHostAction::AgentCommand { command, .. })
+                                if command == "focus-input"
+                        );
+                if baked_v2_top_six || baked_legacy_starter_top_six {
+                    for (slot, item) in host.actions.iter_mut().enumerate().take(6) {
+                        *item = Some(ResolvedHostAction::AgentCommand {
+                            adapter: "four-app".into(),
+                            command: format!("slot-open:{slot}"),
+                        });
+                    }
+                    changed = true;
+                }
+            }
+            if host.adapter == "antigravity" && host.actions.len() > 7 {
+                let d7 = slot_action("logical-7");
+                if is_action_cmd(d7, "ag-copy-conversation-id", "copy-conversation-id") {
+                    let baked_legacy_slot7 = matches!(
+                        host.actions[7].as_ref(),
+                        Some(ResolvedHostAction::AgentCommand { adapter, command })
+                            if adapter == "antigravity"
+                                && matches!(
+                                    command.as_str(),
+                                    "focus-input" | "archive-conversation"
+                                )
+                    );
+                    if baked_legacy_slot7 {
+                        host.actions[7] = Some(ResolvedHostAction::AgentCommand {
+                            adapter: "antigravity".into(),
+                            command: "copy-conversation-id".into(),
+                        });
+                        changed = true;
+                    }
+                } else if is_action_cmd(d7, "ag-archive-conversation", "archive-conversation") {
+                    let baked_focus_input = matches!(
+                        host.actions[7].as_ref(),
+                        Some(ResolvedHostAction::AgentCommand { adapter, command })
+                            if adapter == "antigravity" && command == "focus-input"
+                    );
+                    if baked_focus_input {
+                        host.actions[7] = Some(ResolvedHostAction::AgentCommand {
+                            adapter: "antigravity".into(),
+                            command: "archive-conversation".into(),
+                        });
+                        changed = true;
+                    }
+                }
+            }
+            if layer
+                .control_settings
+                .as_ref()
+                .is_some_and(|cs| cs.joystick_mode == "mouse" && cs.active_sectors == 0)
+            {
+                if host.joystick_mode.as_deref() != Some("MOUSE") {
+                    host.joystick_mode = Some("MOUSE".into());
+                    changed = true;
+                }
+                if host.actions.len() >= 20 && host.actions[16..20].iter().any(Option::is_some) {
+                    for item in host.actions.iter_mut().skip(16).take(4) {
+                        *item = None;
+                    }
+                    changed = true;
+                }
+            } else if host.adapter == "antigravity"
+                && layer.control_settings.as_ref().is_some_and(|cs| {
+                    cs.joystick_mode == "logical_sectors" && cs.active_sectors == 4
+                })
+            {
+                let d16 = slot_action("logical-16");
+                let d17 = slot_action("logical-17");
+                let d18 = slot_action("logical-18");
+                let d19 = slot_action("logical-19");
+                let doc_has_canonical_joystick =
+                    is_action_cmd(d16, "ag-sidebar-group-by-status", "sidebar-group-by-status")
+                        && is_action_cmd(d17, "ag-open-side-panel", "open-side-panel")
+                        && is_action_cmd(
+                            d18,
+                            "ag-sidebar-group-by-project",
+                            "sidebar-group-by-project",
+                        )
+                        && is_action_cmd(d19, "ag-close-side-panel", "close-side-panel");
+                if host.actions.len() >= 20 {
+                    if doc_has_canonical_joystick {
+                        let baked_mouse_joystick = host.joystick_mode.as_deref() == Some("MOUSE")
+                            && host.actions[16..20].iter().all(|action| {
+                                action.as_ref().is_none_or(|a| {
+                                    matches!(
+                                        a,
+                                        ResolvedHostAction::AgentCommand { command, .. }
+                                            if command.starts_with("model-picker-")
+                                    )
+                                })
+                            });
+                        let baked_legacy_nav_joystick = matches!(
+                            host.actions[16].as_ref(),
+                            Some(ResolvedHostAction::AgentCommand { command, .. })
+                                if matches!(command.as_str(), "scroll-up" | "sidebar-scroll-up")
+                        ) && matches!(
+                            host.actions[17].as_ref(),
+                            Some(ResolvedHostAction::Shortcut { key, .. }) if key == "["
+                        ) && matches!(
+                            host.actions[18].as_ref(),
+                            Some(ResolvedHostAction::AgentCommand { command, .. })
+                                if matches!(command.as_str(), "scroll-down" | "sidebar-scroll-down")
+                        ) && matches!(
+                            host.actions[19].as_ref(),
+                            Some(ResolvedHostAction::Shortcut { key, .. }) if key == "]"
+                        );
+                        if baked_mouse_joystick || baked_legacy_nav_joystick {
+                            host.joystick_mode = None;
+                            host.actions[16] = Some(ResolvedHostAction::AgentCommand {
+                                adapter: "antigravity".into(),
+                                command: "sidebar-group-by-status".into(),
+                            });
+                            host.actions[17] = Some(ResolvedHostAction::AgentCommand {
+                                adapter: "antigravity".into(),
+                                command: "open-side-panel".into(),
+                            });
+                            host.actions[18] = Some(ResolvedHostAction::AgentCommand {
+                                adapter: "antigravity".into(),
+                                command: "sidebar-group-by-project".into(),
+                            });
+                            host.actions[19] = Some(ResolvedHostAction::AgentCommand {
+                                adapter: "antigravity".into(),
+                                command: "close-side-panel".into(),
+                            });
+                            changed = true;
+                        }
+                    }
+                    if is_action_cmd(d16, "ag-sidebar-group-by-status", "sidebar-group-by-status")
+                        && matches!(
+                            host.actions[16].as_ref(),
+                            Some(ResolvedHostAction::AgentCommand { adapter, command })
+                                if adapter == "antigravity"
+                                    && matches!(
+                                        command.as_str(),
+                                        "scroll-up" | "sidebar-scroll-up"
+                                    )
+                        )
+                    {
+                        host.actions[16] = Some(ResolvedHostAction::AgentCommand {
+                            adapter: "antigravity".into(),
+                            command: "sidebar-group-by-status".into(),
+                        });
+                        changed = true;
+                    } else if is_action_cmd(d16, "ag-sidebar-scroll-up", "sidebar-scroll-up")
+                        && matches!(
+                            host.actions[16].as_ref(),
+                            Some(ResolvedHostAction::AgentCommand { adapter, command })
+                                if adapter == "antigravity" && command == "scroll-up"
+                        )
+                    {
+                        host.actions[16] = Some(ResolvedHostAction::AgentCommand {
+                            adapter: "antigravity".into(),
+                            command: "sidebar-scroll-up".into(),
+                        });
+                        changed = true;
+                    }
+                    if is_action_cmd(
+                        d18,
+                        "ag-sidebar-group-by-project",
+                        "sidebar-group-by-project",
+                    ) && matches!(
+                        host.actions[18].as_ref(),
+                        Some(ResolvedHostAction::AgentCommand { adapter, command })
+                            if adapter == "antigravity"
+                                && matches!(
+                                    command.as_str(),
+                                    "scroll-down" | "sidebar-scroll-down"
+                                )
+                    ) {
+                        host.actions[18] = Some(ResolvedHostAction::AgentCommand {
+                            adapter: "antigravity".into(),
+                            command: "sidebar-group-by-project".into(),
+                        });
+                        changed = true;
+                    } else if is_action_cmd(d18, "ag-sidebar-scroll-down", "sidebar-scroll-down")
+                        && matches!(
+                            host.actions[18].as_ref(),
+                            Some(ResolvedHostAction::AgentCommand { adapter, command })
+                                if adapter == "antigravity" && command == "scroll-down"
+                        )
+                    {
+                        host.actions[18] = Some(ResolvedHostAction::AgentCommand {
+                            adapter: "antigravity".into(),
+                            command: "sidebar-scroll-down".into(),
+                        });
+                        changed = true;
+                    }
+                }
+            }
+
+            let d13 = slot_action("logical-13");
+            let d14 = slot_action("logical-14");
+            let d15 = slot_action("logical-15");
+
+            let is_current_doc = is_action_cmd(d13, "agent-model-picker-prev", "model-picker-prev")
+                && is_action_cmd(d14, "agent-model-picker-next", "model-picker-next")
+                && is_action_cmd(d15, "agent-search", "search")
+                && is_action_cmd(hold_action, "agent-search", "search");
+
+            let is_legacy_doc =
+                coding_agent_layer_needs_encoder_migration(doc, &profile.name, first_lid);
+
+            if !is_current_doc && !is_legacy_doc {
+                continue;
+            }
+
+            let is_host_cmd = |action: Option<&ResolvedHostAction>, expected_cmd: &str| -> bool {
+                match action {
+                    Some(ResolvedHostAction::AgentCommand { command, .. }) => {
+                        command == expected_cmd
+                    }
+                    _ => false,
+                }
+            };
+            let b13 = host.actions.get(13).and_then(|a| a.as_ref());
+            let b14 = host.actions.get(14).and_then(|a| a.as_ref());
+            let b15 = host.actions.get(15).and_then(|a| a.as_ref());
+            let b_hold = host.encoder_hold_action.as_ref();
+
+            let baked_pre_v080 = (b_hold.is_none() || is_host_cmd(b_hold, "search"))
+                && ((is_host_cmd(b13, "scroll-up")
+                    && is_host_cmd(b14, "scroll-down")
+                    && is_host_cmd(b15, "scroll-to-bottom"))
+                    || (is_host_cmd(b13, "prev-conversation")
+                        && is_host_cmd(b14, "next-conversation")
+                        && is_host_cmd(b15, "search"))
+                    || (is_host_cmd(b13, "cycle-attention-prev")
+                        && is_host_cmd(b14, "cycle-attention-next")
+                        && is_host_cmd(b15, "four-app-attention")));
+
+            let baked_v080 = is_host_cmd(b13, "model-picker-prev")
+                && is_host_cmd(b14, "model-picker-next")
+                && is_host_cmd(b15, "model-picker-confirm")
+                && is_host_cmd(b_hold, "model-picker-open");
+
+            let baked_v090 = is_host_cmd(b13, "model-picker-prev")
+                && is_host_cmd(b14, "model-picker-next")
+                && is_host_cmd(b15, "model-picker-open")
+                && is_host_cmd(b_hold, "search");
+
+            if baked_pre_v080 || baked_v080 || baked_v090 {
+                let adapter = host.adapter.clone();
+                host.actions[13] = Some(ResolvedHostAction::AgentCommand {
+                    adapter: adapter.clone(),
+                    command: "model-picker-prev".into(),
+                });
+                host.actions[14] = Some(ResolvedHostAction::AgentCommand {
+                    adapter: adapter.clone(),
+                    command: "model-picker-next".into(),
+                });
+                host.actions[15] = Some(ResolvedHostAction::AgentCommand {
+                    adapter: adapter.clone(),
+                    command: "search".into(),
+                });
+                host.encoder_hold_action = Some(ResolvedHostAction::AgentCommand {
+                    adapter,
+                    command: "search".into(),
+                });
+                changed = true;
+            }
+        }
+        changed
+    }
 }
 
 pub fn install_four_app_cockpit_preset(
