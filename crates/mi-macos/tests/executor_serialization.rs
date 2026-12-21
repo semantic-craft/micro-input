@@ -45,19 +45,13 @@ impl HostOsDriver for BlockingDriver {
     fn snapshot_clipboard(&self, _: usize) -> ClipboardSnapshot {
         unreachable!()
     }
-    fn write_clipboard_plain_text(&self, _: &str) -> u64 {
+    fn write_clipboard_plain_text_checked(&self, _: &str) -> Result<u64, String> {
         unreachable!()
     }
     fn restore_clipboard(&self, _: &ClipboardSnapshot, _: u64) -> bool {
         unreachable!()
     }
     fn open_url(&self, _: &str) -> Result<(), String> {
-        unreachable!()
-    }
-    fn focus_agent_input(&self, _: &str) -> Result<(), String> {
-        unreachable!()
-    }
-    fn stop_active_dictation(&self, _: &str) -> Result<bool, String> {
         unreachable!()
     }
     fn scroll_window(&self, _: &DialScrollRequest) -> Result<(), String> {
@@ -72,12 +66,6 @@ impl HostOsDriver for BlockingDriver {
     fn scroll_cursor_wheel(&self, _: i32, _: i32) -> Result<(), String> {
         unreachable!()
     }
-    fn new_conversation_in_project(&self, _: &str) -> Result<(), String> {
-        unreachable!()
-    }
-    fn toggle_live_voice(&self, _: &str) -> Result<(), String> {
-        unreachable!()
-    }
 }
 
 #[test]
@@ -86,12 +74,15 @@ fn shared_executor_serializes_host_effects_and_blocks_after_failed_fn_release() 
     let (proceed_tx, proceed_rx) = mpsc::sync_channel(1);
     let (fn_tx, fn_rx) = mpsc::sync_channel(1);
     let events = Arc::new(Mutex::new(Vec::new()));
-    let executor = Arc::new(LiveHostActionExecutor::new(BlockingDriver {
-        entered: entered_tx,
-        proceed: Mutex::new(proceed_rx),
-        fn_attempt: fn_tx,
-        events: events.clone(),
-    }));
+    let executor = Arc::new(LiveHostActionExecutor::with_managed_controls(
+        BlockingDriver {
+            entered: entered_tx,
+            proceed: Mutex::new(proceed_rx),
+            fn_attempt: fn_tx,
+            events: events.clone(),
+        },
+        mi_macos::managed_controls::ManagedAxControls::new(mi_macos::RecordingOsDriver::default()),
+    ));
     let regular_executor = executor.clone();
     let regular = std::thread::spawn(move || {
         regular_executor.execute(

@@ -708,9 +708,12 @@ impl RunningSixLayer {
         self.execution_policy.state.lock().unwrap().enabled
     }
 
-    pub fn start_executor<D: mi_macos::HostOsDriver + 'static>(
+    pub fn start_executor<
+        D: mi_macos::HostOsDriver + 'static,
+        P: mi_macos::ManagedAxProvider + 'static,
+    >(
         &mut self,
-        executor: Arc<mi_macos::LiveHostActionExecutor<D>>,
+        executor: Arc<mi_macos::LiveHostActionExecutor<D, P>>,
     ) {
         let receiver = Arc::clone(&self.receiver);
         let plan = self.installation.plan.clone();

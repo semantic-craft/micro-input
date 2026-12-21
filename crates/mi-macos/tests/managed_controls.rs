@@ -1,6 +1,6 @@
 use mi_macos::executor::{
-    ClipboardSnapshot, DialScrollRequest, HostOsDriver, LiveHostActionExecutor, MouseButtonKind,
-    RecordedOsEvent, RecordingOsDriver, SimulatedHostActionExecutor,
+    DialScrollRequest, LiveHostActionExecutor, RecordedOsEvent, RecordingOsDriver,
+    SimulatedHostActionExecutor,
 };
 use mi_macos::managed_controls::{
     blocked, AntigravitySidebarGrouping, CaptureScope, CodexReasoningAction, ManagedAxControls,
@@ -25,6 +25,7 @@ enum PressEffect {
 struct Fixture {
     window: ManagedWindow,
     effect: PressEffect,
+    last_shortcut: Option<(u16, Vec<String>)>,
     events: Vec<String>,
     read_pid: Option<i32>,
     capture_error: Option<String>,
@@ -78,6 +79,7 @@ impl Provider {
                 ],
             },
             effect: PressEffect::Toggle,
+            last_shortcut: None,
             events: Vec::new(),
             read_pid: None,
             capture_error: None,
@@ -409,11 +411,12 @@ impl ManagedAxProvider for Provider {
         &mut self,
         target: &ManagedWindowIdentity,
         _: u64,
-        _: u16,
-        _: &[String],
+        key: u16,
+        modifiers: &[String],
     ) -> Result<(), String> {
         let mut state = self.0.lock().unwrap();
         assert_eq!(*target, state.window.identity);
+        state.last_shortcut = Some((key, modifiers.to_vec()));
         state.events.push("targeted_shortcut".into());
         Ok(())
     }
@@ -845,120 +848,13 @@ fn rapid_clicks_serialize_observation_press_and_readback() {
     );
 }
 
-struct Driver {
-    controls: ManagedAxControls<Provider>,
-    trusted: bool,
-}
-impl HostOsDriver for Driver {
-    fn is_accessibility_trusted(&self) -> bool {
-        self.trusted
-    }
-    fn open_application(&self, _: &str) -> Result<(), String> {
-        panic!("must not launch another app")
-    }
-    fn post_key_shortcut(&self, _: u16, _: &[String], _: bool) -> Result<(), String> {
-        panic!("must not send a global shortcut")
-    }
-    fn post_apple_fn_flags(&self, _: bool) -> Result<(), String> {
-        panic!("must not send global Fn")
-    }
-    fn snapshot_clipboard(&self, _: usize) -> ClipboardSnapshot {
-        panic!("must not read clipboard")
-    }
-    fn write_clipboard_plain_text(&self, _: &str) -> u64 {
-        panic!("must not write clipboard")
-    }
-    fn restore_clipboard(&self, _: &ClipboardSnapshot, _: u64) -> bool {
-        panic!("must not change clipboard")
-    }
-    fn open_url(&self, _: &str) -> Result<(), String> {
-        panic!("must not open URL")
-    }
-    fn focus_agent_input(&self, adapter: &str) -> Result<(), String> {
-        self.controls.focus_input(adapter)
-    }
-    fn stop_active_dictation(&self, adapter: &str) -> Result<bool, String> {
-        self.controls.stop_dictation(adapter)
-    }
-    fn toggle_dictation(&self, adapter: &str) -> Result<ObservedDictationState, String> {
-        self.controls.toggle_dictation(adapter)
-    }
-    fn submit_agent_input(&self, adapter: &str, prompt: Option<&str>) -> Result<(), String> {
-        self.controls.submit(adapter, prompt)
-    }
-    fn insert_agent_prompt(&self, adapter: &str, prompt: &str) -> Result<(), String> {
-        self.controls.insert_prompt(adapter, prompt)
-    }
-    fn agent_shortcut(&self, adapter: &str, key: u16, modifiers: &[String]) -> Result<(), String> {
-        self.controls.shortcut(adapter, key, modifiers)
-    }
-    fn scroll_window(&self, request: &DialScrollRequest) -> Result<(), String> {
-        self.controls.scroll(request)
-    }
-    fn move_cursor_by(&self, _: f64, _: f64) -> Result<(), String> {
-        unreachable!()
-    }
-    fn click_mouse_button(&self, _: MouseButtonKind) -> Result<(), String> {
-        unreachable!()
-    }
-    fn scroll_cursor_wheel(&self, _: i32, _: i32) -> Result<(), String> {
-        unreachable!()
-    }
-    fn new_conversation_in_project(&self, _: &str) -> Result<(), String> {
-        unreachable!()
-    }
-    fn toggle_live_voice(&self, _: &str) -> Result<(), String> {
-        unreachable!()
-    }
-    fn open_model_picker(&self, adapter: &str) -> Result<(), String> {
-        self.controls.open_model_picker(adapter)
-    }
-    fn step_model_picker(&self, adapter: &str, key_code: u16) -> Result<(), String> {
-        self.controls.step_model_picker(adapter, key_code)
-    }
-    fn confirm_model_picker(&self, adapter: &str) -> Result<ModelPickerConfirmResult, String> {
-        self.controls.confirm_model_picker(adapter)
-    }
-    fn open_subagent_picker(&self, adapter: &str) -> Result<SubagentOpenResult, String> {
-        self.controls.open_subagent_picker(adapter)
-    }
-    fn step_subagent_picker(&self, adapter: &str, key_code: u16) -> Result<(), String> {
-        self.controls.step_subagent_picker(adapter, key_code)
-    }
-    fn confirm_subagent_picker(&self, adapter: &str) -> Result<ModelPickerConfirmResult, String> {
-        self.controls.confirm_subagent_picker(adapter)
-    }
-    fn send_model_picker_key(&self, adapter: &str, key_code: u16) -> Result<(), String> {
-        self.controls.send_model_picker_key(adapter, key_code)
-    }
-    fn open_side_panel(&self, adapter: &str) -> Result<(), String> {
-        self.controls.set_side_panel_open(adapter, true)
-    }
-    fn close_side_panel(&self, adapter: &str) -> Result<(), String> {
-        self.controls.set_side_panel_open(adapter, false)
-    }
-    fn set_sidebar_grouping(
-        &self,
-        adapter: &str,
-        grouping: AntigravitySidebarGrouping,
-    ) -> Result<(), String> {
-        self.controls.set_sidebar_grouping(adapter, grouping)
-    }
-    fn open_browser(&self, adapter: &str) -> Result<(), String> {
-        self.controls.open_browser(adapter)
-    }
-    fn archive_conversation(&self, adapter: &str) -> Result<(), String> {
-        self.controls.archive_conversation(adapter)
-    }
-}
-
 #[test]
 fn live_executor_reports_confirmed_toggle_and_explicit_failure() {
     let provider = Provider::dsh();
-    let executor = LiveHostActionExecutor::new(Driver {
-        controls: provider.controls(),
-        trusted: true,
-    });
+    let executor = LiveHostActionExecutor::with_managed_controls(
+        RecordingOsDriver::new(true),
+        provider.controls(),
+    );
     let action = ResolvedHostAction::AgentCommand {
         adapter: "dsh-desktop".into(),
         command: "toggle-dictation".into(),
@@ -981,10 +877,10 @@ fn live_executor_reports_confirmed_toggle_and_explicit_failure() {
 fn live_executor_blocks_unknown_native_and_untrusted_adapters_before_actions() {
     for (adapter, trusted) in [("unknown", true), ("rex", true), ("dsh-desktop", false)] {
         let provider = Provider::dsh();
-        let executor = LiveHostActionExecutor::new(Driver {
-            controls: provider.controls(),
-            trusted,
-        });
+        let executor = LiveHostActionExecutor::with_managed_controls(
+            RecordingOsDriver::new(trusted),
+            provider.controls(),
+        );
         let receipt = executor.execute(
             "test",
             "button",
@@ -1001,10 +897,10 @@ fn live_executor_blocks_unknown_native_and_untrusted_adapters_before_actions() {
 #[test]
 fn live_executor_uses_targeted_paths_for_submit_and_ordinary_shortcuts() {
     let provider = Provider::dsh();
-    let executor = LiveHostActionExecutor::new(Driver {
-        controls: provider.controls(),
-        trusted: true,
-    });
+    let executor = LiveHostActionExecutor::with_managed_controls(
+        RecordingOsDriver::new(true),
+        provider.controls(),
+    );
     for command in ["submit", "new-chat", "search", "terminal"] {
         let receipt = executor.execute(
             "test",
@@ -1034,10 +930,9 @@ fn shortcut_and_paste_action_types_never_use_global_input_for_managed_targets() 
     ] {
         let provider = Provider::dsh();
         provider.0.lock().unwrap().window.identity.bundle_id = bundle.into();
-        let executor = LiveHostActionExecutor::new(Driver {
-            controls: provider.controls(),
-            trusted: true,
-        });
+        let driver = RecordingOsDriver::new(true);
+        let executor =
+            LiveHostActionExecutor::with_managed_controls(driver.clone(), provider.controls());
         let action = ResolvedHostAction::Shortcut {
             key: "k".into(),
             key_code: 0x28,
@@ -1061,6 +956,10 @@ fn shortcut_and_paste_action_types_never_use_global_input_for_managed_targets() 
             assert_eq!(receipt.outcome, "executed", "{}", receipt.detail);
             assert_eq!(receipt.text_byte_len, Some(4));
         }
+        assert_eq!(
+            driver.events(),
+            vec![RecordedOsEvent::CheckAccessibilityTrusted; 4]
+        );
         let events = provider.events();
         assert_eq!(
             events
@@ -1087,10 +986,10 @@ fn shortcut_and_paste_action_types_never_use_global_input_for_managed_targets() 
 #[test]
 fn conflicting_paste_target_and_adapter_do_not_touch_either_app() {
     let provider = Provider::dsh();
-    let executor = LiveHostActionExecutor::new(Driver {
-        controls: provider.controls(),
-        trusted: true,
-    });
+    let executor = LiveHostActionExecutor::with_managed_controls(
+        RecordingOsDriver::new(true),
+        provider.controls(),
+    );
     for (target, adapter) in [
         ("com.google.antigravity", "dsh-desktop"),
         ("com.apple.TextEdit", "dsh-desktop"),
@@ -1260,7 +1159,7 @@ fn current_dsh_labels_are_distinct_from_setup_and_transcription_states() {
 #[test]
 #[ignore = "explicit opt-in only: operates the real macOS AX target; never sends text"]
 fn manual_managed_ax_control() {
-    use mi_macos::MacOsSystemDriver;
+    use mi_macos::native_ax::NativeAxProvider;
     assert_eq!(std::env::var("MI_LIVE_AX_VERIFY").as_deref(), Ok("1"));
     let adapter = std::env::var("MI_LIVE_AX_ADAPTER").expect("MI_LIVE_AX_ADAPTER is required");
     assert!(matches!(
@@ -1268,17 +1167,17 @@ fn manual_managed_ax_control() {
         "antigravity" | "dsh-desktop" | "grokbot"
     ));
     let action = std::env::var("MI_LIVE_AX_ACTION").unwrap_or_else(|_| "inspect".into());
-    let driver = MacOsSystemDriver::default();
+    let driver = ManagedAxControls::new(NativeAxProvider::default());
     match action.as_str() {
         "inspect" => println!(
             "{:?}",
             driver
-                .inspect_managed_controls(&adapter)
+                .inspect(&adapter)
                 .expect("inspect target")
         ),
         "focus" => {
             let started = std::time::Instant::now();
-            let result = driver.focus_agent_input(&adapter);
+            let result = driver.focus_input(&adapter);
             let elapsed = started.elapsed();
             if std::env::var("MI_LIVE_AX_TIMING").as_deref() == Ok("1") {
                 let outcome = match &result {
@@ -1319,7 +1218,7 @@ fn manual_managed_ax_control() {
                 .expect("toggle with AX readback")
         ),
         "scroll-up" | "scroll-down" | "bottom" => driver
-            .scroll_window(&DialScrollRequest {
+            .scroll(&DialScrollRequest {
                 target_bundle_id: mi_macos::executor::bundle_id_for_adapter(&adapter)
                     .unwrap()
                     .into(),
@@ -1619,10 +1518,10 @@ fn codex_ambiguous_input_or_dictation_and_changed_target_never_send() {
 #[test]
 fn codex_toggle_and_prompt_actions_use_confirmed_managed_controls() {
     let provider = Provider::codex();
-    let executor = LiveHostActionExecutor::new(Driver {
-        controls: provider.controls(),
-        trusted: true,
-    });
+    let executor = LiveHostActionExecutor::with_managed_controls(
+        RecordingOsDriver::new(true),
+        provider.controls(),
+    );
     for command in ["focus-input", "toggle-dictation", "submit-prompt:message"] {
         let receipt = executor.execute(
             "test",
@@ -1648,10 +1547,10 @@ fn codex_toggle_and_prompt_actions_use_confirmed_managed_controls() {
 fn codex_missing_unowned_dictation_control_does_not_block_prompt_submission() {
     let provider = Provider::codex();
     provider.0.lock().unwrap().window.controls.remove(0);
-    let executor = LiveHostActionExecutor::new(Driver {
-        controls: provider.controls(),
-        trusted: true,
-    });
+    let executor = LiveHostActionExecutor::with_managed_controls(
+        RecordingOsDriver::new(true),
+        provider.controls(),
+    );
     let receipt = executor.execute(
         "test",
         "button",
@@ -2173,10 +2072,10 @@ fn model_picker_navigation_keys_deliver_direct_window_keys_without_refocusing_co
                 focused: false,
                 expanded: Some(false),
             });
-        let executor = LiveHostActionExecutor::new(Driver {
-            controls: provider.controls(),
-            trusted: true,
-        });
+        let executor = LiveHostActionExecutor::with_managed_controls(
+            RecordingOsDriver::new(true),
+            provider.controls(),
+        );
         for (command, expected_event) in [
             ("model-picker-prev", "window_key:arrow_up"),
             ("model-picker-next", "window_key:arrow_down"),
@@ -2215,10 +2114,10 @@ fn model_picker_navigation_keys_deliver_direct_window_keys_without_refocusing_co
 #[test]
 fn model_picker_open_supports_antigravity_codex_and_dsh_with_ax_fallbacks() {
     let ag_provider = Provider::with_target("com.google.antigravity", "Start dictation");
-    let ag_executor = LiveHostActionExecutor::new(Driver {
-        controls: ag_provider.controls(),
-        trusted: true,
-    });
+    let ag_executor = LiveHostActionExecutor::with_managed_controls(
+        RecordingOsDriver::new(true),
+        ag_provider.controls(),
+    );
     for cmd in ["model", "model-picker-open"] {
         let receipt = ag_executor.execute(
             "Local Antigravity",
@@ -2240,10 +2139,10 @@ fn model_picker_open_supports_antigravity_codex_and_dsh_with_ax_fallbacks() {
     );
 
     let codex_provider = Provider::codex();
-    let codex_executor = LiveHostActionExecutor::new(Driver {
-        controls: codex_provider.controls(),
-        trusted: true,
-    });
+    let codex_executor = LiveHostActionExecutor::with_managed_controls(
+        RecordingOsDriver::new(true),
+        codex_provider.controls(),
+    );
     let codex_receipt = codex_executor.execute(
         "Local Codex",
         "ENC_CLK",
@@ -2276,10 +2175,10 @@ fn model_picker_open_supports_antigravity_codex_and_dsh_with_ax_fallbacks() {
             expanded: None,
         });
     }
-    let codex_ax_executor = LiveHostActionExecutor::new(Driver {
-        controls: codex_ax_provider.controls(),
-        trusted: true,
-    });
+    let codex_ax_executor = LiveHostActionExecutor::with_managed_controls(
+        RecordingOsDriver::new(true),
+        codex_ax_provider.controls(),
+    );
     let codex_ax_receipt = codex_ax_executor.execute(
         "Local Codex",
         "ENC_CLK",
@@ -2313,10 +2212,10 @@ fn model_picker_open_supports_antigravity_codex_and_dsh_with_ax_fallbacks() {
             focused: false,
             expanded: None,
         });
-    let dsh_executor = LiveHostActionExecutor::new(Driver {
-        controls: dsh_provider.controls(),
-        trusted: true,
-    });
+    let dsh_executor = LiveHostActionExecutor::with_managed_controls(
+        RecordingOsDriver::new(true),
+        dsh_provider.controls(),
+    );
     let dsh_receipt = dsh_executor.execute(
         "Local DeepSeek",
         "ENC_CLK",
@@ -2335,10 +2234,10 @@ fn model_picker_open_supports_antigravity_codex_and_dsh_with_ax_fallbacks() {
         .any(|ev| ev.starts_with("focus:")));
 
     let dsh_fallback_provider = Provider::dsh();
-    let dsh_fallback_executor = LiveHostActionExecutor::new(Driver {
-        controls: dsh_fallback_provider.controls(),
-        trusted: true,
-    });
+    let dsh_fallback_executor = LiveHostActionExecutor::with_managed_controls(
+        RecordingOsDriver::new(true),
+        dsh_fallback_provider.controls(),
+    );
     let dsh_fallback_receipt = dsh_fallback_executor.execute(
         "Local DeepSeek",
         "ENC_CLK",
@@ -2358,7 +2257,9 @@ fn host_search_command_resolves_to_active_agent_and_posts_cmd_k() {
     use mi_macos::executor::{RecordedOsEvent, RecordingOsDriver};
 
     let rec_driver = RecordingOsDriver::new(true);
-    let executor = LiveHostActionExecutor::new(rec_driver.clone());
+    let provider = Provider::antigravity();
+    let executor =
+        LiveHostActionExecutor::with_managed_controls(rec_driver.clone(), provider.controls());
 
     let receipt_ag = executor.execute(
         "Local Antigravity",
@@ -2369,19 +2270,11 @@ fn host_search_command_resolves_to_active_agent_and_posts_cmd_k() {
         },
     );
     assert_eq!(receipt_ag.outcome, "executed");
-    let events = rec_driver.events();
-    assert!(events.iter().any(|ev| matches!(
-        ev,
-        RecordedOsEvent::OpenApplication(bundle) if bundle == "com.google.antigravity"
-    )));
-    assert!(events.iter().any(|ev| matches!(
-        ev,
-        RecordedOsEvent::PostKeyShortcut {
-            key_code: 0x28,
-            modifiers,
-            key_down: true,
-        } if modifiers == &["command".to_string()]
-    )));
+    assert!(provider.events().contains(&"targeted_shortcut".into()));
+    assert_eq!(
+        rec_driver.events(),
+        [RecordedOsEvent::CheckAccessibilityTrusted]
+    );
 
     let receipt_codex = executor.execute(
         "Local Codex",
@@ -2428,10 +2321,10 @@ fn antigravity_direct_step_activates_window_presses_select_model_and_steps_witho
             focused: false,
             expanded: Some(false),
         });
-    let executor = LiveHostActionExecutor::new(Driver {
-        controls: provider.controls(),
-        trusted: true,
-    });
+    let executor = LiveHostActionExecutor::with_managed_controls(
+        RecordingOsDriver::new(true),
+        provider.controls(),
+    );
 
     let first_turn = executor.execute(
         "Local Antigravity",
@@ -2537,10 +2430,10 @@ fn external_popup_dismissal_reopens_on_next_step_and_confirm_reopens_without_sen
             focused: false,
             expanded: Some(false),
         });
-    let executor = LiveHostActionExecutor::new(Driver {
-        controls: provider.controls(),
-        trusted: true,
-    });
+    let executor = LiveHostActionExecutor::with_managed_controls(
+        RecordingOsDriver::new(true),
+        provider.controls(),
+    );
 
     let open = executor.execute(
         "Local Antigravity",
@@ -2635,10 +2528,10 @@ fn external_popup_dismissal_reopens_on_next_step_and_confirm_reopens_without_sen
             focused: false,
             expanded: Some(false),
         });
-    let codex_executor = LiveHostActionExecutor::new(Driver {
-        controls: codex_provider.controls(),
-        trusted: true,
-    });
+    let codex_executor = LiveHostActionExecutor::with_managed_controls(
+        RecordingOsDriver::new(true),
+        codex_provider.controls(),
+    );
     let codex_closed = codex_executor.execute(
         "Local Codex",
         "ENC_CLK",
@@ -2674,10 +2567,10 @@ fn search_navigation_commands_send_direct_window_keys_without_pressing_model_pic
             focused: false,
             expanded: Some(false),
         });
-    let executor = LiveHostActionExecutor::new(Driver {
-        controls: provider.controls(),
-        trusted: true,
-    });
+    let executor = LiveHostActionExecutor::with_managed_controls(
+        RecordingOsDriver::new(true),
+        provider.controls(),
+    );
     let simulated = SimulatedHostActionExecutor::new();
 
     for (command, expected_key) in [
@@ -2727,10 +2620,10 @@ fn codex_modal_focusing_composer_reopens_on_confirm_while_unfocused_composer_ste
             focused: false,
             expanded: Some(false),
         });
-    let executor = LiveHostActionExecutor::new(Driver {
-        controls: provider.controls(),
-        trusted: true,
-    });
+    let executor = LiveHostActionExecutor::with_managed_controls(
+        RecordingOsDriver::new(true),
+        provider.controls(),
+    );
 
     let open_receipt = executor.execute(
         "Local Codex",
@@ -3028,8 +2921,18 @@ fn side_question_already_open_focuses_composer_directly() {
     }
 
     let controls = provider.controls();
-    controls.open_side_question("antigravity").unwrap();
-
+    let executor =
+        LiveHostActionExecutor::with_managed_controls(RecordingOsDriver::default(), controls);
+    assert!(executor
+        .execute(
+            "test",
+            "button",
+            &ResolvedHostAction::AgentCommand {
+                adapter: "antigravity".into(),
+                command: "side-question".into(),
+            }
+        )
+        .succeeded());
     let events = provider.events();
     assert!(!events.iter().any(|ev| ev.starts_with("press:")));
     assert!(events.contains(&"focus:31".to_string()));
@@ -3299,10 +3202,8 @@ fn subagent_picker_opens_steps_and_confirms_across_antigravity_dsh_and_codex() {
             }
         });
     }
-    let ag_exec = LiveHostActionExecutor::new(Driver {
-        controls: ag.controls(),
-        trusted: true,
-    });
+    let ag_exec =
+        LiveHostActionExecutor::with_managed_controls(RecordingOsDriver::new(true), ag.controls());
     let r_open = ag_exec.execute(
         "antigravity",
         "logical-0",
@@ -3445,10 +3346,10 @@ fn subagent_picker_opens_steps_and_confirms_across_antigravity_dsh_and_codex() {
             expanded: None,
         });
     }
-    let ag_direct_exec = LiveHostActionExecutor::new(Driver {
-        controls: ag_direct.controls(),
-        trusted: true,
-    });
+    let ag_direct_exec = LiveHostActionExecutor::with_managed_controls(
+        RecordingOsDriver::new(true),
+        ag_direct.controls(),
+    );
     let r_direct = ag_direct_exec.execute(
         "antigravity",
         "logical-0",
@@ -3529,10 +3430,8 @@ fn antigravity_side_panel_open_and_close_are_directional_idempotent_and_verified
             }
         });
     }
-    let exec = LiveHostActionExecutor::new(Driver {
-        controls: ag.controls(),
-        trusted: true,
-    });
+    let exec =
+        LiveHostActionExecutor::with_managed_controls(RecordingOsDriver::new(true), ag.controls());
     let open_cmd = ResolvedHostAction::AgentCommand {
         adapter: "antigravity".into(),
         command: "open-side-panel".into(),
@@ -3582,10 +3481,10 @@ fn antigravity_side_panel_open_and_close_are_directional_idempotent_and_verified
             focused: false,
             expanded: None,
         });
-    let unknown_exec = LiveHostActionExecutor::new(Driver {
-        controls: ag_unknown.controls(),
-        trusted: true,
-    });
+    let unknown_exec = LiveHostActionExecutor::with_managed_controls(
+        RecordingOsDriver::new(true),
+        ag_unknown.controls(),
+    );
     let r_unknown = unknown_exec.execute("antigravity", "AG16", &open_cmd);
     assert_eq!(r_unknown.outcome, "blocked", "{r_unknown:?}");
     assert_eq!(r_unknown.detail, "blocked:side_panel_state_unknown");
@@ -3606,13 +3505,13 @@ fn antigravity_side_panel_open_and_close_are_directional_idempotent_and_verified
             expanded: Some(false),
         });
     }
-    let stuck_exec = LiveHostActionExecutor::new(Driver {
-        controls: ManagedAxControls::with_readback_timeout(
+    let stuck_exec = LiveHostActionExecutor::with_managed_controls(
+        RecordingOsDriver::new(true),
+        ManagedAxControls::with_readback_timeout(
             ag_stuck.clone(),
             std::time::Duration::from_millis(30),
         ),
-        trusted: true,
-    });
+    );
     let r_stuck = stuck_exec.execute("antigravity", "AG16", &open_cmd);
     assert_eq!(r_stuck.outcome, "failed", "{r_stuck:?}");
     assert_eq!(r_stuck.detail, "unconfirmed:side_panel_open");
@@ -3645,10 +3544,10 @@ fn antigravity_side_panel_open_and_close_are_directional_idempotent_and_verified
             });
         });
     }
-    let replaced_exec = LiveHostActionExecutor::new(Driver {
-        controls: ag_replaced.controls(),
-        trusted: true,
-    });
+    let replaced_exec = LiveHostActionExecutor::with_managed_controls(
+        RecordingOsDriver::new(true),
+        ag_replaced.controls(),
+    );
     let r_replaced = replaced_exec.execute("antigravity", "AG16", &open_cmd);
     assert_eq!(r_replaced.outcome, "executed", "{r_replaced:?}");
 }
@@ -3720,10 +3619,8 @@ fn antigravity_browser_opens_closed_side_panel_then_clicks_browser_and_confirms_
         });
     }
 
-    let exec = LiveHostActionExecutor::new(Driver {
-        controls: ag.controls(),
-        trusted: true,
-    });
+    let exec =
+        LiveHostActionExecutor::with_managed_controls(RecordingOsDriver::new(true), ag.controls());
     let cmd = ResolvedHostAction::AgentCommand {
         adapter: "antigravity".into(),
         command: "browser".into(),
@@ -4280,13 +4177,10 @@ fn antigravity_browser_preview_fallback_and_fail_closed_boundaries() {
             },
         ];
     }
-    let stuck_exec = LiveHostActionExecutor::new(Driver {
-        controls: ManagedAxControls::with_readback_timeout(
-            stuck.clone(),
-            Duration::from_millis(20),
-        ),
-        trusted: true,
-    });
+    let stuck_exec = LiveHostActionExecutor::with_managed_controls(
+        RecordingOsDriver::new(true),
+        ManagedAxControls::with_readback_timeout(stuck.clone(), Duration::from_millis(20)),
+    );
     let cmd = ResolvedHostAction::AgentCommand {
         adapter: "antigravity".into(),
         command: "browser".into(),
@@ -4304,10 +4198,10 @@ fn antigravity_browser_preview_fallback_and_fail_closed_boundaries() {
     );
 
     let untrusted = Provider::with_target("com.google.antigravity", "Record voice memo");
-    let untrusted_exec = LiveHostActionExecutor::new(Driver {
-        controls: untrusted.controls(),
-        trusted: false,
-    });
+    let untrusted_exec = LiveHostActionExecutor::with_managed_controls(
+        RecordingOsDriver::new(false),
+        untrusted.controls(),
+    );
     let r_untrusted = untrusted_exec.execute("antigravity", "AG08", &cmd);
     assert_eq!(r_untrusted.outcome, "blocked", "{r_untrusted:?}");
     assert_eq!(r_untrusted.detail, "accessibility_untrusted");
@@ -4506,10 +4400,10 @@ fn antigravity_browser_post_mutation_unavailable_controls_report_unconfirmed_not
             }
         });
     }
-    let exec = LiveHostActionExecutor::new(Driver {
-        controls: disabled_browser.controls(),
-        trusted: true,
-    });
+    let exec = LiveHostActionExecutor::with_managed_controls(
+        RecordingOsDriver::new(true),
+        disabled_browser.controls(),
+    );
     let cmd = ResolvedHostAction::AgentCommand {
         adapter: "antigravity".into(),
         command: "browser".into(),
@@ -4623,13 +4517,13 @@ fn antigravity_browser_post_mutation_unavailable_controls_report_unconfirmed_not
             }
         });
     }
-    let stuck_exec = LiveHostActionExecutor::new(Driver {
-        controls: ManagedAxControls::with_readback_timeout(
+    let stuck_exec = LiveHostActionExecutor::with_managed_controls(
+        RecordingOsDriver::new(true),
+        ManagedAxControls::with_readback_timeout(
             stuck_collapsed_toggle.clone(),
             Duration::from_millis(30),
         ),
-        trusted: true,
-    });
+    );
     let stuck_receipt = stuck_exec.execute("antigravity", "AG08", &cmd);
     assert_eq!(stuck_receipt.outcome, "failed", "{stuck_receipt:?}");
     assert_eq!(stuck_receipt.detail, "unconfirmed:browser_open");
@@ -5415,9 +5309,25 @@ fn antigravity_chinese_dictation_toggle_starts_and_stops() {
 #[test]
 fn antigravity_chinese_live_voice_toggles() {
     let provider = Provider::with_target("com.google.antigravity", "开启语音模式");
-    let controls = provider.controls();
-    controls.toggle_live_voice("antigravity").unwrap();
-    controls.toggle_live_voice("antigravity").unwrap();
+    let driver = RecordingOsDriver::new(true);
+    let executor =
+        LiveHostActionExecutor::with_managed_controls(driver.clone(), provider.controls());
+    for _ in 0..2 {
+        assert!(executor
+            .execute(
+                "test",
+                "button",
+                &ResolvedHostAction::AgentCommand {
+                    adapter: "antigravity".into(),
+                    command: "live-voice".into(),
+                }
+            )
+            .succeeded());
+    }
+    assert_eq!(
+        driver.events(),
+        vec![RecordedOsEvent::CheckAccessibilityTrusted; 2]
+    );
     assert_eq!(
         provider.events(),
         vec![
@@ -6225,86 +6135,6 @@ fn grokbot_toggle_live_voice_uses_full_window_handles_draft_hangup_and_ending_gu
         "blocked:live_voice_control_unavailable"
     );
 
-    struct GrokBotDriver {
-        controls: ManagedAxControls<GrokBotTestProvider>,
-    }
-    impl HostOsDriver for GrokBotDriver {
-        fn is_accessibility_trusted(&self) -> bool {
-            true
-        }
-        fn open_accessibility_settings(&self) -> Result<(), String> {
-            Ok(())
-        }
-        fn open_application(&self, _: &str) -> Result<(), String> {
-            Ok(())
-        }
-        fn open_url(&self, _: &str) -> Result<(), String> {
-            Ok(())
-        }
-        fn post_key_shortcut(&self, _: u16, _: &[String], _: bool) -> Result<(), String> {
-            Ok(())
-        }
-        fn post_apple_fn_flags(&self, _: bool) -> Result<(), String> {
-            unreachable!()
-        }
-        fn snapshot_clipboard(&self, _: usize) -> ClipboardSnapshot {
-            unreachable!()
-        }
-        fn write_clipboard_plain_text(&self, _: &str) -> u64 {
-            unreachable!()
-        }
-        fn restore_clipboard(&self, _: &ClipboardSnapshot, _: u64) -> bool {
-            unreachable!()
-        }
-        fn start_owned_dictation(&self, adapter: &str) -> Result<(), String> {
-            self.controls.start_dictation(adapter)
-        }
-        fn stop_owned_dictations(&self) -> Result<(), String> {
-            self.controls.stop_owned_dictations()
-        }
-        fn stop_active_dictation(&self, adapter: &str) -> Result<bool, String> {
-            self.controls.stop_dictation(adapter)
-        }
-        fn toggle_dictation(&self, adapter: &str) -> Result<ObservedDictationState, String> {
-            self.controls.toggle_dictation(adapter)
-        }
-        fn toggle_live_voice(&self, adapter: &str) -> Result<(), String> {
-            self.controls.toggle_live_voice(adapter)
-        }
-        fn submit_agent_input(&self, adapter: &str, prompt: Option<&str>) -> Result<(), String> {
-            self.controls.submit(adapter, prompt)
-        }
-        fn scroll_window(&self, request: &DialScrollRequest) -> Result<(), String> {
-            self.controls.scroll(request)
-        }
-        fn agent_shortcut(
-            &self,
-            adapter: &str,
-            key: u16,
-            modifiers: &[String],
-        ) -> Result<(), String> {
-            self.controls.shortcut(adapter, key, modifiers)
-        }
-        fn insert_agent_prompt(&self, adapter: &str, prompt: &str) -> Result<(), String> {
-            self.controls.insert_prompt(adapter, prompt)
-        }
-        fn focus_agent_input(&self, adapter: &str) -> Result<(), String> {
-            self.controls.focus_input(adapter)
-        }
-        fn move_cursor_by(&self, _: f64, _: f64) -> Result<(), String> {
-            unreachable!()
-        }
-        fn click_mouse_button(&self, _: MouseButtonKind) -> Result<(), String> {
-            unreachable!()
-        }
-        fn scroll_cursor_wheel(&self, _: i32, _: i32) -> Result<(), String> {
-            unreachable!()
-        }
-        fn new_conversation_in_project(&self, _: &str) -> Result<(), String> {
-            unreachable!()
-        }
-    }
-
     let exec_provider = GrokBotTestProvider::new(
         "Start voice input",
         "Stop dictation",
@@ -6313,9 +6143,10 @@ fn grokbot_toggle_live_voice_uses_full_window_handles_draft_hangup_and_ending_gu
         "Start voice chat",
         "Hang up",
     );
-    let executor = LiveHostActionExecutor::new(GrokBotDriver {
-        controls: exec_provider.controls(),
-    });
+    let executor = LiveHostActionExecutor::with_managed_controls(
+        RecordingOsDriver::new(true),
+        exec_provider.controls(),
+    );
     let start_receipt = executor.execute(
         "Grok Bot",
         "AG06",
@@ -6565,75 +6396,11 @@ fn antigravity_sidebar_scroll_routes_to_step_sidebar_conversation() {
 
 #[test]
 fn live_executor_dispatches_archive_conversation_and_surfaces_managed_errors() {
-    struct ArchiveDriver {
-        controls: ManagedAxControls<SidebarAndArchiveProvider>,
-        trusted: bool,
-    }
-    impl HostOsDriver for ArchiveDriver {
-        fn is_accessibility_trusted(&self) -> bool {
-            self.trusted
-        }
-        fn open_accessibility_settings(&self) -> Result<(), String> {
-            unreachable!()
-        }
-        fn open_application(&self, _: &str) -> Result<(), String> {
-            unreachable!()
-        }
-        fn post_key_shortcut(&self, _: u16, _: &[String], _: bool) -> Result<(), String> {
-            unreachable!()
-        }
-        fn post_apple_fn_flags(&self, _: bool) -> Result<(), String> {
-            unreachable!()
-        }
-        fn snapshot_clipboard(&self, _: usize) -> ClipboardSnapshot {
-            unreachable!()
-        }
-        fn write_clipboard_plain_text(&self, _: &str) -> u64 {
-            unreachable!()
-        }
-        fn restore_clipboard(&self, _: &ClipboardSnapshot, _: u64) -> bool {
-            unreachable!()
-        }
-        fn open_url(&self, _: &str) -> Result<(), String> {
-            unreachable!()
-        }
-        fn focus_agent_input(&self, _: &str) -> Result<(), String> {
-            unreachable!()
-        }
-        fn stop_active_dictation(&self, _: &str) -> Result<bool, String> {
-            unreachable!()
-        }
-        fn scroll_window(&self, req: &DialScrollRequest) -> Result<(), String> {
-            self.controls.scroll(req)
-        }
-        fn move_cursor_by(&self, _: f64, _: f64) -> Result<(), String> {
-            unreachable!()
-        }
-        fn click_mouse_button(&self, _: MouseButtonKind) -> Result<(), String> {
-            unreachable!()
-        }
-        fn scroll_cursor_wheel(&self, _: i32, _: i32) -> Result<(), String> {
-            unreachable!()
-        }
-        fn new_conversation_in_project(&self, _: &str) -> Result<(), String> {
-            unreachable!()
-        }
-        fn toggle_live_voice(&self, _: &str) -> Result<(), String> {
-            unreachable!()
-        }
-        fn archive_conversation(&self, adapter: &str) -> Result<(), String> {
-            self.controls.archive_conversation(adapter)
-        }
-    }
-
     let provider = SidebarAndArchiveProvider::default();
-    let executor = LiveHostActionExecutor::new(ArchiveDriver {
-        controls: ManagedAxControls::with_readback_timeout(
-            provider.clone(),
-            Duration::from_millis(20),
-        ),
-        trusted: true,
-    });
+    let executor = LiveHostActionExecutor::with_managed_controls(
+        RecordingOsDriver::new(true),
+        ManagedAxControls::with_readback_timeout(provider.clone(), Duration::from_millis(20)),
+    );
     let action = ResolvedHostAction::AgentCommand {
         adapter: "antigravity".into(),
         command: "archive-conversation".into(),
@@ -6659,13 +6426,10 @@ fn live_executor_dispatches_archive_conversation_and_surfaces_managed_errors() {
         "unconfirmed:archive_conversation_readback"
     );
 
-    let untrusted = LiveHostActionExecutor::new(ArchiveDriver {
-        controls: ManagedAxControls::with_readback_timeout(
-            provider.clone(),
-            Duration::from_millis(20),
-        ),
-        trusted: false,
-    });
+    let untrusted = LiveHostActionExecutor::with_managed_controls(
+        RecordingOsDriver::new(false),
+        ManagedAxControls::with_readback_timeout(provider.clone(), Duration::from_millis(20)),
+    );
     let blocked_perm = untrusted.execute("Antigravity", "AG07", &action);
     assert_eq!(blocked_perm.outcome, "blocked");
     assert_eq!(blocked_perm.detail, "accessibility_untrusted");
@@ -7068,7 +6832,7 @@ impl ManagedAxProvider for ActivationPolicyProvider {
     ) -> Result<ManagedWindow, String> {
         let kind = match scope {
             CaptureScope::FocusedPane => "capture",
-            CaptureScope::FullWindow => "capture_full_window",
+            CaptureScope::FullWindow | CaptureScope::ProjectSidebar => "capture_full_window",
             CaptureScope::Scroll => "capture_for_scroll",
             CaptureScope::WindowKey => "capture_for_window_key",
         };
@@ -8214,7 +7978,16 @@ fn sidebar_grouping_timeouts_report_exact_unconfirmed_codes_and_send_escape_clea
 #[test]
 fn live_executor_dispatches_sidebar_grouping_and_preserves_sidebar_scroll() {
     let driver = RecordingOsDriver::new(true);
-    let executor = LiveHostActionExecutor::new(driver.clone());
+    let groups = SidebarGroupingProvider::new(AntigravitySidebarGrouping::Project);
+    let executor = LiveHostActionExecutor::with_managed_controls(
+        driver.clone(),
+        ManagedAxControls::new(groups.clone()),
+    );
+    let sidebar = SidebarAndArchiveProvider::default();
+    let scroll = LiveHostActionExecutor::with_managed_controls(
+        driver.clone(),
+        ManagedAxControls::new(sidebar.clone()),
+    );
 
     let status_cmd = ResolvedHostAction::AgentCommand {
         adapter: "antigravity".into(),
@@ -8243,54 +8016,177 @@ fn live_executor_dispatches_sidebar_grouping_and_preserves_sidebar_scroll() {
     let r_project = executor.execute("antigravity", "AG17", &project_cmd);
     assert_eq!(r_project.outcome, "executed", "{r_project:?}");
 
-    let r_scroll_up = executor.execute("antigravity", "AG15", &scroll_up_cmd);
+    let r_scroll_up = scroll.execute("antigravity", "AG15", &scroll_up_cmd);
     assert_eq!(r_scroll_up.outcome, "executed", "{r_scroll_up:?}");
 
-    let r_scroll_down = executor.execute("antigravity", "AG17", &scroll_down_cmd);
+    let r_scroll_down = scroll.execute("antigravity", "AG17", &scroll_down_cmd);
     assert_eq!(r_scroll_down.outcome, "executed", "{r_scroll_down:?}");
 
     let r_wrong = executor.execute("codex", "CX15", &wrong_adapter_cmd);
     assert_eq!(r_wrong.outcome, "blocked", "{r_wrong:?}");
     assert_eq!(r_wrong.detail, "unsupported_agent_command");
 
-    let events: Vec<_> = driver
-        .events()
-        .into_iter()
-        .filter(|e| !matches!(e, RecordedOsEvent::CheckAccessibilityTrusted))
-        .collect();
+    assert!(groups.events().contains(&"press:Status".into()));
+    assert!(groups.events().contains(&"press:Project".into()));
     assert_eq!(
-        events,
-        vec![
-            RecordedOsEvent::SetSidebarGrouping {
-                adapter: "antigravity".into(),
-                grouping: AntigravitySidebarGrouping::Status,
-            },
-            RecordedOsEvent::SetSidebarGrouping {
-                adapter: "antigravity".into(),
-                grouping: AntigravitySidebarGrouping::Project,
-            },
-            RecordedOsEvent::ScrollWindow(DialScrollRequest {
-                target_bundle_id: "com.google.antigravity".into(),
-                delta_lines: -4,
-                jump_to_bottom: false,
-                sidebar: true,
-            }),
-            RecordedOsEvent::ScrollWindow(DialScrollRequest {
-                target_bundle_id: "com.google.antigravity".into(),
-                delta_lines: 4,
-                jump_to_bottom: false,
-                sidebar: true,
-            }),
+        sidebar.0.lock().unwrap().events,
+        [
+            "capture_full_window:com.google.antigravity",
+            "step_sidebar:Previous",
+            "capture_full_window:com.google.antigravity",
+            "step_sidebar:Next",
         ]
     );
-
+    assert_eq!(
+        driver.events(),
+        vec![RecordedOsEvent::CheckAccessibilityTrusted; 4]
+    );
     let untrusted_driver = RecordingOsDriver::new(false);
     let untrusted_exec = LiveHostActionExecutor::new(untrusted_driver.clone());
     let r_untrusted = untrusted_exec.execute("antigravity", "AG15", &status_cmd);
     assert_eq!(r_untrusted.outcome, "blocked", "{r_untrusted:?}");
     assert_eq!(r_untrusted.detail, "accessibility_untrusted");
-    assert!(!untrusted_driver
-        .events()
-        .iter()
-        .any(|e| matches!(e, RecordedOsEvent::SetSidebarGrouping { .. })));
+    assert_eq!(
+        untrusted_driver.events(),
+        [RecordedOsEvent::CheckAccessibilityTrusted]
+    );
+}
+
+#[test]
+fn new_conversation_in_project_prefers_web_title_then_first_visible_or_targeted_cmd_n() {
+    for (title, expected) in [
+        (
+            "Chat - responsay-macos - Antigravity",
+            "press:New Conversation in Workspace",
+        ),
+        ("micro-input - Antigravity", "press:在项目中新建对话"),
+        ("Other - Antigravity", "press:New Conversation in Project"),
+        ("", "press:在项目中新建对话"),
+    ] {
+        let provider = Provider::antigravity();
+        {
+            let mut state = provider.0.lock().unwrap();
+            state.window.identity.title = "micro-input - Antigravity".into();
+            for (idx, (role, label)) in [
+                ("AXWebArea", title),
+                ("AXButton", "agent-fleet"),
+                ("AXPopUpButton", "Project options"),
+                ("AXLink", "New Conversation in Project"),
+                ("AXButton", "responsay-macos"),
+                ("AXLink", "New Conversation in Workspace"),
+                ("AXButton", "micro-input"),
+                ("AXButton", "项目选项"),
+                ("AXButton", "在项目中新建对话"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                state.window.controls.push(ManagedControl {
+                    id: idx as u64 + 10,
+                    role: role.into(),
+                    label: label.into(),
+                    enabled: true,
+                    pressable: true,
+                    focused: false,
+                    editable: false,
+                    expanded: None,
+                });
+            }
+        }
+        let driver = RecordingOsDriver::new(true);
+        let executor =
+            LiveHostActionExecutor::with_managed_controls(driver.clone(), provider.controls());
+        let action = ResolvedHostAction::AgentCommand {
+            adapter: "antigravity".into(),
+            command: "new-conversation-in-project".into(),
+        };
+        let receipt = executor.execute("test", "button", &action);
+        assert_eq!(receipt.outcome, "executed", "{receipt:?}");
+        assert_eq!(
+            provider.events(),
+            ["capture:com.google.antigravity", expected]
+        );
+        assert_eq!(
+            driver.events(),
+            [
+                RecordedOsEvent::CheckAccessibilityTrusted,
+                RecordedOsEvent::OpenApplication("com.google.antigravity".into())
+            ]
+        );
+        if title == "micro-input - Antigravity" {
+            for (enabled, pressable) in [(false, true), (true, false)] {
+                {
+                    let mut state = provider.0.lock().unwrap();
+                    let active = state.window.controls.last_mut().unwrap();
+                    active.enabled = enabled;
+                    active.pressable = pressable;
+                }
+                assert!(executor.execute("test", "button", &action).succeeded());
+                assert_eq!(provider.events().last().unwrap(), "targeted_shortcut");
+            }
+        }
+        provider.0.lock().unwrap().window.controls.truncate(2);
+        assert!(executor.execute("test", "button", &action).succeeded());
+        assert_eq!(provider.events().last().unwrap(), "targeted_shortcut");
+        assert_eq!(
+            provider.0.lock().unwrap().last_shortcut,
+            Some((0x2D, vec!["command".into()]))
+        );
+        driver.set_accessibility_trusted(false);
+        let before = provider.events();
+        assert_eq!(
+            executor.execute("test", "button", &action).detail,
+            "accessibility_untrusted"
+        );
+        assert_eq!(provider.events(), before);
+    }
+}
+
+#[test]
+fn codex_dial_commands_use_the_managed_popover_without_global_keys() {
+    for (command, event) in [
+        ("effort-down", "window_key:arrow_left"),
+        ("effort-up", "window_key:arrow_right"),
+        ("toggle-fast-mode", "press:Enable fast mode"),
+    ] {
+        let provider = Provider::codex();
+        provider
+            .0
+            .lock()
+            .unwrap()
+            .window
+            .controls
+            .push(ManagedControl {
+                id: 10,
+                role: "AXPopUpButton".into(),
+                label: "GPT-4o Standard".into(),
+                enabled: true,
+                pressable: true,
+                editable: false,
+                focused: false,
+                expanded: None,
+            });
+        let driver = RecordingOsDriver::new(true);
+        let executor =
+            LiveHostActionExecutor::with_managed_controls(driver.clone(), provider.controls());
+        let receipt = executor.execute(
+            "Codex",
+            "AG00",
+            &ResolvedHostAction::AgentCommand {
+                adapter: "codex".into(),
+                command: command.into(),
+            },
+        );
+        assert!(receipt.succeeded(), "{receipt:?}");
+        assert_eq!(receipt.detail, format!("codex/{command}"));
+        assert!(
+            provider.events().contains(&event.to_owned()),
+            "{:?}",
+            provider.events()
+        );
+        assert_eq!(
+            driver.events(),
+            [RecordedOsEvent::CheckAccessibilityTrusted]
+        );
+    }
 }

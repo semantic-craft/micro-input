@@ -1,8 +1,10 @@
 use crate::managed_controls::{
-    AntigravitySidebarGrouping, CodexReasoningAction, ManagedAxControls, ManagedControlReadiness,
-    ModelPickerConfirmResult, ObservedDictationState, SubagentOpenResult,
+    AntigravitySidebarGrouping, CodexReasoningAction, ManagedAxControls, ManagedControl,
+    ManagedWindow, ManagedWindowIdentity, ModelPickerConfirmResult, ObservedDictationState,
+    SubagentOpenResult,
 };
 use crate::native_ax::NativeAxProvider;
+use crate::{CaptureScope, ManagedAxProvider, WindowActivationPolicy};
 use mi_model::host_router::{ResolvedHostAction, ResolvedMacroEvent};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -21,119 +23,6 @@ pub const CG_EVENT_TYPE_FLAGS_CHANGED: u32 = 12;
 pub const CG_EVENT_FLAG_MASK_SECONDARY_FN: u64 = 0x0080_0000;
 pub const MAX_CLIPBOARD_STASH_BYTES: usize = 4 * 1024 * 1024;
 pub const DEFAULT_SHELL_COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
-pub const MAX_ANTIGRAVITY_AX_DEPTH: usize = 36;
-pub const MAX_ANTIGRAVITY_AX_NODES: usize = 1800;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AntigravitySidebarAxNode {
-    pub index: usize,
-    pub role: String,
-    pub title: String,
-    pub description: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AntigravityNewConversationTarget {
-    ActiveProject {
-        project_label: String,
-        node_index: usize,
-    },
-    FirstVisibleProject {
-        project_label: Option<String>,
-        node_index: usize,
-    },
-    FallbackShortcutCmdN,
-}
-
-pub fn is_antigravity_new_conversation_control(node: &AntigravitySidebarAxNode) -> bool {
-    matches!(node.role.as_str(), "AXLink" | "AXButton")
-        && (crate::antigravity_ax_labels::is_new_conversation_in_project(&node.description)
-            || crate::antigravity_ax_labels::is_new_conversation_in_project(&node.title))
-}
-
-pub fn select_antigravity_new_conversation_target(
-    web_area_title: &str,
-    nodes: &[AntigravitySidebarAxNode],
-) -> AntigravityNewConversationTarget {
-    let mut current_project: Option<(&str, usize)> = None;
-    let mut candidates: Vec<(Option<&str>, usize)> = Vec::new();
-    for (pos, node) in nodes.iter().enumerate() {
-        if is_antigravity_new_conversation_control(node) {
-            let assoc = current_project
-                .and_then(|(proj, proj_pos)| (pos.saturating_sub(proj_pos) <= 6).then_some(proj));
-            candidates.push((assoc, node.index));
-        } else if node.role == "AXButton" {
-            let trimmed = node.title.trim();
-            if !trimmed.is_empty()
-                && !crate::antigravity_ax_labels::is_sidebar_section_header(trimmed)
-                && !crate::antigravity_ax_labels::is_project_options(trimmed)
-            {
-                current_project = Some((trimmed, pos));
-            }
-        }
-    }
-    if candidates.is_empty() {
-        return AntigravityNewConversationTarget::FallbackShortcutCmdN;
-    }
-    if let Some(stem) = web_area_title
-        .trim()
-        .strip_suffix(" - Antigravity")
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        if let Some((Some(proj), idx)) = candidates
-            .iter()
-            .copied()
-            .filter(|(proj, _)| {
-                proj.is_some_and(|p| stem == p || stem.ends_with(&format!(" - {p}")))
-            })
-            .max_by_key(|(proj, _)| proj.map_or(0, str::len))
-        {
-            return AntigravityNewConversationTarget::ActiveProject {
-                project_label: proj.to_string(),
-                node_index: idx,
-            };
-        }
-    }
-    AntigravityNewConversationTarget::FirstVisibleProject {
-        project_label: candidates[0].0.map(str::to_owned),
-        node_index: candidates[0].1,
-    }
-}
-
-pub fn parse_pid_from_lsappinfo_output(text: &str) -> Option<i32> {
-    for line in text.lines() {
-        let lower = line.to_ascii_lowercase();
-        let mut search_from = 0;
-        while let Some(rel_pos) = lower[search_from..].find("pid") {
-            let pos = search_from + rel_pos;
-            search_from = pos + 3;
-
-            if pos > 0 && lower.as_bytes()[pos - 1].is_ascii_alphanumeric() {
-                continue;
-            }
-
-            let after_pid = &line[pos + 3..];
-            if let Some(eq_pos) = after_pid.find('=') {
-                let between = after_pid[..eq_pos].trim();
-                if between.is_empty() || between == "\"" || between == "'" {
-                    let after_eq = after_pid[eq_pos + 1..].trim_start();
-                    let digit_str: String = after_eq
-                        .chars()
-                        .take_while(|ch| ch.is_ascii_digit())
-                        .collect();
-                    if let Ok(pid) = digit_str.parse::<i32>() {
-                        if pid > 0 {
-                            return Some(pid);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    None
-}
-
 pub fn is_bundle_running(bundle_id: &str) -> bool {
     let trimmed = bundle_id.trim();
     if trimmed.is_empty() || trimmed == "*" {
@@ -180,17 +69,11 @@ type CGEventRef = *mut std::ffi::c_void;
 #[cfg(target_os = "macos")]
 type CFTypeRef = *const std::ffi::c_void;
 #[cfg(target_os = "macos")]
-type AXUIElementRef = *const std::ffi::c_void;
-#[cfg(target_os = "macos")]
 type CFStringRef = *const std::ffi::c_void;
 #[cfg(target_os = "macos")]
 type CFDictionaryRef = *const std::ffi::c_void;
 #[cfg(target_os = "macos")]
-type CFArrayRef = *const std::ffi::c_void;
-#[cfg(target_os = "macos")]
 type CFIndex = isize;
-#[cfg(target_os = "macos")]
-type AXError = i32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MouseButtonKind {
@@ -252,8 +135,6 @@ const CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE: i32 = 1;
 const CG_HID_EVENT_TAP: u32 = 0;
 #[cfg(target_os = "macos")]
 const CG_SCROLL_EVENT_UNIT_LINE: u32 = 1;
-#[cfg(target_os = "macos")]
-const K_AX_ERROR_SUCCESS: AXError = 0;
 #[cfg(target_os = "macos")]
 const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
 
@@ -324,22 +205,6 @@ unsafe extern "C" {}
 unsafe extern "C" {
     fn AXIsProcessTrusted() -> bool;
     fn AXIsProcessTrustedWithOptions(options: CFDictionaryRef) -> bool;
-    fn AXUIElementCreateApplication(pid: i32) -> AXUIElementRef;
-    fn AXUIElementCopyAttributeValue(
-        element: AXUIElementRef,
-        attribute: CFStringRef,
-        value: *mut CFTypeRef,
-    ) -> AXError;
-    fn AXUIElementSetAttributeValue(
-        element: AXUIElementRef,
-        attribute: CFStringRef,
-        value: CFTypeRef,
-    ) -> AXError;
-    fn AXUIElementPerformAction(element: AXUIElementRef, action: CFStringRef) -> AXError;
-    fn AXUIElementGetTypeID() -> usize;
-    fn CFGetTypeID(cf: CFTypeRef) -> usize;
-    fn CFStringGetTypeID() -> usize;
-    fn CFArrayGetTypeID() -> usize;
     static kCFBooleanTrue: CFTypeRef;
     static kCFBooleanFalse: CFTypeRef;
     static kCFTypeDictionaryKeyCallBacks: u8;
@@ -384,16 +249,6 @@ unsafe extern "C" {
         encoding: u32,
         is_external_representation: u8,
     ) -> CFStringRef;
-    fn CFStringGetLength(the_string: CFStringRef) -> CFIndex;
-    fn CFStringGetMaximumSizeForEncoding(length: CFIndex, encoding: u32) -> CFIndex;
-    fn CFStringGetCString(
-        the_string: CFStringRef,
-        buffer: *mut std::ffi::c_char,
-        buffer_size: CFIndex,
-        encoding: u32,
-    ) -> u8;
-    fn CFArrayGetCount(the_array: CFArrayRef) -> CFIndex;
-    fn CFArrayGetValueAtIndex(the_array: CFArrayRef, idx: CFIndex) -> CFTypeRef;
     fn CFDictionaryCreate(
         allocator: CFTypeRef,
         keys: *const CFTypeRef,
@@ -402,7 +257,6 @@ unsafe extern "C" {
         key_call_backs: CFTypeRef,
         value_call_backs: CFTypeRef,
     ) -> CFDictionaryRef;
-    fn CFRetain(cf: CFTypeRef) -> CFTypeRef;
     fn CFRelease(cf: CFTypeRef);
 }
 
@@ -450,148 +304,6 @@ unsafe fn cf_string_from_str(s: &str) -> CFStringRef {
         K_CF_STRING_ENCODING_UTF8,
         0,
     )
-}
-
-#[cfg(target_os = "macos")]
-unsafe fn cf_string_to_rust(cf: CFStringRef) -> Option<String> {
-    if cf.is_null() || CFGetTypeID(cf) != CFStringGetTypeID() {
-        return None;
-    }
-    let len = CFStringGetLength(cf);
-    if len < 0 {
-        return None;
-    }
-    let max_size = CFStringGetMaximumSizeForEncoding(len, K_CF_STRING_ENCODING_UTF8) + 1;
-    if max_size <= 0 || max_size > 16384 {
-        return None;
-    }
-    let mut buf = vec![0u8; max_size as usize];
-    let ok = CFStringGetCString(
-        cf,
-        buf.as_mut_ptr() as *mut std::ffi::c_char,
-        max_size,
-        K_CF_STRING_ENCODING_UTF8,
-    );
-    if ok == 0 {
-        return None;
-    }
-    let nul_pos = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-    String::from_utf8(buf[..nul_pos].to_vec()).ok()
-}
-
-#[cfg(target_os = "macos")]
-unsafe fn ax_copy_raw_attr(elem: AXUIElementRef, attr: &str) -> Option<CFTypeRef> {
-    let attr_cf = cf_string_from_str(attr);
-    if attr_cf.is_null() {
-        return None;
-    }
-    let mut val: CFTypeRef = std::ptr::null();
-    let err = AXUIElementCopyAttributeValue(elem, attr_cf, &mut val);
-    CFRelease(attr_cf);
-    if err != K_AX_ERROR_SUCCESS || val.is_null() {
-        return None;
-    }
-    Some(val)
-}
-
-#[cfg(target_os = "macos")]
-unsafe fn cf_array_copy_ax_elements(owned_val: CFTypeRef, limit: isize) -> Vec<AXUIElementRef> {
-    if owned_val.is_null() {
-        return Vec::new();
-    }
-    if CFGetTypeID(owned_val) != CFArrayGetTypeID() {
-        CFRelease(owned_val);
-        return Vec::new();
-    }
-    let ax_elem_type = AXUIElementGetTypeID();
-    let count = CFArrayGetCount(owned_val);
-    let mut out = Vec::new();
-    if count > 0 {
-        for i in 0..count.min(limit) {
-            let item = CFArrayGetValueAtIndex(owned_val, i);
-            if !item.is_null() && CFGetTypeID(item) == ax_elem_type {
-                CFRetain(item);
-                out.push(item);
-            }
-        }
-    }
-    CFRelease(owned_val);
-    out
-}
-
-#[cfg(target_os = "macos")]
-unsafe fn ax_copy_string_attr(elem: AXUIElementRef, attr: &str) -> Option<String> {
-    let val = ax_copy_raw_attr(elem, attr)?;
-    let out = cf_string_to_rust(val);
-    CFRelease(val);
-    out
-}
-
-#[cfg(target_os = "macos")]
-unsafe fn ax_copy_element_attr(elem: AXUIElementRef, attr: &str) -> Option<AXUIElementRef> {
-    let val = ax_copy_raw_attr(elem, attr)?;
-    if CFGetTypeID(val) != AXUIElementGetTypeID() {
-        CFRelease(val);
-        return None;
-    }
-    Some(val)
-}
-
-#[cfg(target_os = "macos")]
-unsafe fn ax_copy_children(elem: AXUIElementRef) -> Vec<AXUIElementRef> {
-    match ax_copy_raw_attr(elem, "AXChildren") {
-        Some(val) => cf_array_copy_ax_elements(val, 256),
-        None => Vec::new(),
-    }
-}
-
-#[cfg(target_os = "macos")]
-unsafe fn collect_antigravity_ax_nodes(
-    elem: AXUIElementRef,
-    depth: usize,
-    web_area_title: &mut Option<String>,
-    nodes: &mut Vec<AntigravitySidebarAxNode>,
-    retained_elements: &mut Vec<AXUIElementRef>,
-) {
-    if elem.is_null() || depth > MAX_ANTIGRAVITY_AX_DEPTH || nodes.len() >= MAX_ANTIGRAVITY_AX_NODES
-    {
-        return;
-    }
-    let role = ax_copy_string_attr(elem, "AXRole").unwrap_or_default();
-    let title = ax_copy_string_attr(elem, "AXTitle").unwrap_or_default();
-    let mut description = ax_copy_string_attr(elem, "AXDescription").unwrap_or_default();
-    if description.trim().is_empty() {
-        description = ax_copy_string_attr(elem, "AXHelp").unwrap_or_default();
-    }
-    if role == "AXWebArea" && web_area_title.is_none() && !title.trim().is_empty() {
-        *web_area_title = Some(title.clone());
-    }
-    let idx = retained_elements.len();
-    CFRetain(elem);
-    retained_elements.push(elem);
-    nodes.push(AntigravitySidebarAxNode {
-        index: idx,
-        role,
-        title: title.clone(),
-        description: description.clone(),
-    });
-    let skip_children = crate::antigravity_ax_labels::is_chat_transcript_region(&title)
-        || crate::antigravity_ax_labels::is_chat_transcript_region(&description);
-    if !skip_children {
-        let children = ax_copy_children(elem);
-        for child in children {
-            if nodes.len() < MAX_ANTIGRAVITY_AX_NODES {
-                collect_antigravity_ax_nodes(
-                    child,
-                    depth + 1,
-                    web_area_title,
-                    nodes,
-                    retained_elements,
-                );
-            }
-            CFRelease(child);
-        }
-    }
 }
 
 #[cfg(target_os = "macos")]
@@ -768,6 +480,82 @@ pub fn parse_dial_scroll_command(adapter: &str, command: &str) -> Option<DialScr
     }
 }
 
+// Resolve before checking accessibility so unsupported commands have no OS effects.
+enum AgentEffect<'a> {
+    PickerKey(&'a str, u16),
+    Scroll(DialScrollRequest),
+    Submit(Option<&'a str>),
+    Insert(&'a str),
+    Model,
+    Subagent,
+    Dictation,
+    Focus,
+    NewConversation,
+    SideQuestion,
+    Browser,
+    SidePanel(bool),
+    Grouping(AntigravitySidebarGrouping),
+    Archive,
+    CopyId,
+    Reasoning(CodexReasoningAction),
+    LiveVoice,
+    Shortcut(u16, Vec<String>),
+    PulseFn,
+}
+
+impl<'a> AgentEffect<'a> {
+    fn resolve(adapter: &str, command: &'a str) -> Option<Self> {
+        use AgentEffect::*;
+        if let Some(key) = model_picker_navigation_key_code(command) {
+            return Some(PickerKey(command.trim(), key));
+        }
+        if let Some(prompt) = command.strip_prefix("submit-prompt:") {
+            return Some(Submit(Some(prompt.trim_end_matches(['\r', '\n']))));
+        }
+        if let Some(prompt) = command.strip_prefix("prompt:") {
+            return Some(Insert(prompt.trim_end_matches(['\r', '\n'])));
+        }
+        Some(match (adapter, command) {
+            (_, "submit") => Submit(None),
+            (_, "model" | "model-picker-open") if is_managed_adapter(adapter) => Model,
+            (_, "subagent" | "subagent-open") => Subagent,
+            (_, "toggle-dictation") => Dictation,
+            (_, "focus-input") => Focus,
+            (_, "new-conversation-in-project") => NewConversation,
+            ("antigravity", "side-question") => SideQuestion,
+            ("antigravity", "browser") => Browser,
+            ("antigravity", "open-side-panel" | "close-side-panel") => {
+                SidePanel(command == "open-side-panel")
+            }
+            ("antigravity", "sidebar-group-by-status") => {
+                Grouping(AntigravitySidebarGrouping::Status)
+            }
+            ("antigravity", "sidebar-group-by-project") => {
+                Grouping(AntigravitySidebarGrouping::Project)
+            }
+            ("antigravity", "archive-conversation") => Archive,
+            ("antigravity", "copy-conversation-id") => CopyId,
+            ("codex", "effort-down") => Reasoning(CodexReasoningAction::DecreaseEffort),
+            ("codex", "effort-up") => Reasoning(CodexReasoningAction::IncreaseEffort),
+            ("codex", "toggle-fast-mode") => Reasoning(CodexReasoningAction::ToggleFastMode),
+            (_, "live-voice") if adapter != "codex" => LiveVoice,
+            _ => {
+                if let Some(request) = parse_dial_scroll_command(adapter, command) {
+                    Scroll(request)
+                } else if let Some((key, modifiers)) =
+                    native_shortcut_for_agent_command(adapter, command)
+                {
+                    Shortcut(key, modifiers)
+                } else if matches!(command, "dictation" | "push-to-talk") {
+                    PulseFn
+                } else {
+                    return None;
+                }
+            }
+        })
+    }
+}
+
 fn now_timestamp_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -843,6 +631,8 @@ impl DialScrollRequest {
 }
 
 pub trait HostOsDriver: Send + Sync {
+    const USES_NATIVE_PIDS: bool = false;
+
     fn is_accessibility_trusted(&self) -> bool {
         true
     }
@@ -858,118 +648,21 @@ pub trait HostOsDriver: Send + Sync {
     ) -> Result<(), String>;
     fn post_apple_fn_flags(&self, key_down: bool) -> Result<(), String>;
     fn snapshot_clipboard(&self, max_bytes: usize) -> ClipboardSnapshot;
-    fn write_clipboard_plain_text(&self, text: &str) -> u64;
-    fn write_clipboard_plain_text_checked(&self, text: &str) -> Result<u64, String> {
-        Ok(self.write_clipboard_plain_text(text))
-    }
+    fn write_clipboard_plain_text_checked(&self, text: &str) -> Result<u64, String>;
     fn restore_clipboard(&self, snapshot: &ClipboardSnapshot, expected_change_count: u64) -> bool;
     fn open_url(&self, url: &str) -> Result<(), String>;
-    fn focus_agent_input(&self, adapter: &str) -> Result<(), String>;
-    fn stop_active_dictation(&self, adapter: &str) -> Result<bool, String>;
-    fn toggle_dictation(&self, _adapter: &str) -> Result<ObservedDictationState, String> {
-        Err("blocked:dictation_toggle_unavailable".into())
-    }
-    fn capture_rex_stop_target(&self) -> Option<String> {
-        None
-    }
-
-    fn rex_action(&self, _command: &str, _admitted: &dyn Fn() -> bool) -> Result<(), String> {
-        Err("blocked:rex_connection_unavailable".into())
-    }
-    fn cursor_action(&self, _command: &str, _admitted: &dyn Fn() -> bool) -> Result<(), String> {
-        Err("blocked:cursor_controls_unavailable".into())
-    }
-    fn stop_owned_cursor_dictation(&self) -> Result<(), String> {
-        Ok(())
-    }
-    fn start_owned_dictation(&self, _adapter: &str) -> Result<(), String> {
-        Err("blocked:bound_dictation_unavailable".into())
-    }
-    fn stop_owned_dictations(&self) -> Result<(), String> {
-        Ok(())
-    }
-    fn submit_agent_input(&self, adapter: &str, prompt: Option<&str>) -> Result<(), String> {
-        legacy_submit_agent_input(self, adapter, prompt)
-    }
-    fn insert_agent_prompt(&self, adapter: &str, prompt: &str) -> Result<(), String> {
-        legacy_insert_agent_prompt(self, adapter, prompt)
-    }
-    fn agent_shortcut(&self, adapter: &str, key: u16, modifiers: &[String]) -> Result<(), String> {
-        if let Some(bundle) = bundle_id_for_adapter(adapter) {
-            let _ = self.open_application(bundle);
-        }
-        self.post_key_shortcut(key, modifiers, true)?;
-        self.post_key_shortcut(key, modifiers, false)
-    }
     fn scroll_window(&self, req: &DialScrollRequest) -> Result<(), String>;
     fn move_cursor_by(&self, dx: f64, dy: f64) -> Result<(), String>;
     fn click_mouse_button(&self, button: MouseButtonKind) -> Result<(), String>;
     fn scroll_cursor_wheel(&self, dx_lines: i32, dy_lines: i32) -> Result<(), String>;
-    fn new_conversation_in_project(&self, adapter: &str) -> Result<(), String>;
-    fn toggle_live_voice(&self, adapter: &str) -> Result<(), String>;
-    fn codex_reasoning(&self, _action: CodexReasoningAction) -> Result<(), String> {
-        Err("blocked:codex_reasoning_unavailable".into())
-    }
-    fn open_model_picker(&self, adapter: &str) -> Result<(), String> {
-        let Some((key_code, modifiers)) =
-            native_shortcut_for_agent_command(adapter, "model-picker-open")
-                .or_else(|| native_shortcut_for_agent_command(adapter, "model"))
-        else {
-            return Err("blocked:unsupported_agent_command".into());
-        };
-        self.agent_shortcut(adapter, key_code, &modifiers)
-    }
-    fn open_side_question(&self, _adapter: &str) -> Result<(), String> {
-        Err("blocked:unsupported_agent_command".into())
-    }
-    fn open_browser(&self, _adapter: &str) -> Result<(), String> {
-        Err("blocked:unsupported_browser_adapter".into())
-    }
-    fn open_side_panel(&self, _adapter: &str) -> Result<(), String> {
-        Err("blocked:unsupported_side_panel_adapter".into())
-    }
-    fn close_side_panel(&self, _adapter: &str) -> Result<(), String> {
-        Err("blocked:unsupported_side_panel_adapter".into())
-    }
-    fn set_sidebar_grouping(
+    fn post_shortcut_to_pid(
         &self,
-        _adapter: &str,
-        _grouping: AntigravitySidebarGrouping,
+        _pid: i32,
+        _key: u16,
+        _modifiers: &[String],
     ) -> Result<(), String> {
-        Err("blocked:unsupported_sidebar_grouping_adapter".into())
+        Err("blocked:targeted_shortcut_unavailable".into())
     }
-    fn archive_conversation(&self, _adapter: &str) -> Result<(), String> {
-        Err("blocked:unsupported_agent_command".into())
-    }
-    fn active_conversation_id(&self, _adapter: &str) -> Result<String, String> {
-        Err("blocked:unsupported_agent_command".into())
-    }
-    fn send_model_picker_key(&self, adapter: &str, key_code: u16) -> Result<(), String> {
-        Err(format!(
-            "blocked:model_picker_key_unavailable:{adapter}:{key_code:x}"
-        ))
-    }
-    fn step_model_picker(&self, adapter: &str, key_code: u16) -> Result<(), String> {
-        self.send_model_picker_key(adapter, key_code)
-    }
-    fn confirm_model_picker(&self, adapter: &str) -> Result<ModelPickerConfirmResult, String> {
-        self.send_model_picker_key(adapter, KEY_CODE_RETURN)?;
-        Ok(ModelPickerConfirmResult::Confirmed)
-    }
-    fn open_subagent_picker(&self, _adapter: &str) -> Result<SubagentOpenResult, String> {
-        Err("blocked:subagent_picker_unavailable".into())
-    }
-    fn step_subagent_picker(&self, adapter: &str, key_code: u16) -> Result<(), String> {
-        self.send_model_picker_key(adapter, key_code)
-    }
-    fn confirm_subagent_picker(&self, adapter: &str) -> Result<ModelPickerConfirmResult, String> {
-        self.send_model_picker_key(adapter, KEY_CODE_RETURN)?;
-        Ok(ModelPickerConfirmResult::Confirmed)
-    }
-    fn resolve_default_managed_adapter(&self, profile_id: &str) -> &'static str {
-        infer_managed_adapter_from_profile_id(profile_id).unwrap_or("antigravity")
-    }
-    fn set_isolated_mode(&self, _isolated: bool) {}
 }
 
 fn infer_managed_adapter_from_profile_id(profile_id: &str) -> Option<&'static str> {
@@ -1791,11 +1484,6 @@ fn next_mouse_click_state(
 pub struct MacOsSystemDriver {
     clipboard_backend: Arc<dyn ClipboardBackend>,
     snapshot_empty_flags: Mutex<HashMap<u64, bool>>,
-    managed_controls: ManagedAxControls<NativeAxProvider>,
-    #[cfg(target_os = "macos")]
-    cursor_controls: Mutex<crate::native_ax::CursorControls>,
-    #[cfg(target_os = "macos")]
-    rex_controls: Mutex<crate::rex::RexControls>,
     isolated: AtomicBool,
     last_mouse_click: Mutex<Option<LastMouseClickState>>,
 }
@@ -1804,7 +1492,6 @@ impl std::fmt::Debug for MacOsSystemDriver {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MacOsSystemDriver")
             .field("isolated", &self.isolated.load(Ordering::Relaxed))
-            .field("managed_controls", &self.managed_controls)
             .finish()
     }
 }
@@ -1820,11 +1507,6 @@ impl Default for MacOsSystemDriver {
         Self {
             clipboard_backend,
             snapshot_empty_flags: Mutex::new(HashMap::new()),
-            managed_controls: ManagedAxControls::default(),
-            #[cfg(target_os = "macos")]
-            cursor_controls: Mutex::default(),
-            #[cfg(target_os = "macos")]
-            rex_controls: Mutex::default(),
             isolated: AtomicBool::new(false),
             last_mouse_click: Mutex::new(None),
         }
@@ -1836,11 +1518,6 @@ impl MacOsSystemDriver {
         Self {
             clipboard_backend: Arc::new(InMemoryClipboardBackend::default()),
             snapshot_empty_flags: Mutex::new(HashMap::new()),
-            managed_controls: ManagedAxControls::default(),
-            #[cfg(target_os = "macos")]
-            cursor_controls: Mutex::default(),
-            #[cfg(target_os = "macos")]
-            rex_controls: Mutex::default(),
             isolated: AtomicBool::new(true),
             last_mouse_click: Mutex::new(None),
         }
@@ -1851,28 +1528,9 @@ impl MacOsSystemDriver {
         Self {
             clipboard_backend,
             snapshot_empty_flags: Mutex::new(HashMap::new()),
-            managed_controls: ManagedAxControls::default(),
-            #[cfg(target_os = "macos")]
-            cursor_controls: Mutex::default(),
-            #[cfg(target_os = "macos")]
-            rex_controls: Mutex::default(),
             isolated: AtomicBool::new(true),
             last_mouse_click: Mutex::new(None),
         }
-    }
-
-    fn is_isolated_environment(&self) -> bool {
-        self.isolated.load(Ordering::Acquire)
-            || std::env::var_os("MI_VERIFY_ISOLATED").is_some()
-            || std::env::var_os("MI_HOST_AUDIT_LOG").is_some()
-            || std::env::var_os("MI_DISABLE_UPDATER").is_some()
-    }
-
-    pub fn inspect_managed_controls(
-        &self,
-        adapter: &str,
-    ) -> Result<ManagedControlReadiness, String> {
-        self.managed_controls.inspect(adapter)
     }
 }
 
@@ -1919,6 +1577,8 @@ fn wait_child_with_timeout(
 }
 
 impl HostOsDriver for MacOsSystemDriver {
+    const USES_NATIVE_PIDS: bool = true;
+
     fn is_accessibility_trusted(&self) -> bool {
         #[cfg(target_os = "macos")]
         {
@@ -1970,9 +1630,6 @@ impl HostOsDriver for MacOsSystemDriver {
         modifiers: &[String],
         key_down: bool,
     ) -> Result<(), String> {
-        if !self.is_accessibility_trusted() {
-            return Err("accessibility_untrusted".to_string());
-        }
         #[cfg(target_os = "macos")]
         unsafe {
             let source = CGEventSourceCreate(CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE);
@@ -1994,8 +1651,9 @@ impl HostOsDriver for MacOsSystemDriver {
     }
 
     fn post_apple_fn_flags(&self, key_down: bool) -> Result<(), String> {
-        if !self.is_accessibility_trusted() {
-            return Err("accessibility_untrusted".to_string());
+        // Releases also run from cleanup, outside normal action admission.
+        if !key_down && !self.is_accessibility_trusted() {
+            return Err("accessibility_untrusted".into());
         }
         #[cfg(target_os = "macos")]
         unsafe {
@@ -2030,10 +1688,6 @@ impl HostOsDriver for MacOsSystemDriver {
         }
         flags.insert(snapshot.change_count, was_empty);
         snapshot
-    }
-
-    fn write_clipboard_plain_text(&self, text: &str) -> u64 {
-        self.write_clipboard_plain_text_checked(text).unwrap_or(0)
     }
 
     fn write_clipboard_plain_text_checked(&self, text: &str) -> Result<u64, String> {
@@ -2083,115 +1737,9 @@ impl HostOsDriver for MacOsSystemDriver {
         }
     }
 
-    fn focus_agent_input(&self, adapter: &str) -> Result<(), String> {
-        if is_managed_adapter(adapter) {
-            return self.managed_controls.focus_input(adapter);
-        }
-        if let Some(bundle) = bundle_id_for_adapter(adapter) {
-            let _ = self.open_application(bundle);
-        }
-        Ok(())
-    }
-
-    fn stop_active_dictation(&self, adapter: &str) -> Result<bool, String> {
-        if is_managed_adapter(adapter) {
-            self.managed_controls.stop_dictation(adapter)
-        } else {
-            Ok(false)
-        }
-    }
-
-    fn toggle_dictation(&self, adapter: &str) -> Result<ObservedDictationState, String> {
-        self.managed_controls.toggle_dictation(adapter)
-    }
-
-    fn capture_rex_stop_target(&self) -> Option<String> {
-        #[cfg(target_os = "macos")]
-        if !self.is_isolated_environment() {
-            return crate::rex::RexControls::stop_target();
-        }
-        None
-    }
-
-    fn rex_action(&self, command: &str, admitted: &dyn Fn() -> bool) -> Result<(), String> {
-        #[cfg(target_os = "macos")]
-        if !self.is_isolated_environment() {
-            return self.rex_controls.lock().unwrap().execute(command, admitted);
-        }
-        let _ = (command, admitted);
-        Err("blocked:rex_connection_unavailable".into())
-    }
-
-    fn cursor_action(&self, command: &str, admitted: &dyn Fn() -> bool) -> Result<(), String> {
-        #[cfg(target_os = "macos")]
-        if !self.is_isolated_environment() {
-            return self
-                .cursor_controls
-                .lock()
-                .unwrap()
-                .execute(command, admitted);
-        }
-        let _ = (command, admitted);
-        Err("blocked:cursor_controls_unavailable".into())
-    }
-
-    fn start_owned_dictation(&self, adapter: &str) -> Result<(), String> {
-        if adapter == "cursor" {
-            return self.cursor_action("push-to-talk", &|| true);
-        }
-        self.managed_controls.start_dictation(adapter)
-    }
-
-    fn stop_owned_cursor_dictation(&self) -> Result<(), String> {
-        #[cfg(target_os = "macos")]
-        return self.cursor_controls.lock().unwrap().stop_dictation();
-        #[cfg(not(target_os = "macos"))]
-        Ok(())
-    }
-
-    fn stop_owned_dictations(&self) -> Result<(), String> {
-        #[cfg(target_os = "macos")]
-        self.rex_controls.lock().unwrap().forget_draft();
-        let cursor = self.stop_owned_cursor_dictation();
-        self.managed_controls.stop_owned_dictations().and(cursor)
-    }
-
-    fn submit_agent_input(&self, adapter: &str, prompt: Option<&str>) -> Result<(), String> {
-        if is_managed_adapter(adapter) {
-            self.managed_controls.submit(adapter, prompt)
-        } else {
-            legacy_submit_agent_input(self, adapter, prompt)
-        }
-    }
-
-    fn insert_agent_prompt(&self, adapter: &str, prompt: &str) -> Result<(), String> {
-        if is_managed_adapter(adapter) {
-            self.managed_controls.insert_prompt(adapter, prompt)
-        } else {
-            legacy_insert_agent_prompt(self, adapter, prompt)
-        }
-    }
-
-    fn agent_shortcut(&self, adapter: &str, key: u16, modifiers: &[String]) -> Result<(), String> {
-        if is_composer_shortcut_adapter(adapter) {
-            return self.managed_controls.shortcut(adapter, key, modifiers);
-        }
-        if !self.is_accessibility_trusted() {
-            return Err("accessibility_untrusted".to_string());
-        }
-        let bundle = bundle_id_for_adapter(adapter)
-            .ok_or_else(|| "blocked:unsupported_agent_adapter".to_string())?;
-        #[cfg(not(target_os = "macos"))]
-        self.open_application(bundle)?;
+    fn post_shortcut_to_pid(&self, pid: i32, key: u16, modifiers: &[String]) -> Result<(), String> {
         #[cfg(target_os = "macos")]
         unsafe {
-            let pid = if bundle == "com.openai.codex" && find_pid_for_bundle_id(bundle).is_some() {
-                crate::native_ax::activate_focused_codex_window()?
-            } else {
-                self.open_application(bundle)?;
-                find_pid_for_bundle_id(bundle)
-                    .ok_or_else(|| "blocked:agent_process_not_found".to_string())?
-            };
             let down = CGEventCreateKeyboardEvent(std::ptr::null_mut(), key, true);
             if down.is_null() {
                 return Err("cg_keyboard_event_null".to_string());
@@ -2213,12 +1761,6 @@ impl HostOsDriver for MacOsSystemDriver {
     }
 
     fn scroll_window(&self, req: &DialScrollRequest) -> Result<(), String> {
-        if is_managed_bundle(&req.target_bundle_id) {
-            return self.managed_controls.scroll(req);
-        }
-        if !self.is_accessibility_trusted() {
-            return Err("accessibility_untrusted".to_string());
-        }
         let clamped = req.clamped_delta_lines();
         if clamped == 0 {
             return Ok(());
@@ -2270,9 +1812,6 @@ impl HostOsDriver for MacOsSystemDriver {
     }
 
     fn move_cursor_by(&self, dx: f64, dy: f64) -> Result<(), String> {
-        if !self.is_accessibility_trusted() {
-            return Err("accessibility_untrusted".to_string());
-        }
         if !dx.is_finite() || !dy.is_finite() {
             return Err("invalid_cursor_delta".to_string());
         }
@@ -2333,9 +1872,6 @@ impl HostOsDriver for MacOsSystemDriver {
     }
 
     fn click_mouse_button(&self, button: MouseButtonKind) -> Result<(), String> {
-        if !self.is_accessibility_trusted() {
-            return Err("accessibility_untrusted".to_string());
-        }
         #[cfg(target_os = "macos")]
         unsafe {
             let source = CGEventSourceCreate(CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE);
@@ -2397,9 +1933,6 @@ impl HostOsDriver for MacOsSystemDriver {
     }
 
     fn scroll_cursor_wheel(&self, dx_lines: i32, dy_lines: i32) -> Result<(), String> {
-        if !self.is_accessibility_trusted() {
-            return Err("accessibility_untrusted".to_string());
-        }
         if dx_lines == 0 && dy_lines == 0 {
             return Ok(());
         }
@@ -2426,282 +1959,6 @@ impl HostOsDriver for MacOsSystemDriver {
             CFRelease(source);
         }
         Ok(())
-    }
-
-    fn new_conversation_in_project(&self, adapter: &str) -> Result<(), String> {
-        if !self.is_accessibility_trusted() {
-            return Err("accessibility_untrusted".to_string());
-        }
-        let bundle_id = bundle_id_for_adapter(adapter)
-            .ok_or_else(|| "blocked:unsupported_agent_adapter".to_string())?;
-        self.open_application(bundle_id)?;
-        #[cfg(target_os = "macos")]
-        if adapter.trim().eq_ignore_ascii_case("antigravity") {
-            unsafe {
-                let pid = find_pid_for_bundle_id(bundle_id)
-                    .ok_or_else(|| "blocked:agent_process_not_found".to_string())?;
-                let app_elem = AXUIElementCreateApplication(pid);
-                if !app_elem.is_null() {
-                    let attr_manual = cf_string_from_str("AXManualAccessibility");
-                    if !attr_manual.is_null() {
-                        let _ = AXUIElementSetAttributeValue(app_elem, attr_manual, kCFBooleanTrue);
-                        CFRelease(attr_manual);
-                    }
-                    let win_elem = ax_copy_element_attr(app_elem, "AXFocusedWindow")
-                        .or_else(|| ax_copy_element_attr(app_elem, "AXMainWindow"))
-                        .or_else(|| {
-                            ax_copy_raw_attr(app_elem, "AXWindows").and_then(|val| {
-                                cf_array_copy_ax_elements(val, 1).into_iter().next()
-                            })
-                        });
-                    CFRelease(app_elem);
-                    if let Some(win) = win_elem {
-                        let win_title = ax_copy_string_attr(win, "AXTitle").unwrap_or_default();
-                        let mut web_area_title: Option<String> = None;
-                        let mut nodes: Vec<AntigravitySidebarAxNode> = Vec::new();
-                        let mut retained: Vec<AXUIElementRef> = Vec::new();
-                        collect_antigravity_ax_nodes(
-                            win,
-                            0,
-                            &mut web_area_title,
-                            &mut nodes,
-                            &mut retained,
-                        );
-                        CFRelease(win);
-                        let effective_title =
-                            web_area_title.as_deref().unwrap_or(win_title.as_str());
-                        let target =
-                            select_antigravity_new_conversation_target(effective_title, &nodes);
-                        let pressed_ok = match target {
-                            AntigravityNewConversationTarget::ActiveProject {
-                                node_index, ..
-                            }
-                            | AntigravityNewConversationTarget::FirstVisibleProject {
-                                node_index,
-                                ..
-                            } => {
-                                if let Some(&elem) = retained.get(node_index) {
-                                    let action_cf = cf_string_from_str("AXPress");
-                                    if !action_cf.is_null() {
-                                        let err = AXUIElementPerformAction(elem, action_cf);
-                                        CFRelease(action_cf);
-                                        err == K_AX_ERROR_SUCCESS
-                                    } else {
-                                        false
-                                    }
-                                } else {
-                                    false
-                                }
-                            }
-                            AntigravityNewConversationTarget::FallbackShortcutCmdN => false,
-                        };
-                        for elem in retained {
-                            CFRelease(elem);
-                        }
-                        if pressed_ok {
-                            return Ok(());
-                        }
-                    }
-                }
-            }
-        }
-        let cmd = vec!["command".to_string()];
-        if !is_composer_shortcut_adapter(adapter) {
-            return Err("blocked:unsupported_project_navigation".into());
-        }
-        self.managed_controls.shortcut(adapter, KEY_CODE_N, &cmd)
-    }
-
-    fn toggle_live_voice(&self, adapter: &str) -> Result<(), String> {
-        if !self.is_accessibility_trusted() {
-            return Err("accessibility_untrusted".to_string());
-        }
-        self.managed_controls.toggle_live_voice(adapter)
-    }
-
-    fn codex_reasoning(&self, action: CodexReasoningAction) -> Result<(), String> {
-        self.managed_controls.codex_reasoning(action)
-    }
-
-    fn open_model_picker(&self, adapter: &str) -> Result<(), String> {
-        if !self.is_accessibility_trusted() {
-            return Err("accessibility_untrusted".to_string());
-        }
-        if is_managed_adapter(adapter) {
-            return self.managed_controls.open_model_picker(adapter);
-        }
-        let Some((key_code, modifiers)) =
-            native_shortcut_for_agent_command(adapter, "model-picker-open")
-                .or_else(|| native_shortcut_for_agent_command(adapter, "model"))
-        else {
-            return Err("blocked:unsupported_agent_command".into());
-        };
-        self.agent_shortcut(adapter, key_code, &modifiers)
-    }
-
-    fn open_side_question(&self, adapter: &str) -> Result<(), String> {
-        if adapter != "antigravity" {
-            return Err("blocked:unsupported_side_question_adapter".into());
-        }
-        if !self.is_accessibility_trusted() {
-            return Err("accessibility_untrusted".to_string());
-        }
-        self.managed_controls.open_side_question(adapter)
-    }
-
-    fn open_browser(&self, adapter: &str) -> Result<(), String> {
-        if adapter != "antigravity" {
-            return Err("blocked:unsupported_browser_adapter".into());
-        }
-        if !self.is_accessibility_trusted() {
-            return Err("accessibility_untrusted".to_string());
-        }
-        self.managed_controls.open_browser(adapter)
-    }
-
-    fn open_side_panel(&self, adapter: &str) -> Result<(), String> {
-        if adapter != "antigravity" {
-            return Err("blocked:unsupported_side_panel_adapter".into());
-        }
-        if !self.is_accessibility_trusted() {
-            return Err("accessibility_untrusted".to_string());
-        }
-        self.managed_controls.set_side_panel_open(adapter, true)
-    }
-
-    fn close_side_panel(&self, adapter: &str) -> Result<(), String> {
-        if adapter != "antigravity" {
-            return Err("blocked:unsupported_side_panel_adapter".into());
-        }
-        if !self.is_accessibility_trusted() {
-            return Err("accessibility_untrusted".to_string());
-        }
-        self.managed_controls.set_side_panel_open(adapter, false)
-    }
-
-    fn set_sidebar_grouping(
-        &self,
-        adapter: &str,
-        grouping: AntigravitySidebarGrouping,
-    ) -> Result<(), String> {
-        if adapter != "antigravity" {
-            return Err("blocked:unsupported_sidebar_grouping_adapter".into());
-        }
-        if !self.is_accessibility_trusted() {
-            return Err("accessibility_untrusted".to_string());
-        }
-        self.managed_controls
-            .set_sidebar_grouping(adapter, grouping)
-    }
-
-    fn archive_conversation(&self, adapter: &str) -> Result<(), String> {
-        if adapter != "antigravity" {
-            return Err("blocked:unsupported_agent_adapter".into());
-        }
-        if !self.is_accessibility_trusted() {
-            return Err("accessibility_untrusted".to_string());
-        }
-        self.managed_controls.archive_conversation(adapter)
-    }
-
-    fn active_conversation_id(&self, adapter: &str) -> Result<String, String> {
-        if adapter != "antigravity" {
-            return Err("blocked:unsupported_agent_adapter".into());
-        }
-        if !self.is_accessibility_trusted() {
-            return Err("accessibility_untrusted".to_string());
-        }
-        self.managed_controls.active_conversation_id(adapter)
-    }
-
-    fn send_model_picker_key(&self, adapter: &str, key_code: u16) -> Result<(), String> {
-        if !self.is_accessibility_trusted() {
-            return Err("accessibility_untrusted".to_string());
-        }
-        if is_managed_adapter(adapter) {
-            return self
-                .managed_controls
-                .send_model_picker_key(adapter, key_code);
-        }
-        self.agent_shortcut(adapter, key_code, &[])
-    }
-
-    fn step_model_picker(&self, adapter: &str, key_code: u16) -> Result<(), String> {
-        if !self.is_accessibility_trusted() {
-            return Err("accessibility_untrusted".to_string());
-        }
-        if is_managed_adapter(adapter) {
-            return self.managed_controls.step_model_picker(adapter, key_code);
-        }
-        self.agent_shortcut(adapter, key_code, &[])
-    }
-
-    fn confirm_model_picker(&self, adapter: &str) -> Result<ModelPickerConfirmResult, String> {
-        if !self.is_accessibility_trusted() {
-            return Err("accessibility_untrusted".to_string());
-        }
-        if is_managed_adapter(adapter) {
-            return self.managed_controls.confirm_model_picker(adapter);
-        }
-        self.agent_shortcut(adapter, KEY_CODE_RETURN, &[])?;
-        Ok(ModelPickerConfirmResult::Confirmed)
-    }
-
-    fn open_subagent_picker(&self, adapter: &str) -> Result<SubagentOpenResult, String> {
-        if !self.is_accessibility_trusted() {
-            return Err("accessibility_untrusted".to_string());
-        }
-        if is_managed_adapter(adapter) {
-            return self.managed_controls.open_subagent_picker(adapter);
-        }
-        Err("blocked:subagent_picker_unavailable".into())
-    }
-
-    fn step_subagent_picker(&self, adapter: &str, key_code: u16) -> Result<(), String> {
-        if !self.is_accessibility_trusted() {
-            return Err("accessibility_untrusted".to_string());
-        }
-        if is_managed_adapter(adapter) {
-            return self
-                .managed_controls
-                .step_subagent_picker(adapter, key_code);
-        }
-        self.agent_shortcut(adapter, key_code, &[])
-    }
-
-    fn confirm_subagent_picker(&self, adapter: &str) -> Result<ModelPickerConfirmResult, String> {
-        if !self.is_accessibility_trusted() {
-            return Err("accessibility_untrusted".to_string());
-        }
-        if is_managed_adapter(adapter) {
-            return self.managed_controls.confirm_subagent_picker(adapter);
-        }
-        self.agent_shortcut(adapter, KEY_CODE_RETURN, &[])?;
-        Ok(ModelPickerConfirmResult::Confirmed)
-    }
-
-    fn resolve_default_managed_adapter(&self, profile_id: &str) -> &'static str {
-        if let Some(inferred) = infer_managed_adapter_from_profile_id(profile_id) {
-            return inferred;
-        }
-        if self.is_isolated_environment() {
-            return "antigravity";
-        }
-        for (bundle, adapter) in [
-            ("com.google.antigravity", "antigravity"),
-            (mi_model::host_router::CURSOR_BUNDLE_ID, "cursor"),
-            ("com.openai.codex", "codex"),
-            ("com.deepseek.dsh", "dsh-desktop"),
-        ] {
-            if is_bundle_running(bundle) {
-                return adapter;
-            }
-        }
-        "antigravity"
-    }
-
-    fn set_isolated_mode(&self, isolated: bool) {
-        self.isolated.store(isolated, Ordering::SeqCst);
     }
 }
 
@@ -2741,25 +1998,7 @@ pub enum RecordedOsEvent {
         dx_lines: i32,
         dy_lines: i32,
     },
-    NewConversationInProject(String),
-    ToggleLiveVoice(String),
-    CodexReasoning(CodexReasoningAction),
-    OpenModelPicker(String),
-    OpenSubagentPicker(String),
-    OpenSideQuestion(String),
-    OpenBrowser(String),
-    OpenSidePanel(String),
-    CloseSidePanel(String),
-    SetSidebarGrouping {
-        adapter: String,
-        grouping: AntigravitySidebarGrouping,
-    },
-    ArchiveConversation(String),
     CopyConversationId(String),
-    SendModelPickerKey {
-        adapter: String,
-        key_code: u16,
-    },
 }
 
 #[derive(Debug)]
@@ -2916,10 +2155,6 @@ impl HostOsDriver for RecordingOsDriver {
         }
     }
 
-    fn write_clipboard_plain_text(&self, text: &str) -> u64 {
-        self.write_clipboard_plain_text_checked(text).unwrap_or(0)
-    }
-
     fn write_clipboard_plain_text_checked(&self, text: &str) -> Result<u64, String> {
         let mut st = self.state.lock().unwrap();
         if let Some(err) = st.clipboard_write_error.clone() {
@@ -2960,24 +2195,6 @@ impl HostOsDriver for RecordingOsDriver {
             .events
             .push(RecordedOsEvent::OpenUrl(url.to_string()));
         Ok(())
-    }
-
-    fn focus_agent_input(&self, adapter: &str) -> Result<(), String> {
-        self.state
-            .lock()
-            .unwrap()
-            .events
-            .push(RecordedOsEvent::FocusAgentInput(adapter.to_string()));
-        Ok(())
-    }
-
-    fn stop_active_dictation(&self, adapter: &str) -> Result<bool, String> {
-        let mut st = self.state.lock().unwrap();
-        st.events
-            .push(RecordedOsEvent::StopActiveDictation(adapter.to_string()));
-        let was_active = st.dictation_active;
-        st.dictation_active = false;
-        Ok(was_active)
     }
 
     fn scroll_window(&self, req: &DialScrollRequest) -> Result<(), String> {
@@ -3021,158 +2238,141 @@ impl HostOsDriver for RecordingOsDriver {
             .push(RecordedOsEvent::ScrollCursorWheel { dx_lines, dy_lines });
         Ok(())
     }
+}
 
-    fn new_conversation_in_project(&self, adapter: &str) -> Result<(), String> {
-        let mut st = self.state.lock().unwrap();
-        if !self.accessibility_trusted.load(Ordering::SeqCst) {
-            return Err("accessibility_untrusted".to_string());
-        }
-        st.events.push(RecordedOsEvent::NewConversationInProject(
-            adapter.to_string(),
-        ));
-        Ok(())
-    }
-
-    fn toggle_live_voice(&self, adapter: &str) -> Result<(), String> {
-        let mut st = self.state.lock().unwrap();
-        if !self.accessibility_trusted.load(Ordering::SeqCst) {
-            return Err("accessibility_untrusted".to_string());
-        }
-        st.events
-            .push(RecordedOsEvent::ToggleLiveVoice(adapter.to_string()));
-        Ok(())
+// The recording backend shares only the event log and synthetic clipboard
+// with the OS driver. It never contacts the foreground application.
+impl ManagedAxProvider for RecordingOsDriver {
+    fn capture(
+        &mut self,
+        bundle: &str,
+        _: CaptureScope,
+        _: WindowActivationPolicy,
+    ) -> Result<ManagedWindow, String> {
+        self.read(&ManagedWindowIdentity {
+            bundle_id: bundle.into(),
+            pid: 1,
+            window_id: 1,
+            scope_id: 0,
+            title: String::new(),
+        })
     }
 
-    fn codex_reasoning(&self, action: CodexReasoningAction) -> Result<(), String> {
-        let mut st = self.state.lock().unwrap();
-        if !self.accessibility_trusted.load(Ordering::SeqCst) {
-            return Err("accessibility_untrusted".to_string());
+    fn read(&mut self, target: &ManagedWindowIdentity) -> Result<ManagedWindow, String> {
+        let mut controls = vec![ManagedControl {
+            id: 1,
+            role: "AXTextArea".into(),
+            label: String::new(),
+            enabled: true,
+            pressable: false,
+            editable: true,
+            focused: true,
+            expanded: None,
+        }];
+        if target.bundle_id == "com.google.antigravity" {
+            controls.push(ManagedControl {
+                id: 2,
+                role: "AXButton".into(),
+                label: if self.state.lock().unwrap().dictation_active {
+                    "Stop Recording"
+                } else {
+                    "Record voice memo"
+                }
+                .into(),
+                enabled: true,
+                pressable: true,
+                editable: false,
+                focused: false,
+                expanded: None,
+            });
         }
-        st.events.push(RecordedOsEvent::CodexReasoning(action));
+        Ok(ManagedWindow {
+            identity: target.clone(),
+            controls,
+        })
+    }
+
+    fn press(&mut self, target: &ManagedWindowIdentity, control: u64) -> Result<(), String> {
+        let mut state = self.state.lock().unwrap();
+        if control != 2 {
+            return Err("blocked:ax_control_removed".into());
+        }
+        state.dictation_active = !state.dictation_active;
+        if !state.dictation_active {
+            state.events.push(RecordedOsEvent::StopActiveDictation(
+                recorded_adapter(target)?.into(),
+            ));
+        }
         Ok(())
     }
 
-    fn open_model_picker(&self, adapter: &str) -> Result<(), String> {
-        let mut st = self.state.lock().unwrap();
-        if !self.accessibility_trusted.load(Ordering::SeqCst) {
-            return Err("accessibility_untrusted".to_string());
-        }
-        st.events
-            .push(RecordedOsEvent::OpenModelPicker(adapter.to_string()));
+    fn focus(&mut self, target: &ManagedWindowIdentity, _: u64) -> Result<(), String> {
+        self.state
+            .lock()
+            .unwrap()
+            .events
+            .push(RecordedOsEvent::FocusAgentInput(
+                recorded_adapter(target)?.into(),
+            ));
         Ok(())
     }
 
-    fn open_subagent_picker(&self, adapter: &str) -> Result<SubagentOpenResult, String> {
-        let mut st = self.state.lock().unwrap();
-        if !self.accessibility_trusted.load(Ordering::SeqCst) {
-            return Err("accessibility_untrusted".to_string());
-        }
-        st.events
-            .push(RecordedOsEvent::OpenSubagentPicker(adapter.to_string()));
-        Ok(SubagentOpenResult::PopupOpened)
-    }
-
-    fn open_side_question(&self, adapter: &str) -> Result<(), String> {
-        let mut st = self.state.lock().unwrap();
-        if !self.accessibility_trusted.load(Ordering::SeqCst) {
-            return Err("accessibility_untrusted".to_string());
-        }
-        st.events
-            .push(RecordedOsEvent::OpenSideQuestion(adapter.to_string()));
-        Ok(())
-    }
-    fn open_browser(&self, adapter: &str) -> Result<(), String> {
-        let mut st = self.state.lock().unwrap();
-        if !self.accessibility_trusted.load(Ordering::SeqCst) {
-            return Err("accessibility_untrusted".to_string());
-        }
-        st.events
-            .push(RecordedOsEvent::OpenBrowser(adapter.to_string()));
-        Ok(())
-    }
-    fn open_side_panel(&self, adapter: &str) -> Result<(), String> {
-        let mut st = self.state.lock().unwrap();
-        if !self.accessibility_trusted.load(Ordering::SeqCst) {
-            return Err("accessibility_untrusted".to_string());
-        }
-        st.events
-            .push(RecordedOsEvent::OpenSidePanel(adapter.to_string()));
-        Ok(())
-    }
-    fn close_side_panel(&self, adapter: &str) -> Result<(), String> {
-        let mut st = self.state.lock().unwrap();
-        if !self.accessibility_trusted.load(Ordering::SeqCst) {
-            return Err("accessibility_untrusted".to_string());
-        }
-        st.events
-            .push(RecordedOsEvent::CloseSidePanel(adapter.to_string()));
-        Ok(())
-    }
-    fn set_sidebar_grouping(
-        &self,
-        adapter: &str,
-        grouping: AntigravitySidebarGrouping,
+    fn scroll(
+        &mut self,
+        _: &ManagedWindowIdentity,
+        request: &DialScrollRequest,
     ) -> Result<(), String> {
-        let mut st = self.state.lock().unwrap();
-        if !self.accessibility_trusted.load(Ordering::SeqCst) {
-            return Err("accessibility_untrusted".to_string());
-        }
-        st.events.push(RecordedOsEvent::SetSidebarGrouping {
-            adapter: adapter.to_string(),
-            grouping,
-        });
-        Ok(())
-    }
-    fn archive_conversation(&self, adapter: &str) -> Result<(), String> {
-        let mut st = self.state.lock().unwrap();
-        if !self.accessibility_trusted.load(Ordering::SeqCst) {
-            return Err("accessibility_untrusted".to_string());
-        }
-        st.events
-            .push(RecordedOsEvent::ArchiveConversation(adapter.to_string()));
-        Ok(())
-    }
-    fn active_conversation_id(&self, adapter: &str) -> Result<String, String> {
-        let mut st = self.state.lock().unwrap();
-        if !self.accessibility_trusted.load(Ordering::SeqCst) {
-            return Err("accessibility_untrusted".to_string());
-        }
-        st.events
-            .push(RecordedOsEvent::CopyConversationId(adapter.to_string()));
-        match st.active_conversation_id_result.clone() {
-            Some(result) => result,
-            None => Ok("recorded-conversation-id".to_string()),
-        }
-    }
-    fn send_model_picker_key(&self, adapter: &str, key_code: u16) -> Result<(), String> {
-        let mut st = self.state.lock().unwrap();
-        if !self.accessibility_trusted.load(Ordering::SeqCst) {
-            return Err("accessibility_untrusted".to_string());
-        }
-        st.events.push(RecordedOsEvent::SendModelPickerKey {
-            adapter: adapter.to_string(),
-            key_code,
-        });
-        Ok(())
+        self.scroll_window(request)
     }
 
-    fn step_model_picker(&self, adapter: &str, key_code: u16) -> Result<(), String> {
-        self.send_model_picker_key(adapter, key_code)
+    fn shortcut(
+        &mut self,
+        _: &ManagedWindowIdentity,
+        _: u64,
+        key: u16,
+        modifiers: &[String],
+    ) -> Result<(), String> {
+        self.post_key_shortcut(key, modifiers, true)?;
+        self.post_key_shortcut(key, modifiers, false)
     }
 
-    fn confirm_model_picker(&self, adapter: &str) -> Result<ModelPickerConfirmResult, String> {
-        self.send_model_picker_key(adapter, KEY_CODE_RETURN)?;
-        Ok(ModelPickerConfirmResult::Confirmed)
+    fn insert_text(
+        &mut self,
+        target: &ManagedWindowIdentity,
+        control: u64,
+        text: &str,
+    ) -> Result<(), String> {
+        let snapshot = self.snapshot_clipboard(MAX_CLIPBOARD_STASH_BYTES);
+        let written = self.write_clipboard_plain_text_checked(text)?;
+        let result = self.shortcut(target, control, KEY_CODE_V, &["command".into()]);
+        self.restore_clipboard(&snapshot, written);
+        result
     }
 
-    fn step_subagent_picker(&self, adapter: &str, key_code: u16) -> Result<(), String> {
-        self.send_model_picker_key(adapter, key_code)
+    fn submit(&mut self, target: &ManagedWindowIdentity, control: u64) -> Result<(), String> {
+        self.shortcut(
+            target,
+            control,
+            KEY_CODE_RETURN,
+            &submit_modifiers_for_adapter(recorded_adapter(target)?),
+        )
     }
 
-    fn confirm_subagent_picker(&self, adapter: &str) -> Result<ModelPickerConfirmResult, String> {
-        self.send_model_picker_key(adapter, KEY_CODE_RETURN)?;
-        Ok(ModelPickerConfirmResult::Confirmed)
+    fn active_conversation_id(&mut self, target: &ManagedWindowIdentity) -> Result<String, String> {
+        let mut state = self.state.lock().unwrap();
+        state.events.push(RecordedOsEvent::CopyConversationId(
+            recorded_adapter(target)?.into(),
+        ));
+        state
+            .active_conversation_id_result
+            .clone()
+            .unwrap_or_else(|| Ok("recorded-conversation-id".into()))
     }
+}
+
+fn recorded_adapter(target: &ManagedWindowIdentity) -> Result<&'static str, String> {
+    managed_adapter_for_bundle(&target.bundle_id)
+        .ok_or_else(|| "blocked:unsupported_agent_adapter".into())
 }
 
 pub(crate) struct ActionDescriptor {
@@ -3349,15 +2549,51 @@ struct FnOwner {
 
 pub type MacHostExecutor = LiveHostActionExecutor<MacOsSystemDriver>;
 
-pub struct LiveHostActionExecutor<D: HostOsDriver = MacOsSystemDriver> {
+/// Pair each built-in driver with its default AX backend. Explicit injection
+/// via with_managed_controls does not require this trait.
+pub trait DefaultAxSource: HostOsDriver {
+    type Provider: ManagedAxProvider + 'static;
+    fn default_ax_provider(&self) -> Self::Provider;
+    fn native_host(&self) -> bool {
+        false
+    }
+}
+
+impl DefaultAxSource for MacOsSystemDriver {
+    type Provider = NativeAxProvider;
+    fn default_ax_provider(&self) -> Self::Provider {
+        NativeAxProvider::default()
+    }
+    fn native_host(&self) -> bool {
+        !self.isolated.load(Ordering::Acquire)
+    }
+}
+
+impl DefaultAxSource for RecordingOsDriver {
+    type Provider = RecordingOsDriver;
+    fn default_ax_provider(&self) -> Self::Provider {
+        self.clone()
+    }
+}
+
+pub struct LiveHostActionExecutor<
+    D: HostOsDriver = MacOsSystemDriver,
+    P: ManagedAxProvider + 'static = NativeAxProvider,
+> {
     driver: D,
+    managed_controls: ManagedAxControls<P>,
+    isolated: AtomicBool,
+    #[cfg(target_os = "macos")]
+    cursor_controls: Mutex<crate::native_ax::CursorControls>,
+    #[cfg(target_os = "macos")]
+    rex_controls: Mutex<crate::rex::RexControls>,
     execution_lock: Mutex<()>,
     held_apple_fn_bindings: Mutex<HashMap<FnHoldKey, FnOwner>>,
     mouse_speed_tier: AtomicU8,
     shell_command_timeout: Duration,
 }
 
-impl<D: HostOsDriver> Drop for LiveHostActionExecutor<D> {
+impl<D: HostOsDriver, P: ManagedAxProvider + 'static> Drop for LiveHostActionExecutor<D, P> {
     fn drop(&mut self) {
         if let Err(error) = self.stop_owned_actions() {
             eprintln!("host action cleanup unconfirmed: {error}");
@@ -3365,10 +2601,28 @@ impl<D: HostOsDriver> Drop for LiveHostActionExecutor<D> {
     }
 }
 
-impl<D: HostOsDriver> LiveHostActionExecutor<D> {
+impl<D: DefaultAxSource> LiveHostActionExecutor<D, D::Provider> {
     pub fn new(driver: D) -> Self {
+        let controls = ManagedAxControls::new(driver.default_ax_provider());
+        let native = driver.native_host();
+        Self::build(driver, controls, native)
+    }
+}
+
+impl<D: HostOsDriver, P: ManagedAxProvider + 'static> LiveHostActionExecutor<D, P> {
+    pub fn with_managed_controls(driver: D, controls: ManagedAxControls<P>) -> Self {
+        Self::build(driver, controls, false)
+    }
+
+    fn build(driver: D, managed_controls: ManagedAxControls<P>, native: bool) -> Self {
         Self {
             driver,
+            managed_controls,
+            isolated: AtomicBool::new(!native),
+            #[cfg(target_os = "macos")]
+            cursor_controls: Mutex::default(),
+            #[cfg(target_os = "macos")]
+            rex_controls: Mutex::default(),
             execution_lock: Mutex::new(()),
             held_apple_fn_bindings: Mutex::new(HashMap::new()),
             mouse_speed_tier: AtomicU8::new(1),
@@ -3459,15 +2713,15 @@ impl<D: HostOsDriver> LiveHostActionExecutor<D> {
             .values()
             .any(|owner| owner.release_failed)
     }
-
-    pub fn set_isolated_mode(&self, isolated: bool) {
-        self.driver.set_isolated_mode(isolated);
-    }
 }
 
 impl LiveHostActionExecutor<MacOsSystemDriver> {
+    pub fn set_isolated_mode(&self, isolated: bool) {
+        self.isolated.store(isolated, Ordering::SeqCst);
+    }
+
     pub fn set_unconfirmed_apple_fn_release_for_test(&self, input: Option<HeldInputId>) {
-        if !self.driver.isolated.load(Ordering::Acquire) {
+        if !self.isolated.load(Ordering::Acquire) {
             return;
         }
         let mut held = self.held_apple_fn_bindings.lock().unwrap();
@@ -3485,7 +2739,177 @@ impl LiveHostActionExecutor<MacOsSystemDriver> {
     }
 }
 
-impl<D: HostOsDriver> LiveHostActionExecutor<D> {
+impl<D: HostOsDriver, P: ManagedAxProvider + 'static> LiveHostActionExecutor<D, P> {
+    fn is_isolated_environment(&self) -> bool {
+        self.isolated.load(Ordering::Acquire)
+            || std::env::var_os("MI_VERIFY_ISOLATED").is_some()
+            || std::env::var_os("MI_HOST_AUDIT_LOG").is_some()
+            || std::env::var_os("MI_DISABLE_UPDATER").is_some()
+    }
+
+    fn rex_action(&self, command: &str, admitted: &dyn Fn() -> bool) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        if !self.is_isolated_environment() {
+            return self.rex_controls.lock().unwrap().execute(command, admitted);
+        }
+        let _ = (command, admitted);
+        Err("blocked:rex_connection_unavailable".into())
+    }
+
+    fn cursor_action(&self, command: &str, admitted: &dyn Fn() -> bool) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        if !self.is_isolated_environment() {
+            return self
+                .cursor_controls
+                .lock()
+                .unwrap()
+                .execute(command, admitted);
+        }
+        let _ = (command, admitted);
+        Err("blocked:cursor_controls_unavailable".into())
+    }
+
+    fn stop_owned_cursor_dictation(&self) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        return self.cursor_controls.lock().unwrap().stop_dictation();
+        #[cfg(not(target_os = "macos"))]
+        Ok(())
+    }
+
+    fn cleanup_dictations(&self) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        self.rex_controls.lock().unwrap().forget_draft();
+        let cursor = self.stop_owned_cursor_dictation();
+        self.managed_controls.stop_owned_dictations().and(cursor)
+    }
+
+    fn resolve_default_managed_adapter(&self, profile_id: &str) -> &'static str {
+        if let Some(inferred) = infer_managed_adapter_from_profile_id(profile_id) {
+            return inferred;
+        }
+        if self.is_isolated_environment() {
+            return "antigravity";
+        }
+        for (bundle, adapter) in [
+            ("com.google.antigravity", "antigravity"),
+            (mi_model::host_router::CURSOR_BUNDLE_ID, "cursor"),
+            ("com.openai.codex", "codex"),
+            ("com.deepseek.dsh", "dsh-desktop"),
+        ] {
+            if is_bundle_running(bundle) {
+                return adapter;
+            }
+        }
+        "antigravity"
+    }
+
+    fn execute_agent_effect(
+        &self,
+        adapter: &str,
+        bundle: &str,
+        effect: AgentEffect<'_>,
+        profile_id: &str,
+        target: &str,
+        detail: &mut String,
+    ) -> Result<(), String> {
+        use AgentEffect::*;
+        let controls = &self.managed_controls;
+        let managed = is_managed_adapter(adapter);
+        match effect {
+            PickerKey(_, key) if !managed => self.agent_shortcut(adapter, key, &[]),
+            PickerKey("model-picker-prev" | "model-picker-next", key) => {
+                controls.step_model_picker(adapter, key)
+            }
+            PickerKey("subagent-prev" | "subagent-next", key) => {
+                controls.step_subagent_picker(adapter, key)
+            }
+            PickerKey(cmd @ ("model-picker-confirm" | "subagent-confirm"), _) => {
+                let (picker, result) = if cmd == "subagent-confirm" {
+                    ("subagent", controls.confirm_subagent_picker(adapter)?)
+                } else {
+                    ("model", controls.confirm_model_picker(adapter)?)
+                };
+                if result == ModelPickerConfirmResult::PopupAlreadyClosed {
+                    *detail = format!("{adapter}/{picker}-picker-already-closed");
+                }
+                Ok(())
+            }
+            PickerKey(_, key) => controls.send_model_picker_key(adapter, key),
+            Scroll(request) if managed => controls.scroll(&request),
+            Scroll(request) => self.driver.scroll_window(&request),
+            Submit(prompt) if managed => controls.submit(adapter, prompt),
+            Submit(prompt) => legacy_submit_agent_input(&self.driver, adapter, prompt),
+            Insert(prompt) if managed => controls.insert_prompt(adapter, prompt),
+            Insert(prompt) => legacy_insert_agent_prompt(&self.driver, adapter, prompt),
+            Model => controls.open_model_picker(adapter),
+            Subagent => {
+                if !managed {
+                    return Err("subagent_picker_unavailable".into());
+                }
+                if controls.open_subagent_picker(adapter)? == SubagentOpenResult::OpenedDirectly {
+                    *detail = format!("{adapter}/subagent-opened-direct");
+                }
+                Ok(())
+            }
+            Dictation => {
+                if !managed {
+                    return Err("unsupported_dictation_adapter".into());
+                }
+                *detail = match controls.toggle_dictation(adapter)? {
+                    ObservedDictationState::Idle => "dictation_stopped",
+                    ObservedDictationState::Recording => "dictation_started",
+                }
+                .into();
+                Ok(())
+            }
+            Focus if managed => controls.focus_input(adapter),
+            Focus => self.driver.open_application(bundle),
+            NewConversation => {
+                self.driver.open_application(bundle)?;
+                controls.new_conversation_in_project(adapter)
+            }
+            SideQuestion => controls.open_side_question(adapter),
+            Browser => controls.open_browser(adapter),
+            SidePanel(open) => controls.set_side_panel_open(adapter, open),
+            Grouping(grouping) => controls.set_sidebar_grouping(adapter, grouping),
+            Archive => controls.archive_conversation(adapter),
+            CopyId => {
+                let id = controls.active_conversation_id(adapter)?;
+                self.driver
+                    .write_clipboard_plain_text_checked(&id)
+                    .map(|_| ())
+            }
+            Reasoning(action) => controls.codex_reasoning(action),
+            LiveVoice => controls.toggle_live_voice(adapter),
+            Shortcut(key, modifiers) => self.agent_shortcut(adapter, key, &modifiers),
+            PulseFn => {
+                let _ = self.driver.open_application(bundle);
+                self.pulse_apple_fn(profile_id, target)
+            }
+        }
+    }
+
+    fn agent_shortcut(&self, adapter: &str, key: u16, modifiers: &[String]) -> Result<(), String> {
+        if is_composer_shortcut_adapter(adapter) {
+            return self.managed_controls.shortcut(adapter, key, modifiers);
+        }
+        let bundle = bundle_id_for_adapter(adapter)
+            .ok_or_else(|| "blocked:unsupported_agent_adapter".to_string())?;
+        #[cfg(target_os = "macos")]
+        if D::USES_NATIVE_PIDS {
+            let pid = if bundle == "com.openai.codex" && find_pid_for_bundle_id(bundle).is_some() {
+                crate::native_ax::activate_focused_codex_window()?
+            } else {
+                self.driver.open_application(bundle)?;
+                find_pid_for_bundle_id(bundle)
+                    .ok_or_else(|| "blocked:agent_process_not_found".to_string())?
+            };
+            return self.driver.post_shortcut_to_pid(pid, key, modifiers);
+        }
+        self.driver.open_application(bundle)?;
+        self.driver.post_key_shortcut(key, modifiers, true)?;
+        self.driver.post_key_shortcut(key, modifiers, false)
+    }
     pub fn stop_owned_actions(&self) -> Result<(), String> {
         let _execution = self.execution_lock.lock().unwrap();
         let mut held = self.held_apple_fn_bindings.lock().unwrap();
@@ -3505,7 +2929,7 @@ impl<D: HostOsDriver> LiveHostActionExecutor<D> {
                 }
             }
         };
-        let stopped = self.driver.stop_owned_dictations();
+        let stopped = self.cleanup_dictations();
         released.and(stopped)
     }
 
@@ -3514,12 +2938,18 @@ impl<D: HostOsDriver> LiveHostActionExecutor<D> {
         if self.has_unconfirmed_apple_fn_release() {
             return Err("apple_fn_cleanup_unconfirmed".into());
         }
-        self.driver.start_owned_dictation(adapter)
+        if adapter == "cursor" {
+            return self.cursor_action("push-to-talk", &|| true);
+        }
+        if !self.is_accessibility_trusted() {
+            return Err("accessibility_untrusted".into());
+        }
+        self.managed_controls.start_dictation(adapter)
     }
 
     pub fn finish_owned_cursor_dictation(&self, profile: &str, binding: &str) -> HostActionReceipt {
         let _execution = self.execution_lock.lock().unwrap();
-        let operation = self.driver.stop_owned_cursor_dictation();
+        let operation = self.stop_owned_cursor_dictation();
         let (outcome, detail) = match operation {
             Ok(()) => ("executed", "cursor/dictation-stopped".to_owned()),
             Err(error) => (managed_error_outcome(&error), error),
@@ -3538,7 +2968,7 @@ impl<D: HostOsDriver> LiveHostActionExecutor<D> {
 
     pub fn stop_owned_dictations(&self) -> Result<(), String> {
         let _execution = self.execution_lock.lock().unwrap();
-        self.driver.stop_owned_dictations()
+        self.cleanup_dictations()
     }
 
     pub fn handle_apple_fn_press(
@@ -3694,7 +3124,11 @@ impl<D: HostOsDriver> LiveHostActionExecutor<D> {
 
     pub fn capture_rex_stop_target(&self) -> Option<String> {
         let _execution = self.execution_lock.try_lock().ok()?;
-        self.driver.capture_rex_stop_target()
+        #[cfg(target_os = "macos")]
+        if !self.is_isolated_environment() {
+            return crate::rex::RexControls::stop_target();
+        }
+        None
     }
 
     pub fn execute_when(
@@ -3739,7 +3173,7 @@ impl<D: HostOsDriver> LiveHostActionExecutor<D> {
                     .and_then(managed_adapter_for_bundle)
                     .filter(|adapter| is_composer_shortcut_adapter(adapter))
                 {
-                    return match self.driver.agent_shortcut(adapter, *key_code, modifiers) {
+                    return match self.agent_shortcut(adapter, *key_code, modifiers) {
                         Ok(()) => make_receipt("executed", desc.detail),
                         Err(error) => make_receipt(managed_error_outcome(&error), error),
                     };
@@ -3805,9 +3239,9 @@ impl<D: HostOsDriver> LiveHostActionExecutor<D> {
                         return make_receipt("blocked", "blocked:managed_target_mismatch".into());
                     }
                     let result = if *submit {
-                        self.driver.submit_agent_input(managed, Some(sanitized))
+                        self.managed_controls.submit(managed, Some(sanitized))
                     } else {
-                        self.driver.insert_agent_prompt(managed, sanitized)
+                        self.managed_controls.insert_prompt(managed, sanitized)
                     };
                     return match result {
                         Ok(()) => make_receipt("executed", desc.detail),
@@ -3921,12 +3355,12 @@ impl<D: HostOsDriver> LiveHostActionExecutor<D> {
                             | "subagent-open"
                     ) || model_picker_navigation_key_code(command).is_some())
                 {
-                    self.driver.resolve_default_managed_adapter(profile_id)
+                    self.resolve_default_managed_adapter(profile_id)
                 } else {
                     adapter.as_str()
                 };
                 if effective_adapter == "rex" {
-                    return match self.driver.rex_action(command, &admitted) {
+                    return match self.rex_action(command, &admitted) {
                         Ok(()) => make_receipt("executed", desc.detail),
                         Err(error) if error.starts_with("unconfirmed:") => {
                             make_receipt("unconfirmed", error)
@@ -3935,299 +3369,43 @@ impl<D: HostOsDriver> LiveHostActionExecutor<D> {
                     };
                 }
                 if effective_adapter == "cursor" {
-                    return match self.driver.cursor_action(command, &admitted) {
+                    return match self.cursor_action(command, &admitted) {
                         Ok(()) => make_receipt("executed", desc.detail),
                         Err(error) => make_receipt(managed_error_outcome(&error), error),
                     };
                 }
-                if bundle_id_for_adapter(effective_adapter).is_none() {
+                let adapter = effective_adapter;
+                let Some(bundle) = bundle_id_for_adapter(adapter) else {
                     return make_receipt("blocked", "unsupported_agent_adapter".into());
+                };
+                let Some(effect) = AgentEffect::resolve(adapter, command) else {
+                    return make_receipt("blocked", "unsupported_agent_command".into());
+                };
+                if !self.is_accessibility_trusted() {
+                    return make_receipt("blocked", "accessibility_untrusted".into());
                 }
-                if let Some(key_code) = model_picker_navigation_key_code(command) {
-                    if !self.driver.is_accessibility_trusted() {
-                        return make_receipt("blocked", "accessibility_untrusted".to_string());
-                    }
-                    return match command.trim() {
-                        "model-picker-prev" | "model-picker-next" => {
-                            match self.driver.step_model_picker(effective_adapter, key_code) {
-                                Ok(()) => make_receipt("executed", desc.detail),
-                                Err(error) => make_receipt(managed_error_outcome(&error), error),
-                            }
-                        }
-                        "model-picker-confirm" => {
-                            match self.driver.confirm_model_picker(effective_adapter) {
-                                Ok(ModelPickerConfirmResult::Confirmed) => {
-                                    make_receipt("executed", desc.detail)
-                                }
-                                Ok(ModelPickerConfirmResult::PopupAlreadyClosed) => make_receipt(
-                                    "executed",
-                                    format!("{effective_adapter}/model-picker-already-closed"),
-                                ),
-                                Err(error) => make_receipt(managed_error_outcome(&error), error),
-                            }
-                        }
-                        "subagent-prev" | "subagent-next" => {
-                            match self
-                                .driver
-                                .step_subagent_picker(effective_adapter, key_code)
-                            {
-                                Ok(()) => make_receipt("executed", desc.detail),
-                                Err(error) => make_receipt(managed_error_outcome(&error), error),
-                            }
-                        }
-                        "subagent-confirm" => {
-                            match self.driver.confirm_subagent_picker(effective_adapter) {
-                                Ok(ModelPickerConfirmResult::Confirmed) => {
-                                    make_receipt("executed", desc.detail)
-                                }
-                                Ok(ModelPickerConfirmResult::PopupAlreadyClosed) => make_receipt(
-                                    "executed",
-                                    format!("{effective_adapter}/subagent-picker-already-closed"),
-                                ),
-                                Err(error) => make_receipt(managed_error_outcome(&error), error),
-                            }
-                        }
-                        _ => match self
-                            .driver
-                            .send_model_picker_key(effective_adapter, key_code)
-                        {
-                            Ok(()) => make_receipt("executed", desc.detail),
-                            Err(error) => make_receipt(managed_error_outcome(&error), error),
-                        },
-                    };
-                }
-                if matches!(command.as_str(), "model" | "model-picker-open")
-                    && is_managed_adapter(effective_adapter)
-                {
-                    if !self.driver.is_accessibility_trusted() {
-                        return make_receipt("blocked", "accessibility_untrusted".to_string());
-                    }
-                    return match self.driver.open_model_picker(effective_adapter) {
-                        Ok(()) => make_receipt("executed", desc.detail),
-                        Err(error) => make_receipt(managed_error_outcome(&error), error),
-                    };
-                }
-                if matches!(command.as_str(), "subagent" | "subagent-open") {
-                    if !self.driver.is_accessibility_trusted() {
-                        return make_receipt("blocked", "accessibility_untrusted".to_string());
-                    }
-                    if !is_managed_adapter(effective_adapter) {
-                        return make_receipt("blocked", "subagent_picker_unavailable".into());
-                    }
-                    return match self.driver.open_subagent_picker(effective_adapter) {
-                        Ok(SubagentOpenResult::PopupOpened) => {
-                            make_receipt("executed", desc.detail)
-                        }
-                        Ok(SubagentOpenResult::OpenedDirectly) => make_receipt(
-                            "executed",
-                            format!("{effective_adapter}/subagent-opened-direct"),
-                        ),
-                        Err(error) => make_receipt(managed_error_outcome(&error), error),
-                    };
-                }
-                if command == "toggle-dictation" {
-                    if !self.driver.is_accessibility_trusted() {
-                        return make_receipt("blocked", "accessibility_untrusted".to_string());
-                    }
-                    if !is_managed_adapter(adapter) {
-                        return make_receipt("blocked", "unsupported_dictation_adapter".into());
-                    }
-                    match self.driver.toggle_dictation(adapter) {
-                        Ok(state) => make_receipt(
-                            "executed",
-                            match state {
-                                ObservedDictationState::Idle => "dictation_stopped",
-                                ObservedDictationState::Recording => "dictation_started",
-                            }
-                            .into(),
-                        ),
-                        Err(error) => make_receipt(managed_error_outcome(&error), error),
-                    }
-                } else if command == "submit" || command.starts_with("submit-prompt:") {
-                    if !self.driver.is_accessibility_trusted() {
-                        return make_receipt("blocked", "accessibility_untrusted".to_string());
-                    }
-                    let prompt = command
-                        .strip_prefix("submit-prompt:")
-                        .map(|prompt| prompt.trim_end_matches(['\r', '\n']));
-                    match self.driver.submit_agent_input(adapter, prompt) {
-                        Ok(()) => make_receipt("executed", desc.detail),
-                        Err(error) => make_receipt(managed_error_outcome(&error), error),
-                    }
-                } else if let Some(prompt) = command.strip_prefix("prompt:") {
-                    if !self.driver.is_accessibility_trusted() {
-                        return make_receipt("blocked", "accessibility_untrusted".to_string());
-                    }
-                    match self
-                        .driver
-                        .insert_agent_prompt(adapter, prompt.trim_end_matches(['\r', '\n']))
+                let mut detail = desc.detail;
+                let result = self.execute_agent_effect(
+                    adapter,
+                    bundle,
+                    effect,
+                    profile_id,
+                    &desc.target,
+                    &mut detail,
+                );
+                match result {
+                    Ok(()) => make_receipt("executed", detail),
+                    Err(error)
+                        if matches!(
+                            error.as_str(),
+                            "accessibility_untrusted"
+                                | "unsupported_dictation_adapter"
+                                | "subagent_picker_unavailable"
+                        ) =>
                     {
-                        Ok(()) => make_receipt("executed", desc.detail),
-                        Err(error) => make_receipt(managed_error_outcome(&error), error),
+                        make_receipt("blocked", error)
                     }
-                } else if let Some(scroll_req) = parse_dial_scroll_command(adapter, command) {
-                    if !self.driver.is_accessibility_trusted() {
-                        return make_receipt("blocked", "accessibility_untrusted".to_string());
-                    }
-                    match self.driver.scroll_window(&scroll_req) {
-                        Ok(()) => make_receipt("executed", desc.detail),
-                        Err(error) => make_receipt(managed_error_outcome(&error), error),
-                    }
-                } else if command == "focus-input" {
-                    if !self.driver.is_accessibility_trusted() {
-                        return make_receipt("blocked", "accessibility_untrusted".to_string());
-                    }
-                    match self.driver.focus_agent_input(adapter) {
-                        Ok(()) => make_receipt("executed", desc.detail),
-                        Err(error) => make_receipt(managed_error_outcome(&error), error),
-                    }
-                } else if command == "new-conversation-in-project" {
-                    if !self.driver.is_accessibility_trusted() {
-                        return make_receipt("blocked", "accessibility_untrusted".to_string());
-                    }
-                    match self.driver.new_conversation_in_project(adapter) {
-                        Ok(()) => make_receipt("executed", desc.detail),
-                        Err(err) => make_receipt("failed", err),
-                    }
-                } else if command == "side-question" && adapter == "antigravity" {
-                    if !self.driver.is_accessibility_trusted() {
-                        return make_receipt("blocked", "accessibility_untrusted".to_string());
-                    }
-                    match self.driver.open_side_question(adapter) {
-                        Ok(()) => make_receipt("executed", desc.detail),
-                        Err(error) => make_receipt(managed_error_outcome(&error), error),
-                    }
-                } else if command == "browser" && effective_adapter == "antigravity" {
-                    if !self.driver.is_accessibility_trusted() {
-                        return make_receipt("blocked", "accessibility_untrusted".to_string());
-                    }
-                    match self.driver.open_browser(effective_adapter) {
-                        Ok(()) => make_receipt("executed", desc.detail),
-                        Err(error) => make_receipt(managed_error_outcome(&error), error),
-                    }
-                } else if command == "open-side-panel" && effective_adapter == "antigravity" {
-                    if !self.driver.is_accessibility_trusted() {
-                        return make_receipt("blocked", "accessibility_untrusted".to_string());
-                    }
-                    match self.driver.open_side_panel(effective_adapter) {
-                        Ok(()) => make_receipt("executed", desc.detail),
-                        Err(error) => make_receipt(managed_error_outcome(&error), error),
-                    }
-                } else if command == "close-side-panel" && effective_adapter == "antigravity" {
-                    if !self.driver.is_accessibility_trusted() {
-                        return make_receipt("blocked", "accessibility_untrusted".to_string());
-                    }
-                    match self.driver.close_side_panel(effective_adapter) {
-                        Ok(()) => make_receipt("executed", desc.detail),
-                        Err(error) => make_receipt(managed_error_outcome(&error), error),
-                    }
-                } else if command == "sidebar-group-by-status" && effective_adapter == "antigravity"
-                {
-                    if !self.driver.is_accessibility_trusted() {
-                        return make_receipt("blocked", "accessibility_untrusted".to_string());
-                    }
-                    match self
-                        .driver
-                        .set_sidebar_grouping(effective_adapter, AntigravitySidebarGrouping::Status)
-                    {
-                        Ok(()) => make_receipt("executed", desc.detail),
-                        Err(error) => make_receipt(managed_error_outcome(&error), error),
-                    }
-                } else if command == "sidebar-group-by-project"
-                    && effective_adapter == "antigravity"
-                {
-                    if !self.driver.is_accessibility_trusted() {
-                        return make_receipt("blocked", "accessibility_untrusted".to_string());
-                    }
-                    match self.driver.set_sidebar_grouping(
-                        effective_adapter,
-                        AntigravitySidebarGrouping::Project,
-                    ) {
-                        Ok(()) => make_receipt("executed", desc.detail),
-                        Err(error) => make_receipt(managed_error_outcome(&error), error),
-                    }
-                } else if command == "archive-conversation" && effective_adapter == "antigravity" {
-                    if !self.driver.is_accessibility_trusted() {
-                        return make_receipt("blocked", "accessibility_untrusted".to_string());
-                    }
-                    match self.driver.archive_conversation(effective_adapter) {
-                        Ok(()) => make_receipt("executed", desc.detail),
-                        Err(error) => make_receipt(managed_error_outcome(&error), error),
-                    }
-                } else if command == "copy-conversation-id" && effective_adapter == "antigravity" {
-                    if !self.driver.is_accessibility_trusted() {
-                        return make_receipt("blocked", "accessibility_untrusted".to_string());
-                    }
-                    match self.driver.active_conversation_id(effective_adapter) {
-                        Ok(conversation_id) => {
-                            let trimmed = conversation_id.trim();
-                            if trimmed.is_empty() {
-                                make_receipt(
-                                    "blocked",
-                                    "blocked:no_active_conversation".to_string(),
-                                )
-                            } else {
-                                match self.driver.write_clipboard_plain_text_checked(trimmed) {
-                                    Ok(_) => make_receipt("executed", desc.detail),
-                                    Err(err) => make_receipt("failed", err),
-                                }
-                            }
-                        }
-                        Err(error) => make_receipt(managed_error_outcome(&error), error),
-                    }
-                } else if command == "live-voice" && adapter != "codex" {
-                    if !self.driver.is_accessibility_trusted() {
-                        return make_receipt("blocked", "accessibility_untrusted".to_string());
-                    }
-                    match self.driver.toggle_live_voice(adapter) {
-                        Ok(()) => make_receipt("executed", desc.detail),
-                        Err(err) => make_receipt(managed_error_outcome(&err), err),
-                    }
-                } else if adapter == "codex"
-                    && matches!(
-                        command.as_str(),
-                        "effort-down" | "effort-up" | "toggle-fast-mode"
-                    )
-                {
-                    if !self.driver.is_accessibility_trusted() {
-                        return make_receipt("blocked", "accessibility_untrusted".to_string());
-                    }
-                    let reasoning_action = match command.as_str() {
-                        "effort-down" => CodexReasoningAction::DecreaseEffort,
-                        "effort-up" => CodexReasoningAction::IncreaseEffort,
-                        "toggle-fast-mode" => CodexReasoningAction::ToggleFastMode,
-                        _ => unreachable!(),
-                    };
-                    match self.driver.codex_reasoning(reasoning_action) {
-                        Ok(()) => make_receipt("executed", desc.detail),
-                        Err(error) => make_receipt(managed_error_outcome(&error), error),
-                    }
-                } else if let Some((key_code, modifiers)) =
-                    native_shortcut_for_agent_command(effective_adapter, command)
-                {
-                    if !self.driver.is_accessibility_trusted() {
-                        return make_receipt("blocked", "accessibility_untrusted".to_string());
-                    }
-                    match self
-                        .driver
-                        .agent_shortcut(effective_adapter, key_code, &modifiers)
-                    {
-                        Ok(()) => make_receipt("executed", desc.detail),
-                        Err(err) => make_receipt(managed_error_outcome(&err), err),
-                    }
-                } else if matches!(command.as_str(), "dictation" | "push-to-talk") {
-                    if !self.driver.is_accessibility_trusted() {
-                        return make_receipt("blocked", "accessibility_untrusted".to_string());
-                    }
-                    if let Some(bundle_id) = bundle_id_for_adapter(adapter) {
-                        let _ = self.driver.open_application(bundle_id);
-                    }
-                    match self.pulse_apple_fn(profile_id, &desc.target) {
-                        Ok(()) => make_receipt("executed", desc.detail),
-                        Err(err) => make_receipt("failed", err),
-                    }
-                } else {
-                    make_receipt("blocked", "unsupported_agent_command".into())
+                    Err(error) => make_receipt(managed_error_outcome(&error), error),
                 }
             }
             ResolvedHostAction::FocusSession { .. } => {
@@ -4310,8 +3488,9 @@ fn legacy_submit_agent_input<D: HostOsDriver + ?Sized>(
     adapter: &str,
     prompt: Option<&str>,
 ) -> Result<(), String> {
-    driver.stop_active_dictation(adapter)?;
-    driver.focus_agent_input(adapter)?;
+    driver.open_application(
+        bundle_id_for_adapter(adapter).ok_or("blocked:unsupported_agent_adapter")?,
+    )?;
     let submit_modifiers = submit_modifiers_for_adapter(adapter);
     if let Some(prompt) = prompt {
         let snapshot = driver.snapshot_clipboard(MAX_CLIPBOARD_STASH_BYTES);
@@ -4335,7 +3514,9 @@ fn legacy_insert_agent_prompt<D: HostOsDriver + ?Sized>(
     adapter: &str,
     prompt: &str,
 ) -> Result<(), String> {
-    driver.focus_agent_input(adapter)?;
+    driver.open_application(
+        bundle_id_for_adapter(adapter).ok_or("blocked:unsupported_agent_adapter")?,
+    )?;
     let snapshot = driver.snapshot_clipboard(MAX_CLIPBOARD_STASH_BYTES);
     let written = driver.write_clipboard_plain_text_checked(prompt)?;
     let modifiers = vec!["command".to_owned()];
@@ -4357,10 +3538,6 @@ fn is_composer_shortcut_adapter(adapter: &str) -> bool {
             crate::ax_catalog::ManagedAdapter::Antigravity | crate::ax_catalog::ManagedAdapter::Dsh
         )
     )
-}
-
-fn is_managed_bundle(bundle: &str) -> bool {
-    managed_adapter_for_bundle(bundle).is_some()
 }
 
 fn managed_adapter_for_bundle(bundle: &str) -> Option<&'static str> {
@@ -5105,79 +4282,6 @@ mod serialized_effect_tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn cf_string_to_rust_rejects_mismatched_cf_type() {
-        #[link(name = "CoreFoundation", kind = "framework")]
-        unsafe extern "C" {
-            fn CFArrayCreate(
-                allocator: CFTypeRef,
-                values: *const CFTypeRef,
-                num_values: CFIndex,
-                call_backs: CFTypeRef,
-            ) -> CFArrayRef;
-        }
-        if std::env::var_os("MI_MACOS_CF_PROBE").is_some() {
-            unsafe {
-                let empty = CFArrayCreate(std::ptr::null(), std::ptr::null(), 0, std::ptr::null());
-                assert!(!empty.is_null());
-                let decoded = cf_string_to_rust(empty);
-                CFRelease(empty);
-                assert!(decoded.is_none());
-            }
-            return;
-        }
-        let exe = std::env::current_exe().unwrap();
-        let output = std::process::Command::new(exe)
-            .args([
-                "--exact",
-                "executor::serialized_effect_tests::cf_string_to_rust_rejects_mismatched_cf_type",
-            ])
-            .env("MI_MACOS_CF_PROBE", "1")
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            output.status.success() && stdout.contains("1 passed"),
-            "cf_string_to_rust on mismatched CFArray crashed or returned Some (status={:?}, stdout={stdout})",
-            output.status
-        );
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn cf_array_copy_ax_elements_releases_mismatched_ref_and_skips_non_ax_items() {
-        #[link(name = "CoreFoundation", kind = "framework")]
-        unsafe extern "C" {
-            fn CFArrayCreate(
-                allocator: CFTypeRef,
-                values: *const CFTypeRef,
-                num_values: CFIndex,
-                call_backs: CFTypeRef,
-            ) -> CFArrayRef;
-            fn CFGetRetainCount(cf: CFTypeRef) -> CFIndex;
-        }
-        unsafe {
-            let cf_str = cf_string_from_str("not-an-array");
-            assert!(!cf_str.is_null());
-            CFRetain(cf_str);
-            let before = CFGetRetainCount(cf_str);
-            let elems = cf_array_copy_ax_elements(cf_str, 16);
-            assert!(elems.is_empty());
-            assert_eq!(CFGetRetainCount(cf_str), before - 1);
-
-            let values = [cf_str];
-            let arr = CFArrayCreate(std::ptr::null(), values.as_ptr(), 1, std::ptr::null());
-            assert!(!arr.is_null());
-            let items = cf_array_copy_ax_elements(arr, 16);
-            assert!(
-                items.is_empty(),
-                "non-AXUIElement CFString item inside CFArray must be skipped"
-            );
-            CFRelease(cf_str);
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
     fn pasteboard_require_objc_object_rejects_null_mutable_array() {
         let err = macos_pasteboard::PasteboardRef::require_objc_object(
             std::ptr::null_mut(),
@@ -5233,9 +4337,6 @@ mod serialized_effect_tests {
             fn snapshot_clipboard(&self, max_bytes: usize) -> ClipboardSnapshot {
                 self.recording.snapshot_clipboard(max_bytes)
             }
-            fn write_clipboard_plain_text(&self, text: &str) -> u64 {
-                self.recording.write_clipboard_plain_text(text)
-            }
             fn write_clipboard_plain_text_checked(&self, text: &str) -> Result<u64, String> {
                 self.recording.write_clipboard_plain_text_checked(text)
             }
@@ -5244,12 +4345,6 @@ mod serialized_effect_tests {
             }
             fn open_url(&self, url: &str) -> Result<(), String> {
                 self.recording.open_url(url)
-            }
-            fn focus_agent_input(&self, adapter: &str) -> Result<(), String> {
-                self.recording.focus_agent_input(adapter)
-            }
-            fn stop_active_dictation(&self, adapter: &str) -> Result<bool, String> {
-                self.recording.stop_active_dictation(adapter)
             }
             fn scroll_window(&self, req: &DialScrollRequest) -> Result<(), String> {
                 self.recording.scroll_window(req)
@@ -5262,12 +4357,6 @@ mod serialized_effect_tests {
             }
             fn scroll_cursor_wheel(&self, dx: i32, dy: i32) -> Result<(), String> {
                 self.recording.scroll_cursor_wheel(dx, dy)
-            }
-            fn new_conversation_in_project(&self, adapter: &str) -> Result<(), String> {
-                self.recording.new_conversation_in_project(adapter)
-            }
-            fn toggle_live_voice(&self, adapter: &str) -> Result<(), String> {
-                self.recording.toggle_live_voice(adapter)
             }
         }
 
@@ -5282,7 +4371,10 @@ mod serialized_effect_tests {
             system: MacOsSystemDriver::new_isolated(),
             recording: recording.clone(),
         };
-        let executor = LiveHostActionExecutor::new(driver);
+        let executor = LiveHostActionExecutor::with_managed_controls(
+            driver,
+            ManagedAxControls::new(recording.clone()),
+        );
         let receipt = executor.execute(
             "Notes",
             "AG00",
@@ -5371,63 +4463,6 @@ mod serialized_effect_tests {
             200.0,
         );
         assert_eq!(c_slow.count, 1);
-    }
-
-    #[test]
-    fn antigravity_chinese_new_conversation_target_resolves_active_project() {
-        let nodes = vec![
-            AntigravitySidebarAxNode {
-                index: 1,
-                role: "AXButton".into(),
-                title: "项目管理".into(),
-                description: String::new(),
-            },
-            AntigravitySidebarAxNode {
-                index: 2,
-                role: "AXButton".into(),
-                title: "alpha".into(),
-                description: String::new(),
-            },
-            AntigravitySidebarAxNode {
-                index: 3,
-                role: "AXButton".into(),
-                title: "项目选项".into(),
-                description: String::new(),
-            },
-            AntigravitySidebarAxNode {
-                index: 4,
-                role: "AXButton".into(),
-                title: String::new(),
-                description: "在项目中新建对话".into(),
-            },
-            AntigravitySidebarAxNode {
-                index: 5,
-                role: "AXButton".into(),
-                title: "micro-input".into(),
-                description: String::new(),
-            },
-            AntigravitySidebarAxNode {
-                index: 6,
-                role: "AXLink".into(),
-                title: "在项目中新建对话".into(),
-                description: String::new(),
-            },
-        ];
-
-        assert_eq!(
-            select_antigravity_new_conversation_target("micro-input - Antigravity", &nodes),
-            AntigravityNewConversationTarget::ActiveProject {
-                project_label: "micro-input".into(),
-                node_index: 6,
-            }
-        );
-        assert_eq!(
-            select_antigravity_new_conversation_target("Other - Antigravity", &nodes),
-            AntigravityNewConversationTarget::FirstVisibleProject {
-                project_label: Some("alpha".into()),
-                node_index: 4,
-            }
-        );
     }
 
     #[test]

@@ -27,9 +27,7 @@ pub use codex_sessions::{
 };
 pub use diagnostics::{write_private_json, DiagnosticRedactor};
 pub use executor::{
-    is_antigravity_new_conversation_control, is_bundle_frontmost, is_bundle_running,
-    parse_pid_from_lsappinfo_output, redact_home_path, select_antigravity_new_conversation_target,
-    submit_modifiers_for_adapter, AntigravityNewConversationTarget, AntigravitySidebarAxNode,
+    is_bundle_frontmost, is_bundle_running, redact_home_path, submit_modifiers_for_adapter,
     ClipboardItemSnapshot, ClipboardSnapshot, DialScrollRequest, EventMaskError, HeldInputId,
     HostActionReceipt, HostOsDriver, LiveHostActionExecutor, MacOsSystemDriver, MouseButtonKind,
     RecordedOsEvent, RecordingOsDriver, SafeEventMask, SimulatedHostActionExecutor,

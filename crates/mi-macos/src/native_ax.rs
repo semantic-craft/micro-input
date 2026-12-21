@@ -777,6 +777,7 @@ mod macos {
     enum ObservationPurpose {
         Controls,
         AntigravityControls,
+        ProjectSidebar,
         Sessions,
         SessionDocuments,
     }
@@ -949,6 +950,8 @@ mod macos {
         let session_container = purpose == ObservationPurpose::Sessions
             && !children.is_empty()
             && matches!(role.as_str(), "AXGroup" | "AXScrollArea" | "AXList");
+        let project_container =
+            purpose == ObservationPurpose::ProjectSidebar && !children.is_empty();
         let names: &[&str] = match purpose {
             ObservationPurpose::Controls | ObservationPurpose::AntigravityControls
                 if labeled_input =>
@@ -968,7 +971,16 @@ mod macos {
             {
                 &["AXDescription", "AXTitle", "AXEnabled"]
             }
-            ObservationPurpose::AntigravityControls if role == "AXWebArea" => &["AXURL", "AXTitle"],
+            ObservationPurpose::ProjectSidebar
+                if matches!(role.as_str(), "AXButton" | "AXLink") =>
+            {
+                &["AXDescription", "AXTitle", "AXHelp", "AXEnabled"]
+            }
+            ObservationPurpose::AntigravityControls | ObservationPurpose::ProjectSidebar
+                if role == "AXWebArea" =>
+            {
+                &["AXURL", "AXTitle"]
+            }
             ObservationPurpose::Sessions if role == "AXLink" => {
                 &["AXDescription", "AXTitle", "AXEnabled", "AXURL"]
             }
@@ -977,6 +989,9 @@ mod macos {
             }
             ObservationPurpose::Sessions if role == "AXStaticText" => &["AXValue", "AXEnabled"],
             ObservationPurpose::Sessions if session_container => &["AXDescription", "AXTitle"],
+            ObservationPurpose::ProjectSidebar if project_container => {
+                &["AXDescription", "AXTitle", "AXHelp"]
+            }
             ObservationPurpose::Sessions | ObservationPurpose::SessionDocuments
                 if role == "AXWebArea" =>
             {
@@ -1033,7 +1048,33 @@ mod macos {
                 }
                 data.pressable = button && actions()?.iter().any(|action| action == "AXPress");
             }
-            ObservationPurpose::AntigravityControls if data.role == "AXWebArea" => {
+            ObservationPurpose::ProjectSidebar
+                if matches!(data.role.as_str(), "AXButton" | "AXLink") =>
+            {
+                let desc = lenient_text_attribute(attrs.next().flatten())?.unwrap_or_default();
+                let title = lenient_text_attribute(attrs.next().flatten())?.unwrap_or_default();
+                let help = lenient_text_attribute(attrs.next().flatten())?.unwrap_or_default();
+                if [&desc, &title, &help]
+                    .iter()
+                    .any(|s| crate::antigravity_ax_labels::is_chat_transcript_region(s))
+                {
+                    data.children.clear();
+                }
+                let description = if desc.trim().is_empty() { help } else { desc };
+                data.enabled = bool_attribute(attrs.next().flatten())?.unwrap_or(true);
+                data.label =
+                    if crate::antigravity_ax_labels::is_new_conversation_in_project(&description) {
+                        description
+                    } else {
+                        title
+                    };
+                data.pressable = data.enabled
+                    && crate::antigravity_ax_labels::is_new_conversation_in_project(&data.label)
+                    && actions()?.iter().any(|a| a == "AXPress");
+            }
+            ObservationPurpose::AntigravityControls | ObservationPurpose::ProjectSidebar
+                if data.role == "AXWebArea" =>
+            {
                 data.url = attrs
                     .next()
                     .flatten()
@@ -1042,6 +1083,8 @@ mod macos {
                 let title = lenient_text_attribute(attrs.next().flatten())?;
                 if !is_antigravity_hub_web_area(data.url.as_deref(), title.as_deref()) {
                     data.children.clear();
+                } else if purpose == ObservationPurpose::ProjectSidebar {
+                    data.label = title.unwrap_or_default();
                 }
             }
             ObservationPurpose::Sessions if data.role == "AXLink" => {
@@ -1080,16 +1123,17 @@ mod macos {
                 data.enabled = bool_attribute(attrs.next().flatten())?.unwrap_or(true);
                 data.pressable = false;
             }
-            ObservationPurpose::Sessions if session_container => {
-                let desc = lenient_text_attribute(attrs.next().flatten())?;
-                let title = lenient_text_attribute(attrs.next().flatten())?;
-                let is_chat_transcript_region = |text: Option<&str>| {
-                    text.is_some_and(crate::antigravity_ax_labels::is_chat_transcript_region)
-                };
-                if is_chat_transcript_region(desc.as_deref())
-                    || is_chat_transcript_region(title.as_deref())
-                {
-                    data.children.clear();
+            ObservationPurpose::Sessions | ObservationPurpose::ProjectSidebar
+                if session_container || project_container =>
+            {
+                for value in attrs {
+                    if lenient_text_attribute(value)?
+                        .as_deref()
+                        .is_some_and(crate::antigravity_ax_labels::is_chat_transcript_region)
+                    {
+                        data.children.clear();
+                        break;
+                    }
                 }
             }
             ObservationPurpose::Sessions | ObservationPurpose::SessionDocuments
@@ -3208,6 +3252,7 @@ mod macos {
 
     #[derive(Debug, Default)]
     pub struct NativeAxProvider {
+        project_sidebar: Option<ManagedWindowIdentity>,
         target: Option<Target>,
         retained_targets: Vec<Target>,
         elements: Vec<Owned>,
@@ -3831,6 +3876,11 @@ mod macos {
             id: u64,
         ) -> Result<(ManagedControl, Owned), String> {
             let window = self.read(target)?;
+            if self.project_sidebar.as_ref() == Some(target)
+                && crate::managed_controls::project_conversation_control(&window) != Some(id)
+            {
+                return Err(blocked("project_target_changed"));
+            }
             let control = window
                 .controls
                 .into_iter()
@@ -3994,6 +4044,7 @@ mod macos {
             activation: WindowActivationPolicy,
         ) -> Result<(ManagedWindowIdentity, Owned), String> {
             let captured = CapturedWindow::capture(bundle_id, true)?;
+            self.project_sidebar = None;
             let pid = captured.pid;
             let window = captured.element.clone();
             self.elements.clear();
@@ -4230,9 +4281,15 @@ mod macos {
             let (identity, window) = self.register_captured_window(bundle_id, activation)?;
             let pid = identity.pid;
             let window_id = identity.window_id;
+            if scope == CaptureScope::ProjectSidebar {
+                if bundle_id != ManagedAdapter::Antigravity.bundle_id() {
+                    return Err(blocked("unsupported_project_navigation"));
+                }
+                self.project_sidebar = Some(identity.clone());
+            }
             let snapshot = self.read(&identity)?;
             let require_focused_pane = match scope {
-                CaptureScope::FullWindow => return Ok(snapshot),
+                CaptureScope::FullWindow | CaptureScope::ProjectSidebar => return Ok(snapshot),
                 CaptureScope::FocusedPane | CaptureScope::Scroll => true,
                 CaptureScope::WindowKey => false,
             };
@@ -4353,6 +4410,32 @@ mod macos {
                 .ok_or_else(|| blocked("ax_target_missing"))?
                 .scope
                 .clone();
+            if self.project_sidebar.as_ref() == Some(target) {
+                let observation = observe_window(scope, ObservationPurpose::ProjectSidebar)?;
+                let mut controls = Vec::with_capacity(observation.nodes.len());
+                for node in observation.nodes {
+                    controls.push(ManagedControl {
+                        // Only actionable elements need a stable AX identity across reads.
+                        id: if node.data.pressable {
+                            self.register(&node.element)?
+                        } else {
+                            0
+                        },
+                        role: node.data.role,
+                        label: node.data.label,
+                        enabled: node.data.enabled,
+                        pressable: node.data.pressable,
+                        focused: false,
+                        editable: false,
+                        expanded: None,
+                    });
+                }
+                self.validate(target)?;
+                return Ok(ManagedWindow {
+                    identity: target.clone(),
+                    controls,
+                });
+            }
             let purpose = if target.bundle_id == ManagedAdapter::Antigravity.bundle_id() {
                 ObservationPurpose::AntigravityControls
             } else {
@@ -4399,7 +4482,9 @@ mod macos {
             })
         }
         fn press(&mut self, target: &ManagedWindowIdentity, control: u64) -> Result<(), String> {
-            let (control, element) = self.checked_control(target, control)?;
+            let checked = self.checked_control(target, control);
+            self.project_sidebar = None;
+            let (control, element) = checked?;
             if !control.enabled || !control.pressable {
                 return Err(blocked("ax_control_not_pressable"));
             }
@@ -6135,6 +6220,50 @@ mod macos {
                     (&raw const kCFTypeArrayCallBacks).cast(),
                 ))
             }
+        }
+
+        #[test]
+        fn project_sidebar_reads_help_and_hub_title_and_skips_transcript_and_guest() {
+            let observation = observe_tree_once(
+                Owned::text("hub").unwrap(),
+                Instant::now() + Duration::from_secs(1),
+                |element| {
+                    let id = element.string().unwrap();
+                    read_observed_node(
+                        ObservationPurpose::ProjectSidebar,
+                        |names| {
+                            Ok(names
+                                .iter()
+                                .map(|name| match (id.as_str(), *name) {
+                                    ("hub" | "guest", "AXRole") => Owned::text("AXWebArea"),
+                                    ("hub", "AXTitle") => Owned::text("demo - Antigravity"),
+                                    ("hub", "AXChildren") => {
+                                        ax_array(&["project", "new", "chat", "guest"])
+                                    }
+                                    ("guest", "AXURL") => Owned::text("https://example.org"),
+                                    ("guest" | "chat", "AXChildren") => ax_array(&["forbidden"]),
+                                    ("chat", "AXRole") => Owned::text("AXGroup"),
+                                    ("chat", "AXHelp") => Owned::text("Conversation turns"),
+                                    ("project", "AXRole") => Owned::text("AXButton"),
+                                    ("project", "AXTitle") => Owned::text("demo"),
+                                    ("new", "AXRole") => Owned::text("AXLink"),
+                                    ("new", "AXHelp") => Owned::text("在项目中新建对话"),
+                                    ("forbidden", _) => panic!("must prune unrelated descendants"),
+                                    _ => None,
+                                })
+                                .collect())
+                        },
+                        |_| unreachable!(),
+                        || Ok(vec!["AXPress".into()]),
+                    )
+                },
+            )
+            .unwrap();
+            let nodes = observation.nodes;
+            assert_eq!(nodes[0].data.label, "demo - Antigravity");
+            assert_eq!(nodes[1].data.label, "demo");
+            assert_eq!(nodes[2].data.label, "在项目中新建对话");
+            assert!(nodes[2].data.pressable);
         }
 
         #[test]

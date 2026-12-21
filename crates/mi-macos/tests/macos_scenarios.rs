@@ -363,39 +363,6 @@ fn test_live_host_action_executor_apple_fn_paste_submit_and_macro_trust() {
         "antigravity submit must send Cmd+Enter"
     );
 
-    let new_project_chat_action = ResolvedHostAction::AgentCommand {
-        adapter: "antigravity".to_string(),
-        command: "new-conversation-in-project".to_string(),
-    };
-    let new_project_chat_receipt =
-        executor.execute("Antigravity", "AG10", &new_project_chat_action);
-    assert_eq!(new_project_chat_receipt.outcome, "executed");
-    assert_eq!(
-        new_project_chat_receipt.detail,
-        "antigravity/new-conversation-in-project"
-    );
-    assert!(
-        driver.events().iter().any(
-            |e| matches!(e, RecordedOsEvent::NewConversationInProject(a) if a == "antigravity")
-        ),
-        "new-conversation-in-project must invoke driver new_conversation_in_project"
-    );
-
-    let side_question_action = ResolvedHostAction::AgentCommand {
-        adapter: "antigravity".to_string(),
-        command: "side-question".to_string(),
-    };
-    let side_question_receipt = executor.execute("Antigravity", "AG09", &side_question_action);
-    assert_eq!(side_question_receipt.outcome, "executed");
-    assert_eq!(side_question_receipt.detail, "antigravity/side-question");
-    assert!(
-        driver
-            .events()
-            .iter()
-            .any(|e| matches!(e, RecordedOsEvent::OpenSideQuestion(a) if a == "antigravity")),
-        "side-question must invoke driver open_side_question"
-    );
-
     driver.set_accessibility_trusted(false);
     let macro_action = ResolvedHostAction::MacroSequence {
         events: vec![
@@ -561,103 +528,8 @@ fn test_four_synthetic_scenarios_match_verify_offline_contracts() {
 }
 
 #[test]
-fn antigravity_new_conversation_target_selector_matches_active_project_or_falls_back() {
-    use mi_macos::{
-        select_antigravity_new_conversation_target, AntigravityNewConversationTarget,
-        AntigravitySidebarAxNode,
-    };
-
-    let nodes = vec![
-        AntigravitySidebarAxNode {
-            index: 0,
-            role: "AXButton".into(),
-            title: "agent-fleet".into(),
-            description: String::new(),
-        },
-        AntigravitySidebarAxNode {
-            index: 1,
-            role: "AXPopUpButton".into(),
-            title: String::new(),
-            description: "Project options".into(),
-        },
-        AntigravitySidebarAxNode {
-            index: 2,
-            role: "AXLink".into(),
-            title: String::new(),
-            description: "New Conversation in Project".into(),
-        },
-        AntigravitySidebarAxNode {
-            index: 3,
-            role: "AXButton".into(),
-            title: "responsay-macos".into(),
-            description: String::new(),
-        },
-        AntigravitySidebarAxNode {
-            index: 4,
-            role: "AXPopUpButton".into(),
-            title: String::new(),
-            description: "Project options".into(),
-        },
-        AntigravitySidebarAxNode {
-            index: 5,
-            role: "AXLink".into(),
-            title: String::new(),
-            description: "New Conversation in Project".into(),
-        },
-        AntigravitySidebarAxNode {
-            index: 6,
-            role: "AXButton".into(),
-            title: "micro-input".into(),
-            description: String::new(),
-        },
-        AntigravitySidebarAxNode {
-            index: 7,
-            role: "AXPopUpButton".into(),
-            title: String::new(),
-            description: "Project options".into(),
-        },
-        AntigravitySidebarAxNode {
-            index: 8,
-            role: "AXLink".into(),
-            title: String::new(),
-            description: "New Conversation in Workspace".into(),
-        },
-    ];
-
-    assert_eq!(
-        select_antigravity_new_conversation_target(
-            "Product Architecture Alignment And Analysis - responsay-macos - Antigravity",
-            &nodes
-        ),
-        AntigravityNewConversationTarget::ActiveProject {
-            project_label: "responsay-macos".into(),
-            node_index: 5,
-        }
-    );
-    assert_eq!(
-        select_antigravity_new_conversation_target("micro-input - Antigravity", &nodes),
-        AntigravityNewConversationTarget::ActiveProject {
-            project_label: "micro-input".into(),
-            node_index: 8,
-        }
-    );
-    assert_eq!(
-        select_antigravity_new_conversation_target("Standalone Chat - Antigravity", &nodes),
-        AntigravityNewConversationTarget::FirstVisibleProject {
-            project_label: Some("agent-fleet".into()),
-            node_index: 2,
-        }
-    );
-    assert_eq!(
-        select_antigravity_new_conversation_target("Antigravity", &[]),
-        AntigravityNewConversationTarget::FallbackShortcutCmdN
-    );
-}
-
-#[test]
 fn antigravity_live_voice_does_not_map_to_dictation_shortcut_ctrl_m() {
     use mi_macos::executor::native_shortcut_for_agent_command;
-    use mi_macos::parse_pid_from_lsappinfo_output;
 
     assert_eq!(
         native_shortcut_for_agent_command("antigravity", "dictation"),
@@ -678,63 +550,6 @@ fn antigravity_live_voice_does_not_map_to_dictation_shortcut_ctrl_m() {
         Some((0x11, vec!["command".to_string()])),
         "dsh-desktop/browser shortcut must remain intact"
     );
-
-    let driver = RecordingOsDriver::new(true);
-    let executor = LiveHostActionExecutor::new(driver.clone());
-    let browser_action = ResolvedHostAction::AgentCommand {
-        adapter: "antigravity".to_string(),
-        command: "browser".to_string(),
-    };
-    let browser_receipt = executor.execute("Antigravity", "AG08", &browser_action);
-    assert_eq!(browser_receipt.outcome, "executed");
-    assert_eq!(browser_receipt.detail, "antigravity/browser");
-    assert!(
-        driver
-            .events()
-            .iter()
-            .any(|e| matches!(e, RecordedOsEvent::OpenBrowser(a) if a == "antigravity")),
-        "antigravity/browser must invoke driver open_browser"
-    );
-    assert!(
-        !driver
-            .events()
-            .iter()
-            .any(|e| matches!(e, RecordedOsEvent::PostKeyShortcut { key_code: 0x0B, .. })),
-        "antigravity/browser must never fall back to Cmd+Shift+B (0x0B)"
-    );
-
-    let live_voice_action = ResolvedHostAction::AgentCommand {
-        adapter: "antigravity".to_string(),
-        command: "live-voice".to_string(),
-    };
-    let receipt = executor.execute("Antigravity", "AG06", &live_voice_action);
-    assert_eq!(receipt.outcome, "executed");
-    assert_eq!(receipt.detail, "antigravity/live-voice");
-    assert!(
-        !driver
-            .events()
-            .iter()
-            .any(|e| matches!(e, RecordedOsEvent::PostKeyShortcut { key_code: 0x2E, .. })),
-        "executing antigravity/live-voice must never post Ctrl+M (0x2E) dictation shortcut"
-    );
-    assert!(
-        driver
-            .events()
-            .contains(&RecordedOsEvent::ToggleLiveVoice("antigravity".to_string())),
-        "must record ToggleLiveVoice event for antigravity"
-    );
-
-    assert_eq!(
-        parse_pid_from_lsappinfo_output("\"pid\"=3582\n"),
-        Some(3582)
-    );
-    assert_eq!(
-        parse_pid_from_lsappinfo_output(
-            "bundleID=[ NULL ] asn=[ 0x0,0x44044 ] ... pid = 3582 !cgsConnection\n"
-        ),
-        Some(3582)
-    );
-    assert_eq!(parse_pid_from_lsappinfo_output("no pid here"), None);
 }
 
 #[test]
@@ -947,37 +762,7 @@ fn retired_agent_actions_are_blocked_and_chatgpt_fallback_remains_targeted() {
 }
 
 #[test]
-fn codex_dial_reasoning_and_fast_mode_actions_route_through_live_host_action_executor() {
-    let driver = RecordingOsDriver::new(true);
-    let executor = LiveHostActionExecutor::new(driver.clone());
-
-    for (command, expected_action) in [
-        (
-            "effort-down",
-            mi_macos::CodexReasoningAction::DecreaseEffort,
-        ),
-        ("effort-up", mi_macos::CodexReasoningAction::IncreaseEffort),
-        (
-            "toggle-fast-mode",
-            mi_macos::CodexReasoningAction::ToggleFastMode,
-        ),
-    ] {
-        let action = ResolvedHostAction::AgentCommand {
-            adapter: "codex".to_string(),
-            command: command.to_string(),
-        };
-        let receipt = executor.execute("Codex", "AG00", &action);
-        assert_eq!(
-            receipt.outcome, "executed",
-            "{command} receipt detail: {}",
-            receipt.detail
-        );
-        assert_eq!(receipt.detail, format!("codex/{command}"));
-        assert!(driver
-            .events()
-            .contains(&RecordedOsEvent::CodexReasoning(expected_action)));
-    }
-
+fn codex_dial_reasoning_requires_accessibility() {
     let untrusted_driver = RecordingOsDriver::new(false);
     let untrusted_executor = LiveHostActionExecutor::new(untrusted_driver);
     let action = ResolvedHostAction::AgentCommand {

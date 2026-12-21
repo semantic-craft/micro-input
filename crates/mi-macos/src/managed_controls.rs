@@ -87,6 +87,8 @@ pub enum WindowActivationPolicy {
 pub enum CaptureScope {
     FocusedPane,
     FullWindow,
+    /// Ordered sidebar nodes, including project headings and the hub title.
+    ProjectSidebar,
     Scroll,
     /// Prefer the focused pane, but allow window-wide shortcuts when ambiguous.
     WindowKey,
@@ -1589,6 +1591,29 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
         }
     }
 
+    pub fn new_conversation_in_project(&self, adapter: &str) -> Result<(), String> {
+        match ManagedAdapter::parse(adapter) {
+            Some(ManagedAdapter::Antigravity) => {
+                let mut provider = self
+                    .provider
+                    .lock()
+                    .map_err(|_| blocked("ax_lock_poisoned"))?;
+                let window = capture(
+                    &mut *provider,
+                    ManagedAdapter::Antigravity,
+                    CaptureScope::ProjectSidebar,
+                    InteractiveBringToFront,
+                )?;
+                if let Some(id) = project_conversation_control(&window) {
+                    return provider.press(&window.identity, id);
+                }
+            }
+            Some(ManagedAdapter::Dsh) => {}
+            _ => return Err(blocked("unsupported_project_navigation")),
+        }
+        self.shortcut(adapter, crate::executor::KEY_CODE_N, &["command".into()])
+    }
+
     pub fn archive_conversation(&self, adapter: &str) -> Result<(), String> {
         if adapter != "antigravity" {
             return Err(blocked("unsupported_agent_adapter"));
@@ -2601,6 +2626,46 @@ pub fn managed_adapter(adapter: &str) -> Result<ManagedAdapter, String> {
 
 pub fn blocked(reason: &str) -> String {
     format!("blocked:{reason}")
+}
+
+pub(crate) fn project_conversation_control(window: &ManagedWindow) -> Option<u64> {
+    let title = window
+        .controls
+        .iter()
+        .find(|c| c.role == "AXWebArea" && !c.label.trim().is_empty())
+        .map_or(window.identity.title.as_str(), |c| c.label.as_str());
+    let stem = title.trim().strip_suffix(" - Antigravity").map(str::trim);
+    let mut project: Option<(&str, usize)> = None;
+    let mut first = None;
+    let mut best = None;
+    for (index, control) in window.controls.iter().enumerate() {
+        let label = control.label.trim();
+        if matches!(control.role.as_str(), "AXLink" | "AXButton")
+            && ag::is_new_conversation_in_project(label)
+        {
+            // Resolve the project before testing availability. A disabled active
+            // project must never redirect the press to another project.
+            first.get_or_insert(control);
+            if let (Some(stem), Some((name, pos))) = (stem, project) {
+                if index - pos <= 6
+                    && (stem == name || stem.ends_with(&format!(" - {name}")))
+                    && best.is_none_or(|(len, _)| name.len() >= len)
+                {
+                    best = Some((name.len(), control));
+                }
+            }
+        } else if control.role == "AXButton"
+            && !label.is_empty()
+            && !ag::is_sidebar_section_header(label)
+            && !ag::is_project_options(label)
+        {
+            project = Some((label, index));
+        }
+    }
+    best.map(|(_, control)| control)
+        .or(first)
+        .filter(|c| c.enabled && c.pressable)
+        .map(|c| c.id)
 }
 
 fn validate_target(target: &ManagedWindowIdentity, bundle: &str) -> Result<(), String> {
