@@ -159,6 +159,8 @@ impl WorkbenchStore {
             return;
         }
         let tx = self.hardware_event_tx.clone();
+        let beats = self.live_heartbeats.clone();
+        let foreground = self.shared_foreground_bundle_id();
         let epoch_source = Arc::clone(&self.lifecycle_epoch);
         let live_source = Arc::clone(&self.live_session_source);
         std::thread::spawn(move || {
@@ -178,53 +180,53 @@ impl WorkbenchStore {
                     lock.lock().unwrap().generation
                 };
                 let epoch = epoch_source.load(Ordering::Acquire);
+                let bundle = foreground.read().unwrap_or_else(|e| e.into_inner()).clone();
+                let check_ag_focus = bundle
+                    .as_deref()
+                    .is_none_or(|id| id.eq_ignore_ascii_case("com.google.antigravity"));
                 let ag_update = poll_antigravity_daemon_candidates_with_liveness_cached(
                     &mut seen_running_ids,
                     &mut completed_transition_watermarks,
                     &mut liveness,
                     &mut ag_cache,
+                    check_ag_focus,
                 );
-                let now = Instant::now();
                 let ag_active = match ag_update {
                     AntigravityPollUpdate::Replace(ag_catalog) => {
-                        let emission = ag_emitter.observe(ag_catalog.as_ref(), now);
-                        let active = emission.ag_needs_fast_poll(ag_catalog.as_ref());
-                        if emission != CatalogEmission::Skip {
-                            if tx
-                                .send(HardwareLoopEvent::LiveCandidatesUpdated {
-                                    epoch,
-                                    source: LiveSessionSource::Antigravity,
-                                    catalog: ag_catalog,
-                                })
-                                .is_err()
-                            {
-                                break;
-                            }
-                            if emission == CatalogEmission::Keepalive {
-                                mi_macos::perf::inc_ag_keepalive_emits();
-                            }
-                        }
-                        active
+                        let Ok(emission) = ag_emitter.publish(
+                            &tx,
+                            &beats,
+                            LiveSessionSource::Antigravity,
+                            epoch,
+                            ag_catalog,
+                            liveness.disconnect.is_none(),
+                        ) else {
+                            break;
+                        };
+                        emission.ag_needs_fast_poll(ag_emitter.last_catalog.as_ref())
                     }
                     AntigravityPollUpdate::KeepExisting => true,
                 };
-                let codex_frontmost = mi_macos::is_bundle_frontmost("com.openai.codex");
+                let codex_frontmost = bundle.as_deref().map_or_else(
+                    || mi_macos::is_bundle_frontmost("com.openai.codex"),
+                    |id| id.eq_ignore_ascii_case("com.openai.codex"),
+                );
                 let codex_catalog =
                     poll_codex_session_candidates_cached(&mut codex_cache, codex_frontmost);
                 let codex_active =
                     catalog_has_active_candidates(codex_catalog.as_ref(), codex_frontmost);
-                let now = Instant::now();
-                if codex_emitter.should_emit(codex_catalog.as_ref(), now) {
-                    if tx
-                        .send(HardwareLoopEvent::LiveCandidatesUpdated {
-                            epoch,
-                            source: LiveSessionSource::Codex,
-                            catalog: codex_catalog,
-                        })
-                        .is_err()
-                    {
-                        break;
-                    }
+                if codex_emitter
+                    .publish(
+                        &tx,
+                        &beats,
+                        LiveSessionSource::Codex,
+                        epoch,
+                        codex_catalog,
+                        true,
+                    )
+                    .is_err()
+                {
+                    break;
                 }
                 if tx.is_closed() {
                     break;
@@ -245,7 +247,6 @@ impl WorkbenchStore {
 
 const LIVE_POLLER_ACTIVE_INTERVAL: Duration = Duration::from_millis(1500);
 const LIVE_POLLER_IDLE_INTERVAL: Duration = Duration::from_millis(4000);
-const LIVE_CATALOG_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(4);
 
 pub(super) fn live_poller_wait_interval(ag_active: bool, codex_active: bool) -> Duration {
     if ag_active || codex_active {
@@ -286,15 +287,14 @@ pub(super) fn catalog_semantically_eq(
 
 #[derive(Debug, Default)]
 pub(super) struct LiveCatalogEmitter {
-    has_emitted: bool,
+    last_epoch: Option<u64>,
     last_catalog: Option<NavigationCatalog>,
-    last_emitted_at: Option<Instant>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum CatalogEmission {
+pub(super) enum CatalogEmission {
     Changed,
-    Keepalive,
+    Republish,
     Skip,
 }
 
@@ -306,29 +306,45 @@ impl CatalogEmission {
 }
 
 impl LiveCatalogEmitter {
-    fn should_emit(&mut self, incoming: Option<&NavigationCatalog>, now: Instant) -> bool {
-        self.observe(incoming, now) != CatalogEmission::Skip
-    }
-
-    fn observe(&mut self, incoming: Option<&NavigationCatalog>, now: Instant) -> CatalogEmission {
-        let changed =
-            !self.has_emitted || !catalog_semantically_eq(self.last_catalog.as_ref(), incoming);
-        let keepalive_due = !changed
-            && incoming.is_some()
-            && self.last_emitted_at.is_none_or(|prev| {
-                now.saturating_duration_since(prev) >= LIVE_CATALOG_KEEPALIVE_INTERVAL
-            });
-        if changed {
-            self.has_emitted = true;
+    fn observe(&mut self, incoming: Option<&NavigationCatalog>, epoch: u64) -> CatalogEmission {
+        let previous = self.last_epoch.replace(epoch);
+        if previous.is_none() || !catalog_semantically_eq(self.last_catalog.as_ref(), incoming) {
             self.last_catalog = incoming.cloned();
-            self.last_emitted_at = Some(now);
             CatalogEmission::Changed
-        } else if keepalive_due {
-            self.last_emitted_at = Some(now);
-            CatalogEmission::Keepalive
+        } else if previous != Some(epoch) {
+            CatalogEmission::Republish
         } else {
             CatalogEmission::Skip
         }
+    }
+
+    pub(super) fn publish(
+        &mut self,
+        tx: &RuntimeInbox,
+        beats: &session_navigation::LiveHeartbeats,
+        source: LiveSessionSource,
+        epoch: u64,
+        catalog: Option<NavigationCatalog>,
+        successful: bool,
+    ) -> Result<CatalogEmission, ()> {
+        let mut emission = self.observe(catalog.as_ref(), epoch);
+        // A synthetic disconnect row is publishable, but is not an observation.
+        if let Some(c) = catalog.as_ref().filter(|_| successful) {
+            if beats.refresh(source, c.observed_at, emission == CatalogEmission::Skip) {
+                emission = CatalogEmission::Republish;
+            }
+        }
+        if emission != CatalogEmission::Skip {
+            tx.send(HardwareLoopEvent::LiveCandidatesUpdated {
+                epoch,
+                source,
+                catalog,
+            })?;
+            if emission == CatalogEmission::Republish {
+                mi_macos::perf::inc_ag_keepalive_emits();
+            }
+        }
+        Ok(emission)
     }
 }
 
@@ -1285,11 +1301,12 @@ pub(super) fn poll_antigravity_daemon_candidates_with_liveness_cached(
     completed_transition_watermarks: &mut BTreeMap<String, String>,
     tracker: &mut AntigravityLivenessTracker,
     cache: &mut AntigravityPollCache,
+    check_focus: bool,
 ) -> AntigravityPollUpdate {
     let poll_result = poll_antigravity_daemon_candidates_with_frontmost_cached(
         seen_running_ids,
         completed_transition_watermarks,
-        true,
+        check_focus,
         Some(cache),
     );
     let now_instant = Instant::now();
@@ -1394,6 +1411,7 @@ fn poll_antigravity_daemon_candidates_with_frontmost_cached(
                 if suppress_frontmost {
                     focus.window_changed(instance.pid)
                 } else {
+                    *focus = Default::default();
                     None
                 }
             },
@@ -2145,7 +2163,7 @@ mod liveness_tests {
     }
 
     #[test]
-    fn live_catalog_emitter_deduplicates_unchanged_polls_and_emits_keepalive_before_ttl() {
+    fn live_catalog_emitter_skips_unchanged_polls_beyond_ttl() {
         let t0 = Instant::now();
         let make_cat = |phase: FourAppSessionKind| NavigationCatalog {
             instance: CatalogInstance::Antigravity(AntigravityInstance {
@@ -2161,37 +2179,24 @@ mod liveness_tests {
         };
 
         let mut emitter = LiveCatalogEmitter::default();
-        assert!(emitter.should_emit(None, t0));
-        assert!(
-            !emitter.should_emit(None, t0 + Duration::from_secs(30)),
-            "repeated None catalogs must not re-emit keepalives"
+        assert_eq!(emitter.observe(None, 0), CatalogEmission::Changed);
+        assert_eq!(emitter.observe(None, 0), CatalogEmission::Skip);
+        let mut idle_cat = make_cat(FourAppSessionKind::Idle);
+        assert_eq!(
+            emitter.observe(Some(&idle_cat), 0),
+            CatalogEmission::Changed
         );
-
-        let idle_cat = make_cat(FourAppSessionKind::Idle);
-        assert!(emitter.should_emit(Some(&idle_cat), t0 + Duration::from_secs(31)));
-        assert!(
-            !emitter.should_emit(Some(&idle_cat), t0 + Duration::from_secs(33)),
-            "unchanged catalog before keepalive threshold must be deduplicated"
-        );
-        assert!(
-            emitter.should_emit(
-                Some(&idle_cat),
-                t0 + Duration::from_secs(31) + LIVE_CATALOG_KEEPALIVE_INTERVAL
-            ),
-            "unchanged non-empty catalog must emit keepalive before CATALOG_TTL expires"
-        );
-
+        idle_cat.observed_at += Duration::from_secs(14);
+        assert_eq!(emitter.observe(Some(&idle_cat), 0), CatalogEmission::Skip);
         let working_cat = make_cat(FourAppSessionKind::Working);
-        assert!(
-            emitter.should_emit(
-                Some(&working_cat),
-                t0 + Duration::from_secs(31)
-                    + LIVE_CATALOG_KEEPALIVE_INTERVAL
-                    + Duration::from_millis(500)
-            ),
-            "phase transition must emit immediately without waiting for keepalive"
+        assert_eq!(
+            emitter.observe(Some(&working_cat), 0),
+            CatalogEmission::Changed
         );
 
+        assert_eq!(emitter.observe(None, 1), CatalogEmission::Changed);
+        assert_eq!(emitter.observe(None, 2), CatalogEmission::Republish);
+        assert_eq!(emitter.observe(None, 2), CatalogEmission::Skip);
         let unread_cat = make_cat(FourAppSessionKind::BlueDotCompleted);
         assert!(
             !catalog_has_active_candidates(Some(&unread_cat), false),
@@ -2236,7 +2241,7 @@ mod liveness_tests {
             frontmost_acknowledged: None,
         };
         let mut tick = |cat: &NavigationCatalog| {
-            let emission = emitter.observe(Some(cat), cat.observed_at);
+            let emission = emitter.observe(Some(cat), 0);
             live_poller_wait_interval(emission.ag_needs_fast_poll(Some(cat)), false)
         };
         for phase in [

@@ -527,6 +527,8 @@ pub struct WorkbenchStore {
     accessibility_trusted: bool,
     accessibility_trusted_override: Option<bool>,
     last_accessibility_check_at: Instant,
+    ax_checked_receipts: usize,
+    ax_cleanup_blocked: bool,
     last_competing_app_check_at: Instant,
     foreground_bundle_id: Option<String>,
     shared_foreground_bundle_id: Arc<std::sync::RwLock<Option<String>>>,
@@ -543,6 +545,7 @@ pub struct WorkbenchStore {
     resume_requires_explicit_connect: bool,
     pub navigation_history: NavigationHistory,
     session_navigation: SessionNavigation,
+    live_heartbeats: Arc<session_navigation::LiveHeartbeats>,
     live_session_source: Arc<(Mutex<LiveSessionSourceState>, Condvar)>,
     pub radial_state: RadialMenuState,
     pub radial_readiness: RadialInputReadiness,
@@ -689,6 +692,7 @@ impl WorkbenchStore {
             resume_requires_explicit_connect: false,
             navigation_history: NavigationHistory::new(),
             session_navigation: SessionNavigation::default(),
+            live_heartbeats: Arc::new(session_navigation::LiveHeartbeats::new(now)),
             live_session_source: Arc::new((
                 Mutex::new(LiveSessionSourceState {
                     source: LiveSessionSource::Antigravity,
@@ -737,6 +741,8 @@ impl WorkbenchStore {
             accessibility_trusted: true,
             accessibility_trusted_override: None,
             last_accessibility_check_at: now,
+            ax_checked_receipts: 0,
+            ax_cleanup_blocked: false,
             last_competing_app_check_at: now,
             foreground_bundle_id: None,
             shared_foreground_bundle_id: Arc::default(),
@@ -857,10 +863,31 @@ impl WorkbenchStore {
         self.commit_runtime_update();
     }
 
+    fn refresh_accessibility_on_error(&mut self) {
+        // Receipts may arrive in batches. Consume each error once, including
+        // cleanup failures that only produce a sticky caution.
+        let blocked = self.host_caution.as_ref().is_some_and(|c| {
+            c.is_sticky_cleanup && c.detail_code.contains("accessibility_untrusted")
+        });
+        let denied = self
+            .dispatched_receipts
+            .get(self.ax_checked_receipts..)
+            .unwrap_or(&self.dispatched_receipts)
+            .iter()
+            .any(|r| !r.succeeded() && r.detail.contains("accessibility_untrusted"));
+        self.ax_checked_receipts = self.dispatched_receipts.len();
+        if denied || (blocked && !self.ax_cleanup_blocked) {
+            self.refresh_accessibility_trusted();
+        }
+        self.ax_cleanup_blocked = blocked;
+    }
+
     fn refresh_accessibility_trusted(&mut self) -> bool {
+        self.last_accessibility_check_at = self.update_now;
         let next = if let Some(override_val) = self.accessibility_trusted_override {
             override_val
         } else if !self.config.isolated && self.config.auto_connect_usb {
+            mi_macos::perf::inc_ax_trust_checks();
             self.live_executor.is_accessibility_trusted()
         } else {
             true
@@ -999,7 +1026,13 @@ impl WorkbenchStore {
     }
 
     pub fn set_wake_callback(&mut self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
-        self.hardware_event_tx.set_wake_callback(hook);
+        self.hardware_event_tx
+            .set_wake_callback(hook.map(|callback| {
+                Arc::new(move || {
+                    mi_macos::perf::inc_main_wake_signals();
+                    callback();
+                }) as runtime_inbox::WakeHook
+            }));
     }
 
     pub fn next_poll_interval_ms(&self) -> u32 {
@@ -1066,9 +1099,8 @@ impl WorkbenchStore {
         self.update_now = now;
         let before_gen = self.projection_generation;
         let mut dirty = self.firmware_update.poll();
-        if now.saturating_duration_since(self.last_accessibility_check_at) >= Duration::from_secs(1)
-        {
-            self.last_accessibility_check_at = now;
+        let interval = Duration::from_secs(if self.accessibility_trusted { 30 } else { 2 });
+        if now.saturating_duration_since(self.last_accessibility_check_at) >= interval {
             dirty |= self.refresh_accessibility_trusted();
         }
         dirty |= self.refresh_competing_input_app_running(false);
@@ -1994,6 +2026,7 @@ impl WorkbenchStore {
     }
 
     fn commit_local_update(&mut self) {
+        self.refresh_accessibility_on_error();
         self.normalize_view_state();
         let current_locale = self.effective_locale();
         let mut reused_keycaps = false;
@@ -2429,6 +2462,57 @@ impl Drop for WorkbenchStore {
 #[cfg(test)]
 mod perf_telemetry_tests {
     use super::*;
+
+    #[test]
+    fn ax_trust_backoff_and_immediate_event_probes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = WorkbenchStore::open_isolated(dir.path()).unwrap();
+        let start = store.update_now;
+        let at = |seconds| start + Duration::from_secs(seconds);
+        store.accessibility_trusted_override = Some(false);
+        store.poll_at(at(29));
+        assert!(store.accessibility_trusted);
+        store.poll_at(at(30));
+        assert!(!store.accessibility_trusted);
+        store.accessibility_trusted_override = Some(true);
+        store.poll_at(at(31));
+        assert!(!store.accessibility_trusted);
+        store.poll_at(at(32));
+        assert!(store.accessibility_trusted);
+
+        store.accessibility_trusted_override = Some(false);
+        store.apply_host_action_receipt(
+            HostActionReceipt {
+                outcome: "blocked".into(),
+                detail: "blocked:accessibility_untrusted".into(),
+                action_type: "agent_command".into(),
+                binding_id: "AG11".into(),
+                profile_id: String::new(),
+                target: String::new(),
+                text_byte_len: None,
+                timestamp_ms: 0,
+            },
+            None,
+            at(32),
+        );
+        store.commit_runtime_update();
+        assert!(!store.accessibility_trusted);
+        store.accessibility_trusted_override = Some(true);
+        store.commit_runtime_update();
+        assert!(!store.accessibility_trusted);
+        store
+            .dispatch_at(
+                WorkbenchCommand::ForegroundAppChanged {
+                    bundle_id: Some("com.openai.codex".into()),
+                },
+                at(33),
+            )
+            .unwrap();
+        assert!(store.accessibility_trusted);
+        store.accessibility_trusted_override = Some(false);
+        store.poll_at(at(62));
+        assert!(store.accessibility_trusted);
+    }
 
     #[test]
     fn foreground_and_competitor_events_sync_without_duplicate_commits() {

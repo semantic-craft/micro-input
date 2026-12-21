@@ -5,6 +5,80 @@ use std::sync::{mpsc, Mutex};
 
 const CATALOG_TTL: Duration = Duration::from_secs(10);
 
+#[derive(Default)]
+struct SourceHeartbeat {
+    published: AtomicU64,
+    observed: AtomicU64,
+}
+
+pub(super) struct LiveHeartbeats {
+    origin: Instant,
+    antigravity: SourceHeartbeat,
+    codex: SourceHeartbeat,
+}
+
+impl LiveHeartbeats {
+    pub(super) fn new(origin: Instant) -> Self {
+        Self {
+            origin,
+            antigravity: SourceHeartbeat::default(),
+            codex: SourceHeartbeat::default(),
+        }
+    }
+
+    fn heartbeat(&self, source: LiveSessionSource) -> &SourceHeartbeat {
+        match source {
+            LiveSessionSource::Antigravity => &self.antigravity,
+            LiveSessionSource::Codex => &self.codex,
+        }
+    }
+
+    fn stamp(&self, at: Instant) -> u64 {
+        at.saturating_duration_since(self.origin).as_nanos() as u64 + 1
+    }
+
+    // Return true if a deduplicated observation must be republished after eviction.
+    pub(super) fn refresh(&self, source: LiveSessionSource, at: Instant, unchanged: bool) -> bool {
+        let beat = self.heartbeat(source);
+        let stamp = self.stamp(at);
+        if unchanged {
+            let old = beat.observed.load(Ordering::Acquire);
+            if old != 0
+                && beat
+                    .observed
+                    .compare_exchange(old, stamp, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                return false;
+            }
+        }
+        beat.published.store(stamp, Ordering::Release);
+        beat.observed.store(stamp, Ordering::Release);
+        unchanged
+    }
+
+    fn expired(&self, catalog: &NavigationCatalog, evict: bool) -> bool {
+        if catalog.observed_at.elapsed() <= CATALOG_TTL {
+            return false;
+        }
+        let beat = self.heartbeat(catalog.instance.source());
+        let stamp = beat.observed.load(Ordering::Acquire);
+        // A newer publication may still be queued in the inbox.
+        if beat.published.load(Ordering::Acquire) != self.stamp(catalog.observed_at) {
+            return true;
+        }
+        if stamp != 0 && (self.origin + Duration::from_nanos(stamp - 1)).elapsed() <= CATALOG_TTL {
+            return false;
+        }
+        // Don't evict a catalog refreshed concurrently by the poller.
+        !evict
+            || beat
+                .observed
+                .compare_exchange(stamp, 0, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AntigravityInstance {
     pub hub: String,
@@ -504,7 +578,7 @@ impl WorkbenchStore {
         self.session_navigation
             .catalog_for_place(place)
             .is_some_and(|c| {
-                c.observed_at.elapsed() <= CATALOG_TTL
+                !self.live_heartbeats.expired(c, false)
                     && matches!(
                         place,
                         NavigationPlace::Antigravity { .. } | NavigationPlace::Codex { .. }
@@ -845,21 +919,15 @@ impl WorkbenchStore {
 
     pub(super) fn poll_session_navigation_with_commit(&mut self, commit: bool) -> bool {
         let mut dirty = false;
-        if self
-            .session_navigation
-            .catalog_for_source(LiveSessionSource::Antigravity)
-            .is_some_and(|c| c.observed_at.elapsed() > CATALOG_TTL)
-        {
-            self.update_navigation_catalog_for_source(LiveSessionSource::Antigravity, None);
-            dirty = true;
-        }
-        if self
-            .session_navigation
-            .catalog_for_source(LiveSessionSource::Codex)
-            .is_some_and(|c| c.observed_at.elapsed() > CATALOG_TTL)
-        {
-            self.update_navigation_catalog_for_source(LiveSessionSource::Codex, None);
-            dirty = true;
+        for source in [LiveSessionSource::Antigravity, LiveSessionSource::Codex] {
+            if self
+                .session_navigation
+                .catalog_for_source(source)
+                .is_some_and(|c| self.live_heartbeats.expired(c, true))
+            {
+                self.update_navigation_catalog_for_source(source, None);
+                dirty = true;
+            }
         }
         while let Ok(intent) = self.session_navigation.intents.try_recv() {
             self.session_navigation.queued_intents.push_back(intent);
@@ -1198,6 +1266,135 @@ mod tests {
             tx.send((place, reply)).unwrap();
         }));
         rx
+    }
+
+    #[test]
+    fn failed_observation_expires_and_recovery_republishes_identical_rows() {
+        use super::super::antigravity_daemon::{CatalogEmission, LiveCatalogEmitter};
+        let (_dir, mut store) = store();
+        let mut emitter = LiveCatalogEmitter::default();
+        let source = LiveSessionSource::Antigravity;
+        let tx = store.hardware_event_tx.clone();
+        let row = candidate("old", "wm");
+        let mut ag = catalog(vec![row.clone()], "hub");
+        ag.observed_at -= Duration::from_secs(12);
+        store.live_heartbeats = Arc::new(LiveHeartbeats::new(ag.observed_at));
+        let beats = store.live_heartbeats.clone();
+        emitter
+            .publish(&tx, &beats, source, 0, Some(ag.clone()), true)
+            .unwrap();
+        for event in tx.take_batch() {
+            store.handle_hardware_loop_event(event, Instant::now());
+        }
+        ag.observed_at = Instant::now();
+        emitter
+            .publish(&tx, &beats, source, 0, Some(ag.clone()), false)
+            .unwrap();
+        store.poll_session_navigation();
+        assert!(store
+            .session_navigation
+            .catalog_for_source(source)
+            .is_none());
+        assert_eq!(
+            emitter
+                .publish(&tx, &beats, source, 0, Some(ag), true)
+                .unwrap(),
+            CatalogEmission::Republish
+        );
+        for event in tx.take_batch() {
+            store.handle_hardware_loop_event(event, Instant::now());
+        }
+        assert!(store.navigation_available(&row.place));
+    }
+
+    #[test]
+    fn live_heartbeats_cannot_revive_expired_rows_while_replacement_is_queued() {
+        use super::super::antigravity_daemon::LiveCatalogEmitter;
+        let (_dir, mut store) = store();
+        let mut emitter = LiveCatalogEmitter::default();
+        let source = LiveSessionSource::Antigravity;
+        let tx = store.hardware_event_tx.clone();
+        let beats = store.live_heartbeats.clone();
+        let row = candidate("old", "wm");
+        let mut old = catalog(vec![row.clone()], "hub");
+        old.observed_at -= Duration::from_secs(12);
+        store.update_navigation_catalog_for_source(source, Some(old));
+        let mut new = catalog(vec![], "hub");
+        for _ in 0..2 {
+            new.observed_at = Instant::now();
+            emitter
+                .publish(&tx, &beats, source, 0, Some(new.clone()), true)
+                .unwrap();
+        }
+        assert!(!store.navigation_available(&row.place));
+    }
+
+    #[test]
+    fn live_heartbeats_keep_only_successfully_observed_sources_fresh_without_wakes() {
+        use super::super::antigravity_daemon::LiveCatalogEmitter;
+        let (_dir, mut store) = store();
+        let wakes = Arc::new(AtomicU64::new(0));
+        let count = wakes.clone();
+        store.set_wake_callback(Some(Arc::new(move || {
+            count.fetch_add(1, Ordering::Relaxed);
+        })));
+        let tx = store.hardware_event_tx.clone();
+        store.live_heartbeats = Arc::new(LiveHeartbeats::new(
+            Instant::now() - Duration::from_secs(15),
+        ));
+        let beats = store.live_heartbeats.clone();
+        let mut emitter = LiveCatalogEmitter::default();
+        let source = LiveSessionSource::Antigravity;
+        let row = candidate("live", "wm");
+        let mut ag = catalog(vec![row.clone()], "hub");
+        ag.observed_at -= Duration::from_secs(12);
+        emitter
+            .publish(&tx, &beats, source, 0, Some(ag.clone()), true)
+            .unwrap();
+        assert_eq!(wakes.swap(0, Ordering::Relaxed), 1);
+        for event in tx.take_batch() {
+            store.handle_hardware_loop_event(event, Instant::now());
+        }
+        let mut codex = catalog(vec![], "unused");
+        codex.instance = CatalogInstance::Codex {
+            codex_home: "/tmp/codex".into(),
+        };
+        codex.observed_at = ag.observed_at;
+        store.update_navigation_catalog_for_source(LiveSessionSource::Codex, Some(codex));
+        assert!(!store.navigation_available(&row.place));
+        for _ in 0..3 {
+            ag.observed_at += Duration::from_secs(4);
+            emitter
+                .publish(&tx, &beats, source, 0, Some(ag.clone()), true)
+                .unwrap();
+        }
+        assert!(store.navigation_available(&row.place));
+        store.poll_session_navigation();
+        assert!(store.navigation_available(&row.place));
+        assert!(store.session_navigation.codex_catalog.is_none());
+        assert!(tx.take_batch().is_empty());
+        assert_eq!(wakes.load(Ordering::Relaxed), 0);
+
+        store.system_will_sleep();
+        assert!(!store.navigation_available(&row.place));
+        store.system_did_wake();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while store.system_lifecycle != SystemLifecycle::Awake {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+            store.poll_workspace_lifecycle();
+        }
+        assert!(!store.navigation_available(&row.place));
+        let epoch = store.lifecycle_epoch.load(Ordering::Acquire);
+        emitter
+            .publish(&tx, &beats, source, epoch, Some(ag), true)
+            .unwrap();
+        let events = tx.take_batch();
+        assert_eq!(events.len(), 1);
+        for event in events {
+            store.handle_hardware_loop_event(event, Instant::now());
+        }
+        assert!(store.navigation_available(&row.place));
     }
 
     #[test]

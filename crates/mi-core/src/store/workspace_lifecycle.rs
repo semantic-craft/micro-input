@@ -178,6 +178,7 @@ impl WorkbenchStore {
         }
         self.lifecycle_epoch.fetch_add(1, Ordering::AcqRel);
         self.system_lifecycle = SystemLifecycle::Awake;
+        self.wake_live_session_poller();
         self.v070_hardware.set_host_sleep_status("awake");
         self.status_message = if self.discovery_enabled {
             self.start_mac_usb_discovery_watcher();

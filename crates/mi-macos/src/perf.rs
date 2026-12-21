@@ -50,6 +50,8 @@ perf_counters! {
     six_layer_plan_compiles, inc_six_layer_plan_compiles, add_six_layer_plan_compiles;
     lighting_reconcile_hashes, inc_lighting_reconcile_hashes, add_lighting_reconcile_hashes;
     ffi_projection_serializes, inc_ffi_projection_serializes, add_ffi_projection_serializes;
+    main_wake_signals, inc_main_wake_signals, add_main_wake_signals;
+    ax_trust_checks, inc_ax_trust_checks, add_ax_trust_checks;
     store_polls, inc_store_polls, add_store_polls;
     store_commits, inc_store_commits, add_store_commits;
     poller_ticks, inc_poller_ticks, add_poller_ticks;
