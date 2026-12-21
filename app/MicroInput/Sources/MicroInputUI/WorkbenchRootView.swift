@@ -51,7 +51,7 @@ public struct WorkbenchRootView: View {
                 get: { modal },
                 set: { newVal in
                     if newVal == nil {
-                        store.dispatch("editor", "CloseModal")
+                        store.send(.editor(.closeModal))
                     }
                 }
             )
@@ -98,7 +98,7 @@ private struct StagedPresetImportPresenter: View {
                     get: { store.statusMenu.pendingImport },
                     set: { newVal in
                         if newVal == nil {
-                            store.dispatch("status_menu", "CancelStagedPresetImport")
+                            store.send(.statusMenu(.cancelStagedPresetImport))
                         }
                     }
                 )
@@ -138,7 +138,7 @@ private struct StagedPresetImportSheet: View {
                     .foregroundStyle(UITheme.textPrimary)
                 Spacer()
                 Button {
-                    store.dispatch("status_menu", "CancelStagedPresetImport")
+                    store.send(.statusMenu(.cancelStagedPresetImport))
                 } label: {
                     Image(systemName: "xmark")
                 }
@@ -173,12 +173,12 @@ private struct StagedPresetImportSheet: View {
             HStack(spacing: 8) {
                 Spacer()
                 Button(store.tr("取消")) {
-                    store.dispatch("status_menu", "CancelStagedPresetImport")
+                    store.send(.statusMenu(.cancelStagedPresetImport))
                 }
                 .surfaceButton(.ghost)
                 .accessibilityIdentifier(AccessibilityID.modalCancel)
                 Button(store.tr("确认导入草稿")) {
-                    store.dispatch("status_menu", "ConfirmStagedPresetImport")
+                    store.send(.statusMenu(.confirmStagedPresetImport))
                 }
                 .surfaceButton(.primary)
                 .accessibilityIdentifier(AccessibilityID.modalConfirm)
@@ -286,7 +286,7 @@ struct CheatSheetOverlayView: View {
                 .ignoresSafeArea()
                 .contentShape(Rectangle())
                 .onTapGesture {
-                    store.dispatch("overlay", "CloseCheatSheet")
+                    store.send(.overlay(.closeCheatSheet))
                 }
 
             VStack(alignment: .leading, spacing: 16) {
@@ -322,7 +322,7 @@ struct CheatSheetOverlayView: View {
                         .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).stroke(UITheme.hairlineBorder, lineWidth: 1))
 
                     Button {
-                        store.dispatch("overlay", "CloseCheatSheet")
+                        store.send(.overlay(.closeCheatSheet))
                     } label: {
                         Image(systemName: "xmark")
                     }
@@ -363,7 +363,7 @@ struct CheatSheetOverlayView: View {
             )
         }
         .onExitCommand {
-            store.dispatch("overlay", "CloseCheatSheet")
+            store.send(.overlay(.closeCheatSheet))
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(AccessibilityID.overlayCheatsheet)

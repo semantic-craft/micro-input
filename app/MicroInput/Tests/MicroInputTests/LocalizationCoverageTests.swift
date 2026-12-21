@@ -91,8 +91,8 @@ final class LocalizationCoverageTests: XCTestCase {
         let wbURL = dir.appendingPathComponent("workbench.json")
         do {
             let seed = CoreStore(isolatedDirectory: dir.path)
-            seed.dispatch("status_menu", ["RequestPresetExport": "Document"])
-            seed.dispatch("status_menu", "ConfirmPresetExport")
+            seed.send(.statusMenu(.requestPresetExport(.document)))
+            seed.send(.statusMenu(.confirmPresetExport))
             let presetText = try XCTUnwrap(seed.sidebar.lastExportedPreset)
             let presetObj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(presetText.utf8)) as? [String: Any])
             let docObj = try XCTUnwrap(presetObj["document"] as? [String: Any])
@@ -111,7 +111,7 @@ final class LocalizationCoverageTests: XCTestCase {
         XCTAssertEqual(DesktopAgent.named("Other Apps")?.symbol, "keyboard")
 
         XCTAssertNil(store.footer.lastExportedDiagnosticsPath)
-        store.dispatch("device", "ExportDiagnostics")
+        store.send(.device(.exportDiagnostics))
         let exportedPath = try XCTUnwrap(store.footer.lastExportedDiagnosticsPath)
         XCTAssertTrue(FileManager.default.fileExists(atPath: exportedPath))
         XCTAssertTrue(store.footer.statusMessage.hasPrefix("Exported diagnostic report: "))
@@ -126,20 +126,20 @@ final class LocalizationCoverageTests: XCTestCase {
         XCTAssertEqual(store.locale, .en)
         XCTAssertEqual(store.inspector.editableInspector?.actionCategoryFilter, "All")
 
-        store.dispatch("canvas", ["SelectLogicalSlot": 16])
-        store.dispatch("inspector", ["SetJoystickMode": "mouse"])
+        store.send(.canvas(.selectLogicalSlot(16)))
+        store.send(.inspector(.setJoystickMode(.mouse)))
         XCTAssertEqual(store.canvas.joystickMode, "mouse")
         XCTAssertEqual(store.statusMenu.cheatSheetPreview?.joystickMode, "mouse")
-        store.dispatch("inspector", ["SetJoystickMode": "logical_sectors"])
+        store.send(.inspector(.setJoystickMode(.logicalSectors)))
         XCTAssertEqual(store.canvas.joystickMode, "logical_sectors")
-        store.dispatch("canvas", ["SelectLogicalSlot": 6])
+        store.send(.canvas(.selectLogicalSlot(6)))
 
         let workbench = NSHostingView(rootView: ClassicWorkbenchView(store: store).frame(width: 1180, height: 740))
         workbench.layoutSubtreeIfNeeded()
 
         for query in ["t", "te", "ter", "term", ""] {
             let invalidated = trackSliceInvalidations(on: store) {
-                store.dispatch("inspector", ["SetActionSearchQuery": query])
+                store.send(.inspector(.setActionSearchQuery(query)))
             }
             workbench.layoutSubtreeIfNeeded()
             XCTAssertEqual(

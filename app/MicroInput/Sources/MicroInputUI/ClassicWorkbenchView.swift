@@ -106,7 +106,7 @@ public struct ClassicWorkbenchView: View {
             Button(store.tr("取消"), role: .cancel) {}
             Button(store.tr("创建")) {
                 let name = newProfileDraftName.trimmingCharacters(in: .whitespacesAndNewlines)
-                store.dispatch("sidebar", ["Profile": ["Create": ["name": name.isEmpty ? "新建方案" : name]]])
+                store.send(.sidebar(.profile(.create(name: name.isEmpty ? "新建方案" : name))))
             }
         }
         .alert(store.tr("重命名当前方案"), isPresented: $showRenameProfileDialog) {
@@ -115,7 +115,7 @@ public struct ClassicWorkbenchView: View {
             Button(store.tr("保存")) {
                 let name = renameProfileDraftName.trimmingCharacters(in: .whitespacesAndNewlines)
                 if let pid = store.sidebar.selectedProfileId, !name.isEmpty {
-                    store.dispatch("sidebar", ["Profile": ["Rename": ["profile_id": pid, "name": name]]])
+                    store.send(.sidebar(.profile(.rename(profileId: pid, name: name))))
                 }
             }
         }
@@ -124,7 +124,7 @@ public struct ClassicWorkbenchView: View {
             Button(store.tr("取消"), role: .cancel) {}
             Button(store.tr("创建")) {
                 let name = newLayerDraftName.trimmingCharacters(in: .whitespacesAndNewlines)
-                store.dispatch("inspector", ["CreateCustomLayer": ["name": name.isEmpty ? "自定义层" : name]])
+                store.send(.inspector(.createCustomLayer(name: name.isEmpty ? "自定义层" : name)))
             }
         }
         .alert(store.tr("重命名当前按键层"), isPresented: $showRenameLayerDialog) {
@@ -133,7 +133,7 @@ public struct ClassicWorkbenchView: View {
             Button(store.tr("保存")) {
                 let name = renameLayerDraftName.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !name.isEmpty {
-                    store.dispatch("inspector", ["RenameSelectedLayer": ["name": name]])
+                    store.send(.inspector(.renameSelectedLayer(name: name)))
                 }
             }
         }
@@ -164,7 +164,7 @@ struct WorkbenchHeaderBarView: View {
 
             if h.showConnectButton {
                 Button(store.tr("连接键盘")) {
-                    store.dispatch("header", "ConnectKeyboard")
+                    store.send(.header(.connectKeyboard))
                 }
                 .surfaceButton(.primary)
                 .fixedSize()
@@ -186,7 +186,7 @@ struct WorkbenchHeaderBarView: View {
                 store.tr("按键映射"),
                 isOn: Binding(
                     get: { h.hostExecutionEnabled },
-                    set: { store.dispatch("header", ["SetExecutionEnabled": $0]) }
+                    set: { store.send(.header(.setExecutionEnabled($0))) }
                 )
             )
             .toggleStyle(NeutralSwitchToggleStyle(showsLabel: true, allowsKeyboardFocus: false))
@@ -195,7 +195,7 @@ struct WorkbenchHeaderBarView: View {
 
             HStack(spacing: 6) {
                 Button {
-                    store.dispatch("header", "Undo")
+                    store.send(.header(.undo))
                 } label: {
                     Image(systemName: "arrow.uturn.backward")
                 }
@@ -207,7 +207,7 @@ struct WorkbenchHeaderBarView: View {
                 .accessibilityIdentifier(AccessibilityID.headerUndo)
 
                 Button {
-                    store.dispatch("header", "Redo")
+                    store.send(.header(.redo))
                 } label: {
                     Image(systemName: "arrow.uturn.forward")
                 }
@@ -219,7 +219,7 @@ struct WorkbenchHeaderBarView: View {
                 .accessibilityIdentifier(AccessibilityID.headerRedo)
 
                 Button {
-                    store.dispatch("overlay", "ToggleCheatSheet")
+                    store.send(.overlay(.toggleCheatSheet))
                 } label: {
                     HStack(spacing: 6) {
                         Image(systemName: "square.grid.2x2")
@@ -257,28 +257,26 @@ private struct WorkbenchSidebarView: View {
                             if let pid = s.selectedProfileId {
                                 Button(store.tr("重命名配置…")) { onPromptRenameProfile() }
                                 Button(store.tr("复制配置")) {
-                                    store.dispatch("sidebar", [
-                                        "Profile": ["Duplicate": ["profile_id": pid, "name": ""]]
-                                    ])
+                                    store.send(.sidebar(.profile(.duplicate(profileId: pid, name: ""))))
                                 }
                                 Divider()
                                 Button(store.tr("上移配置")) {
-                                    store.dispatch("sidebar", ["Profile": ["MoveUp": ["profile_id": pid]]])
+                                    store.send(.sidebar(.profile(.moveUp(profileId: pid))))
                                 }
                                 .disabled(!s.canMoveUp)
                                 Button(store.tr("下移配置")) {
-                                    store.dispatch("sidebar", ["Profile": ["MoveDown": ["profile_id": pid]]])
+                                    store.send(.sidebar(.profile(.moveDown(profileId: pid))))
                                 }
                                 .disabled(!s.canMoveDown)
                                 Divider()
                                 Button(store.tr("删除配置…"), role: .destructive) {
-                                    store.dispatch("sidebar", ["Profile": ["Delete": ["profile_id": pid]]])
+                                    store.send(.sidebar(.profile(.delete(profileId: pid))))
                                 }
                                 .disabled(!s.canDelete)
                             }
                             Divider()
                             Button(store.tr("补齐内置软件方案")) {
-                                store.dispatch("sidebar", ["Profile": "InstallCodingAgentPresets"])
+                                store.send(.sidebar(.profile(.installCodingAgentPresets)))
                             }
                         } label: {
                             CapsuleMenuLabel(store.tr("方案管理"))
@@ -361,7 +359,7 @@ private struct WorkbenchSidebarView: View {
                                 "",
                                 isOn: Binding(
                                     get: { s.showOtherProfiles },
-                                    set: { store.dispatch("sidebar", ["SetShowOtherProfiles": $0]) }
+                                    set: { store.send(.sidebar(.setShowOtherProfiles($0))) }
                                 )
                             )
                             .labelsHidden()
@@ -388,7 +386,7 @@ private struct WorkbenchSidebarView: View {
                                 "",
                                 isOn: Binding(
                                     get: { s.showOtherProfiles },
-                                    set: { store.dispatch("sidebar", ["SetShowOtherProfiles": $0]) }
+                                    set: { store.send(.sidebar(.setShowOtherProfiles($0))) }
                                 )
                             )
                             .labelsHidden()
@@ -421,14 +419,7 @@ private struct WorkbenchSidebarView: View {
     }
 
     private func exportPreset(profileId: String?, layerId: String?, defaultName: String) {
-        store.dispatch("sidebar", [
-            "Backup": [
-                "ExportPreset": [
-                    "profile_id": profileId as Any? ?? NSNull(),
-                    "layer_id": layerId as Any? ?? NSNull()
-                ]
-            ]
-        ])
+        store.send(.sidebar(.backup(.exportPreset(profileId: profileId, layerId: layerId))))
         guard let text = store.sidebar.lastExportedPreset else { return }
         let env = ProcessInfo.processInfo.environment
         guard env["XCTestConfigurationFilePath"] == nil, env["MI_SYNTHETIC_SCENARIO"] == nil else {
@@ -594,9 +585,9 @@ private struct SidebarProfileRowButton: View, Equatable {
         HStack(spacing: 6) {
             Button {
                 if unifiedProfileMode {
-                    store.dispatch("sidebar", ["SelectProfile": row.profileId])
+                    store.send(.sidebar(.selectProfile(row.profileId)))
                 } else {
-                    store.dispatch("sidebar", ["BrowseProfile": row.profileId])
+                    store.send(.sidebar(.browseProfile(row.profileId)))
                 }
                 onBrowse()
             } label: {
@@ -668,7 +659,8 @@ struct BoardLayersPanel: View {
     private static let unassignedValue = "__unassigned__"
 
     private func assign(_ layer: Int, _ profileId: String?) {
-        store.dispatch("sidebar", ["SetBoardLayerProfile": ["layer": layer, "profile_id": profileId as Any? ?? NSNull()]])
+        guard let index = CoreCommand.BoardLayer(rawValue: layer) else { return }
+        store.send(.sidebar(.setBoardLayerProfile(layer: index, profileId: profileId)))
     }
 
     private var profileOptions: [SelectOption<String>] {
@@ -685,7 +677,7 @@ struct BoardLayersPanel: View {
         VStack(alignment: .leading, spacing: 10) {
             SettingsSectionHeader(store.tr("小键盘档位")) {
                 Button(store.tr("默认")) {
-                    store.dispatch("sidebar", "ResetBoardLayerPlan")
+                    store.send(.sidebar(.resetBoardLayerPlan))
                 }
                 .surfaceButton(.ghost)
                 .help(store.tr("档位 1 未接管时保留原厂按键，接管后按当前方案执行；档位 2 / 3 / 4 默认为 Antigravity / DeepSeek Harness / Cursor，档位 5 / 6 留空"))
@@ -697,7 +689,8 @@ struct BoardLayersPanel: View {
                     VStack(alignment: .leading, spacing: 0) {
                         HStack(spacing: 12) {
                             Button {
-                                store.dispatch("sidebar", ["PreviewBoardLayer": row.layer])
+                                guard let index = CoreCommand.BoardLayer(rawValue: row.layer) else { return }
+                                store.send(.sidebar(.previewBoardLayer(index)))
                             } label: {
                                 VStack(alignment: .leading, spacing: 3) {
                                     HStack(spacing: 6) {
@@ -755,7 +748,7 @@ struct BoardLayersPanel: View {
                 SettingsRow(store.tr("USB 默认方案"), subtitle: board.observedStatus, showsDivider: true) {
                     HStack(spacing: 8) {
                         Button(store.tr("预览")) {
-                            store.dispatch("sidebar", "PreviewUsbStartup")
+                            store.send(.sidebar(.previewUsbStartup))
                         }
                         .surfaceButton(.ghost)
                         .accessibilityIdentifier(AccessibilityID.deviceBoardUsbPreview)
@@ -766,8 +759,8 @@ struct BoardLayersPanel: View {
                             overrideLabel: DesktopAgent.displayName(board.usbStartupDisplayName, locale: locale),
                             minTriggerWidth: 148
                         ) { chosen in
-                            let payload: Any = chosen == Self.unassignedValue ? NSNull() : chosen
-                            store.dispatch("sidebar", ["SetUsbStartupProfile": payload])
+                            let payload = chosen == Self.unassignedValue ? nil : chosen
+                            store.send(.sidebar(.setUsbStartupProfile(payload)))
                         }
                         .accessibilityIdentifier(AccessibilityID.deviceBoardUsbStartup)
                     }
@@ -780,13 +773,13 @@ struct BoardLayersPanel: View {
                     HStack(spacing: 8) {
                         if board.restoreAvailable {
                             Button(store.tr("恢复原键盘配置")) {
-                                store.dispatch("sidebar", "RestoreBoardLayers")
+                                store.send(.sidebar(.restoreBoardLayers))
                             }
                             .surfaceButton(.ghost)
                             .accessibilityIdentifier(AccessibilityID.deviceBoardRestore)
                         }
                         Button(store.tr("应用到键盘")) {
-                            store.dispatch("sidebar", "ProvisionBoardLayers")
+                            store.send(.sidebar(.provisionBoardLayers))
                         }
                         .surfaceButton(.primary)
                         .disabled(!board.canApply)
@@ -951,7 +944,7 @@ private struct WorkbenchSettingsPage: View {
                                         : store.tr("当前层由原生应用控制灯光，请在键盘页面选择可编辑的层。"))
                             ) {
                                 Button(store.tr("编辑层灯光")) {
-                                    store.dispatch("editor", "OpenLightingEditor")
+                                    store.send(.editor(.openLightingEditor))
                                 }
                                 .surfaceButton(.secondary)
                                 .disabled(!store.canvas.canAddLighting)
@@ -970,7 +963,7 @@ private struct WorkbenchSettingsPage: View {
                                 showsDivider: !store.sidebar.unifiedProfileMode
                             ) {
                                 Button(store.tr("查找键盘")) {
-                                    store.dispatch("header", "ConnectKeyboard")
+                                    store.send(.header(.connectKeyboard))
                                 }
                                 .surfaceButton(.primary)
                                 .accessibilityIdentifier(AccessibilityID.deviceConnect)
@@ -991,7 +984,10 @@ private struct WorkbenchSettingsPage: View {
                                     ],
                                     selection: Binding(
                                         get: { store.canvas.bottomRowLayout },
-                                        set: { store.dispatch("canvas", ["SetBottomRowLayout": $0]) }
+                                        set: {
+                                            guard let value = CoreCommand.BottomRowLayout(rawValue: $0) else { return }
+                                            store.send(.canvas(.setBottomRowLayout(value)))
+                                        }
                                     ),
                                     minTriggerWidth: 128
                                 )
@@ -1004,13 +1000,13 @@ private struct WorkbenchSettingsPage: View {
                         locale: locale,
                         showJoystickFirmwareModeRow: !store.sidebar.unifiedProfileMode
                     ) {
-                        store.dispatchV070Hardware($0)
+                        store.send(.v070Hardware($0))
                     }
                     FirmwareUpdateSettingsSection(
                         model: store.firmware,
                         locale: locale,
-                        onConnectKeyboard: { store.dispatch("header", "ConnectKeyboard") }
-                    ) { store.dispatch("firmware", $0) }
+                        onConnectKeyboard: { store.send(.header(.connectKeyboard)) }
+                    ) { store.send(.firmware($0)) }
                     SettingsCard {
                         NeutralDisclosureSection(
                             store.tr("硬件与脱机层（高级）"),
@@ -1066,7 +1062,7 @@ private struct WorkbenchSettingsPage: View {
                                         showsDivider: false,
                                         insetHorizontally: false
                                     ) {
-                                        store.dispatchV070Hardware($0)
+                                        store.send(.v070Hardware($0))
                                     }
                                 }
 
@@ -1097,7 +1093,7 @@ private struct WorkbenchSettingsPage: View {
                         SettingsCard {
                             SettingsRow(store.tr("运行诊断归档"), subtitle: store.tr("导出脱敏连接与状态诊断快照，并在 Finder 中显示")) {
                                 Button(store.tr("导出诊断")) {
-                                    store.dispatch("device", "ExportDiagnostics")
+                                    store.send(.device(.exportDiagnostics))
                                     if let path = store.footer.lastExportedDiagnosticsPath?
                                         .trimmingCharacters(in: .whitespacesAndNewlines),
                                        !path.isEmpty
@@ -1136,7 +1132,7 @@ private struct WorkbenchSettingsPage: View {
                                     "",
                                     isOn: Binding(
                                         get: { store.statusMenu.radialMenuEnabled },
-                                        set: { store.dispatch("status_menu", ["SetRadialMenuEnabled": $0]) }
+                                        set: { store.send(.statusMenu(.setRadialMenuEnabled($0))) }
                                     )
                                 )
                                 .labelsHidden()
@@ -1200,7 +1196,7 @@ private struct WorkbenchSettingsPage: View {
                                     .overlay(Capsule().stroke(UITheme.hairlineBorder, lineWidth: 1))
                                 } else {
                                     Button(store.tr("打开辅助功能设置")) {
-                                        store.dispatch("header", "OpenAccessibilitySettings")
+                                        store.send(.header(.openAccessibilitySettings))
                                     }
                                     .surfaceButton(.primary)
                                     .accessibilityIdentifier(AccessibilityID.settingsOpenAccessibility)
@@ -1232,7 +1228,8 @@ struct BoardLayerOverview: View {
                 ForEach(board.layers) { layer in
                     let isCurrent = layer.isPreviewSelected && layer.profileId == store.sidebar.selectedProfileId
                     Button {
-                        store.dispatch("sidebar", ["PreviewBoardLayer": layer.layer])
+                        guard let index = CoreCommand.BoardLayer(rawValue: layer.layer) else { return }
+                        store.send(.sidebar(.previewBoardLayer(index)))
                     } label: {
                         VStack(spacing: 8) {
                             HStack(spacing: 4) {

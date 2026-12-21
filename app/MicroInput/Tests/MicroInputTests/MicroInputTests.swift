@@ -87,6 +87,102 @@ final class MicroInputTests: XCTestCase {
         return dir
     }
 
+    func testCoreCommandWireShapes() throws {
+        // Rust returns the same null pointer for a parse failure and a legitimate no-op.
+        // Check exact wire shapes independently of state transitions, including explicit nulls.
+        let cases: [(CoreCommand, String)] = [
+            (.competingInputAppRunningChanged(running: true),
+             #"{"action":{"running":true},"domain":"competing_input_app_running_changed"}"#),
+            (.setRadialSlotConfig(sector: 3, config: .init(kind: .navigateBack, label: "Back")),
+             #"{"action":{"config":{"adapter":null,"bundle_id":null,"color_hex":null,"kind":"navigate_back","label":"Back","submit":false,"symbol":null,"text":null},"sector":3},"domain":"set_radial_slot_config"}"#),
+            (.systemWillSleep, #"{"domain":"system_will_sleep"}"#),
+            (.systemDidWake, #"{"domain":"system_did_wake"}"#),
+            (.systemWillTerminate, #"{"domain":"system_will_terminate"}"#),
+            (.foregroundAppChanged(bundleId: nil), #"{"action":{"bundle_id":null},"domain":"foreground_app_changed"}"#),
+            (.mainWindowActiveChanged(active: false), #"{"action":{"active":false},"domain":"main_window_active_changed"}"#),
+            (.header(.undo), #"{"action":"Undo","domain":"header"}"#),
+            (.header(.setUiLanguage(language: .zhHans)), #"{"action":{"SetUiLanguage":{"language":"zh-Hans"}},"domain":"header"}"#),
+            (.sidebar(.setBoardLayerProfile(layer: .five, profileId: nil)),
+             #"{"action":{"SetBoardLayerProfile":{"layer":5,"profile_id":null}},"domain":"sidebar"}"#),
+            (.sidebar(.setUsbStartupProfile(nil)), #"{"action":{"SetUsbStartupProfile":null},"domain":"sidebar"}"#),
+            (.sidebar(.profile(.create(name: "A"))), #"{"action":{"Profile":{"Create":{"name":"A"}}},"domain":"sidebar"}"#),
+            (.canvas(.selectLogicalSlot(3)), #"{"action":{"SelectLogicalSlot":3},"domain":"canvas"}"#),
+            (.inspector(.captureShortcutChord(key: "k", modifiers: [.command, .shift])),
+             #"{"action":{"CaptureShortcutChord":{"key":"k","modifiers":["Command","Shift"]}},"domain":"inspector"}"#),
+            (.editor(.openMacroEditor(macroId: nil)), #"{"action":{"OpenMacroEditor":{"macro_id":null}},"domain":"editor"}"#),
+            (.editor(.macroAppendEvent(.delay(ms: 25))), #"{"action":{"MacroAppendEvent":{"ms":25,"type":"delay"}},"domain":"editor"}"#),
+            (.editor(.multiSetBranch(branch: .tap, target: .macro(actionId: "m"))),
+             #"{"action":{"MultiSetBranch":{"branch":"Tap","target":{"Macro":{"action_id":"m"}}}},"domain":"editor"}"#),
+            (.sessionStrip(.triggerTestLighting(nil)), #"{"action":{"TriggerTestLighting":null},"domain":"session_strip"}"#),
+            (.statusMenu(.stagePresetImportBytes([0, 255])), #"{"action":{"StagePresetImportBytes":[0,255]},"domain":"status_menu"}"#),
+            (.firmware(.check(channel: .prerelease)), #"{"action":{"Check":{"channel":"prerelease"}},"domain":"firmware"}"#),
+            (.v070Hardware(.selectLayer(layer: 6)), #"{"action":{"SelectLayer":{"layer":6}},"domain":"v070_hardware"}"#),
+            (.radial(.selectSector(2)), #"{"action":{"SelectSector":2},"domain":"radial"}"#),
+        ]
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        for (command, expected) in cases {
+            XCTAssertEqual(String(decoding: try encoder.encode(command), as: UTF8.self), expected)
+        }
+    }
+
+    @MainActor
+    func testCoreCommandLayerAndEditorRoundTrip() throws {
+        let dir = try makeIsolatedTempDir("command-layer")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = CoreStore(isolatedDirectory: dir.path)
+        let original = try XCTUnwrap(store.canvas.selectedLayerId)
+        store.send(.inspector(.createCustomLayer(name: "Commands")))
+        let created = try XCTUnwrap(store.canvas.selectedLayerId)
+        XCTAssertNotEqual(created, original)
+        XCTAssertEqual(store.inspector.inspectorLayerName, "Commands")
+        store.send(.inspector(.renameSelectedLayer(name: "Renamed")))
+        XCTAssertEqual(store.inspector.inspectorLayerName, "Renamed")
+        store.send(.canvas(.selectLayer(original)))
+        XCTAssertEqual(store.canvas.selectedLayerId, original)
+        store.send(.canvas(.selectLayer(created)))
+        XCTAssertEqual(store.canvas.selectedLayerId, created)
+        store.send(.canvas(.selectLogicalSlot(3)))
+        XCTAssertEqual(store.inspector.selectedLogicalSlot, 3)
+        store.send(.inspector(.setActionSearchQuery("Build")))
+        XCTAssertEqual(store.inspector.editableInspector?.actionSearchQuery, "Build")
+        store.send(.inspector(.openEditor(.openMacroEditor(macroId: nil))))
+        store.send(.editor(.macroAddTapKey(key: "a", delayMs: 25)))
+        guard case .macroEditor(let draft) = store.activeModal else {
+            return XCTFail("Expected the nested inspector command to open the macro editor")
+        }
+        XCTAssertEqual(draft.steps.count, 3)
+        store.send(.editor(.closeModal))
+        XCTAssertNil(store.activeModal)
+        store.send(.inspector(.deleteSelectedLayer))
+        XCTAssertFalse(store.sidebar.layerTabs.contains { $0.id == created })
+        XCTAssertEqual(store.canvas.selectedLayerId, original)
+    }
+
+    @MainActor
+    func testCoreCommandPreferencesAndHardwareRoundTrip() throws {
+        let dir = try makeIsolatedTempDir("command-preferences")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = CoreStore(isolatedDirectory: dir.path)
+        let silent = !store.header.silentAtLogin
+        store.send(.header(.setSilentAtLogin(silent: silent)))
+        XCTAssertEqual(store.header.silentAtLogin, silent)
+        let radial = !store.statusMenu.radialMenuEnabled
+        store.send(.statusMenu(.setRadialMenuEnabled(radial)))
+        XCTAssertEqual(store.statusMenu.radialMenuEnabled, radial)
+        let lighting = !store.sessionStrip.simpleLighting.lightingEnabled
+        store.send(.sessionStrip(.setLightingEnabled(lighting)))
+        XCTAssertEqual(store.sessionStrip.simpleLighting.lightingEnabled, lighting)
+        store.send(.v070Hardware(.setAutoLayerSync(enabled: true)))
+        XCTAssertTrue(store.v070Hardware.autoLayerSyncEnabled)
+        store.send(.v070Hardware(.setSessionSaRgbSync(enabled: true)))
+        XCTAssertTrue(store.v070Hardware.sessionSaRgbSyncEnabled)
+        store.send(.sidebar(.previewBoardLayer(.five)))
+        XCTAssertEqual(store.canvas.boardPreviewLayer, 5)
+        store.send(.v070Hardware(.selectLayer(layer: 5)))
+        XCTAssertNotNil(store.v070Hardware.lastError, "An isolated store must reject a decoded device write")
+    }
+
     @MainActor
     func testCoreStoreInitialPresetsAndSidebarSwitch() throws {
         let dir = try makeIsolatedTempDir("presets")
@@ -100,19 +196,19 @@ final class MicroInputTests: XCTestCase {
 
         let localCodex = try XCTUnwrap(store.sidebar.sidebarRows.first(where: { $0.displayName == "Codex" }))
         XCTAssertFalse(localCodex.isProtectedOai)
-        store.dispatch("sidebar", ["SelectProfile": localCodex.profileId])
+        store.send(.sidebar(.selectProfile(localCodex.profileId)))
         XCTAssertEqual(store.sidebar.selectedDisplayName, "Codex")
         XCTAssertFalse(store.inspector.isProtectedLayer)
 
-        store.dispatch("sidebar", ["SetShowOtherProfiles": true])
+        store.send(.sidebar(.setShowOtherProfiles(true)))
         let codexRow = try XCTUnwrap(store.sidebar.sidebarRows.first(where: { $0.rawName == "Codex" }))
         XCTAssertTrue(codexRow.isProtectedOai)
-        store.dispatch("sidebar", ["SelectProfile": codexRow.profileId])
+        store.send(.sidebar(.selectProfile(codexRow.profileId)))
         XCTAssertEqual(store.sidebar.selectedDisplayName, codexRow.displayName)
         XCTAssertTrue(store.inspector.isProtectedLayer)
         XCTAssertEqual(store.canvas.protectedLock?.isLocked, true)
 
-        store.dispatch("canvas", "UnlockBySwitchingOrCreatingCustomLayer")
+        store.send(.canvas(.unlockBySwitchingOrCreatingCustomLayer))
         XCTAssertFalse(store.inspector.isProtectedLayer)
         XCTAssertNil(store.canvas.protectedLock)
     }
@@ -123,29 +219,24 @@ final class MicroInputTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: dir) }
 
         let store = CoreStore(isolatedDirectory: dir.path)
-        store.dispatch("canvas", ["SelectLogicalSlot": 10])
+        store.send(.canvas(.selectLogicalSlot(10)))
         XCTAssertEqual(store.canvas.selectedLogicalSlot, 10)
         XCTAssertEqual(store.canvas.bottomRowLayout, "split")
         XCTAssertEqual(store.canvas.keycapCells.count, 13)
 
-        store.dispatch("canvas", ["SetBottomRowLayout": "merged"])
+        store.send(.canvas(.setBottomRowLayout(.merged)))
         XCTAssertEqual(store.canvas.bottomRowLayout, "merged")
         XCTAssertEqual(store.canvas.keycapCells.count, 12)
 
-        store.dispatch("canvas", ["SetBottomRowLayout": "split"])
-        store.dispatch("canvas", ["SelectLogicalSlot": 11])
-        store.dispatch("inspector", "BindAppleFnKey")
+        store.send(.canvas(.setBottomRowLayout(.split)))
+        store.send(.canvas(.selectLogicalSlot(11)))
+        store.send(.inspector(.bindAppleFnKey))
         XCTAssertEqual(store.inspector.editableInspector?.isAppleFnBound, true)
 
-        store.dispatch("inspector", [
-            "ApplyKeycapIcon": [
-                "keycap": "Mic",
-                "bind_default_action": false
-            ]
-        ])
+        store.send(.inspector(.applyKeycapIcon(keycap: .mic, bindDefaultAction: false)))
         XCTAssertEqual(store.inspector.editableInspector?.selectedKeycap, "Mic")
 
-        store.dispatch("inspector", "UnassignSelectedSlot")
+        store.send(.inspector(.unassignSelectedSlot))
         XCTAssertEqual(store.inspector.editableInspector?.boundActionName, "未绑定")
     }
 
@@ -155,69 +246,59 @@ final class MicroInputTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: dir) }
 
         let store = CoreStore(isolatedDirectory: dir.path)
-        store.dispatch("canvas", ["SelectLogicalSlot": 6])
+        store.send(.canvas(.selectLogicalSlot(6)))
 
-        store.dispatch("editor", ["OpenMacroEditor": ["macro_id": NSNull()]])
+        store.send(.editor(.openMacroEditor(macroId: nil)))
         guard case .macroEditor(let draftMacro) = store.activeModal else {
             return XCTFail("Expected macro editor modal to open")
         }
         XCTAssertEqual(draftMacro.steps.count, 0)
 
-        store.dispatch("editor", ["MacroSetName": "构建并测试"])
-        store.dispatch("editor", ["MacroAddTapKey": ["key": "b", "delay_ms": 20]])
+        store.send(.editor(.macroSetName("构建并测试")))
+        store.send(.editor(.macroAddTapKey(key: "b", delayMs: 20)))
         guard case .macroEditor(let updatedMacro) = store.activeModal else {
             return XCTFail("Expected macro editor modal to remain open")
         }
         XCTAssertEqual(updatedMacro.name, "构建并测试")
         XCTAssertEqual(updatedMacro.steps.count, 3)
 
-        store.dispatch("editor", ["MacroSave": ["bind_to_selected_slot": true]])
+        store.send(.editor(.macroSave(bindToSelectedSlot: true)))
         XCTAssertNil(store.activeModal)
         XCTAssertEqual(store.inspector.editableInspector?.boundActionName, "构建并测试")
         XCTAssertEqual(store.inspector.editableInspector?.macros.count, 1)
 
-        store.dispatch("editor", "OpenLightingEditor")
+        store.send(.editor(.openLightingEditor))
         guard case .lightingEditor = store.activeModal else {
             return XCTFail("Expected lighting editor modal to open")
         }
-        store.dispatch("editor", "CloseModal")
+        store.send(.editor(.closeModal))
         XCTAssertNil(store.activeModal)
 
-        store.dispatch("editor", ["OpenMultiEditor": ["multi_id": NSNull()]])
+        store.send(.editor(.openMultiEditor(multiId: nil)))
         guard case .multiEditor(let multiDraft) = store.activeModal else {
             return XCTFail("Expected multi editor modal to open via Rust FFI")
         }
         XCTAssertEqual(multiDraft.branches.count, 4)
         if let firstAct = multiDraft.availableActions.first {
-            store.dispatch("editor", [
-                "MultiSetBranch": [
-                    "branch": "Tap",
-                    "target": ["Action": ["action_id": firstAct.id]],
-                ]
-            ])
+            store.send(.editor(.multiSetBranch(branch: .tap, target: .action(actionId: firstAct.id))))
         }
         if let firstMac = multiDraft.availableMacros.first {
-            store.dispatch("editor", [
-                "MultiSetBranch": [
-                    "branch": "Hold",
-                    "target": ["Macro": ["action_id": firstMac.id]],
-                ]
-            ])
+            store.send(.editor(.multiSetBranch(branch: .hold, target: .macro(actionId: firstMac.id))))
         }
         guard case .multiEditor(let updatedMulti) = store.activeModal else {
             return XCTFail("Expected multi editor modal to remain open")
         }
         XCTAssertEqual(updatedMulti.branches.first(where: { $0.branch == "Tap" })?.targetKind, "Action")
         XCTAssertEqual(updatedMulti.branches.first(where: { $0.branch == "Hold" })?.targetKind, "Macro")
-        store.dispatch("editor", "CloseModal")
+        store.send(.editor(.closeModal))
         XCTAssertNil(store.activeModal)
 
-        store.dispatch("device", "OpenApplyPreparation")
+        store.send(.device(.openApplyPreparation))
         guard case .applyPreparation(let applyPrep) = store.activeModal else {
             return XCTFail("Expected apply preparation modal to open via Rust FFI")
         }
         XCTAssertFalse(applyPrep.documentId.isEmpty)
-        store.dispatch("editor", "CloseModal")
+        store.send(.editor(.closeModal))
         XCTAssertNil(store.activeModal)
     }
 
@@ -243,17 +324,14 @@ final class MicroInputTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: dir) }
 
         let store = CoreStore(isolatedDirectory: dir.path)
-        store.dispatchRaw([
-            "domain": "foreground_app_changed",
-            "action": ["bundle_id": NSNull()]
-        ])
+        store.send(.foregroundAppChanged(bundleId: nil))
         XCTAssertEqual(store.sidebar.sidebarRows.count, 6)
 
-        store.dispatch("device", "OpenReconnectComparison")
+        store.send(.device(.openReconnectComparison))
         guard case .reconnectComparison = store.activeModal else {
             return XCTFail("Expected reconnect comparison modal to open")
         }
-        store.dispatch("device", ["ResolveComparison": "KeepLocal"])
+        store.send(.device(.resolveComparison(.keepLocal)))
         XCTAssertNil(store.activeModal)
     }
 
@@ -274,7 +352,7 @@ final class MicroInputTests: XCTestCase {
         let searchStart = DispatchTime.now().uptimeNanoseconds
         for query in ["终", "终端", "终端命", "终端命令", ""] {
             let invalidated = trackSliceInvalidations(on: store) {
-                store.dispatch("inspector", ["SetActionSearchQuery": query])
+                store.send(.inspector(.setActionSearchQuery(query)))
             }
             searchInvalidations.append(invalidated)
             mainHosting.layoutSubtreeIfNeeded()
@@ -295,7 +373,7 @@ final class MicroInputTests: XCTestCase {
         let slotStart = DispatchTime.now().uptimeNanoseconds
         for slot in [1, 5, 8, 12] {
             let invalidated = trackSliceInvalidations(on: store) {
-                store.dispatch("canvas", ["SelectLogicalSlot": slot])
+                store.send(.canvas(.selectLogicalSlot(UInt32(slot))))
             }
             slotInvalidations.append(invalidated)
             mainHosting.layoutSubtreeIfNeeded()
@@ -314,9 +392,9 @@ final class MicroInputTests: XCTestCase {
 
         let noopStart = DispatchTime.now().uptimeNanoseconds
         let noopInvalidated = trackSliceInvalidations(on: store) {
-            store.dispatch("canvas", ["SelectLogicalSlot": 12])
-            store.dispatchRaw(["domain": "foreground_app_changed", "action": ["bundle_id": NSNull()]])
-            store.dispatchRaw(["domain": "main_window_active_changed", "action": ["active": true]])
+            store.send(.canvas(.selectLogicalSlot(12)))
+            store.send(.foregroundAppChanged(bundleId: nil))
+            store.send(.mainWindowActiveChanged(active: true))
             store.pollHardware()
         }
         mainHosting.layoutSubtreeIfNeeded()
@@ -334,17 +412,17 @@ final class MicroInputTests: XCTestCase {
         XCTAssertNotNil(store.statusMenu.cheatSheetPreview)
 
         let liveAndOverlayInvalidated = trackSliceInvalidations(on: store) {
-            store.dispatch("session_strip", ["TriggerTestLighting": "thinking"])
-            store.dispatch("session_strip", ["TriggerTestLighting": "completed"])
-            store.dispatch("session_strip", ["TriggerTestLighting": NSNull()])
-            store.dispatch("inspector", ["SetActionSearchQuery": "会话"])
-            store.dispatch("inspector", ["SetActionSearchQuery": ""])
-            store.dispatch("canvas", ["SelectLogicalSlot": 3])
-            store.dispatch("overlay", "ToggleCheatSheet")
+            store.send(.sessionStrip(.triggerTestLighting(.thinking)))
+            store.send(.sessionStrip(.triggerTestLighting(.completed)))
+            store.send(.sessionStrip(.triggerTestLighting(nil)))
+            store.send(.inspector(.setActionSearchQuery("会话")))
+            store.send(.inspector(.setActionSearchQuery("")))
+            store.send(.canvas(.selectLogicalSlot(3)))
+            store.send(.overlay(.toggleCheatSheet))
             XCTAssertTrue(store.overlay.cheatSheetVisible)
             mainHosting.layoutSubtreeIfNeeded()
             statusHosting.layoutSubtreeIfNeeded()
-            store.dispatch("overlay", "CloseCheatSheet")
+            store.send(.overlay(.closeCheatSheet))
             XCTAssertFalse(store.overlay.cheatSheetVisible)
             mainHosting.layoutSubtreeIfNeeded()
             statusHosting.layoutSubtreeIfNeeded()
@@ -379,7 +457,7 @@ final class MicroInputTests: XCTestCase {
         mainHosting.frame = NSRect(x: 0, y: 0, width: 1180, height: 740)
         mainHosting.layoutSubtreeIfNeeded()
 
-        store.dispatch("canvas", ["SelectLogicalSlot": 0])
+        store.send(.canvas(.selectLogicalSlot(0)))
         mainHosting.layoutSubtreeIfNeeded()
 
         let idleInvalidated = trackSliceInvalidations(on: store) {
@@ -397,12 +475,12 @@ final class MicroInputTests: XCTestCase {
         let initialLighting = store.statusMenu.lightingEnabled
         let statusMenuInvalidated = trackSliceInvalidations(on: store) {
             if let alternateProfileId = store.sidebar.sidebarRows.first(where: { $0.id != initialFavorites.first?.profileId })?.id {
-                store.dispatch("status_menu", ["PinFavoriteSlot": ["slot": 0, "profile_id": alternateProfileId]])
+                store.send(.statusMenu(.pinFavoriteSlot(slot: 0, profileId: alternateProfileId)))
                 XCTAssertNotEqual(store.statusMenu.favorites2x2, initialFavorites)
             }
-            store.dispatch("session_strip", ["SetLightingEnabled": !initialLighting])
+            store.send(.sessionStrip(.setLightingEnabled(!initialLighting)))
             XCTAssertEqual(store.statusMenu.lightingEnabled, !initialLighting)
-            store.dispatch("status_menu", ["SetRadialMenuEnabled": !store.statusMenu.radialMenuEnabled])
+            store.send(.statusMenu(.setRadialMenuEnabled(!store.statusMenu.radialMenuEnabled)))
         }
         mainHosting.layoutSubtreeIfNeeded()
         XCTAssertTrue(statusMenuInvalidated.contains("statusMenu"))
@@ -425,10 +503,10 @@ final class MicroInputTests: XCTestCase {
 
         let beforeSessionStrip = store.sessionStrip
         let sessionStripInvalidated = trackSliceInvalidations(on: store) {
-            store.dispatch("session_strip", ["SetAutoOffTimeout": "FiveMinutes"])
-            store.dispatch("session_strip", ["SetWorkingColor": "AmberGold"])
-            store.dispatch("session_strip", ["TriggerTestLighting": "thinking"])
-            store.dispatch("session_strip", ["TriggerTestLighting": NSNull()])
+            store.send(.sessionStrip(.setAutoOffTimeout(.fiveMinutes)))
+            store.send(.sessionStrip(.setWorkingColor(.amberGold)))
+            store.send(.sessionStrip(.triggerTestLighting(.thinking)))
+            store.send(.sessionStrip(.triggerTestLighting(nil)))
         }
         XCTAssertNotEqual(store.sessionStrip, beforeSessionStrip)
         mainHosting.layoutSubtreeIfNeeded()
@@ -448,7 +526,7 @@ final class MicroInputTests: XCTestCase {
 
         let beforeShowOtherProfiles = store.sidebar.showOtherProfiles
         let sidebarInvalidated = trackSliceInvalidations(on: store) {
-            store.dispatch("sidebar", ["SetShowOtherProfiles": !beforeShowOtherProfiles])
+            store.send(.sidebar(.setShowOtherProfiles(!beforeShowOtherProfiles)))
         }
         XCTAssertEqual(store.sidebar.showOtherProfiles, !beforeShowOtherProfiles)
         mainHosting.layoutSubtreeIfNeeded()
@@ -471,25 +549,25 @@ final class MicroInputTests: XCTestCase {
         XCTAssertEqual(store.sidebar.boardLayers.layers[0].owner, "Codex")
         XCTAssertEqual(store.sidebar.boardLayers.layers[3].owner, "MicroInput")
         for (layer, leds) in [(4, [true,true,false]), (5, [false,true,true]), (6, [true,true,true])] {
-            store.dispatch("sidebar", ["PreviewBoardLayer": layer])
+            store.send(.sidebar(.previewBoardLayer(try XCTUnwrap(CoreCommand.BoardLayer(rawValue: layer)))))
             XCTAssertEqual(store.canvas.boardPreviewLayer, layer)
             XCTAssertEqual(store.canvas.touchLedStates, leds)
             XCTAssertEqual(store.sidebar.activeHostProfileId, active)
             XCTAssertNil(store.sidebar.boardLayers.observedLayer)
         }
         let native = try XCTUnwrap(store.sidebar.boardLayers.profileChoices.first(where: { $0.displayName == "Codex" }))
-        store.dispatch("sidebar", ["SetBoardLayerProfile": ["layer": 5, "profile_id": native.profileId]])
+        store.send(.sidebar(.setBoardLayerProfile(layer: .five, profileId: native.profileId)))
         XCTAssertEqual(store.sidebar.boardLayers.layers[4].owner, "Codex")
         let assignmentIssue = try XCTUnwrap(store.sidebar.boardLayers.layers[4].assignmentIssue)
         XCTAssertTrue(assignmentIssue.contains("未接管时保留原厂按键"))
         XCTAssertTrue(assignmentIssue.contains("接管后按当前方案执行"))
-        store.dispatch("sidebar", ["SetBoardLayerProfile": ["layer": 5, "profile_id": NSNull()]])
+        store.send(.sidebar(.setBoardLayerProfile(layer: .five, profileId: nil)))
         XCTAssertNil(store.sidebar.boardLayers.layers[4].profileId)
-        store.dispatch("sidebar", "ResetBoardLayerPlan")
+        store.send(.sidebar(.resetBoardLayerPlan))
         XCTAssertEqual(store.sidebar.boardLayers.layers[3].displayName, "Cursor")
         XCTAssertNil(store.sidebar.boardLayers.layers[5].profileId)
         XCTAssertEqual(store.sidebar.activeHostProfileId, active)
-        store.dispatch("sidebar", "ProvisionBoardLayers")
+        store.send(.sidebar(.provisionBoardLayers))
         XCTAssertNil(store.sidebar.boardLayers.observedLayer)
         XCTAssertFalse(store.sidebar.boardLayers.applyBlockReason.isEmpty)
     }
@@ -512,19 +590,19 @@ final class MicroInputTests: XCTestCase {
         XCTAssertEqual(L10n.tr("待审批呼吸并点亮底光，已完成常亮", .en), "Approval breathes with underglow; completed stays solid")
         XCTAssertEqual(L10n.tr("进行中的会话也亮呼吸灯", .en), "Also pulse running sessions")
 
-        store.dispatch("session_strip", ["TriggerTestLighting": "completed"])
+        store.send(.sessionStrip(.triggerTestLighting(.completed)))
         XCTAssertEqual(store.sessionStrip.simpleLighting.manualPreviewPhase, "completed")
         XCTAssertEqual(store.canvas.underglowHex, "#0088FF")
 
-        store.dispatch("session_strip", ["TriggerTestLighting": "thinking"])
+        store.send(.sessionStrip(.triggerTestLighting(.thinking)))
         XCTAssertEqual(store.sessionStrip.simpleLighting.manualPreviewPhase, "thinking")
         XCTAssertEqual(store.canvas.underglowHex, "#00FF66")
 
-        store.dispatch("session_strip", ["SetWorkingColor": "AmberGold"])
+        store.send(.sessionStrip(.setWorkingColor(.amberGold)))
         XCTAssertEqual(store.sessionStrip.simpleLighting.workingColor, "AmberGold")
         XCTAssertEqual(store.canvas.underglowHex, "#FFAA00")
 
-        store.dispatch("session_strip", ["TriggerTestLighting": NSNull()])
+        store.send(.sessionStrip(.triggerTestLighting(nil)))
         XCTAssertNil(store.sessionStrip.simpleLighting.manualPreviewPhase)
     }
 
@@ -538,7 +616,7 @@ final class MicroInputTests: XCTestCase {
         var seenInspectorIdentities = Set<String>()
 
         for row in store.sidebar.sidebarRows {
-            store.dispatch("sidebar", ["SelectProfile": row.profileId])
+            store.send(.sidebar(.selectProfile(row.profileId)))
             XCTAssertEqual(store.sidebar.selectedProfileId, row.profileId)
             XCTAssertEqual(store.canvas.selectedProfileId, row.profileId)
             XCTAssertEqual(store.canvas.selectedDisplayName, row.displayName)
@@ -552,43 +630,39 @@ final class MicroInputTests: XCTestCase {
         XCTAssertEqual(seenInspectorIdentities.count, store.sidebar.sidebarRows.count)
 
         let agRow = try XCTUnwrap(store.sidebar.sidebarRows.first(where: { $0.rawName == "Antigravity" }))
-        store.dispatch("sidebar", ["SelectProfile": agRow.profileId])
+        store.send(.sidebar(.selectProfile(agRow.profileId)))
 
         for (surface, expectedSlot) in [("EncoderCcw", 13), ("EncoderCw", 14), ("EncoderPress", 15)] {
-            store.dispatch("canvas", ["SelectSurface": surface])
+            store.send(.canvas(.selectSurface(try XCTUnwrap(CoreCommand.ControlSurfaceId(rawValue: surface)))))
             XCTAssertEqual(store.canvas.selectedSurface, surface)
             XCTAssertEqual(store.inspector.selectedSurface, surface)
             XCTAssertEqual(store.inspector.selectedLogicalSlot, expectedSlot)
         }
 
         for (dirName, expectedSlot) in [("North", 16), ("South", 18), ("West", 17), ("East", 19)] {
-            store.dispatch("canvas", ["SelectJoystickDirection": dirName])
+            store.send(.canvas(.selectJoystickDirection(try XCTUnwrap(CoreCommand.JoystickDirection8(rawValue: dirName)))))
             XCTAssertEqual(store.canvas.selectedSurface, "Joystick")
             XCTAssertEqual(store.canvas.selectedJoystickDirection, dirName)
             XCTAssertEqual(store.inspector.selectedJoystickDirection, dirName)
             XCTAssertEqual(store.inspector.selectedLogicalSlot, expectedSlot)
         }
 
-        store.dispatch("canvas", ["SelectLogicalSlot": 6])
-        store.dispatch("inspector", ["SetActionSearchQuery": "保存文件"])
+        store.send(.canvas(.selectLogicalSlot(6)))
+        store.send(.inspector(.setActionSearchQuery("保存文件")))
         XCTAssertEqual(store.inspector.selectedLogicalSlot, 6)
         XCTAssertEqual(store.inspector.editableInspector?.actionSearchQuery, "保存文件")
         let firstAction = try XCTUnwrap(store.inspector.editableInspector?.filteredActions.first)
 
-        store.dispatch("device", [
-            "SimulateKeyPress": ["binding_id": "AG00"]
-        ])
+        store.send(.device(.simulateKeyPress(bindingId: "AG00")))
         XCTAssertEqual(store.inspector.selectedLogicalSlot, 6)
         XCTAssertEqual(store.inspector.selectedSurface, "Key6")
         XCTAssertEqual(store.inspector.editableInspector?.actionSearchQuery, "保存文件")
 
-        store.dispatch("inspector", ["AssignCatalogAction": firstAction.actionId])
+        store.send(.inspector(.assignCatalogAction(firstAction.actionId)))
         XCTAssertEqual(store.inspector.editableInspector?.boundActionId, firstAction.actionId)
 
-        store.dispatch("inspector", ["SetActionSearchQuery": ""])
-        store.dispatch("device", [
-            "SimulateKeyPress": ["binding_id": "AG00"]
-        ])
+        store.send(.inspector(.setActionSearchQuery("")))
+        store.send(.device(.simulateKeyPress(bindingId: "AG00")))
         XCTAssertEqual(store.inspector.selectedLogicalSlot, 0)
         XCTAssertEqual(store.inspector.selectedSurface, "Key0")
     }
@@ -921,20 +995,20 @@ final class MicroInputTests: XCTestCase {
         let firstId = rows[0].profileId
         let secondId = rows[1].profileId
 
-        store.dispatch("sidebar", ["BrowseProfile": firstId])
-        store.dispatch("sidebar", ["SetProfileLocked": true])
+        store.send(.sidebar(.browseProfile(firstId)))
+        store.send(.sidebar(.setProfileLocked(true)))
         XCTAssertTrue(store.sidebar.isProfileLocked)
         XCTAssertTrue(store.statusMenu.isProfileLocked)
         XCTAssertEqual(store.sidebar.lockedProfileId, firstId)
         XCTAssertEqual(store.statusMenu.lockedProfileId, firstId)
         XCTAssertEqual(store.statusMenu.routingModeSummary, "已锁定 · 忽略前台切换与外部干扰")
 
-        store.dispatch("sidebar", ["SelectProfile": secondId])
+        store.send(.sidebar(.selectProfile(secondId)))
         XCTAssertTrue(store.sidebar.isProfileLocked)
         XCTAssertEqual(store.sidebar.lockedProfileId, secondId)
         XCTAssertEqual(store.statusMenu.lockedProfileId, secondId)
 
-        store.dispatch("status_menu", ["SetProfileLocked": false])
+        store.send(.statusMenu(.setProfileLocked(false)))
         XCTAssertFalse(store.sidebar.isProfileLocked)
         XCTAssertFalse(store.statusMenu.isProfileLocked)
         XCTAssertNil(store.statusMenu.lockedProfileId)
@@ -942,29 +1016,26 @@ final class MicroInputTests: XCTestCase {
         let activeHostBefore = store.sidebar.activeHostProfileId
         let activeNameBefore = store.statusMenu.activeProfileName
         for bundleId in ["com.openai.codex", "com.deepseek.dsh"] {
-            store.dispatchRaw([
-                "domain": "foreground_app_changed",
-                "action": ["bundle_id": bundleId]
-            ])
+            store.send(.foregroundAppChanged(bundleId: bundleId))
             XCTAssertEqual(store.sidebar.activeHostProfileId, activeHostBefore)
             XCTAssertEqual(store.statusMenu.activeProfileName, activeNameBefore)
         }
 
-        store.dispatch("status_menu", ["SetProfileLocked": true])
+        store.send(.statusMenu(.setProfileLocked(true)))
         XCTAssertTrue(store.statusMenu.isProfileLocked)
-        store.dispatch("status_menu", ["SetProfileLocked": false])
+        store.send(.statusMenu(.setProfileLocked(false)))
         XCTAssertFalse(store.statusMenu.isProfileLocked)
 
-        store.dispatch("status_menu", ["SetHostExecutionEnabled": false])
+        store.send(.statusMenu(.setHostExecutionEnabled(false)))
         XCTAssertFalse(store.statusMenu.hostExecutionEnabled)
         XCTAssertEqual(store.statusMenu.routingModeSummary, "已暂停软件按键映射")
-        store.dispatch("status_menu", ["SetHostExecutionEnabled": true])
+        store.send(.statusMenu(.setHostExecutionEnabled(true)))
         XCTAssertTrue(store.statusMenu.hostExecutionEnabled)
         XCTAssertEqual(store.statusMenu.routingModeSummary, "手动选择方案 · 按键映射已启用")
 
-        store.dispatch("status_menu", "OpenAccessibilitySettings")
+        store.send(.statusMenu(.openAccessibilitySettings))
         XCTAssertEqual(store.footer.statusMessage, "已打开 macOS 辅助功能权限设置")
-        store.dispatch("header", "OpenAccessibilitySettings")
+        store.send(.header(.openAccessibilitySettings))
         XCTAssertEqual(store.footer.statusMessage, "已打开 macOS 辅助功能权限设置")
     }
 
@@ -997,7 +1068,7 @@ final class MicroInputTests: XCTestCase {
         let store = CoreStore(isolatedDirectory: dir.path)
         let row = try XCTUnwrap(store.sidebar.sidebarRows.first(where: { $0.displayName == "Rex" }))
         XCTAssertEqual(row.badgeMonogram, "RX")
-        store.dispatch("sidebar", ["SelectProfile": row.profileId])
+        store.send(.sidebar(.selectProfile(row.profileId)))
 
         let byBinding = Dictionary(uniqueKeysWithValues: store.canvas.keycapCells.map { ($0.bindingId, $0) })
         for binding in ["AG00", "AG01", "AG02", "AG03", "AG04", "AG05", "AG06", "AG09", "AG12"] {
@@ -1015,15 +1086,15 @@ final class MicroInputTests: XCTestCase {
 
         let store = CoreStore(isolatedDirectory: dir.path)
         let codexRow = try XCTUnwrap(store.sidebar.sidebarRows.first(where: { $0.displayName == "Codex" }))
-        store.dispatch("sidebar", ["SelectProfile": codexRow.profileId])
-        store.dispatch("canvas", "UnlockBySwitchingOrCreatingCustomLayer")
+        store.send(.sidebar(.selectProfile(codexRow.profileId)))
+        store.send(.canvas(.unlockBySwitchingOrCreatingCustomLayer))
 
-        store.dispatch("canvas", ["ApplyKnobJoystickPreset": "CodexReasoningEffortAndSpeed"])
+        store.send(.canvas(.applyKnobJoystickPreset(.codexReasoningEffortAndSpeed)))
         XCTAssertEqual(store.canvas.encoderCcwLabel, "Codex · 降低推理档位")
         XCTAssertEqual(store.canvas.encoderCwLabel, "Codex · 提高推理档位")
         XCTAssertEqual(store.canvas.encoderPressLabel, "Fast")
 
-        store.dispatch("canvas", ["ApplyKnobJoystickPreset": "CodexScrollChatAndBottom"])
+        store.send(.canvas(.applyKnobJoystickPreset(.codexScrollChatAndBottom)))
         XCTAssertEqual(store.canvas.encoderCcwLabel, "Codex · 向上滚动对话")
         XCTAssertEqual(store.canvas.encoderCwLabel, "Codex · 向下滚动对话")
         XCTAssertEqual(store.canvas.encoderPressLabel, "跳到底部")
@@ -1033,7 +1104,7 @@ final class MicroInputTests: XCTestCase {
         XCTAssertEqual(CodexKeycapId(rustVariant: "Fast"), .fast)
         XCTAssertEqual(CodexKeycapId(rustVariant: "Download"), .download)
 
-        store.dispatch("canvas", ["ApplyKnobJoystickPreset": "MousePointerAndScroll"])
+        store.send(.canvas(.applyKnobJoystickPreset(.mousePointerAndScroll)))
         XCTAssertEqual(store.canvas.encoderCcwLabel, "鼠标滚轮向上")
         XCTAssertEqual(store.canvas.encoderCwLabel, "鼠标滚轮向下")
         XCTAssertEqual(store.canvas.encoderPressLabel, "切换档位")
@@ -1046,8 +1117,8 @@ final class MicroInputTests: XCTestCase {
 
         let store = CoreStore(isolatedDirectory: dir.path)
         let agRow = try XCTUnwrap(store.sidebar.sidebarRows.first(where: { $0.displayName == "Antigravity" }))
-        store.dispatch("sidebar", ["SelectProfile": agRow.profileId])
-        store.dispatch("canvas", ["SelectSurface": "Joystick"])
+        store.send(.sidebar(.selectProfile(agRow.profileId)))
+        store.send(.canvas(.selectSurface(.joystick)))
 
         XCTAssertEqual(store.inspector.editableInspector?.joystickMode, "logical_sectors")
         XCTAssertFalse(store.inspector.editableInspector?.joystickModeSummary.isEmpty ?? true)
@@ -1067,20 +1138,20 @@ final class MicroInputTests: XCTestCase {
         }
         renderHost()
 
-        store.dispatch("inspector", ["SetJoystickMode": "mouse"])
+        store.send(.inspector(.setJoystickMode(.mouse)))
         XCTAssertEqual(store.inspector.editableInspector?.joystickMode, "mouse")
         XCTAssertEqual(store.canvas.joystickModeLabel, "硬件指针")
         renderHost()
 
-        store.dispatch("inspector", ["SetJoystickMode": "scroll"])
+        store.send(.inspector(.setJoystickMode(.scroll)))
         XCTAssertEqual(store.inspector.editableInspector?.joystickMode, "scroll")
         XCTAssertEqual(store.canvas.joystickModeLabel, "硬件滚轮")
 
-        store.dispatch("inspector", ["SetJoystickMode": "source"])
+        store.send(.inspector(.setJoystickMode(.source)))
         XCTAssertEqual(store.inspector.editableInspector?.joystickMode, "source")
         XCTAssertEqual(store.canvas.joystickModeLabel, "8向摇杆")
 
-        store.dispatch("inspector", ["SetJoystickMode": "logical_sectors"])
+        store.send(.inspector(.setJoystickMode(.logicalSectors)))
         XCTAssertEqual(store.inspector.editableInspector?.joystickMode, "logical_sectors")
         XCTAssertEqual(store.canvas.joystickModeLabel, "8向摇杆")
         renderHost()
@@ -1477,21 +1548,21 @@ final class MicroInputTests: XCTestCase {
         XCTAssertEqual(store.canvas.encoderHoldLabel, "搜索会话")
         XCTAssertEqual(store.canvas.encoderPressLabel, "搜索会话")
 
-        store.dispatch("canvas", ["SelectSurface": "EncoderHold"])
+        store.send(.canvas(.selectSurface(.encoderHold)))
         XCTAssertEqual(store.canvas.selectedSurface, "EncoderHold")
         XCTAssertEqual(store.inspector.selectedSurface, "EncoderHold")
         XCTAssertEqual(store.inspector.editableInspector?.boundActionId, "agent-search")
 
-        store.dispatch("inspector", "UnassignSelectedSlot")
+        store.send(.inspector(.unassignSelectedSlot))
         XCTAssertEqual(store.canvas.encoderHoldLabel, "未绑定")
         XCTAssertEqual(store.canvas.encoderPressLabel, "搜索会话")
 
-        store.dispatch("canvas", ["ApplyKnobJoystickPreset": "ModelSelectionAndMouse"])
+        store.send(.canvas(.applyKnobJoystickPreset(.modelSelectionAndMouse)))
         XCTAssertEqual(store.canvas.encoderHoldLabel, "搜索会话")
         XCTAssertEqual(store.canvas.encoderPressLabel, "搜索会话")
 
-        store.dispatch("canvas", ["SelectSurface": "Joystick"])
-        store.dispatch("inspector", ["SetJoystickMode": "mouse"])
+        store.send(.canvas(.selectSurface(.joystick)))
+        store.send(.inspector(.setJoystickMode(.mouse)))
         XCTAssertEqual(store.canvas.joystickModeLabel, "硬件指针")
         XCTAssertEqual(store.inspector.editableInspector?.joystickMode, "mouse")
         XCTAssertEqual(store.canvas.encoderHoldLabel, "搜索会话")
@@ -1545,14 +1616,7 @@ final class MicroInputTests: XCTestCase {
         XCTAssertEqual(store.inspector.editableInspector?.commandExecutionEnabled, false)
 
         let selectedPid = store.sidebar.selectedProfileId
-        store.dispatch("sidebar", [
-            "Backup": [
-                "ExportPreset": [
-                    "profile_id": selectedPid as Any? ?? NSNull(),
-                    "layer_id": NSNull(),
-                ]
-            ]
-        ])
+        store.send(.sidebar(.backup(.exportPreset(profileId: selectedPid, layerId: nil))))
         let exported = try XCTUnwrap(store.sidebar.lastExportedPreset)
         store.stagePresetImport(data: Data(exported.utf8))
         let staged = try XCTUnwrap(store.statusMenu.pendingImport)
@@ -1560,7 +1624,7 @@ final class MicroInputTests: XCTestCase {
         XCTAssertTrue(staged.containsCompleteArchive)
         XCTAssertGreaterThan(staged.profileCount, 0)
 
-        store.dispatch("status_menu", "CancelStagedPresetImport")
+        store.send(.statusMenu(.cancelStagedPresetImport))
         XCTAssertNil(store.statusMenu.pendingImport)
 
         store.stagePresetImport(data: Data("not-json".utf8))
@@ -1570,7 +1634,7 @@ final class MicroInputTests: XCTestCase {
         store.stagePresetImport(data: Data(exported.utf8))
         XCTAssertNil(store.statusMenu.presetError)
         XCTAssertNotNil(store.statusMenu.pendingImport)
-        store.dispatch("status_menu", "ConfirmStagedPresetImport")
+        store.send(.statusMenu(.confirmStagedPresetImport))
         XCTAssertNil(store.statusMenu.pendingImport)
     }
 
@@ -1670,10 +1734,10 @@ final class MicroInputTests: XCTestCase {
         XCTAssertLessThanOrEqual(popoverHost.fittingSize.width, 348.5)
         XCTAssertGreaterThan(popoverHost.fittingSize.height, 260)
 
-        store.dispatch("status_menu", "RetryHostCleanup")
+        store.send(.statusMenu(.retryHostCleanup))
         XCTAssertFalse(store.statusMenu.canRetryHostCleanup)
         XCTAssertNil(store.statusMenu.hostCautionNotice)
-        store.dispatch("header", "RetryHostCleanup")
+        store.send(.header(.retryHostCleanup))
         XCTAssertFalse(store.header.canRetryHostCleanup)
         XCTAssertEqual(L10n.tr("重试清理", .en), "Retry Cleanup")
     }
@@ -1687,13 +1751,13 @@ final class MicroInputTests: XCTestCase {
         defer { store.stopEventLoops() }
 
         XCTAssertFalse(store.sidebar.isProtectedLayer)
-        store.dispatch("editor", "OpenLightingEditor")
+        store.send(.editor(.openLightingEditor))
         guard case .lightingEditor(var lighting) = store.activeModal else {
             return XCTFail("Expected lighting editor modal to open")
         }
 
         if !lighting.hasLighting {
-            store.dispatch("editor", "LightingAddDefault")
+            store.send(.editor(.lightingAddDefault))
             guard case .lightingEditor(let initialized) = store.activeModal else {
                 return XCTFail("Expected lighting editor modal after LightingAddDefault")
             }
@@ -1703,7 +1767,7 @@ final class MicroInputTests: XCTestCase {
         XCTAssertFalse(lighting.previewActive)
         XCTAssertEqual(lighting.previewRemainingSecs, 0)
 
-        store.dispatch("editor", "LightingBeginPreview")
+        store.send(.editor(.lightingBeginPreview))
         guard case .lightingEditor(let afterBegin) = store.activeModal else {
             return XCTFail("Expected lighting editor modal to stay open after LightingBeginPreview")
         }
@@ -1726,7 +1790,7 @@ final class MicroInputTests: XCTestCase {
         XCTAssertTrue(enError.allSatisfy(\.isASCII), "Expected English localized preview error, got \(enError)")
         XCTAssertTrue(enError.localizedCaseInsensitiveContains("preview"))
 
-        store.dispatch("editor", "LightingEndPreview")
+        store.send(.editor(.lightingEndPreview))
         guard case .lightingEditor(let afterEnd) = store.activeModal else {
             return XCTFail("Expected lighting editor modal to remain open after LightingEndPreview")
         }
@@ -1812,9 +1876,9 @@ final class MicroInputTests: XCTestCase {
             "Idle isolated CoreStore must schedule slow 5s housekeeping timer"
         )
 
-        store.dispatch("main_window_active_changed", ["active": false])
+        store.send(.mainWindowActiveChanged(active: false))
         let agRow = try XCTUnwrap(store.sidebar.sidebarRows.first(where: { $0.rawName == "Antigravity" }))
-        store.dispatch("status_menu", ["SelectProfile": agRow.profileId])
+        store.send(.statusMenu(.selectProfile(agRow.profileId)))
         XCTAssertEqual(
             store.activePollIntervalMsForTest,
             120,

@@ -94,7 +94,7 @@ public struct FirmwareUpdateSettingsSection: View {
     let model: FirmwareSliceModel
     let locale: ResolvedLocale
     let onConnectKeyboard: (() -> Void)?
-    let dispatch: (Any) -> Void
+    let send: (CoreCommand.Firmware) -> Void
     @State private var confirmation: Confirmation?
     @State private var showReleaseNotes = false
     private enum Confirmation: String, Identifiable {
@@ -116,15 +116,20 @@ public struct FirmwareUpdateSettingsSection: View {
         model: FirmwareSliceModel,
         locale: ResolvedLocale = .zhHans,
         onConnectKeyboard: (() -> Void)? = nil,
-        dispatch: @escaping (Any) -> Void
+        send: @escaping (CoreCommand.Firmware) -> Void
     ) {
         self.model = model
         self.locale = locale
         self.onConnectKeyboard = onConnectKeyboard
-        self.dispatch = dispatch
+        self.send = send
     }
 
     private func tr(_ zh: String) -> String { L10n.tr(zh, locale) }
+
+    private func checkFirmware(_ rawChannel: String) {
+        guard let channel = CoreCommand.FirmwareChannel(rawValue: rawChannel) else { return }
+        send(.check(channel: channel))
+    }
 
     public var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -143,7 +148,7 @@ public struct FirmwareUpdateSettingsSection: View {
                                 .surfaceButton(.secondary)
                                 .accessibilityIdentifier(AccessibilityID.firmwareConnect)
                         }
-                        Button(tr("检查固件更新")) { dispatch(["Check": ["channel": model.channel]]) }
+                        Button(tr("检查固件更新")) { checkFirmware(model.channel) }
                             .surfaceButton(.secondary)
                             .disabled(!model.canCheck)
                             .accessibilityIdentifier(AccessibilityID.firmwareCheck)
@@ -157,7 +162,7 @@ public struct FirmwareUpdateSettingsSection: View {
                     SelectDropdown(
                         options: [SelectOption(value: "stable", title: tr("稳定版")), SelectOption(value: "prerelease", title: tr("预发布版"))],
                         selection: model.channel
-                    ) { dispatch(["Check": ["channel": $0]]) }
+                    ) { checkFirmware($0) }
                     .disabled(!model.canCheck)
                     .accessibilityIdentifier(AccessibilityID.firmwareChannel)
                 }
@@ -170,7 +175,7 @@ public struct FirmwareUpdateSettingsSection: View {
                         subtitle: tr(model.downloaded ? (model.digestVerified ? "下载完成，官方 SHA-256 摘要核对通过。" : "官方未提供摘要；可下载查看，不能自动安装。") : "从 Work Louder 官方 GitHub 发布下载。"),
                         showsDivider: true
                     ) {
-                        Button(tr(model.downloaded ? "重新下载" : "下载并校验")) { dispatch("Download") }
+                        Button(tr(model.downloaded ? "重新下载" : "下载并校验")) { send(.download) }
                             .surfaceButton(.secondary)
                             .disabled(!model.canDownload)
                             .accessibilityIdentifier(AccessibilityID.firmwareDownload)
@@ -214,10 +219,10 @@ public struct FirmwareUpdateSettingsSection: View {
                                 },
                                 selection: model.selectedPort ?? "",
                                 overrideLabel: model.selectedPort ?? tr("请选择设备串口")
-                            ) { dispatch(["SelectPort": ["path": $0]]) }
+                            ) { send(.selectPort(path: $0)) }
                             .disabled(model.busy || model.ports.isEmpty)
                             .accessibilityIdentifier(AccessibilityID.firmwarePort)
-                            Button(tr("查找串口")) { dispatch("ScanPorts") }
+                            Button(tr("查找串口")) { send(.scanPorts) }
                                 .surfaceButton(.secondary)
                                 .disabled(model.busy)
                                 .accessibilityIdentifier(AccessibilityID.firmwareScan)
@@ -254,7 +259,7 @@ public struct FirmwareUpdateSettingsSection: View {
                                 .accessibilityIdentifier(AccessibilityID.firmwareRevealBackup)
                             }
                             if model.deviceReserved {
-                                Button(tr("结束更新")) { dispatch("Finish") }
+                                Button(tr("结束更新")) { send(.finish) }
                                     .surfaceButton(.ghost)
                                     .disabled(model.busy)
                                     .accessibilityIdentifier(AccessibilityID.firmwareFinish)
@@ -273,8 +278,8 @@ public struct FirmwareUpdateSettingsSection: View {
         ) { kind in
             Button(tr("取消"), role: .cancel) { confirmation = nil }
             Button(kind.actionTitle(locale), role: kind == .install ? .destructive : nil) {
-                if kind == .prepare, model.canPrepare { dispatch("PrepareDevice") }
-                if kind == .install, model.canInstall { dispatch("Install") }
+                if kind == .prepare, model.canPrepare { send(.prepareDevice) }
+                if kind == .install, model.canInstall { send(.install) }
                 confirmation = nil
             }
         } message: { kind in
@@ -457,45 +462,6 @@ public struct V070HardwareSliceModel: Equatable, Decodable {
     public init(json: [String: Any]) { self = CoreStore.decodeJSONSlice(Self.self, from: json) ?? Self() }
 }
 
-public enum V070HardwareCommand {
-    public static func refresh() -> String { "Refresh" }
-    public static func setAutoLayerSync(_ enabled: Bool) -> [String: Any] { ["SetAutoLayerSync": ["enabled": enabled]] }
-    public static func setSessionSaRgbSync(_ enabled: Bool) -> [String: Any] { ["SetSessionSaRgbSync": ["enabled": enabled]] }
-    public static func selectLayer(_ layer: Int) -> [String: Any] { ["SelectLayer": ["layer": layer]] }
-    public static func applyJoystickHardwareMode(_ mode: String) -> [String: Any] { ["ApplyJoystickHardwareMode": ["mode": mode]] }
-    public static func applyMousePreset(_ preset: String) -> [String: Any] { ["ApplyMousePreset": ["preset": preset]] }
-    public static func renameDevice(name: String) -> [String: Any] { ["RenameDevice": ["name": name]] }
-    public static func resetSaRgb(sa: Int) -> [String: Any] { ["ResetSaRgb": ["sa": sa]] }
-
-    public static func applyMouseConfig(
-        moveDelta: Int, maxSpeed: Int, wheelDelta: Int, wheelMaxSpeed: Int,
-        stickSpeed: Int, stickScroll: Int
-    ) -> [String: Any] {
-        ["ApplyMouseConfig": [
-            "move_delta": moveDelta, "max_speed": maxSpeed, "wheel_delta": wheelDelta,
-            "wheel_max_speed": wheelMaxSpeed, "stick_speed": stickSpeed, "stick_scroll": stickScroll,
-        ]]
-    }
-
-    public static func applyJoystickDeadzone(_ deadzone: Double) -> [String: Any] {
-        ["ApplyJoystickDeadzone": ["deadzone": deadzone]]
-    }
-
-    public static func applyPmConfig(autoSleep: Bool, hostSleep: Bool, sleepAfterMin: Int) -> [String: Any] {
-        ["ApplyPmConfig": [
-            "auto_sleep": autoSleep, "host_sleep": hostSleep, "sleep_after_min": sleepAfterMin,
-        ]]
-    }
-
-    public static func applySaRgb(
-        sa: Int, colorHex: String, brightness: Double, speed: Double, effect: Int
-    ) -> [String: Any] {
-        ["ApplySaRgb": [
-            "sa": sa, "color_hex": colorHex, "brightness": brightness, "speed": speed, "effect": effect,
-        ]]
-    }
-}
-
 struct V070MouseDraft: Equatable {
     var moveDelta: String, maxSpeed: String, wheelDelta: String, wheelMaxSpeed: String
     var stickSpeed: String, stickScroll: String
@@ -555,7 +521,7 @@ public struct V070HardwareSettingsSection: View {
     let model: V070HardwareSliceModel
     let locale: ResolvedLocale
     let showJoystickFirmwareModeRow: Bool
-    let dispatch: (Any) -> Void
+    let send: (CoreCommand.V070Hardware) -> Void
 
     @State private var deviceNameDraft: String
     @State private var deadzoneDraft: Double
@@ -574,12 +540,12 @@ public struct V070HardwareSettingsSection: View {
         model: V070HardwareSliceModel,
         locale: ResolvedLocale = .zhHans,
         showJoystickFirmwareModeRow: Bool = true,
-        dispatch: @escaping (Any) -> Void
+        send: @escaping (CoreCommand.V070Hardware) -> Void
     ) {
         self.model = model
         self.locale = locale
         self.showJoystickFirmwareModeRow = showJoystickFirmwareModeRow
-        self.dispatch = dispatch
+        self.send = send
         _deviceNameDraft = State(initialValue: model.deviceName.name)
         _deadzoneDraft = State(initialValue: model.mouse.deadzone)
         _mouseCurveDraft = State(initialValue: V070MouseDraft(from: model.mouse))
@@ -626,7 +592,7 @@ public struct V070HardwareSettingsSection: View {
             SettingsSectionHeader(tr("设备识别与状态同步")) {
                 HStack(spacing: 8) {
                     if model.busy { ProgressView().controlSize(.small) }
-                    Button(tr("刷新状态")) { dispatch(V070HardwareCommand.refresh()) }
+                    Button(tr("刷新状态")) { send(.refresh) }
                         .surfaceButton(.secondary)
                         .disabled(!model.supported || model.busy)
                         .accessibilityIdentifier(AccessibilityID.deviceV070Refresh)
@@ -641,7 +607,7 @@ public struct V070HardwareSettingsSection: View {
                             TextField(tr("设备名称"), text: $deviceNameDraft)
                                 .textFieldStyle(.roundedBorder).controlSize(.small).frame(width: 136).disabled(model.busy)
                                 .accessibilityIdentifier(AccessibilityID.deviceV070NameField)
-                            Button(tr("应用名称")) { dispatch(V070HardwareCommand.renameDevice(name: trimmedDeviceName)) }
+                            Button(tr("应用名称")) { send(.renameDevice(name: trimmedDeviceName)) }
                                 .surfaceButton(.secondary).disabled(!canApplyDeviceName).accessibilityIdentifier(AccessibilityID.deviceV070Rename)
                         }
                     }
@@ -674,7 +640,7 @@ public struct V070HardwareSettingsSection: View {
                         model: model,
                         locale: locale,
                         showsDivider: true,
-                        dispatch: dispatch
+                        send: send
                     )
                 }
                 SettingsRow(
@@ -686,7 +652,7 @@ public struct V070HardwareSettingsSection: View {
                 ) {
                     HStack(spacing: 6) {
                         ForEach(Self.mousePresets, id: \.id) { item in
-                            Button(tr(item.title)) { dispatch(V070HardwareCommand.applyMousePreset(item.id)) }
+                            Button(tr(item.title)) { send(.applyMousePreset(preset: item.id)) }
                                 .surfaceButton(model.mouse.preset == item.id ? .primary : .secondary)
                                 .disabled(model.busy)
                                 .accessibilityIdentifier(AccessibilityID.deviceV070MousePreset(item.id))
@@ -730,7 +696,7 @@ public struct V070HardwareSettingsSection: View {
                         ).disabled(model.busy).accessibilityIdentifier(AccessibilityID.deviceV070DeadzoneSlider)
                         Text(String(format: "%.2f", deadzoneDraft)).font(UITheme.monoBadge).foregroundStyle(UITheme.textSecondary).frame(width: 42, alignment: .trailing)
                         if abs(deadzoneDraft - model.mouse.deadzone) > 0.001 {
-                            Button(tr("保存死区")) { dispatch(V070HardwareCommand.applyJoystickDeadzone(deadzoneDraft)) }
+                            Button(tr("保存死区")) { send(.applyJoystickDeadzone(deadzone: deadzoneDraft)) }
                                 .surfaceButton(.secondary)
                                 .disabled(model.busy || !V070MouseDraft.isValidDeadzone(deadzoneDraft))
                                 .accessibilityIdentifier(AccessibilityID.deviceV070DeadzoneSave)
@@ -773,7 +739,7 @@ public struct V070HardwareSettingsSection: View {
                         get: { pmAutoSleepDraft },
                         set: { next in
                             pmAutoSleepDraft = next
-                            dispatchPmConfig(autoSleep: next, hostSleep: pmHostSleepDraft, sleepAfterMin: pmSleepAfterMinDraft)
+                            sendPmConfig(autoSleep: next, hostSleep: pmHostSleepDraft, sleepAfterMin: pmSleepAfterMinDraft)
                         }
                     ),
                     control: .autoSleep
@@ -785,7 +751,7 @@ public struct V070HardwareSettingsSection: View {
                         get: { pmHostSleepDraft },
                         set: { next in
                             pmHostSleepDraft = next
-                            dispatchPmConfig(autoSleep: pmAutoSleepDraft, hostSleep: next, sleepAfterMin: pmSleepAfterMinDraft)
+                            sendPmConfig(autoSleep: pmAutoSleepDraft, hostSleep: next, sleepAfterMin: pmSleepAfterMinDraft)
                         }
                     ),
                     control: .hostSleep
@@ -803,7 +769,7 @@ public struct V070HardwareSettingsSection: View {
                             get: { pmSleepAfterMinDraft },
                             set: { next in
                                 pmSleepAfterMinDraft = next
-                                dispatchPmConfig(autoSleep: pmAutoSleepDraft, hostSleep: pmHostSleepDraft, sleepAfterMin: next)
+                                sendPmConfig(autoSleep: pmAutoSleepDraft, hostSleep: pmHostSleepDraft, sleepAfterMin: next)
                             }
                         ),
                         minTriggerWidth: 120
@@ -816,16 +782,16 @@ public struct V070HardwareSettingsSection: View {
 
     private func applyMouseCurveDraft() {
         if let v = mouseCurveDraft.validated {
-            dispatch(V070HardwareCommand.applyMouseConfig(
-                moveDelta: v.0, maxSpeed: v.1, wheelDelta: v.2,
-                wheelMaxSpeed: v.3, stickSpeed: v.4, stickScroll: v.5
+            send(.applyMouseConfig(
+                moveDelta: UInt16(v.0), maxSpeed: UInt16(v.1), wheelDelta: UInt16(v.2),
+                wheelMaxSpeed: UInt16(v.3), stickSpeed: UInt16(v.4), stickScroll: UInt16(v.5)
             ))
         }
     }
 
-    private func dispatchPmConfig(autoSleep: Bool, hostSleep: Bool, sleepAfterMin: Int) {
+    private func sendPmConfig(autoSleep: Bool, hostSleep: Bool, sleepAfterMin: Int) {
         guard (1...1440).contains(sleepAfterMin) else { return }
-        dispatch(V070HardwareCommand.applyPmConfig(autoSleep: autoSleep, hostSleep: hostSleep, sleepAfterMin: sleepAfterMin))
+        send(.applyPmConfig(autoSleep: autoSleep, hostSleep: hostSleep, sleepAfterMin: UInt16(sleepAfterMin)))
     }
 
     private func toggleRow(_ title: String, subtitle: String, isOn: Binding<Bool>, control: AccessibilityID.V070PowerToggle) -> some View {
@@ -948,7 +914,7 @@ struct V070JoystickFirmwareModeRow: View {
     let locale: ResolvedLocale
     var showsDivider: Bool = false
     var insetHorizontally: Bool = true
-    let dispatch: (Any) -> Void
+    let send: (CoreCommand.V070Hardware) -> Void
 
     private static let joystickModes: [(id: String, title: String)] = [
         ("mouse", "硬件 MOUSE"),
@@ -1002,7 +968,7 @@ struct V070JoystickFirmwareModeRow: View {
     private var modeButtons: some View {
         HStack(spacing: 6) {
             ForEach(Self.joystickModes, id: \.id) { item in
-                Button(tr(item.title)) { dispatch(V070HardwareCommand.applyJoystickHardwareMode(item.id)) }
+                Button(tr(item.title)) { send(.applyJoystickHardwareMode(mode: item.id)) }
                     .surfaceButton(model.activeJoystickMode == item.id ? .primary : .secondary)
                     .disabled(!model.supported || model.busy)
                     .accessibilityIdentifier(AccessibilityID.deviceV070JoystickMode(item.id))
@@ -1045,7 +1011,7 @@ struct InspectorJoystickDeadzoneRow: View {
                 .frame(minWidth: 32, alignment: .trailing)
             if abs(deadzoneDraft - hw.mouse.deadzone) > 0.001 {
                 Button(store.tr("保存死区")) {
-                    store.dispatchV070Hardware(V070HardwareCommand.applyJoystickDeadzone(deadzoneDraft))
+                    store.send(.v070Hardware(.applyJoystickDeadzone(deadzone: deadzoneDraft)))
                 }
                 .surfaceButton(.secondary)
                 .disabled(hw.busy || !V070MouseDraft.isValidDeadzone(deadzoneDraft))
@@ -1081,11 +1047,17 @@ struct InspectorJoystickStickSpeedRow: View {
             Text("\(stickSpeedDraft)").font(UITheme.monoBadge).foregroundStyle(UITheme.textSecondary).frame(minWidth: 26, alignment: .trailing)
             if stickSpeedDraft != hw.mouse.stickSpeed {
                 Button(store.tr("保存速度")) {
-                    store.dispatchV070Hardware(V070HardwareCommand.applyMouseConfig(
-                        moveDelta: hw.mouse.moveDelta, maxSpeed: hw.mouse.maxSpeed,
-                        wheelDelta: hw.mouse.wheelDelta, wheelMaxSpeed: hw.mouse.wheelMaxSpeed,
-                        stickSpeed: stickSpeedDraft, stickScroll: hw.mouse.stickScroll
-                    ))
+                    guard let moveDelta = UInt16(exactly: hw.mouse.moveDelta),
+                          let maxSpeed = UInt16(exactly: hw.mouse.maxSpeed),
+                          let wheelDelta = UInt16(exactly: hw.mouse.wheelDelta),
+                          let wheelMaxSpeed = UInt16(exactly: hw.mouse.wheelMaxSpeed),
+                          let stickSpeed = UInt16(exactly: stickSpeedDraft),
+                          let stickScroll = UInt16(exactly: hw.mouse.stickScroll) else { return }
+                    store.send(.v070Hardware(.applyMouseConfig(
+                        moveDelta: moveDelta, maxSpeed: maxSpeed,
+                        wheelDelta: wheelDelta, wheelMaxSpeed: wheelMaxSpeed,
+                        stickSpeed: stickSpeed, stickScroll: stickScroll
+                    )))
                 }
                 .surfaceButton(.secondary)
                 .disabled(hw.busy || !(1...255).contains(stickSpeedDraft))

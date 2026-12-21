@@ -398,7 +398,7 @@ final class AccessibilityRegistryTests: XCTestCase {
             XCTAssertTrue(popIds.contains(required), "StatusMenuPopoverView missing AX identifier: \(required)")
         }
 
-        store.dispatch("overlay", "ToggleCheatSheet")
+        store.send(.overlay(.toggleCheatSheet))
         let sheet = try XCTUnwrap(store.overlay.cheatSheet)
         let (csWin, _, csTitle) = makeHostedWindow(
             CheatSheetOverlayView(store: store, sheet: sheet),
@@ -435,10 +435,10 @@ final class AccessibilityRegistryTests: XCTestCase {
         XCTAssertTrue(libIds.contains(AccessibilityID.modalClose))
         XCTAssertFalse(libIds.contains(AccessibilityID.modalCancel))
 
-        store.dispatch("editor", ["OpenMacroEditor": ["macro_id": NSNull()]])
-        store.dispatch("editor", ["MacroSetName": "Smoke Macro"])
-        store.dispatch("editor", ["MacroAddTapKey": ["key": "a", "delay_ms": 20]])
-        store.dispatch("editor", ["MacroAddTapKey": ["key": "b", "delay_ms": 30]])
+        store.send(.editor(.openMacroEditor(macroId: nil)))
+        store.send(.editor(.macroSetName("Smoke Macro")))
+        store.send(.editor(.macroAddTapKey(key: "a", delayMs: 20)))
+        store.send(.editor(.macroAddTapKey(key: "b", delayMs: 30)))
         guard case .macroEditor(let macroModel) = store.activeModal else {
             return XCTFail("Expected active macroEditor modal")
         }
@@ -461,7 +461,7 @@ final class AccessibilityRegistryTests: XCTestCase {
         XCTAssertFalse((axString(moveUp, kAXDescriptionAttribute) ?? axString(moveUp, kAXTitleAttribute) ?? "").isEmpty)
         XCTAssertFalse((axString(moveDown, kAXDescriptionAttribute) ?? axString(moveDown, kAXTitleAttribute) ?? "").isEmpty)
 
-        store.dispatch("editor", ["MacroSave": ["bind_to_selected_slot": false]])
+        store.send(.editor(.macroSave(bindToSelectedSlot: false)))
         let savedMacroId = try XCTUnwrap(store.inspector.editableInspector?.macros.first?.id)
         let (savedLibWin, _, savedLibTitle) = makeHostedWindow(
             ClassicMacroAndMultiLibrarySheet(store: store),
@@ -474,8 +474,8 @@ final class AccessibilityRegistryTests: XCTestCase {
         XCTAssertTrue(savedLibIds.contains(AccessibilityID.modalMacroLibraryEditMacro(savedMacroId)))
         XCTAssertTrue(savedLibIds.contains(AccessibilityID.modalMacroLibraryBindMacro(savedMacroId)))
 
-        store.dispatch("canvas", ["SelectLogicalSlot": 6])
-        store.dispatch("inspector", "StartShortcutRecording")
+        store.send(.canvas(.selectLogicalSlot(6)))
+        store.send(.inspector(.startShortcutRecording))
         let (recWin, _, recTitle) = makeHostedWindow(
             WorkbenchRootView(store: store),
             width: 1180,
@@ -488,9 +488,9 @@ final class AccessibilityRegistryTests: XCTestCase {
         XCTAssertTrue(recIds.contains(AccessibilityID.inspectorShortcutQuickChord("k")))
         XCTAssertTrue(recIds.contains(AccessibilityID.inspectorShortcutQuickChord("l")))
         XCTAssertTrue(recIds.contains(AccessibilityID.inspectorShortcutRecorderCancel))
-        store.dispatch("inspector", "CancelShortcutRecording")
+        store.send(.inspector(.cancelShortcutRecording))
 
-        store.dispatch("canvas", ["SelectSurface": "EncoderCw"])
+        store.send(.canvas(.selectSurface(.encoderCw)))
         let (encWin, _, encTitle) = makeHostedWindow(
             WorkbenchRootView(store: store),
             width: 1180,
@@ -502,7 +502,7 @@ final class AccessibilityRegistryTests: XCTestCase {
         XCTAssertTrue(encIds.contains(AccessibilityID.inspectorPresetModelSelection))
         XCTAssertTrue(encIds.contains(AccessibilityID.inspectorPresetMousePointerAndScroll))
 
-        store.dispatch("canvas", ["SelectSurface": "Joystick"])
+        store.send(.canvas(.selectSurface(.joystick)))
         let (joyWin, _, joyTitle) = makeHostedWindow(
             WorkbenchRootView(store: store),
             width: 1180,

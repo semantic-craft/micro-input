@@ -471,22 +471,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     }
 
     @objc private func handleDockOpenMainWindow(_ sender: Any?) {
-        store.dispatch("status_menu", "OpenMainWorkbenchWindow")
+        store.send(.statusMenu(.openMainWorkbenchWindow))
         openMainWindow()
     }
 
     @objc private func handleDockToggleExecution(_ sender: Any?) {
         let next = !store.statusMenu.hostExecutionEnabled
-        store.dispatch("status_menu", ["SetHostExecutionEnabled": next])
+        store.send(.statusMenu(.setHostExecutionEnabled(next)))
     }
 
     @objc private func handleDockSelectFavorite(_ sender: NSMenuItem) {
-        store.dispatch("status_menu", ["ActivateFavoriteSlot": sender.tag])
+        guard let slot = UInt8(exactly: sender.tag) else { return }
+        store.send(.statusMenu(.activateFavoriteSlot(slot)))
     }
 
     private func openGeneralSettings() {
         navigation.openGeneral()
-        store.dispatch("status_menu", "OpenMainWorkbenchWindow")
+        store.send(.statusMenu(.openMainWorkbenchWindow))
         openMainWindow()
     }
 
@@ -565,7 +566,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
             win.makeKeyAndOrderFront(nil)
             win.makeFirstResponder(nil)
             NSApp.activate(ignoringOtherApps: true)
-            store.dispatchRaw(["domain": "main_window_active_changed", "action": ["active": true]])
+            store.send(.mainWindowActiveChanged(active: true))
             return
         }
 
@@ -595,29 +596,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         win.makeFirstResponder(nil)
         NSApp.activate(ignoringOtherApps: true)
         self.mainWindow = win
-        store.dispatchRaw(["domain": "main_window_active_changed", "action": ["active": true]])
+        store.send(.mainWindowActiveChanged(active: true))
     }
 
     func windowWillClose(_ notification: Notification) {
-        store.dispatchRaw(["domain": "main_window_active_changed", "action": ["active": false]])
+        store.send(.mainWindowActiveChanged(active: false))
     }
 
     func windowDidBecomeKey(_ notification: Notification) {
         cautionHUD.dismiss()
-        store.dispatchRaw(["domain": "main_window_active_changed", "action": ["active": true]])
+        store.send(.mainWindowActiveChanged(active: true))
     }
 
     func windowDidResignKey(_ notification: Notification) {
-        store.dispatchRaw(["domain": "main_window_active_changed", "action": ["active": false]])
+        store.send(.mainWindowActiveChanged(active: false))
     }
 
     func windowDidMiniaturize(_ notification: Notification) {
-        store.dispatchRaw(["domain": "main_window_active_changed", "action": ["active": false]])
+        store.send(.mainWindowActiveChanged(active: false))
     }
 
     func windowDidDeminiaturize(_ notification: Notification) {
         cautionHUD.dismiss()
-        store.dispatchRaw(["domain": "main_window_active_changed", "action": ["active": true]])
+        store.send(.mainWindowActiveChanged(active: true))
     }
 }
 

@@ -52,15 +52,15 @@ struct CreatorMicroStageView: View {
                         Spacer(minLength: 0)
                         Menu {
                             ForEach(s.layerTabs) { tab in
-                                Button(tab.name) { store.dispatch("canvas", ["SelectLayer": tab.id]) }
+                                Button(tab.name) { store.send(.canvas(.selectLayer(tab.id))) }
                             }
                             Divider()
                             Button(store.tr("新建层")) { onPromptNewLayer() }
                             Button(store.tr("重命名当前层")) { onPromptRenameLayer() }.disabled(s.isProtectedLayer)
                             Button(store.tr("复制当前层")) {
-                                store.dispatch("inspector", ["DuplicateSelectedLayer": ["name": ""]])
+                                store.send(.inspector(.duplicateSelectedLayer(name: "")))
                             }
-                            Button(store.tr("删除当前层"), role: .destructive) { store.dispatch("inspector", "DeleteSelectedLayer") }
+                            Button(store.tr("删除当前层"), role: .destructive) { store.send(.inspector(.deleteSelectedLayer)) }
                                 .disabled(s.isProtectedLayer || s.layerTabs.count <= 1)
                         } label: {
                             CapsuleMenuLabel(store.tr("按键层"), icon: "square.3.layers.3d")
@@ -74,7 +74,7 @@ struct CreatorMicroStageView: View {
 
                         if let profileId = s.selectedProfileId, profileId != s.activeHostProfileId {
                             Button(store.tr("启用此方案")) {
-                                store.dispatch("sidebar", ["SelectProfile": profileId])
+                                store.send(.sidebar(.selectProfile(profileId)))
                             }
                             .surfaceButton(.primary)
                             .accessibilityIdentifier(AccessibilityID.boardActivateProfile)
@@ -82,7 +82,7 @@ struct CreatorMicroStageView: View {
                         if s.showsProfileLockControls, s.selectedProfileId != nil {
                             let isLockedToSelected = s.isProfileLocked && s.lockedProfileId == s.selectedProfileId
                             Button(isLockedToSelected ? store.tr("已锁定（点击解锁）") : store.tr("锁定此方案")) {
-                                store.dispatch("sidebar", ["SetProfileLocked": !isLockedToSelected])
+                                store.send(.sidebar(.setProfileLocked(!isLockedToSelected)))
                             }
                             .surfaceButton(isLockedToSelected ? .primary : .secondary)
                             .accessibilityIdentifier(AccessibilityID.boardLockProfile)
@@ -152,28 +152,28 @@ struct CreatorMicroStageView: View {
             Spacer()
             if !h.accessibilityTrusted {
                 Button(store.tr("授权辅助功能")) {
-                    store.dispatch("header", "OpenAccessibilitySettings")
+                    store.send(.header(.openAccessibilitySettings))
                 }
                 .surfaceButton(.primary)
                 .accessibilityIdentifier(AccessibilityID.boardBannerAccessibility)
             }
             if h.canRetryHostCleanup {
                 Button(store.tr("重试清理")) {
-                    store.dispatch("header", "RetryHostCleanup")
+                    store.send(.header(.retryHostCleanup))
                 }
                 .surfaceButton(.secondary)
                 .accessibilityIdentifier(AccessibilityID.boardBannerRetryCleanup)
             }
             if !h.deviceConnected {
                 Button(store.tr("重新检测键盘")) {
-                    store.dispatch("header", "ConnectKeyboard")
+                    store.send(.header(.connectKeyboard))
                 }
                 .surfaceButton(.primary)
                 .accessibilityIdentifier(AccessibilityID.boardBannerConnect)
             }
             if !h.hostExecutionEnabled {
                 Button(store.tr("开启按键映射")) {
-                    store.dispatch("header", ["SetExecutionEnabled": true])
+                    store.send(.header(.setExecutionEnabled(true)))
                 }
                 .surfaceButton(.secondary)
                 .accessibilityIdentifier(AccessibilityID.boardBannerEnableExecution)
@@ -222,7 +222,7 @@ struct QuickSwitchProfileStripView: View {
         HStack(spacing: 8) {
             ForEach(items) { item in
                 QuickSwitchProfilePillButton(item: item, locale: locale) {
-                    store.dispatch("sidebar", ["SelectProfile": item.profileId])
+                    store.send(.sidebar(.selectProfile(item.profileId)))
                 }
             }
         }
@@ -351,7 +351,8 @@ struct CreatorMicroBoardView: View, Equatable {
             case "EncoderPress": next = "EncoderHold"
             default: next = "EncoderCcw"
             }
-            store.dispatch("canvas", ["SelectSurface": next])
+            guard let value = CoreCommand.ControlSurfaceId(rawValue: next) else { return }
+            store.send(.canvas(.selectSurface(value)))
         } label: {
             ZStack {
                 Circle()
@@ -416,13 +417,15 @@ struct CreatorMicroBoardView: View, Equatable {
         }()
         return Button {
             if isHwMode {
-                store.dispatch("canvas", ["SelectSurface": "Joystick"])
+                store.send(.canvas(.selectSurface(.joystick)))
             } else if !isSelected {
-                store.dispatch("canvas", ["SelectJoystickDirection": activeDir.isEmpty ? "North" : activeDir])
+                guard let value = CoreCommand.JoystickDirection8(rawValue: activeDir.isEmpty ? "North" : activeDir) else { return }
+                store.send(.canvas(.selectJoystickDirection(value)))
             } else {
                 let dirs = ["North", "West", "South", "East"]
                 let nextDir = dirs.firstIndex(of: activeDir).map { dirs[($0 + 1) % dirs.count] } ?? "North"
-                store.dispatch("canvas", ["SelectJoystickDirection": nextDir])
+                guard let value = CoreCommand.JoystickDirection8(rawValue: nextDir) else { return }
+                store.send(.canvas(.selectJoystickDirection(value)))
             }
         } label: {
             ZStack {
@@ -520,7 +523,7 @@ struct CreatorMicroBoardView: View, Equatable {
                 store.tr("显示键帽文字"),
                 isOn: Binding(
                     get: { c.showKeycapLabels },
-                    set: { store.dispatch("canvas", ["SetShowKeycapLabels": $0]) }
+                    set: { store.send(.canvas(.setShowKeycapLabels($0))) }
                 )
             )
             .toggleStyle(NeutralSwitchToggleStyle(showsLabel: true))
@@ -529,43 +532,44 @@ struct CreatorMicroBoardView: View, Equatable {
             Menu {
                 if agentKind.supportsLiveSessionSlots {
                     Toggle(store.tr("点击发光键打开会话"), isOn: $jumpDirectlyOnGlowingSlotTap)
-                    Button(store.tr("上方六键设为会话键")) { store.dispatch("session_strip", "BindTopSixAsSessionKeys") }
+                    Button(store.tr("上方六键设为会话键")) { store.send(.sessionStrip(.bindTopSixAsSessionKeys)) }
                 }
-                Button(store.tr("恢复默认布局")) { store.dispatch("session_strip", "RestoreDefaultLayout") }
+                Button(store.tr("恢复默认布局")) { store.send(.sessionStrip(.restoreDefaultLayout)) }
                 Divider()
                 Button(store.tr("模型选择（直旋模型 · 按下搜会话）")) {
-                    store.dispatch("canvas", ["ApplyKnobJoystickPreset": "ModelSelectionAndMouse"])
+                    store.send(.canvas(.applyKnobJoystickPreset(.modelSelectionAndMouse)))
                 }
                 if agentKind == .antigravity {
                     Divider()
                     Button(store.tr("旋钮切换会话，摇杆滚动对话")) {
-                        store.dispatch("canvas", ["ApplyKnobJoystickPreset": "CycleWorkingAndBlueDot"])
+                        store.send(.canvas(.applyKnobJoystickPreset(.cycleWorkingAndBlueDot)))
                     }
                     Button(store.tr("旋钮滚动项目，摇杆滚动对话")) {
-                        store.dispatch("canvas", ["ApplyKnobJoystickPreset": "DualScrollProjectsAndChat"])
+                        store.send(.canvas(.applyKnobJoystickPreset(.dualScrollProjectsAndChat)))
                     }
                 }
                 if agentKind == .codex {
                     Divider()
                     Button(store.tr("旋钮滚动对话")) {
-                        store.dispatch("canvas", ["ApplyKnobJoystickPreset": "CodexScrollChatAndBottom"])
+                        store.send(.canvas(.applyKnobJoystickPreset(.codexScrollChatAndBottom)))
                     }
                     Button(store.tr("旋钮调整推理档位")) {
-                        store.dispatch("canvas", ["ApplyKnobJoystickPreset": "CodexReasoningEffortAndSpeed"])
+                        store.send(.canvas(.applyKnobJoystickPreset(.codexReasoningEffortAndSpeed)))
                     }
                 }
                 Divider()
                 Button(store.tr("摇杆鼠标 + 旋钮滚轮")) {
-                    store.dispatch("canvas", ["ApplyKnobJoystickPreset": "MousePointerAndScroll"])
+                    store.send(.canvas(.applyKnobJoystickPreset(.mousePointerAndScroll)))
                 }
                 if !ss.sessionSlots.isEmpty {
                     Divider()
                     ForEach(ss.sessionSlots) { slot in
                         Button(slot.title.isEmpty ? (locale == .en ? "Session \(slot.slotIndex + 1)" : "会话 \(slot.slotIndex + 1)") : slot.title) {
-                            store.dispatch("session_strip", ["ActivateSlot": slot.slotIndex])
+                            guard let index = UInt(exactly: slot.slotIndex) else { return }
+                            store.send(.sessionStrip(.activateSlot(index)))
                         }
                     }
-                    Button(store.tr("全部标为已读")) { store.dispatch("session_strip", "AcknowledgeAllCompleted") }
+                    Button(store.tr("全部标为已读")) { store.send(.sessionStrip(.acknowledgeAllCompleted)) }
                 }
             } label: {
                 CapsuleMenuLabel(store.tr("布局选项"), icon: "slider.horizontal.3")
@@ -619,7 +623,7 @@ struct SimpleLightingControlCard: View {
                         showsDivider: lp.lightingEnabled,
                         value: lp.lightingEnabled,
                         control: .enabled
-                    ) { store.dispatch("session_strip", ["SetLightingEnabled": $0]) }
+                    ) { store.send(.sessionStrip(.setLightingEnabled($0))) }
 
                     if lp.lightingEnabled {
                         lightingSwitchRow(
@@ -628,7 +632,7 @@ struct SimpleLightingControlCard: View {
                             showsDivider: true,
                             value: lp.autoSessionColor,
                             control: .autoSessionColor
-                        ) { store.dispatch("session_strip", ["SetAutoSessionColor": $0]) }
+                        ) { store.send(.sessionStrip(.setAutoSessionColor($0))) }
 
                         let showSessionSaRgbSync = !compact
                             && (store.v070Hardware.supported || store.v070Hardware.sessionSaRgbSyncEnabled)
@@ -638,7 +642,7 @@ struct SimpleLightingControlCard: View {
                             showsDivider: true,
                             value: lp.onlyGlowOnAttentionOrCompleted,
                             control: .onlyAttention
-                        ) { store.dispatch("session_strip", ["SetOnlyGlowOnAttentionOrCompleted": $0]) }
+                        ) { store.send(.sessionStrip(.setOnlyGlowOnAttentionOrCompleted($0))) }
 
                         lightingSwitchRow(
                             store.tr("进行中的会话也亮呼吸灯"),
@@ -646,7 +650,7 @@ struct SimpleLightingControlCard: View {
                             showsDivider: showSessionSaRgbSync,
                             value: lp.glowOnWorking,
                             control: .glowOnWorking
-                        ) { store.dispatch("session_strip", ["SetGlowOnWorking": $0]) }
+                        ) { store.send(.sessionStrip(.setGlowOnWorking($0))) }
 
                         if showSessionSaRgbSync {
                             SettingsRow(
@@ -680,7 +684,10 @@ struct SimpleLightingControlCard: View {
                                 options: L10n.ambientLightingColors(locale),
                                 selection: Binding(
                                     get: { lp.ambientColor },
-                                    set: { store.dispatch("session_strip", ["SetAmbientColor": $0]) }
+                                    set: {
+                                        guard let value = CoreCommand.AmbientColorPreset(rawValue: $0) else { return }
+                                        store.send(.sessionStrip(.setAmbientColor(value)))
+                                    }
                                 )
                             )
                             .accessibilityIdentifier(AccessibilityID.lightingAmbientColor)
@@ -690,7 +697,10 @@ struct SimpleLightingControlCard: View {
                                 options: L10n.workingLightingColors(locale),
                                 selection: Binding(
                                     get: { lp.workingColor },
-                                    set: { store.dispatch("session_strip", ["SetWorkingColor": $0]) }
+                                    set: {
+                                        guard let value = CoreCommand.AmbientColorPreset(rawValue: $0) else { return }
+                                        store.send(.sessionStrip(.setWorkingColor(value)))
+                                    }
                                 )
                             )
                             .accessibilityIdentifier(AccessibilityID.lightingWorkingColor)
@@ -700,7 +710,10 @@ struct SimpleLightingControlCard: View {
                                 options: L10n.brightnessOptions(locale),
                                 selection: Binding(
                                     get: { lp.brightness },
-                                    set: { store.dispatch("session_strip", ["SetBrightnessPreset": $0]) }
+                                    set: {
+                                        guard let value = CoreCommand.LightingBrightnessPreset(rawValue: $0) else { return }
+                                        store.send(.sessionStrip(.setBrightnessPreset(value)))
+                                    }
                                 ),
                                 minTriggerWidth: 116
                             )
@@ -711,7 +724,10 @@ struct SimpleLightingControlCard: View {
                                 options: L10n.autoOffOptions(locale),
                                 selection: Binding(
                                     get: { lp.autoOffTimeout },
-                                    set: { store.dispatch("session_strip", ["SetAutoOffTimeout": $0]) }
+                                    set: {
+                                        guard let value = CoreCommand.LightingTimeoutPreset(rawValue: $0) else { return }
+                                        store.send(.sessionStrip(.setAutoOffTimeout(value)))
+                                    }
                                 ),
                                 minTriggerWidth: 116
                             )
@@ -726,18 +742,18 @@ struct SimpleLightingControlCard: View {
                             HStack {
                                 Text(store.tr("在键盘上预览")).font(.system(size: 13, weight: .medium)).foregroundStyle(UITheme.textPrimary)
                                 Spacer()
-                                Button(store.tr("恢复自动")) { store.dispatch("session_strip", ["TriggerTestLighting": NSNull()]) }
+                                Button(store.tr("恢复自动")) { store.send(.sessionStrip(.triggerTestLighting(nil))) }
                                     .surfaceButton(.ghost)
                                     .accessibilityIdentifier(AccessibilityID.lightingTestPreviewAuto)
                             }
                             HStack(spacing: 6) {
-                                Button(store.tr("完成与空闲")) { store.dispatch("session_strip", ["TriggerTestLighting": "completed"]) }
+                                Button(store.tr("完成与空闲")) { store.send(.sessionStrip(.triggerTestLighting(.completed))) }
                                     .surfaceButton(.secondary)
                                     .accessibilityIdentifier(AccessibilityID.lightingTestPreviewCompleted)
-                                Button(store.tr("进行中")) { store.dispatch("session_strip", ["TriggerTestLighting": "thinking"]) }
+                                Button(store.tr("进行中")) { store.send(.sessionStrip(.triggerTestLighting(.thinking))) }
                                     .surfaceButton(.secondary)
                                     .accessibilityIdentifier(AccessibilityID.lightingTestPreviewThinking)
-                                Button(store.tr("待确认")) { store.dispatch("session_strip", ["TriggerTestLighting": "awaiting_input"]) }
+                                Button(store.tr("待确认")) { store.send(.sessionStrip(.triggerTestLighting(.awaitingInput))) }
                                     .surfaceButton(.secondary)
                                     .accessibilityIdentifier(AccessibilityID.lightingTestPreviewAwaitingInput)
                             }
@@ -745,7 +761,7 @@ struct SimpleLightingControlCard: View {
                             HStack {
                                 Text(store.tr("未读提醒")).font(.system(size: 13, weight: .medium)).foregroundStyle(UITheme.textPrimary)
                                 Spacer()
-                                Button(store.tr("全部标为已读")) { store.dispatch("session_strip", "AcknowledgeAllCompleted") }
+                                Button(store.tr("全部标为已读")) { store.send(.sessionStrip(.acknowledgeAllCompleted)) }
                                     .surfaceButton(.ghost)
                                     .accessibilityIdentifier(AccessibilityID.lightingAcknowledgeAll)
                             }
@@ -754,22 +770,22 @@ struct SimpleLightingControlCard: View {
                     } else {
                         SettingsRow(store.tr("在键盘上预览"), subtitle: store.tr("临时点亮不同会话状态灯以核对色彩层次"), showsDivider: true) {
                             HStack(spacing: 6) {
-                                Button(store.tr("完成与空闲")) { store.dispatch("session_strip", ["TriggerTestLighting": "completed"]) }
+                                Button(store.tr("完成与空闲")) { store.send(.sessionStrip(.triggerTestLighting(.completed))) }
                                     .surfaceButton(.secondary)
                                     .accessibilityIdentifier(AccessibilityID.lightingTestPreviewCompleted)
-                                Button(store.tr("进行中")) { store.dispatch("session_strip", ["TriggerTestLighting": "thinking"]) }
+                                Button(store.tr("进行中")) { store.send(.sessionStrip(.triggerTestLighting(.thinking))) }
                                     .surfaceButton(.secondary)
                                     .accessibilityIdentifier(AccessibilityID.lightingTestPreviewThinking)
-                                Button(store.tr("待确认")) { store.dispatch("session_strip", ["TriggerTestLighting": "awaiting_input"]) }
+                                Button(store.tr("待确认")) { store.send(.sessionStrip(.triggerTestLighting(.awaitingInput))) }
                                     .surfaceButton(.secondary)
                                     .accessibilityIdentifier(AccessibilityID.lightingTestPreviewAwaitingInput)
-                                Button(store.tr("恢复自动")) { store.dispatch("session_strip", ["TriggerTestLighting": NSNull()]) }
+                                Button(store.tr("恢复自动")) { store.send(.sessionStrip(.triggerTestLighting(nil))) }
                                     .surfaceButton(.ghost)
                                     .accessibilityIdentifier(AccessibilityID.lightingTestPreviewAuto)
                             }
                         }
                         SettingsRow(store.tr("未读完成灯状态"), subtitle: store.tr("清除所有已完成会话的未读蓝灯提示")) {
-                            Button(store.tr("全部标为已读")) { store.dispatch("session_strip", "AcknowledgeAllCompleted") }
+                            Button(store.tr("全部标为已读")) { store.send(.sessionStrip(.acknowledgeAllCompleted)) }
                                 .surfaceButton(.secondary)
                                 .accessibilityIdentifier(AccessibilityID.lightingAcknowledgeAll)
                         }
@@ -837,16 +853,19 @@ private struct BoardKeycapCellButton: View, Equatable {
         let taskHelp = (sessionSlot?.statusDetail).flatMap { $0.isEmpty ? nil : "\(taskBase)\n\($0)" } ?? taskBase
         Button {
             if let surface {
-                store.dispatch("canvas", ["SelectSurface": surface])
+                guard let value = CoreCommand.ControlSurfaceId(rawValue: surface) else { return }
+                store.send(.canvas(.selectSurface(value)))
             } else {
-                store.dispatch("canvas", ["SelectLogicalSlot": slot])
+                guard let index = UInt32(exactly: slot) else { return }
+                store.send(.canvas(.selectLogicalSlot(index)))
             }
             if isTaskRole,
                jumpDirectlyOnGlowingSlotTap,
                let s = sessionSlot,
                s.status != "Empty"
             {
-                store.dispatch("session_strip", ["ActivateSlot": slot])
+                guard let index = UInt(exactly: slot) else { return }
+                store.send(.sessionStrip(.activateSlot(index)))
             }
         } label: {
             Group {
@@ -1037,7 +1056,7 @@ struct CreatorMicroSessionListView: View {
                     Spacer()
                     if sessions.unreadCompletedCount > 0 {
                         Button(store.tr("已读熄灯")) {
-                            store.dispatch("session_strip", "AcknowledgeAllCompleted")
+                            store.send(.sessionStrip(.acknowledgeAllCompleted))
                         }
                         .surfaceButton(.ghost)
                         .accessibilityIdentifier(AccessibilityID.sessionsAcknowledgeAll)
@@ -1072,7 +1091,10 @@ struct CreatorMicroSessionListView: View {
                                 sessionSlot: session,
                                 isSelected: canvas.selectedSurface == key.surface,
                                 locale: locale,
-                                onSelect: { store.dispatch("canvas", ["SelectSurface": key.surface]) }
+                                onSelect: {
+                                    guard let value = CoreCommand.ControlSurfaceId(rawValue: key.surface) else { return }
+                                    store.send(.canvas(.selectSurface(value)))
+                                }
                             )
                             if idx + 1 < keys.count {
                                 Rectangle().fill(UITheme.rowDivider).frame(height: 1).padding(.horizontal, 16)

@@ -73,7 +73,7 @@ struct CreatorMicroInlineInspectorView: View {
                     }
                     Spacer(minLength: 8)
                     Button(lock.unlockButtonTitle) {
-                        store.dispatch("canvas", "UnlockBySwitchingOrCreatingCustomLayer")
+                        store.send(.canvas(.unlockBySwitchingOrCreatingCustomLayer))
                     }
                     .surfaceButton(.primary)
                     .accessibilityIdentifier(AccessibilityID.inspectorUnlockProtected)
@@ -220,7 +220,10 @@ struct CreatorMicroInlineInspectorView: View {
                     store.tr("按键用途"),
                     selection: Binding(
                         get: { isTaskRole ? "TaskKey" : "ActionKey" },
-                        set: { store.dispatch("inspector", ["SetSlotRole": $0]) }
+                        set: {
+                            guard let value = CoreCommand.KeycapRole(rawValue: $0) else { return }
+                            store.send(.inspector(.setSlotRole(value)))
+                        }
                     )
                 ) {
                     Text(store.tr("会话键（自动跟灯）")).tag("TaskKey")
@@ -236,7 +239,7 @@ struct CreatorMicroInlineInspectorView: View {
                     store.tr("拆分为两个按键（1U + 1U）"),
                     isOn: Binding(
                         get: { insp.bottomRowLayout == "split" },
-                        set: { store.dispatch("canvas", ["SetBottomRowLayout": $0 ? "split" : "merged"]) }
+                        set: { store.send(.canvas(.setBottomRowLayout($0 ? .split : .merged))) }
                     )
                 )
                 .toggleStyle(NeutralSwitchToggleStyle(showsLabel: true))
@@ -247,7 +250,10 @@ struct CreatorMicroInlineInspectorView: View {
                         store.tr("底行按键"),
                         selection: Binding(
                             get: { slot },
-                            set: { store.dispatch("canvas", ["SelectLogicalSlot": $0]) }
+                            set: {
+                                guard let index = UInt32(exactly: $0) else { return }
+                                store.send(.canvas(.selectLogicalSlot(index)))
+                            }
                         )
                     ) {
                         Text(store.tr("左键（开关 11）")).tag(10)
@@ -273,7 +279,10 @@ struct CreatorMicroInlineInspectorView: View {
                     store.tr("旋钮方向"),
                     selection: Binding(
                         get: { encoderSurface },
-                        set: { store.dispatch("canvas", ["SelectSurface": $0]) }
+                        set: {
+                            guard let value = CoreCommand.ControlSurfaceId(rawValue: $0) else { return }
+                            store.send(.canvas(.selectSurface(value)))
+                        }
                     )
                 ) {
                     Text(store.tr("左旋")).tag("EncoderCcw")
@@ -287,7 +296,7 @@ struct CreatorMicroInlineInspectorView: View {
 
                 VStack(alignment: .leading, spacing: 6) {
                     Button(store.tr("模型选择（直旋模型 · 按下搜会话）")) {
-                        store.dispatch("canvas", ["ApplyKnobJoystickPreset": "ModelSelectionAndMouse"])
+                        store.send(.canvas(.applyKnobJoystickPreset(.modelSelectionAndMouse)))
                     }
                     .surfaceButton(.primary)
                     .accessibilityIdentifier(AccessibilityID.inspectorPresetModelSelection)
@@ -295,12 +304,12 @@ struct CreatorMicroInlineInspectorView: View {
                     if agentKind == .codex {
                         HStack(spacing: 8) {
                             Button(store.tr("滚动对话预设")) {
-                                store.dispatch("canvas", ["ApplyKnobJoystickPreset": "CodexScrollChatAndBottom"])
+                                store.send(.canvas(.applyKnobJoystickPreset(.codexScrollChatAndBottom)))
                             }
                             .surfaceButton(.secondary)
                             .accessibilityIdentifier(AccessibilityID.inspectorPresetCodexScrollChat)
                             Button(store.tr("调整推理档位")) {
-                                store.dispatch("canvas", ["ApplyKnobJoystickPreset": "CodexReasoningEffortAndSpeed"])
+                                store.send(.canvas(.applyKnobJoystickPreset(.codexReasoningEffortAndSpeed)))
                             }
                             .surfaceButton(.secondary)
                             .accessibilityIdentifier(AccessibilityID.inspectorPresetCodexReasoningEffort)
@@ -308,19 +317,19 @@ struct CreatorMicroInlineInspectorView: View {
                     } else if agentKind == .antigravity {
                         HStack(spacing: 8) {
                             Button(store.tr("切活跃/蓝点会话")) {
-                                store.dispatch("canvas", ["ApplyKnobJoystickPreset": "CycleWorkingAndBlueDot"])
+                                store.send(.canvas(.applyKnobJoystickPreset(.cycleWorkingAndBlueDot)))
                             }
                             .surfaceButton(.secondary)
                             .accessibilityIdentifier(AccessibilityID.inspectorPresetCycleWorkingBlueDot)
                             Button(store.tr("双滚轮预设")) {
-                                store.dispatch("canvas", ["ApplyKnobJoystickPreset": "DualScrollProjectsAndChat"])
+                                store.send(.canvas(.applyKnobJoystickPreset(.dualScrollProjectsAndChat)))
                             }
                             .surfaceButton(.secondary)
                             .accessibilityIdentifier(AccessibilityID.inspectorPresetDualScroll)
                         }
                     }
                     Button(store.tr("摇杆鼠标 + 旋钮滚轮")) {
-                        store.dispatch("canvas", ["ApplyKnobJoystickPreset": "MousePointerAndScroll"])
+                        store.send(.canvas(.applyKnobJoystickPreset(.mousePointerAndScroll)))
                     }
                     .surfaceButton(.secondary)
                     .accessibilityIdentifier(AccessibilityID.inspectorPresetMousePointerAndScroll)
@@ -344,7 +353,10 @@ struct CreatorMicroInlineInspectorView: View {
                     store.tr("摇杆驱动模式"),
                     selection: Binding(
                         get: { currentMode },
-                        set: { store.dispatch("inspector", ["SetJoystickMode": $0]) }
+                        set: {
+                            guard let value = CoreCommand.JoystickControlMode(rawValue: $0) else { return }
+                            store.send(.inspector(.setJoystickMode(value)))
+                        }
                     )
                 ) {
                     if unified {
@@ -432,7 +444,7 @@ struct CreatorMicroInlineInspectorView: View {
                                     Spacer(minLength: 4)
                                     ForEach([("slow", "慢速"), ("standard", "标准"), ("fast", "快速"), ("precise", "精准")], id: \.0) { presetId, title in
                                         Button(store.tr(title)) {
-                                            store.dispatchV070Hardware(V070HardwareCommand.applyMousePreset(presetId))
+                                            store.send(.v070Hardware(.applyMousePreset(preset: presetId)))
                                         }
                                         .surfaceButton(hw.mouse.preset == presetId ? .primary : .secondary)
                                         .disabled(hw.busy)
@@ -468,7 +480,7 @@ struct CreatorMicroInlineInspectorView: View {
                                 }
                                 Spacer(minLength: 6)
                                 Button(store.tr(isSynced ? "重新写入固件" : "写入键盘固件")) {
-                                    store.dispatchV070Hardware(V070HardwareCommand.applyJoystickHardwareMode(currentMode))
+                                    store.send(.v070Hardware(.applyJoystickHardwareMode(mode: currentMode)))
                                 }
                                 .surfaceButton(isSynced ? .secondary : .primary)
                                 .disabled(!hw.supported || hw.busy)
@@ -481,7 +493,7 @@ struct CreatorMicroInlineInspectorView: View {
                                     Spacer(minLength: 4)
                                     ForEach([("slow", "慢速"), ("standard", "标准"), ("fast", "快速"), ("precise", "精准")], id: \.0) { presetId, title in
                                         Button(store.tr(title)) {
-                                            store.dispatchV070Hardware(V070HardwareCommand.applyMousePreset(presetId))
+                                            store.send(.v070Hardware(.applyMousePreset(preset: presetId)))
                                         }
                                         .surfaceButton(hw.mouse.preset == presetId ? .primary : .secondary)
                                         .disabled(hw.busy)
@@ -513,7 +525,7 @@ struct CreatorMicroInlineInspectorView: View {
                                 .foregroundStyle(UITheme.textSecondary)
                             Spacer(minLength: 4)
                             Button(store.tr("恢复键盘扇区模式")) {
-                                store.dispatchV070Hardware(V070HardwareCommand.applyJoystickHardwareMode("logical_sectors"))
+                                store.send(.v070Hardware(.applyJoystickHardwareMode(mode: "logical_sectors")))
                             }
                             .surfaceButton(.secondary)
                             .disabled(!hw.supported || hw.busy)
@@ -531,7 +543,10 @@ struct CreatorMicroInlineInspectorView: View {
                         store.tr("摇杆方向"),
                         selection: Binding(
                             get: { insp.selectedJoystickDirection },
-                            set: { store.dispatch("canvas", ["SelectJoystickDirection": $0]) }
+                            set: {
+                                guard let value = CoreCommand.JoystickDirection8(rawValue: $0) else { return }
+                                store.send(.canvas(.selectJoystickDirection(value)))
+                            }
                         )
                     ) {
                         Text(store.tr("上")).tag("North")
@@ -551,13 +566,13 @@ struct CreatorMicroInlineInspectorView: View {
                     HStack(spacing: 8) {
                         if agentKind == .antigravity {
                             Button(store.tr("滚对话 + 左右切会话")) {
-                                store.dispatch("canvas", ["ApplyKnobJoystickPreset": "DualScrollProjectsAndChat"])
+                                store.send(.canvas(.applyKnobJoystickPreset(.dualScrollProjectsAndChat)))
                             }
                             .surfaceButton(.secondary)
                             .accessibilityIdentifier(AccessibilityID.inspectorJoystickPresetDualScroll)
                         }
                         Button(store.tr("摇杆鼠标 + 旋钮滚轮")) {
-                            store.dispatch("canvas", ["ApplyKnobJoystickPreset": "MousePointerAndScroll"])
+                            store.send(.canvas(.applyKnobJoystickPreset(.mousePointerAndScroll)))
                         }
                         .surfaceButton(.secondary)
                         .accessibilityIdentifier(AccessibilityID.inspectorJoystickPresetMousePointer)
@@ -575,13 +590,13 @@ struct CreatorMicroInlineInspectorView: View {
                     .foregroundStyle(UITheme.textSecondary)
                 Spacer()
                 Button(store.tr("设为 Fn 听写键")) {
-                    store.dispatch("inspector", "BindAppleFnKey")
+                    store.send(.inspector(.bindAppleFnKey))
                 }
                 .surfaceButton(.secondary)
                 .accessibilityIdentifier(AccessibilityID.inspectorBindFnKey)
 
                 Button(store.tr("设为空键")) {
-                    store.dispatch("inspector", "UnassignSelectedSlot")
+                    store.send(.inspector(.unassignSelectedSlot))
                 }
                 .surfaceButton(.ghost)
                 .accessibilityIdentifier(AccessibilityID.inspectorClearSlot)
@@ -594,17 +609,15 @@ struct CreatorMicroInlineInspectorView: View {
                         .foregroundStyle(UITheme.textPrimary)
                     ForEach([("r", "⌘R"), ("k", "⌘K"), ("l", "⌘L")], id: \.0) { key, label in
                         Button(label) {
-                            store.dispatch("inspector", [
-                                "CaptureShortcutChord": ["key": key, "modifiers": ["Command"]]
-                            ])
-                            store.dispatch("inspector", "CommitRecordedShortcut")
+                            store.send(.inspector(.captureShortcutChord(key: key, modifiers: [.command])))
+                            store.send(.inspector(.commitRecordedShortcut))
                         }
                         .surfaceButton(.secondary)
                         .accessibilityIdentifier(AccessibilityID.inspectorShortcutQuickChord(key))
                     }
                     Spacer()
                     Button(store.tr("取消")) {
-                        store.dispatch("inspector", "CancelShortcutRecording")
+                        store.send(.inspector(.cancelShortcutRecording))
                     }
                     .surfaceButton(.ghost)
                     .accessibilityIdentifier(AccessibilityID.inspectorShortcutRecorderCancel)
@@ -623,7 +636,7 @@ struct CreatorMicroInlineInspectorView: View {
                 .accessibilityValue("recording")
             } else {
                 Button {
-                    store.dispatch("inspector", "StartShortcutRecording")
+                    store.send(.inspector(.startShortcutRecording))
                 } label: {
                     HStack {
                         Image(systemName: "keyboard")
@@ -684,14 +697,15 @@ private struct SessionSlotExplanationSection: View {
             }
             HStack(spacing: 8) {
                 Button(store.tr("立即跳转到此会话")) {
-                    store.dispatch("session_strip", ["ActivateSlot": slot])
+                    guard let index = UInt(exactly: slot) else { return }
+                    store.send(.sessionStrip(.activateSlot(index)))
                 }
                 .surfaceButton(.primary)
                 .accessibilityIdentifier(AccessibilityID.inspectorSessionJump)
 
                 if sessionSlot?.isUnreadBlueDot == true {
                     Button(store.tr("标为已读熄灯")) {
-                        store.dispatch("session_strip", "AcknowledgeAllCompleted")
+                        store.send(.sessionStrip(.acknowledgeAllCompleted))
                     }
                     .surfaceButton(.secondary)
                     .accessibilityIdentifier(AccessibilityID.inspectorSessionAcknowledge)
@@ -740,7 +754,7 @@ private struct KeycapGlyphGridSectionView: View, Equatable {
                     L10n.tr("搜索图标…", locale),
                     text: Binding(
                         get: { keycapSearchQuery },
-                        set: { store.dispatch("inspector", ["SetKeycapSearchQuery": $0]) }
+                        set: { store.send(.inspector(.setKeycapSearchQuery($0))) }
                     )
                 )
                 .textFieldStyle(.roundedBorder)
@@ -749,12 +763,9 @@ private struct KeycapGlyphGridSectionView: View, Equatable {
                 .accessibilityIdentifier(AccessibilityID.inspectorKeycapSearch)
                 .onSubmit {
                     if let first = filteredKeycaps.first {
-                        store.dispatch("inspector", [
-                            "ApplyKeycapIcon": [
-                                "keycap": first.keycapId,
-                                "bind_default_action": bindDefaultAction
-                            ]
-                        ])
+                        let cap = CodexKeycapId(rustVariant: first.keycapId)
+                        guard cap.rustVariant == first.keycapId else { return }
+                        store.send(.inspector(.applyKeycapIcon(keycap: cap, bindDefaultAction: bindDefaultAction)))
                     }
                 }
             }
@@ -784,9 +795,8 @@ private struct KeycapGlyphCellButton: View, Equatable {
     var body: some View {
         let cap = CodexKeycapId(rustVariant: item.keycapId)
         Button {
-            store.dispatch("inspector", [
-                "ApplyKeycapIcon": ["keycap": item.keycapId, "bind_default_action": bindDefaultAction]
-            ])
+            guard cap.rustVariant == item.keycapId else { return }
+            store.send(.inspector(.applyKeycapIcon(keycap: cap, bindDefaultAction: bindDefaultAction)))
         } label: {
             VStack(spacing: 4) {
                 CodexKeycapGlyphView(keycap: cap, size: 17, color: UITheme.textPrimary)
@@ -845,7 +855,7 @@ private struct AgentActionCatalogSectionView: View, Equatable {
                 L10n.tr("搜索动作名称或快捷键…", locale),
                 text: Binding(
                     get: { actionSearchQuery },
-                    set: { store.dispatch("inspector", ["SetActionSearchQuery": $0]) }
+                    set: { store.send(.inspector(.setActionSearchQuery($0))) }
                 )
             )
             .textFieldStyle(.roundedBorder)
@@ -853,7 +863,7 @@ private struct AgentActionCatalogSectionView: View, Equatable {
             .accessibilityIdentifier(AccessibilityID.inspectorActionSearch)
             .onSubmit {
                 if let first = filteredActions.first {
-                    store.dispatch("inspector", ["AssignCatalogAction": first.actionId])
+                    store.send(.inspector(.assignCatalogAction(first.actionId)))
                 }
             }
 
@@ -880,7 +890,7 @@ private struct ActionCatalogRowButton: View, Equatable {
 
     var body: some View {
         Button {
-            store.dispatch("inspector", ["AssignCatalogAction": act.actionId])
+            store.send(.inspector(.assignCatalogAction(act.actionId)))
         } label: {
             HStack(spacing: 8) {
                 VStack(alignment: .leading, spacing: 2) {
@@ -952,7 +962,7 @@ struct ClassicActionLibrarySheet: View {
                         store.tr("搜索动作名称…"),
                         text: Binding(
                             get: { edit.actionSearchQuery },
-                            set: { store.dispatch("inspector", ["SetActionSearchQuery": $0]) }
+                            set: { store.send(.inspector(.setActionSearchQuery($0))) }
                         )
                     )
                     .textFieldStyle(.roundedBorder)
@@ -962,7 +972,7 @@ struct ClassicActionLibrarySheet: View {
                         options: categories.map { SelectOption(value: $0, title: $0) },
                         selection: Binding(
                             get: { edit.actionCategoryFilter },
-                            set: { store.dispatch("inspector", ["SetActionCategoryFilter": $0]) }
+                            set: { store.send(.inspector(.setActionCategoryFilter($0))) }
                         ),
                         minTriggerWidth: 132
                     )
@@ -978,7 +988,7 @@ struct ClassicActionLibrarySheet: View {
                                 showsDivider: idx + 1 < edit.filteredActions.count
                             ) {
                                 Button(store.tr(act.isCurrentlyBound ? "已绑定" : "绑定")) {
-                                    store.dispatch("inspector", ["AssignCatalogAction": act.actionId])
+                                    store.send(.inspector(.assignCatalogAction(act.actionId)))
                                     dismiss()
                                 }
                                 .surfaceButton(act.isCurrentlyBound ? .ghost : .secondary)
@@ -1012,13 +1022,13 @@ struct ClassicMacroAndMultiLibrarySheet: View {
                 Spacer()
                 Button(store.tr("+ 新建宏…")) {
                     dismiss()
-                    store.dispatch("editor", ["OpenMacroEditor": ["macro_id": NSNull()]])
+                    store.send(.editor(.openMacroEditor(macroId: nil)))
                 }
                 .surfaceButton(.secondary)
                 .accessibilityIdentifier(AccessibilityID.modalMacroLibraryNewMacro)
                 Button(store.tr("+ 新建四分支…")) {
                     dismiss()
-                    store.dispatch("editor", ["OpenMultiEditor": ["multi_id": NSNull()]])
+                    store.send(.editor(.openMultiEditor(multiId: nil)))
                 }
                 .surfaceButton(.secondary)
                 .accessibilityIdentifier(AccessibilityID.modalMacroLibraryNewMulti)
@@ -1049,12 +1059,12 @@ struct ClassicMacroAndMultiLibrarySheet: View {
                                             HStack(spacing: 6) {
                                                 Button(store.tr("编辑")) {
                                                     dismiss()
-                                                    store.dispatch("editor", ["OpenMacroEditor": ["macro_id": mac.id]])
+                                                    store.send(.editor(.openMacroEditor(macroId: mac.id)))
                                                 }
                                                 .surfaceButton(.ghost)
                                                 .accessibilityIdentifier(AccessibilityID.modalMacroLibraryEditMacro(mac.id))
                                                 Button(store.tr("绑定")) {
-                                                    store.dispatch("editor", ["MacroBindExisting": ["macro_id": mac.id]])
+                                                    store.send(.editor(.macroBindExisting(macroId: mac.id)))
                                                     dismiss()
                                                 }
                                                 .surfaceButton(.secondary)
@@ -1081,12 +1091,12 @@ struct ClassicMacroAndMultiLibrarySheet: View {
                                             HStack(spacing: 6) {
                                                 Button(store.tr("编辑")) {
                                                     dismiss()
-                                                    store.dispatch("editor", ["OpenMultiEditor": ["multi_id": mul.id]])
+                                                    store.send(.editor(.openMultiEditor(multiId: mul.id)))
                                                 }
                                                 .surfaceButton(.ghost)
                                                 .accessibilityIdentifier(AccessibilityID.modalMacroLibraryEditMulti(mul.id))
                                                 Button(store.tr("绑定")) {
-                                                    store.dispatch("editor", ["MultiBindExisting": ["multi_id": mul.id]])
+                                                    store.send(.editor(.multiBindExisting(multiId: mul.id)))
                                                     dismiss()
                                                 }
                                                 .surfaceButton(.secondary)

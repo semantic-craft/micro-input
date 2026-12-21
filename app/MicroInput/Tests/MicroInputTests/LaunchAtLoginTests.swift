@@ -371,8 +371,8 @@ final class LaunchAtLoginTests: XCTestCase {
         let wbURL = dir.appendingPathComponent("workbench.json")
         do {
             let seed = CoreStore(isolatedDirectory: dir.path)
-            seed.dispatch("status_menu", ["RequestPresetExport": "Document"])
-            seed.dispatch("status_menu", "ConfirmPresetExport")
+            seed.send(.statusMenu(.requestPresetExport(.document)))
+            seed.send(.statusMenu(.confirmPresetExport))
             let presetText = try XCTUnwrap(seed.sidebar.lastExportedPreset)
             let presetObj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(presetText.utf8)) as? [String: Any])
             let docObj = try XCTUnwrap(presetObj["document"] as? [String: Any])

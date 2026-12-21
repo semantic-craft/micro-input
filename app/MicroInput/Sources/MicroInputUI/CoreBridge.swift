@@ -136,13 +136,12 @@ public final class CoreStore {
         }
         workspaceLifecycle = WorkspaceLifecycle(center: workspaceNotificationCenter) { [weak self] event in
             switch event {
-            case .willSleep, .didWake:
-                self?.dispatchCommandDomain(event.rawValue)
+            case .willSleep:
+                self?.send(.systemWillSleep)
+            case .didWake:
+                self?.send(.systemDidWake)
             case .inputLaunched, .inputTerminated:
-                self?.dispatchCommand(
-                    "competing_input_app_running_changed",
-                    SetCompetingInputAppRunning(running: event == .inputLaunched)
-                )
+                self?.send(.competingInputAppRunningChanged(running: event == .inputLaunched))
             }
         }
         if isolatedDirectory == nil || pollInIsolation {
@@ -220,7 +219,7 @@ public final class CoreStore {
         guard bundleId != Bundle.main.bundleIdentifier else { return }
         guard bundleId != lastObservedBundleId else { return }
         lastObservedBundleId = bundleId
-        dispatchCommand("foreground_app_changed", ForegroundBundleAction(bundle_id: bundleId))
+        send(.foregroundAppChanged(bundleId: bundleId))
     }
 
     public func refreshProjection() {
@@ -236,45 +235,37 @@ public final class CoreStore {
         reschedulePollTimerIfNeeded()
     }
 
-    public func dispatch(_ domain: String, _ action: Any) {
-        dispatchRaw(["domain": domain, "action": action])
-    }
-
     public func stagePresetImport(data: Data) {
         let maxBytes = 4 * 1024 * 1024 + 1
-        dispatchCommand("status_menu", ["StagePresetImportBytes": [UInt8](data.prefix(maxBytes))])
+        send(.statusMenu(.stagePresetImportBytes(Array(data.prefix(maxBytes)))))
     }
 
     public func selectHeaderCandidateDevice(_ selector: String) {
-        dispatchCommand("header", SelectCandidateDeviceCommand(SelectCandidateDevice: SelectorPayload(selector: selector)))
+        send(.header(.selectCandidateDevice(selector: selector)))
     }
 
     public func selectStatusMenuCandidateDevice(_ selector: String) {
-        dispatchCommand("status_menu", SelectCandidateDeviceCommand(SelectCandidateDevice: SelectorPayload(selector: selector)))
-    }
-
-    public func dispatchV070Hardware(_ action: Any) {
-        dispatch("v070_hardware", action)
+        send(.statusMenu(.selectCandidateDevice(selector: selector)))
     }
 
     public func setV070AutoLayerSync(_ enabled: Bool) {
-        dispatchCommand("v070_hardware", SetAutoLayerSyncCommand(SetAutoLayerSync: EnabledPayload(enabled: enabled)))
+        send(.v070Hardware(.setAutoLayerSync(enabled: enabled)))
     }
 
     public func setV070SessionSaRgbSync(_ enabled: Bool) {
-        dispatchCommand("v070_hardware", SetSessionSaRgbSyncCommand(SetSessionSaRgbSync: EnabledPayload(enabled: enabled)))
+        send(.v070Hardware(.setSessionSaRgbSync(enabled: enabled)))
     }
 
     public func setUnifiedProfileMode(_ enabled: Bool) {
-        dispatch("sidebar", ["SetUnifiedProfileMode": enabled])
+        send(.sidebar(.setUnifiedProfileMode(enabled)))
     }
 
     public func setSideButtonBehavior(_ behavior: String) {
-        dispatch("sidebar", ["SetSideButtonBehavior": behavior])
+        send(.sidebar(.setSideButtonBehavior(behavior)))
     }
 
     public func toggleQuickSwitchProfile(_ profileId: String) {
-        dispatch("sidebar", ["ToggleQuickSwitchProfile": profileId])
+        send(.sidebar(.toggleQuickSwitchProfile(profileId)))
     }
 
     public func tr(_ zh: String) -> String {
@@ -282,41 +273,30 @@ public final class CoreStore {
     }
 
     public func setUiLanguage(_ language: UiLanguagePreference) {
-        dispatchCommand("header", SetUiLanguageCommand(SetUiLanguage: LanguagePayload(language: language.rawValue)))
+        send(.header(.setUiLanguage(language: language)))
     }
 
     public func syncSystemLocale(_ preferredLanguages: [String]) {
-        dispatchCommand("header", SyncSystemLocaleCommand(SyncSystemLocale: PreferredLanguagesPayload(preferred_languages: preferredLanguages)))
+        send(.header(.syncSystemLocale(preferredLanguages: preferredLanguages)))
     }
 
     public func setSilentAtLogin(_ silent: Bool) {
-        dispatchCommand("header", SetSilentAtLoginCommand(SetSilentAtLogin: SilentPayload(silent: silent)))
+        send(.header(.setSilentAtLogin(silent: silent)))
     }
 
     public func prepareForTermination() {
-        dispatchCommandDomain("system_will_terminate")
+        send(.systemWillTerminate)
     }
 
-    public func dispatchCommand<Action: Encodable>(_ domain: String, _ action: Action) {
-        guard let data = try? commandEncoder.encode(DomainCommandEnvelope(domain: domain, action: action)) else { return }
-        dispatchCommandData(data)
-    }
-
-    private func dispatchCommandDomain(_ domain: String) {
-        guard let data = try? commandEncoder.encode(DomainOnlyEnvelope(domain: domain)) else { return }
-        dispatchCommandData(data)
-    }
-
-    public func dispatchRaw(_ payload: [String: Any]) {
-        guard JSONSerialization.isValidJSONObject(payload),
-              let data = try? JSONSerialization.data(withJSONObject: payload)
-        else { return }
-        dispatchCommandData(data)
-    }
-
-    private func dispatchCommandData(_ data: Data) {
+    public func send(_ command: CoreCommand) {
         guard let h = lifecycle.handle else { return }
-        var terminated = data
+        var terminated: Data
+        do {
+            terminated = try commandEncoder.encode(command)
+        } catch {
+            NSLog("CoreCommand encoding failed: \(error)")
+            return
+        }
         terminated.append(0)
         let updatedPtr = terminated.withUnsafeBytes { rawBuf -> UnsafeMutablePointer<CChar>? in
             guard let base = rawBuf.bindMemory(to: CChar.self).baseAddress else { return nil }
@@ -362,27 +342,6 @@ public final class CoreStore {
     }
 }
 
-private struct DomainOnlyEnvelope: Encodable { let domain: String }
-private struct DomainCommandEnvelope<Action: Encodable>: Encodable { let domain: String; let action: Action }
-private struct ForegroundBundleAction: Encodable {
-    let bundle_id: String?
-    private enum CodingKeys: String, CodingKey { case bundle_id }
-    func encode(to encoder: Encoder) throws { var c = encoder.container(keyedBy: CodingKeys.self); try c.encode(bundle_id, forKey: .bundle_id) }
-}
-private struct SelectorPayload: Encodable { let selector: String }
-private struct SelectCandidateDeviceCommand: Encodable { let SelectCandidateDevice: SelectorPayload }
-private struct EnabledPayload: Encodable { let enabled: Bool }
-private struct SetAutoLayerSyncCommand: Encodable { let SetAutoLayerSync: EnabledPayload }
-private struct SetSessionSaRgbSyncCommand: Encodable { let SetSessionSaRgbSync: EnabledPayload }
-private struct LanguagePayload: Encodable { let language: String }
-private struct SetUiLanguageCommand: Encodable { let SetUiLanguage: LanguagePayload }
-private struct PreferredLanguagesPayload: Encodable { let preferred_languages: [String] }
-private struct SyncSystemLocaleCommand: Encodable { let SyncSystemLocale: PreferredLanguagesPayload }
-private struct SilentPayload: Encodable { let silent: Bool }
-private struct SetSilentAtLoginCommand: Encodable { let SetSilentAtLogin: SilentPayload }
-
-private struct SetCompetingInputAppRunning: Encodable { let running: Bool }
-
 private final class WorkspaceObserverBag: @unchecked Sendable {
     let center: NotificationCenter
     var observers: [NSObjectProtocol] = []
@@ -403,9 +362,9 @@ private final class WorkspaceObserverBag: @unchecked Sendable {
 
 @MainActor
 final class WorkspaceLifecycle {
-    enum Event: String {
-        case willSleep = "system_will_sleep"
-        case didWake = "system_did_wake"
+    enum Event: Equatable {
+        case willSleep
+        case didWake
         case inputLaunched, inputTerminated
     }
 

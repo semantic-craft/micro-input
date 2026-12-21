@@ -53,7 +53,7 @@ public struct StatusMenuPopoverView: View {
                     store.tr("按键映射"),
                     isOn: Binding(
                         get: { sm.hostExecutionEnabled },
-                        set: { store.dispatch("status_menu", ["SetHostExecutionEnabled": $0]) }
+                        set: { store.send(.statusMenu(.setHostExecutionEnabled($0))) }
                     )
                 )
                 .toggleStyle(NeutralSwitchToggleStyle(showsLabel: true, allowsKeyboardFocus: false))
@@ -79,7 +79,7 @@ public struct StatusMenuPopoverView: View {
                         .foregroundStyle(UITheme.textPrimary)
                         .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 4)
-                    Button(store.tr("打开辅助功能设置")) { store.dispatch("status_menu", "OpenAccessibilitySettings") }
+                    Button(store.tr("打开辅助功能设置")) { store.send(.statusMenu(.openAccessibilitySettings)) }
                         .surfaceButton(.primary)
                         .accessibilityIdentifier(AccessibilityID.popoverAccessibilityButton)
                 }
@@ -99,7 +99,7 @@ public struct StatusMenuPopoverView: View {
                         .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 4)
                     if sm.canRetryHostCleanup {
-                        Button(store.tr("重试清理")) { store.dispatch("status_menu", "RetryHostCleanup") }
+                        Button(store.tr("重试清理")) { store.send(.statusMenu(.retryHostCleanup)) }
                             .surfaceButton(.secondary)
                             .accessibilityIdentifier(AccessibilityID.popoverRetryCleanup)
                     }
@@ -120,7 +120,7 @@ public struct StatusMenuPopoverView: View {
                         Spacer()
                         Toggle("", isOn: Binding(
                             get: { sm.isProfileLocked },
-                            set: { store.dispatch("status_menu", ["SetProfileLocked": $0]) }
+                            set: { store.send(.statusMenu(.setProfileLocked($0))) }
                         ))
                         .labelsHidden()
                         .toggleStyle(NeutralSwitchToggleStyle())
@@ -156,7 +156,8 @@ public struct StatusMenuPopoverView: View {
                 LazyVGrid(columns: [GridItem(.flexible(), spacing: 6), GridItem(.flexible(), spacing: 6)], spacing: 6) {
                     ForEach(sm.favorites2x2) { fav in
                         Button {
-                            store.dispatch("status_menu", ["ActivateFavoriteSlot": fav.slotIndex])
+                            guard let slot = UInt8(exactly: fav.slotIndex) else { return }
+                            store.send(.statusMenu(.activateFavoriteSlot(slot)))
                         } label: {
                             HStack(spacing: 8) {
                                 AgentBadge(name: fav.title, size: 18)
@@ -207,7 +208,7 @@ public struct StatusMenuPopoverView: View {
                         "",
                         isOn: Binding(
                             get: { sm.radialMenuEnabled },
-                            set: { store.dispatch("status_menu", ["SetRadialMenuEnabled": $0]) }
+                            set: { store.send(.statusMenu(.setRadialMenuEnabled($0))) }
                         )
                     )
                     .labelsHidden()
@@ -224,7 +225,7 @@ public struct StatusMenuPopoverView: View {
                         "",
                         isOn: Binding(
                             get: { sm.lightingEnabled },
-                            set: { store.dispatch("session_strip", ["SetLightingEnabled": $0]) }
+                            set: { store.send(.sessionStrip(.setLightingEnabled($0))) }
                         )
                     )
                     .labelsHidden()
@@ -240,7 +241,7 @@ public struct StatusMenuPopoverView: View {
                     icon: "macwindow",
                     title: store.tr("打开主配置台")
                 ) {
-                    store.dispatch("status_menu", "OpenMainWorkbenchWindow")
+                    store.send(.statusMenu(.openMainWorkbenchWindow))
                     onOpenMainWindow()
                 }
                 .accessibilityIdentifier(AccessibilityID.popoverOpenWorkbench)
@@ -253,7 +254,7 @@ public struct StatusMenuPopoverView: View {
                     if let onOpenSettings {
                         onOpenSettings()
                     } else {
-                        store.dispatch("status_menu", "OpenMainWorkbenchWindow")
+                        store.send(.statusMenu(.openMainWorkbenchWindow))
                         onOpenMainWindow()
                     }
                 }
@@ -353,7 +354,7 @@ struct MacroEditorSheet: View {
                     .foregroundStyle(UITheme.textPrimary)
                 Spacer()
                 Button {
-                    store.dispatch("editor", "CloseModal")
+                    store.send(.editor(.closeModal))
                 } label: {
                     Image(systemName: "xmark")
                 }
@@ -367,7 +368,7 @@ struct MacroEditorSheet: View {
                         store.tr("输入宏名称…"),
                         text: Binding(
                             get: { model.name },
-                            set: { store.dispatch("editor", ["MacroSetName": $0]) }
+                            set: { store.send(.editor(.macroSetName($0))) }
                         )
                     )
                     .textFieldStyle(.roundedBorder)
@@ -380,7 +381,7 @@ struct MacroEditorSheet: View {
                             store.tr("键名"),
                             text: Binding(
                                 get: { model.draftKeyInput },
-                                set: { store.dispatch("editor", ["MacroSetDraftKeyInput": $0]) }
+                                set: { store.send(.editor(.macroSetDraftKeyInput($0))) }
                             )
                         )
                         .textFieldStyle(.roundedBorder)
@@ -391,7 +392,10 @@ struct MacroEditorSheet: View {
                             "30",
                             value: Binding(
                                 get: { model.draftDelayMs },
-                                set: { store.dispatch("editor", ["MacroSetDraftDelayMs": max(1, $0)]) }
+                                set: {
+                                    guard let milliseconds = UInt32(exactly: max(1, $0)) else { return }
+                                    store.send(.editor(.macroSetDraftDelayMs(milliseconds)))
+                                }
                             ),
                             format: .number
                         )
@@ -400,15 +404,14 @@ struct MacroEditorSheet: View {
                         .accessibilityIdentifier(AccessibilityID.modalMacroDelay)
 
                         Button(store.tr("+ 添加")) {
-                            store.dispatch("editor", [
-                                "MacroAddTapKey": ["key": model.draftKeyInput, "delay_ms": model.draftDelayMs]
-                            ])
+                            guard let delay = UInt32(exactly: model.draftDelayMs) else { return }
+                            store.send(.editor(.macroAddTapKey(key: model.draftKeyInput, delayMs: delay)))
                         }
                         .surfaceButton(.secondary)
                         .accessibilityIdentifier(AccessibilityID.modalMacroAddStep)
 
                         Button(store.tr("清空")) {
-                            store.dispatch("editor", "MacroClearSteps")
+                            store.send(.editor(.macroClearSteps))
                         }
                         .surfaceButton(.ghost)
                         .accessibilityIdentifier(AccessibilityID.modalMacroClearSteps)
@@ -430,7 +433,8 @@ struct MacroEditorSheet: View {
                                 HStack(spacing: 6) {
                                     if step.index > 0 {
                                         Button {
-                                            store.dispatch("editor", ["MacroMoveStep": ["from": step.index, "to": step.index - 1]])
+                                            guard let index = UInt(exactly: step.index) else { return }
+                                            store.send(.editor(.macroMoveStep(from: index, to: index - 1)))
                                         } label: {
                                             Image(systemName: "arrow.up")
                                         }
@@ -440,7 +444,8 @@ struct MacroEditorSheet: View {
                                     }
                                     if step.index + 1 < model.steps.count {
                                         Button {
-                                            store.dispatch("editor", ["MacroMoveStep": ["from": step.index, "to": step.index + 1]])
+                                            guard let index = UInt(exactly: step.index) else { return }
+                                            store.send(.editor(.macroMoveStep(from: index, to: index + 1)))
                                         } label: {
                                             Image(systemName: "arrow.down")
                                         }
@@ -449,7 +454,8 @@ struct MacroEditorSheet: View {
                                         .accessibilityIdentifier(AccessibilityID.modalMacroStepMoveDown(step.index))
                                     }
                                     Button(store.tr("删除")) {
-                                        store.dispatch("editor", ["MacroRemoveStep": step.index])
+                                        guard let index = UInt(exactly: step.index) else { return }
+                                        store.send(.editor(.macroRemoveStep(index)))
                                     }
                                     .surfaceButton(.ghost)
                                     .accessibilityIdentifier(AccessibilityID.modalMacroStepRemove(step.index))
@@ -473,12 +479,12 @@ struct MacroEditorSheet: View {
                     .accessibilityIdentifier(AccessibilityID.modalMacroBindOnSave)
                 Spacer()
                 Button(store.tr("取消")) {
-                    store.dispatch("editor", "CloseModal")
+                    store.send(.editor(.closeModal))
                 }
                 .surfaceButton(.ghost)
                 .accessibilityIdentifier(AccessibilityID.modalCancel)
                 Button(store.tr("保存宏序列")) {
-                    store.dispatch("editor", ["MacroSave": ["bind_to_selected_slot": bindOnSave]])
+                    store.send(.editor(.macroSave(bindToSelectedSlot: bindOnSave)))
                 }
                 .surfaceButton(.primary)
                 .accessibilityIdentifier(AccessibilityID.modalConfirm)
@@ -527,7 +533,7 @@ struct MultiEditorSheet: View {
                     .foregroundStyle(UITheme.textPrimary)
                 Spacer()
                 Button {
-                    store.dispatch("editor", "CloseModal")
+                    store.send(.editor(.closeModal))
                 } label: {
                     Image(systemName: "xmark")
                 }
@@ -541,7 +547,7 @@ struct MultiEditorSheet: View {
                         store.tr("四分支动作名称…"),
                         text: Binding(
                             get: { model.name },
-                            set: { store.dispatch("editor", ["MultiSetName": $0]) }
+                            set: { store.send(.editor(.multiSetName($0))) }
                         )
                     )
                     .textFieldStyle(.roundedBorder)
@@ -553,7 +559,10 @@ struct MultiEditorSheet: View {
                         "200",
                         value: Binding(
                             get: { model.termMs },
-                            set: { store.dispatch("editor", ["MultiSetTermMs": max(50, $0)]) }
+                            set: {
+                                guard let milliseconds = UInt32(exactly: max(50, $0)) else { return }
+                                store.send(.editor(.multiSetTermMs(milliseconds)))
+                            }
                         ),
                         format: .number
                     )
@@ -572,20 +581,15 @@ struct MultiEditorSheet: View {
                             overrideLabel: br.targetDisplayName,
                             minTriggerWidth: 164
                         ) { chosen in
+                            guard let branch = CoreCommand.MultiBranchKind(rawValue: br.branch) else { return }
                             if chosen == "__none__" {
-                                store.dispatch("editor", [
-                                    "MultiSetBranch": ["branch": br.branch, "target": NSNull()]
-                                ])
+                                store.send(.editor(.multiSetBranch(branch: branch, target: nil)))
                             } else if chosen.hasPrefix("action:") {
                                 let actId = String(chosen.dropFirst("action:".count))
-                                store.dispatch("editor", [
-                                    "MultiSetBranch": ["branch": br.branch, "target": ["Action": ["action_id": actId]]]
-                                ])
+                                store.send(.editor(.multiSetBranch(branch: branch, target: .action(actionId: actId))))
                             } else if chosen.hasPrefix("macro:") {
                                 let macId = String(chosen.dropFirst("macro:".count))
-                                store.dispatch("editor", [
-                                    "MultiSetBranch": ["branch": br.branch, "target": ["Macro": ["action_id": macId]]]
-                                ])
+                                store.send(.editor(.multiSetBranch(branch: branch, target: .macro(actionId: macId))))
                             }
                         }
                         .accessibilityIdentifier(AccessibilityID.modalMultiBranch(br.branch))
@@ -605,12 +609,12 @@ struct MultiEditorSheet: View {
                     .accessibilityIdentifier(AccessibilityID.modalMultiBindOnSave)
                 Spacer()
                 Button(store.tr("取消")) {
-                    store.dispatch("editor", "CloseModal")
+                    store.send(.editor(.closeModal))
                 }
                 .surfaceButton(.ghost)
                 .accessibilityIdentifier(AccessibilityID.modalCancel)
                 Button(store.tr("保存四分支动作")) {
-                    store.dispatch("editor", ["MultiSave": ["bind_to_selected_slot": bindOnSave]])
+                    store.send(.editor(.multiSave(bindToSelectedSlot: bindOnSave)))
                 }
                 .surfaceButton(.primary)
                 .accessibilityIdentifier(AccessibilityID.modalConfirm)
@@ -652,13 +656,13 @@ struct LightingEditorSheet: View {
                     store.tr("同步应用到所有可编辑层"),
                     isOn: Binding(
                         get: { model.applyToAllLayers },
-                        set: { store.dispatch("editor", ["LightingSetApplyToAllLayers": $0]) }
+                        set: { store.send(.editor(.lightingSetApplyToAllLayers($0))) }
                     )
                 )
                 .toggleStyle(NeutralSwitchToggleStyle(showsLabel: true))
                 .accessibilityIdentifier(AccessibilityID.modalLightingApplyAll)
                 Button {
-                    store.dispatch("editor", "CloseModal")
+                    store.send(.editor(.closeModal))
                 } label: {
                     Image(systemName: "xmark")
                 }
@@ -673,7 +677,7 @@ struct LightingEditorSheet: View {
                         subtitle: store.tr("初始化后可独立配置当前层的键帽背光与底盘环绕光效。")
                     ) {
                         Button(store.tr("初始化默认双区灯效")) {
-                            store.dispatch("editor", "LightingAddDefault")
+                            store.send(.editor(.lightingAddDefault))
                         }
                         .surfaceButton(.primary)
                         .accessibilityIdentifier(AccessibilityID.modalLightingInitDefault)
@@ -702,7 +706,7 @@ struct LightingEditorSheet: View {
 
             HStack(spacing: 8) {
                 Button(store.tr("重置当前层灯效")) {
-                    store.dispatch("editor", "LightingResetLayer")
+                    store.send(.editor(.lightingResetLayer))
                 }
                 .surfaceButton(.ghost)
                 .accessibilityIdentifier(AccessibilityID.modalLightingReset)
@@ -715,22 +719,19 @@ struct LightingEditorSheet: View {
                                 : "停止预览 (\(model.previewRemainingSecs)s)")
                             : store.tr("在键盘上预览")
                     ) {
-                        store.dispatch(
-                            "editor",
-                            model.previewActive ? "LightingEndPreview" : "LightingBeginPreview"
-                        )
+                        store.send(.editor(model.previewActive ? .lightingEndPreview : .lightingBeginPreview))
                     }
                     .surfaceButton(.secondary)
                     .accessibilityIdentifier(AccessibilityID.modalLightingPreview)
                     .accessibilityValue(model.previewActive ? "active" : "inactive")
                     Button(store.tr("完成")) {
-                        store.dispatch("editor", "CloseModal")
+                        store.send(.editor(.closeModal))
                     }
                     .surfaceButton(.primary)
                     .accessibilityIdentifier(AccessibilityID.modalConfirm)
                 } else {
                     Button(store.tr("关闭")) {
-                        store.dispatch("editor", "CloseModal")
+                        store.send(.editor(.closeModal))
                     }
                     .surfaceButton(.secondary)
                     .accessibilityIdentifier(AccessibilityID.modalCancel)
@@ -755,13 +756,9 @@ struct LightingEditorSheet: View {
                         selection: Binding(
                             get: { zone.effect },
                             set: { newEff in
-                                store.dispatch("editor", [
-                                    "LightingEditEffect": [
-                                        "zone": zone.zone,
-                                        "effect": newEff,
-                                        "all_layers": model.applyToAllLayers
-                                    ]
-                                ])
+                                guard let zoneId = CoreCommand.Zone(rawValue: zone.zone),
+                                      let effect = CoreCommand.Effect(rawValue: newEff) else { return }
+                                store.send(.editor(.lightingEditEffect(zone: zoneId, effect: effect, allLayers: model.applyToAllLayers)))
                             }
                         ),
                         minTriggerWidth: 148
@@ -774,13 +771,8 @@ struct LightingEditorSheet: View {
                         ForEach(Self.presetColors, id: \.self) { hex in
                             let isSelected = zone.colorHex.uppercased() == hex
                             Button {
-                                store.dispatch("editor", [
-                                    "LightingEditColorHex": [
-                                        "zone": zone.zone,
-                                        "color_hex": hex,
-                                        "all_layers": model.applyToAllLayers
-                                    ]
-                                ])
+                                guard let zoneId = CoreCommand.Zone(rawValue: zone.zone) else { return }
+                                store.send(.editor(.lightingEditColorHex(zone: zoneId, colorHex: hex, allLayers: model.applyToAllLayers)))
                             } label: {
                                 Circle()
                                     .fill(Color(hex: hex))
@@ -809,7 +801,11 @@ struct LightingEditorSheet: View {
                     NeutralTrackSlider(value: Binding(
                         get: { Double(zone.brightnessPercent) },
                         set: { val in
-                            store.dispatch("editor", ["LightingEditBrightness": ["zone": zone.zone, "brightness_percent": Int(val.rounded()), "all_layers": model.applyToAllLayers]])
+                            guard let zoneId = CoreCommand.Zone(rawValue: zone.zone),
+                                  let percent = UInt8(exactly: val.rounded()) else { return }
+                            store.send(.editor(.lightingEditBrightness(
+                                zone: zoneId, brightnessPercent: percent, allLayers: model.applyToAllLayers
+                            )))
                         }
                     ), in: 0...100)
                     .disabled(!zone.canEditBrightness)
@@ -820,7 +816,11 @@ struct LightingEditorSheet: View {
                     NeutralTrackSlider(value: Binding(
                         get: { Double(zone.speedPercent) },
                         set: { val in
-                            store.dispatch("editor", ["LightingEditSpeed": ["zone": zone.zone, "speed_percent": Int(val.rounded()), "all_layers": model.applyToAllLayers]])
+                            guard let zoneId = CoreCommand.Zone(rawValue: zone.zone),
+                                  let percent = UInt8(exactly: val.rounded()) else { return }
+                            store.send(.editor(.lightingEditSpeed(
+                                zone: zoneId, speedPercent: percent, allLayers: model.applyToAllLayers
+                            )))
                         }
                     ), in: 0...100)
                     .disabled(!zone.canEditSpeed)
@@ -831,7 +831,11 @@ struct LightingEditorSheet: View {
                     NeutralTrackSlider(value: Binding(
                         get: { Double(zone.magicPercent) },
                         set: { val in
-                            store.dispatch("editor", ["LightingEditMagic": ["zone": zone.zone, "magic_percent": Int(val.rounded()), "all_layers": model.applyToAllLayers]])
+                            guard let zoneId = CoreCommand.Zone(rawValue: zone.zone),
+                                  let percent = UInt8(exactly: val.rounded()) else { return }
+                            store.send(.editor(.lightingEditMagic(
+                                zone: zoneId, magicPercent: percent, allLayers: model.applyToAllLayers
+                            )))
                         }
                     ), in: 0...100)
                     .disabled(!zone.canEditMagic)
@@ -855,7 +859,7 @@ struct ReconnectComparisonSheet: View {
                     .foregroundStyle(UITheme.textPrimary)
                 Spacer()
                 Button {
-                    store.dispatch("editor", "CloseModal")
+                    store.send(.editor(.closeModal))
                 } label: {
                     Image(systemName: "xmark")
                 }
@@ -867,7 +871,7 @@ struct ReconnectComparisonSheet: View {
                 SettingsCard {
                     SettingsRow(store.tr("检测到 USB 接口路径变化"), subtitle: store.tr("请先确认当前连接设备与原基线为同一台 Creator Micro。")) {
                         Button(store.tr("确认是同一台设备")) {
-                            store.dispatch("device", "ConfirmComparisonIdentity")
+                            store.send(.device(.confirmComparisonIdentity))
                         }
                         .surfaceButton(.primary)
                         .accessibilityIdentifier(AccessibilityID.modalReconnectConfirmIdentity)
@@ -900,18 +904,18 @@ struct ReconnectComparisonSheet: View {
 
             HStack(spacing: 8) {
                 Button(store.tr("保留本地草稿")) {
-                    store.dispatch("device", ["ResolveComparison": "KeepLocal"])
+                    store.send(.device(.resolveComparison(.keepLocal)))
                 }
                 .surfaceButton(.secondary)
                 .accessibilityIdentifier(AccessibilityID.modalReconnectKeepLocal)
                 Button(store.tr("采用设备配置")) {
-                    store.dispatch("device", ["ResolveComparison": "UseDevice"])
+                    store.send(.device(.resolveComparison(.useDevice)))
                 }
                 .surfaceButton(.secondary)
                 .accessibilityIdentifier(AccessibilityID.modalReconnectUseDevice)
                 Spacer()
                 Button(store.tr("自动合并")) {
-                    store.dispatch("device", ["ResolveComparison": "Merge"])
+                    store.send(.device(.resolveComparison(.merge)))
                 }
                 .surfaceButton(needsIdentityConfirm ? .secondary : .primary)
                 .disabled(!model.canMerge)
@@ -938,7 +942,7 @@ struct ApplyPreparationSheet: View {
                     .foregroundStyle(UITheme.textPrimary)
                 Spacer()
                 Button {
-                    store.dispatch("device", "CancelApplyPreview")
+                    store.send(.device(.cancelApplyPreview))
                 } label: {
                     Image(systemName: "xmark")
                 }
@@ -988,14 +992,14 @@ struct ApplyPreparationSheet: View {
 
             HStack(spacing: 8) {
                 Button(store.tr("1. 生成本地回滚备份")) {
-                    store.dispatch("device", "PrepareApplyBackup")
+                    store.send(.device(.prepareApplyBackup))
                 }
                 .surfaceButton(.secondary)
                 .disabled(model.backupPrepared)
                 .accessibilityIdentifier(AccessibilityID.modalApplyBackup)
 
                 Button(store.tr("2. 确认候选配置")) {
-                    store.dispatch("device", "TakePreparedCandidate")
+                    store.send(.device(.takePreparedCandidate))
                 }
                 .surfaceButton(.primary)
                 .disabled(!model.backupPrepared || model.candidateTaken)
@@ -1004,7 +1008,7 @@ struct ApplyPreparationSheet: View {
                 Spacer()
 
                 Button(store.tr("完成")) {
-                    store.dispatch("device", "CancelApplyPreview")
+                    store.send(.device(.cancelApplyPreview))
                 }
                 .surfaceButton(.ghost)
                 .accessibilityIdentifier(AccessibilityID.modalCancel)

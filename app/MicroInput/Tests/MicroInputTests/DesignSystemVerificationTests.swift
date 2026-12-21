@@ -193,8 +193,8 @@ final class DesignSystemVerificationTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: dir) }
 
         let store = CoreStore(isolatedDirectory: dir.path)
-        store.dispatch("canvas", ["SetBottomRowLayout": "split"])
-        store.dispatch("overlay", "ToggleCheatSheet")
+        store.send(.canvas(.setBottomRowLayout(.split)))
+        store.send(.overlay(.toggleCheatSheet))
         let splitSheet = try XCTUnwrap(store.overlay.cheatSheet)
         let splitLayout = CheatSheetSpatialLayout(sheet: splitSheet)
 
@@ -206,9 +206,9 @@ final class DesignSystemVerificationTests: XCTestCase {
         XCTAssertEqual(splitLayout.rows[3].map(\.bindingIds), [[], ["AG10"], ["AG11"], ["AG12"]])
         XCTAssertEqual(splitLayout.rows[3].map(\.spanCols), [1, 1, 1, 1])
 
-        store.dispatch("overlay", "CloseCheatSheet")
-        store.dispatch("canvas", ["SetBottomRowLayout": "merged"])
-        store.dispatch("overlay", "ToggleCheatSheet")
+        store.send(.overlay(.closeCheatSheet))
+        store.send(.canvas(.setBottomRowLayout(.merged)))
+        store.send(.overlay(.toggleCheatSheet))
         let mergedSheet = try XCTUnwrap(store.overlay.cheatSheet)
         let mergedLayout = CheatSheetSpatialLayout(sheet: mergedSheet)
 
@@ -297,7 +297,7 @@ final class DesignSystemVerificationTests: XCTestCase {
 
         let store = CoreStore(isolatedDirectory: dir.path)
         XCTAssertNotNil(store.statusMenu.cheatSheetPreview)
-        store.dispatch("canvas", ["SetBottomRowLayout": "split"])
+        store.send(.canvas(.setBottomRowLayout(.split)))
         let splitPreview = try XCTUnwrap(store.statusMenu.cheatSheetPreview)
         XCTAssertEqual(splitPreview.keyCells.count, 20)
         XCTAssertEqual(Set(splitPreview.keyCells.map(\.bindingId)).count, 20)
@@ -346,7 +346,7 @@ final class DesignSystemVerificationTests: XCTestCase {
             }
         }
 
-        store.dispatch("canvas", ["SetBottomRowLayout": "merged"])
+        store.send(.canvas(.setBottomRowLayout(.merged)))
         let mergedPreview = try XCTUnwrap(store.statusMenu.cheatSheetPreview)
         XCTAssertEqual(mergedPreview.keyCells.count, 19)
         XCTAssertFalse(mergedPreview.keyCells.map(\.bindingId).contains("AG11"), "Merged 2U layout must omit AG11")
@@ -364,9 +364,9 @@ final class DesignSystemVerificationTests: XCTestCase {
         XCTAssertEqual(mergedHost.fittingSize.width, 348, accuracy: 1.0)
         XCTAssertLessThan(mergedHost.fittingSize.height, 760)
 
-        store.dispatch("overlay", "ToggleCheatSheet")
+        store.send(.overlay(.toggleCheatSheet))
         XCTAssertTrue(store.overlay.cheatSheetVisible)
-        store.dispatch("overlay", "CloseCheatSheet")
+        store.send(.overlay(.closeCheatSheet))
         XCTAssertFalse(store.overlay.cheatSheetVisible)
 
         let anchorTopY = (NSScreen.main?.frame.maxY ?? 900) - 28
@@ -408,7 +408,7 @@ final class DesignSystemVerificationTests: XCTestCase {
         XCTAssertLessThan(h1, 760)
         persistentPopover.performClose(nil)
 
-        store.dispatch("canvas", ["SetBottomRowLayout": "split"])
+        store.send(.canvas(.setBottomRowLayout(.split)))
         hc.view.layoutSubtreeIfNeeded()
         let size2 = hc.sizeThatFits(in: NSSize(width: CGFloat(348), height: .greatestFiniteMagnitude))
         persistentPopover.contentSize = size2
@@ -456,12 +456,12 @@ final class DesignSystemVerificationTests: XCTestCase {
         XCTAssertFalse(store.statusMenu.radialMenuEnabled)
         XCTAssertEqual(store.statusMenu.radialSlots.count, 8)
 
-        store.dispatch("status_menu", ["SetRadialMenuEnabled": true])
+        store.send(.statusMenu(.setRadialMenuEnabled(true)))
         XCTAssertTrue(store.statusMenu.radialMenuEnabled)
-        store.dispatch("status_menu", ["SetRadialMenuEnabled": false])
+        store.send(.statusMenu(.setRadialMenuEnabled(false)))
         XCTAssertFalse(store.statusMenu.radialMenuEnabled)
 
-        store.dispatch("canvas", ["SelectSurface": "EncoderHold"])
+        store.send(.canvas(.selectSurface(.encoderHold)))
         let (encWin, encHost) = makeHostedWindow(
             ClassicWorkbenchView(store: store),
             width: 960,
@@ -470,8 +470,8 @@ final class DesignSystemVerificationTests: XCTestCase {
         defer { encWin.orderOut(nil) }
         XCTAssertEqual(encHost.bounds.width, 960, accuracy: 0.5)
 
-        store.dispatch("canvas", ["SelectSurface": "Joystick"])
-        store.dispatch("inspector", ["SetJoystickMode": "mouse"])
+        store.send(.canvas(.selectSurface(.joystick)))
+        store.send(.inspector(.setJoystickMode(.mouse)))
         let hwSheet = try XCTUnwrap(store.statusMenu.cheatSheetPreview)
         let hwLayout = CheatSheetSpatialLayout(sheet: hwSheet)
         XCTAssertEqual(hwLayout.rows.count, 4)
@@ -585,7 +585,7 @@ final class DesignSystemVerificationTests: XCTestCase {
         }
 
         for enabled in [false, true] {
-            store.dispatch("status_menu", ["SetHostExecutionEnabled": enabled])
+            store.send(.statusMenu(.setHostExecutionEnabled(enabled)))
             let (popWin, popHost) = makeHostedWindow(
                 StatusMenuPopoverView(store: store, updater: updater, onOpenMainWindow: {}),
                 width: 348
@@ -729,14 +729,14 @@ final class DesignSystemVerificationTests: XCTestCase {
         }
         try saveSnapshot(makePopoverCard(), width: 388, to: outputDir.appendingPathComponent("status-menu-popover.png"))
 
-        store.dispatch("canvas", ["SetBottomRowLayout": "split"])
+        store.send(.canvas(.setBottomRowLayout(.split)))
         try saveSnapshot(makePopoverCard(), width: 388, to: outputDir.appendingPathComponent("status-menu-popover-cheatsheet.png"))
 
-        store.dispatch("canvas", ["SetBottomRowLayout": "merged"])
+        store.send(.canvas(.setBottomRowLayout(.merged)))
         try saveSnapshot(makePopoverCard(), width: 388, to: outputDir.appendingPathComponent("status-menu-popover-cheatsheet-merged.png"))
 
-        store.dispatch("canvas", ["SetBottomRowLayout": "split"])
-        store.dispatch("overlay", "ToggleCheatSheet")
+        store.send(.canvas(.setBottomRowLayout(.split)))
+        store.send(.overlay(.toggleCheatSheet))
         let liveSheet = try XCTUnwrap(store.overlay.cheatSheet)
         let cheatSheetContainer = ZStack {
             UITheme.pageBackground
@@ -830,7 +830,7 @@ final class DesignSystemVerificationTests: XCTestCase {
             }
         }
 
-        store.dispatch("canvas", ["SetBottomRowLayout": "split"])
+        store.send(.canvas(.setBottomRowLayout(.split)))
         let splitPreview = try XCTUnwrap(store.statusMenu.cheatSheetPreview)
         XCTAssertEqual(splitPreview.keyCells.count, 20)
 
@@ -868,7 +868,7 @@ final class DesignSystemVerificationTests: XCTestCase {
             }
         }
 
-        store.dispatch("canvas", ["SetBottomRowLayout": "merged"])
+        store.send(.canvas(.setBottomRowLayout(.merged)))
         let mergedPreview = try XCTUnwrap(store.statusMenu.cheatSheetPreview)
         XCTAssertEqual(mergedPreview.keyCells.count, 19)
         let mergedAg10 = try XCTUnwrap(mergedPreview.keyCells.first(where: { $0.bindingId == "AG10" }))
@@ -1081,7 +1081,7 @@ final class DesignSystemVerificationTests: XCTestCase {
         let store = CoreStore(isolatedDirectory: dir.path)
         defer { store.stopEventLoops() }
 
-        store.dispatch("header", ["SetExecutionEnabled": true])
+        store.send(.header(.setExecutionEnabled(true)))
         var connectedModel = WorkbenchSlicesPayload(store: store)
         connectedModel.header.showConnectButton = false
         connectedModel.header.deviceConnected = true
@@ -1456,8 +1456,8 @@ final class DesignSystemVerificationTests: XCTestCase {
                         to: outputDir.appendingPathComponent("unified-popover.png")
                     )
 
-                    store.dispatch("canvas", ["SelectSurface": "Joystick"])
-                    store.dispatch("inspector", ["SetJoystickMode": "mouse"])
+                    store.send(.canvas(.selectSurface(.joystick)))
+                    store.send(.inspector(.setJoystickMode(.mouse)))
                     var mouseProj = WorkbenchSlicesPayload(store: store)
                     mouseProj.sidebar.unifiedProfileMode = true
                     mouseProj.v070Hardware.supported = true
@@ -1478,7 +1478,7 @@ final class DesignSystemVerificationTests: XCTestCase {
                         to: outputDir.appendingPathComponent("unified-inspector-joystick-mouse.png")
                     )
 
-                    store.dispatch("inspector", ["SetJoystickMode": "scroll"])
+                    store.send(.inspector(.setJoystickMode(.scroll)))
                     var scrollProj = WorkbenchSlicesPayload(store: store)
                     scrollProj.sidebar.unifiedProfileMode = true
                     scrollProj.sidebar.scrollChannelAvailable = false
@@ -1499,7 +1499,7 @@ final class DesignSystemVerificationTests: XCTestCase {
                         fixedHeight: 440,
                         to: outputDir.appendingPathComponent("unified-inspector-joystick-scroll.png")
                     )
-                    store.dispatch("inspector", ["SetJoystickMode": "logical_sectors"])
+                    store.send(.inspector(.setJoystickMode(.logicalSectors)))
                 }
             }
         }

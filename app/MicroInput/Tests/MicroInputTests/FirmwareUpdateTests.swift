@@ -252,79 +252,87 @@ final class FirmwareUpdateTests: XCTestCase {
         }
     }
 
+    private func hardwarePayload(_ command: CoreCommand.V070Hardware, _ key: String) throws -> [String: Any] {
+        let data = try JSONEncoder().encode(command)
+        let json = try JSONSerialization.jsonObject(with: data) as? [String: [String: Any]]
+        return try XCTUnwrap(json?[key])
+    }
+
     @MainActor
     func testV070HardwareCommandPayloadsMatchRustVariantsAndDispatch() throws {
-        XCTAssertEqual(V070HardwareCommand.refresh(), "Refresh")
+        XCTAssertEqual(try JSONDecoder().decode(String.self, from: JSONEncoder().encode(CoreCommand.V070Hardware.refresh)), "Refresh")
 
-        let selectLayer = V070HardwareCommand.selectLayer(5)["SelectLayer"] as? [String: Any]
-        XCTAssertEqual(selectLayer?["layer"] as? Int, 5)
+        let selectLayer = try hardwarePayload(.selectLayer(layer: 5), "SelectLayer")
+        XCTAssertEqual(selectLayer["layer"] as? Int, 5)
 
-        let joyHw = V070HardwareCommand.applyJoystickHardwareMode("mouse")["ApplyJoystickHardwareMode"] as? [String: Any]
-        XCTAssertEqual(joyHw?["mode"] as? String, "mouse")
+        let joyHw = try hardwarePayload(.applyJoystickHardwareMode(mode: "mouse"), "ApplyJoystickHardwareMode")
+        XCTAssertEqual(joyHw["mode"] as? String, "mouse")
 
-        let preset = V070HardwareCommand.applyMousePreset("precise")["ApplyMousePreset"] as? [String: Any]
-        XCTAssertEqual(preset?["preset"] as? String, "precise")
+        let preset = try hardwarePayload(.applyMousePreset(preset: "precise"), "ApplyMousePreset")
+        XCTAssertEqual(preset["preset"] as? String, "precise")
 
-        let mouseCfg = V070HardwareCommand.applyMouseConfig(
+        let mouseCfg = try hardwarePayload(.applyMouseConfig(
             moveDelta: 10, maxSpeed: 20, wheelDelta: 2, wheelMaxSpeed: 10,
             stickSpeed: 4, stickScroll: 80
-        )["ApplyMouseConfig"] as? [String: Any]
-        XCTAssertEqual(mouseCfg?["move_delta"] as? Int, 10)
-        XCTAssertEqual(mouseCfg?["max_speed"] as? Int, 20)
-        XCTAssertEqual(mouseCfg?["wheel_delta"] as? Int, 2)
-        XCTAssertEqual(mouseCfg?["wheel_max_speed"] as? Int, 10)
-        XCTAssertEqual(mouseCfg?["stick_speed"] as? Int, 4)
-        XCTAssertEqual(mouseCfg?["stick_scroll"] as? Int, 80)
-        XCTAssertNil(mouseCfg?["deadzone"])
+        ), "ApplyMouseConfig")
+        XCTAssertEqual(mouseCfg["move_delta"] as? Int, 10)
+        XCTAssertEqual(mouseCfg["max_speed"] as? Int, 20)
+        XCTAssertEqual(mouseCfg["wheel_delta"] as? Int, 2)
+        XCTAssertEqual(mouseCfg["wheel_max_speed"] as? Int, 10)
+        XCTAssertEqual(mouseCfg["stick_speed"] as? Int, 4)
+        XCTAssertEqual(mouseCfg["stick_scroll"] as? Int, 80)
+        XCTAssertNil(mouseCfg["deadzone"])
 
-        let deadzoneCmd = V070HardwareCommand.applyJoystickDeadzone(0.2)["ApplyJoystickDeadzone"] as? [String: Any]
-        XCTAssertEqual(deadzoneCmd?["deadzone"] as? Double ?? -1, 0.2, accuracy: 0.0001)
+        let deadzoneCmd = try hardwarePayload(.applyJoystickDeadzone(deadzone: 0.2), "ApplyJoystickDeadzone")
+        XCTAssertEqual(deadzoneCmd["deadzone"] as? Double ?? -1, 0.2, accuracy: 0.0001)
 
-        let pmCfg = V070HardwareCommand.applyPmConfig(
+        let pmCfg = try hardwarePayload(.applyPmConfig(
             autoSleep: false, hostSleep: true, sleepAfterMin: 30
-        )["ApplyPmConfig"] as? [String: Any]
-        XCTAssertEqual(pmCfg?["auto_sleep"] as? Bool, false)
-        XCTAssertEqual(pmCfg?["host_sleep"] as? Bool, true)
-        XCTAssertEqual(pmCfg?["sleep_after_min"] as? Int, 30)
+        ), "ApplyPmConfig")
+        XCTAssertEqual(pmCfg["auto_sleep"] as? Bool, false)
+        XCTAssertEqual(pmCfg["host_sleep"] as? Bool, true)
+        XCTAssertEqual(pmCfg["sleep_after_min"] as? Int, 30)
 
-        let rename = V070HardwareCommand.renameDevice(name: "Pad07")["RenameDevice"] as? [String: Any]
-        XCTAssertEqual(rename?["name"] as? String, "Pad07")
+        let rename = try hardwarePayload(.renameDevice(name: "Pad07"), "RenameDevice")
+        XCTAssertEqual(rename["name"] as? String, "Pad07")
 
-        let saApply = V070HardwareCommand.applySaRgb(
+        let saApply = try hardwarePayload(.applySaRgb(
             sa: 7057, colorHex: "#33AAFF", brightness: 0.75, speed: 0.25, effect: 4
-        )["ApplySaRgb"] as? [String: Any]
-        XCTAssertEqual(saApply?["sa"] as? Int, 7057)
-        XCTAssertEqual(saApply?["color_hex"] as? String, "#33AAFF")
-        XCTAssertEqual(saApply?["brightness"] as? Double ?? -1, 0.75, accuracy: 0.0001)
-        XCTAssertEqual(saApply?["speed"] as? Double ?? -1, 0.25, accuracy: 0.0001)
-        XCTAssertEqual(saApply?["effect"] as? Int, 4)
+        ), "ApplySaRgb")
+        XCTAssertEqual(saApply["sa"] as? Int, 7057)
+        XCTAssertEqual(saApply["color_hex"] as? String, "#33AAFF")
+        XCTAssertEqual(saApply["brightness"] as? Double ?? -1, 0.75, accuracy: 0.0001)
+        XCTAssertEqual(saApply["speed"] as? Double ?? -1, 0.25, accuracy: 0.0001)
+        XCTAssertEqual(saApply["effect"] as? Int, 4)
 
-        let saReset = V070HardwareCommand.resetSaRgb(sa: 7057)["ResetSaRgb"] as? [String: Any]
-        XCTAssertEqual(saReset?["sa"] as? Int, 7057)
+        let saReset = try hardwarePayload(.resetSaRgb(sa: 7057), "ResetSaRgb")
+        XCTAssertEqual(saReset["sa"] as? Int, 7057)
 
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("mi-v070-dispatch-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
 
-        let store = CoreStore(isolatedDirectory: dir.path)
-        let allCommands: [Any] = [
-            V070HardwareCommand.refresh(),
-            V070HardwareCommand.selectLayer(5),
-            V070HardwareCommand.applyJoystickHardwareMode("mouse"),
-            V070HardwareCommand.applyMousePreset("precise"),
-            V070HardwareCommand.applyMouseConfig(
+        let allCommands: [CoreCommand.V070Hardware] = [
+            .refresh,
+            .selectLayer(layer: 5),
+            .applyJoystickHardwareMode(mode: "mouse"),
+            .applyMousePreset(preset: "precise"),
+            .applyMouseConfig(
                 moveDelta: 10, maxSpeed: 20, wheelDelta: 2, wheelMaxSpeed: 10,
                 stickSpeed: 4, stickScroll: 80
             ),
-            V070HardwareCommand.applyJoystickDeadzone(0.2),
-            V070HardwareCommand.applyPmConfig(autoSleep: false, hostSleep: true, sleepAfterMin: 30),
-            V070HardwareCommand.renameDevice(name: "Pad07"),
-            V070HardwareCommand.applySaRgb(sa: 7057, colorHex: "#33AAFF", brightness: 0.75, speed: 0.25, effect: 4),
-            V070HardwareCommand.resetSaRgb(sa: 7057),
+            .applyJoystickDeadzone(deadzone: 0.2),
+            .applyPmConfig(autoSleep: false, hostSleep: true, sleepAfterMin: 30),
+            .renameDevice(name: "Pad07"),
+            .applySaRgb(sa: 7057, colorHex: "#33AAFF", brightness: 0.75, speed: 0.25, effect: 4),
+            .resetSaRgb(sa: 7057),
         ]
         for payload in allCommands {
-            store.dispatchV070Hardware(payload)
-            XCTAssertNotNil(store.v070Hardware.lastError)
+            // A stale offline error could hide a rejected command on the next iteration.
+            let store = CoreStore(isolatedDirectory: dir.path)
+            XCTAssertNil(store.v070Hardware.lastError)
+            store.send(.v070Hardware(payload))
+            XCTAssertNotNil(store.v070Hardware.lastError, "No offline response for \(payload)")
             XCTAssertFalse(store.v070Hardware.busy)
         }
     }
@@ -424,10 +432,10 @@ final class FirmwareUpdateTests: XCTestCase {
 
     @MainActor
     func testAutoLayerSyncCommandPayloadAndOfflineToggleWithSerialSummary() throws {
-        let onCmd = V070HardwareCommand.setAutoLayerSync(true)["SetAutoLayerSync"] as? [String: Any]
-        XCTAssertEqual(onCmd?["enabled"] as? Bool, true)
-        let offCmd = V070HardwareCommand.setAutoLayerSync(false)["SetAutoLayerSync"] as? [String: Any]
-        XCTAssertEqual(offCmd?["enabled"] as? Bool, false)
+        let onCmd = try hardwarePayload(.setAutoLayerSync(enabled: true), "SetAutoLayerSync")
+        XCTAssertEqual(onCmd["enabled"] as? Bool, true)
+        let offCmd = try hardwarePayload(.setAutoLayerSync(enabled: false), "SetAutoLayerSync")
+        XCTAssertEqual(offCmd["enabled"] as? Bool, false)
 
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("mi-v070-sync-toggle-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -460,10 +468,10 @@ final class FirmwareUpdateTests: XCTestCase {
 
     @MainActor
     func testSessionSaRgbSyncCommandToggleAndPrepareForTermination() throws {
-        let onCmd = V070HardwareCommand.setSessionSaRgbSync(true)["SetSessionSaRgbSync"] as? [String: Any]
-        XCTAssertEqual(onCmd?["enabled"] as? Bool, true)
-        let offCmd = V070HardwareCommand.setSessionSaRgbSync(false)["SetSessionSaRgbSync"] as? [String: Any]
-        XCTAssertEqual(offCmd?["enabled"] as? Bool, false)
+        let onCmd = try hardwarePayload(.setSessionSaRgbSync(enabled: true), "SetSessionSaRgbSync")
+        XCTAssertEqual(onCmd["enabled"] as? Bool, true)
+        let offCmd = try hardwarePayload(.setSessionSaRgbSync(enabled: false), "SetSessionSaRgbSync")
+        XCTAssertEqual(offCmd["enabled"] as? Bool, false)
 
         let decodedOn = V070HardwareSliceModel(json: ["session_sa_rgb_sync_enabled": true])
         XCTAssertTrue(decodedOn.sessionSaRgbSyncEnabled)
@@ -526,7 +534,7 @@ final class FirmwareUpdateTests: XCTestCase {
             firmwareHits.increment()
         }
         store.setV070AutoLayerSync(true)
-        store.dispatchV070Hardware(V070HardwareCommand.refresh())
+        store.send(.v070Hardware(.refresh))
         XCTAssertTrue(store.v070Hardware.autoLayerSyncEnabled)
         XCTAssertNotNil(store.v070Hardware.lastError)
         XCTAssertEqual(store.firmware, initialFirmware)
@@ -539,7 +547,7 @@ final class FirmwareUpdateTests: XCTestCase {
         } onChange: {
             v070Hits.increment()
         }
-        store.dispatch("firmware", "PrepareDevice")
+        store.send(.firmware(.prepareDevice))
         XCTAssertEqual(store.firmware.message, "隔离验收不会切换实体设备的引导模式")
         XCTAssertNotEqual(store.firmware, initialFirmware)
         XCTAssertEqual(store.v070Hardware, v070BeforeFirmwareDispatch)
