@@ -185,21 +185,24 @@ impl WorkbenchStore {
                     &mut ag_cache,
                 );
                 let now = Instant::now();
-                let ag_frontmost = mi_macos::is_bundle_frontmost("com.google.antigravity");
                 let ag_active = match ag_update {
                     AntigravityPollUpdate::Replace(ag_catalog) => {
-                        let active =
-                            catalog_has_active_candidates(ag_catalog.as_ref(), ag_frontmost);
-                        if ag_emitter.should_emit(ag_catalog.as_ref(), now)
-                            && tx
+                        let emission = ag_emitter.observe(ag_catalog.as_ref(), now);
+                        let active = emission.ag_needs_fast_poll(ag_catalog.as_ref());
+                        if emission != CatalogEmission::Skip {
+                            if tx
                                 .send(HardwareLoopEvent::LiveCandidatesUpdated {
                                     epoch,
                                     source: LiveSessionSource::Antigravity,
                                     catalog: ag_catalog,
                                 })
                                 .is_err()
-                        {
-                            break;
+                            {
+                                break;
+                            }
+                            if emission == CatalogEmission::Keepalive {
+                                mi_macos::perf::inc_ag_keepalive_emits();
+                            }
                         }
                         active
                     }
@@ -288,12 +291,26 @@ pub(super) struct LiveCatalogEmitter {
     last_emitted_at: Option<Instant>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum CatalogEmission {
+    Changed,
+    Keepalive,
+    Skip,
+}
+
+impl CatalogEmission {
+    fn ag_needs_fast_poll(&self, catalog: Option<&NavigationCatalog>) -> bool {
+        (*self == Self::Changed && catalog.is_some())
+            || catalog_has_active_candidates(catalog, false)
+    }
+}
+
 impl LiveCatalogEmitter {
-    pub(super) fn should_emit(
-        &mut self,
-        incoming: Option<&NavigationCatalog>,
-        now: Instant,
-    ) -> bool {
+    fn should_emit(&mut self, incoming: Option<&NavigationCatalog>, now: Instant) -> bool {
+        self.observe(incoming, now) != CatalogEmission::Skip
+    }
+
+    fn observe(&mut self, incoming: Option<&NavigationCatalog>, now: Instant) -> CatalogEmission {
         let changed =
             !self.has_emitted || !catalog_semantically_eq(self.last_catalog.as_ref(), incoming);
         let keepalive_due = !changed
@@ -301,13 +318,16 @@ impl LiveCatalogEmitter {
             && self.last_emitted_at.is_none_or(|prev| {
                 now.saturating_duration_since(prev) >= LIVE_CATALOG_KEEPALIVE_INTERVAL
             });
-        if changed || keepalive_due {
+        if changed {
             self.has_emitted = true;
             self.last_catalog = incoming.cloned();
             self.last_emitted_at = Some(now);
-            true
+            CatalogEmission::Changed
+        } else if keepalive_due {
+            self.last_emitted_at = Some(now);
+            CatalogEmission::Keepalive
         } else {
-            false
+            CatalogEmission::Skip
         }
     }
 }
@@ -377,7 +397,9 @@ pub(super) struct AntigravityPollCache {
     cached_hub: Option<ParsedAntigravityHub>,
     last_instance: Option<AntigravityInstance>,
     last_raw_body: Vec<u8>,
-    last_frontmost_cid: Option<String>,
+    focus: mi_macos::native_ax::AntigravityFocus,
+    confirmed: BTreeMap<String, String>,
+    last_ack: Option<(NavigationPlace, String)>,
     last_classified: Option<ClassifiedAntigravityTrajectories>,
 }
 
@@ -490,17 +512,59 @@ impl AntigravityPollCache {
             && mi_macos::is_process_alive(expected.pid)
     }
 
+    fn classify_and_confirm(
+        &mut self,
+        instance: &AntigravityInstance,
+        body: &[u8],
+        seen: &mut BTreeSet<String>,
+        transitions: &mut BTreeMap<String, String>,
+        check_focus: impl FnOnce(&mut mi_macos::native_ax::AntigravityFocus) -> Option<bool>,
+        crawl: impl FnOnce() -> Option<String>,
+    ) -> Option<ClassifiedAntigravityTrajectories> {
+        let new_instance = self.last_instance.as_ref() != Some(instance);
+        let mut classified = self.classify_or_reuse(instance, body, seen, transitions)?;
+        if new_instance {
+            self.confirmed.clear();
+            self.last_ack = None;
+        }
+        let Some(window_changed) = check_focus(&mut self.focus) else {
+            self.last_ack = None;
+            return Some(classified);
+        };
+        let rows = &mut classified.0;
+        let pending = rows.iter().any(|row| {
+            !row.watermark.ends_with(":unread") && row.is_unacknowledged(&self.confirmed)
+        });
+        // A cached acknowledgement is valid only for that exact place and watermark.
+        // Never infer which conversation is selected from a window identity.
+        let selected = if new_instance || window_changed || pending {
+            crawl().and_then(|cid| rows.iter_mut().find(|row| {
+                matches!(&row.place, NavigationPlace::Antigravity { conversation_id, .. } if conversation_id == &cid)
+            }))
+        } else {
+            self.last_ack.as_ref().and_then(|(place, watermark)| {
+                rows.iter_mut()
+                    .find(|row| row.place == *place && row.watermark == *watermark)
+            })
+        };
+        self.last_ack = selected.and_then(|row| acknowledge_ag_row(row, transitions));
+        if let Some((place, watermark)) = &self.last_ack {
+            self.confirmed.insert(place.target_id(), watermark.clone());
+            classified.2 = self.last_ack.clone();
+            sort_ag_candidates(rows);
+        }
+        Some(classified)
+    }
+
     fn classify_or_reuse(
         &mut self,
         instance: &AntigravityInstance,
         body_bytes: &[u8],
-        active_frontmost_cid: Option<&str>,
         seen_running_ids: &mut BTreeSet<String>,
         completed_transition_watermarks: &mut BTreeMap<String, String>,
     ) -> Option<ClassifiedAntigravityTrajectories> {
         if self.last_instance.as_ref() == Some(instance)
             && self.last_raw_body.as_slice() == body_bytes
-            && self.last_frontmost_cid.as_deref() == active_frontmost_cid
         {
             if let Some(cached) = self.last_classified.as_ref() {
                 return Some(cached.clone());
@@ -510,14 +574,19 @@ impl AntigravityPollCache {
         let summaries = parsed.get("trajectorySummaries")?.as_object()?;
         let classified = classify_antigravity_trajectory_summaries(
             summaries,
-            active_frontmost_cid,
+            None,
             seen_running_ids,
             completed_transition_watermarks,
         );
         self.last_instance = Some(instance.clone());
         self.last_raw_body.clear();
         self.last_raw_body.extend_from_slice(body_bytes);
-        self.last_frontmost_cid = active_frontmost_cid.map(str::to_owned);
+        self.confirmed = classified
+            .0
+            .iter()
+            .filter(|c| c.is_watermark_acknowledged(&self.confirmed))
+            .map(|c| (c.place.target_id(), c.watermark.clone()))
+            .collect();
         self.last_classified = Some(classified.clone());
         Some(classified)
     }
@@ -665,6 +734,39 @@ pub(crate) type ClassifiedAntigravityTrajectories = (
     BTreeMap<String, String>,
     Option<(NavigationPlace, String)>,
 );
+
+fn acknowledge_ag_row(
+    row: &mut FourAppLiveCandidate,
+    transitions: &mut BTreeMap<String, String>,
+) -> Option<(NavigationPlace, String)> {
+    let NavigationPlace::Antigravity {
+        conversation_id, ..
+    } = &row.place
+    else {
+        return None;
+    };
+    if matches!(
+        row.phase,
+        FourAppSessionKind::Working | FourAppSessionKind::NeedsAttention
+    ) || row.watermark.ends_with(":unread")
+    {
+        return None;
+    }
+    transitions.remove(conversation_id);
+    row.phase = FourAppSessionKind::Idle;
+    row.last_user_view_ms = row.updated_at_ms;
+    row.status_detail = None;
+    Some((row.place.clone(), row.watermark.clone()))
+}
+
+fn sort_ag_candidates(candidates: &mut [FourAppLiveCandidate]) {
+    candidates.sort_by(|a, b| {
+        a.phase
+            .cmp(&b.phase)
+            .then_with(|| b.last_modified_ms.cmp(&a.last_modified_ms))
+            .then_with(|| a.place.target_id().cmp(&b.place.target_id()))
+    });
+}
 
 pub(crate) fn classify_antigravity_trajectory_summaries(
     summaries: &serde_json::Map<String, Value>,
@@ -919,20 +1021,7 @@ pub(crate) fn classify_antigravity_trajectory_summaries(
             }
             let just_transitioned = completed_transition_watermarks.get(cid) == Some(&watermark);
             let has_unviewed = marked_unread || last_modified_ms > raw_view_ms.saturating_add(500);
-            if active_frontmost_cid == Some(cid.as_str()) && !marked_unread {
-                completed_transition_watermarks.remove(cid);
-                if !watermark.is_empty() {
-                    frontmost_acknowledged = Some((
-                        NavigationPlace::antigravity(cid.clone(), workspace_path.clone()),
-                        watermark.clone(),
-                    ));
-                }
-                (
-                    FourAppSessionKind::Idle,
-                    last_modified_ms.max(raw_view_ms),
-                    None,
-                )
-            } else if has_unviewed || just_transitioned {
+            if has_unviewed || just_transitioned {
                 if is_errored {
                     (FourAppSessionKind::Error, raw_view_ms, None)
                 } else {
@@ -952,24 +1041,23 @@ pub(crate) fn classify_antigravity_trajectory_summaries(
             }
         };
 
-        candidates.push(FourAppLiveCandidate {
+        let mut row = FourAppLiveCandidate {
             place: NavigationPlace::antigravity(cid.clone(), workspace_path),
             title,
             phase,
             watermark,
             last_modified_ms,
             last_user_view_ms: effective_view_ms,
-            updated_at_ms: last_modified_ms.max(effective_view_ms),
+            updated_at_ms: last_modified_ms.max(raw_view_ms),
             status_detail,
-        });
+        };
+        if active_frontmost_cid == Some(cid.as_str()) {
+            frontmost_acknowledged = acknowledge_ag_row(&mut row, completed_transition_watermarks);
+        }
+        candidates.push(row);
     }
 
-    candidates.sort_by(|a, b| {
-        a.phase
-            .cmp(&b.phase)
-            .then_with(|| b.last_modified_ms.cmp(&a.last_modified_ms))
-            .then_with(|| a.place.target_id().cmp(&b.place.target_id()))
-    });
+    sort_ag_candidates(&mut candidates);
     (candidates, project_ids, frontmost_acknowledged)
 }
 
@@ -1108,9 +1196,11 @@ fn format_retry_detail(retry: &antigravity_log::AntigravityLogRetry) -> String {
 
 fn format_stall_detail(stalled_ms: u64) -> String {
     let total_secs = stalled_ms / 1000;
-    let mins = total_secs / 60;
-    let secs = total_secs % 60;
-    format!("等待模型响应已 {mins}m{secs:02}s（超 60s 无进展）")
+    if total_secs < 60 {
+        format!("等待模型响应已 0m{total_secs:02}s（超 60s 无进展）")
+    } else {
+        format!("等待模型响应已 {}m（超 60s 无进展）", total_secs / 60)
+    }
 }
 
 fn retry_active_window_ms(retry: &antigravity_log::AntigravityLogRetry) -> u64 {
@@ -1187,12 +1277,7 @@ pub(crate) fn apply_antigravity_liveness(
         }
     }
     progress_by_cid.retain(|cid, _| active_working_ids.contains(cid));
-    candidates.sort_by(|a, b| {
-        a.phase
-            .cmp(&b.phase)
-            .then_with(|| b.last_modified_ms.cmp(&a.last_modified_ms))
-            .then_with(|| a.place.target_id().cmp(&b.place.target_id()))
-    });
+    sort_ag_candidates(candidates);
 }
 
 pub(super) fn poll_antigravity_daemon_candidates_with_liveness_cached(
@@ -1261,6 +1346,7 @@ fn poll_antigravity_daemon_candidates_with_frontmost_cached(
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(2000)).ok()?;
     let _ = stream.set_write_timeout(Some(Duration::from_millis(2000)));
     let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+    mi_macos::perf::inc_ag_http_requests();
     stream.write_all(request.as_bytes()).ok()?;
     stream.write_all(body).ok()?;
     let mut raw_resp = Vec::with_capacity(65536);
@@ -1297,33 +1383,27 @@ fn poll_antigravity_daemon_candidates_with_frontmost_cached(
     if !verified {
         return None;
     }
-    let active_frontmost_cid = suppress_frontmost
-        .then(|| {
-            mi_macos::session_navigation::frontmost_selected_antigravity_conversation_for_ports(
-                instance.pid,
-                instance.ui_ports(),
-            )
-        })
-        .flatten();
-    let (candidates, project_ids, frontmost_acknowledged) = match cache {
-        Some(c) => c.classify_or_reuse(
+    let mut temporary = AntigravityPollCache::default();
+    let (candidates, project_ids, frontmost_acknowledged) =
+        cache.unwrap_or(&mut temporary).classify_and_confirm(
             &instance,
             body_bytes,
-            active_frontmost_cid.as_deref(),
             seen_running_ids,
             completed_transition_watermarks,
-        )?,
-        None => {
-            let parsed: Value = serde_json::from_slice(body_bytes).ok()?;
-            let summaries = parsed.get("trajectorySummaries")?.as_object()?;
-            classify_antigravity_trajectory_summaries(
-                summaries,
-                active_frontmost_cid.as_deref(),
-                seen_running_ids,
-                completed_transition_watermarks,
-            )
-        }
-    };
+            |focus| {
+                if suppress_frontmost {
+                    focus.window_changed(instance.pid)
+                } else {
+                    None
+                }
+            },
+            || {
+                mi_macos::session_navigation::frontmost_selected_antigravity_conversation_for_ports(
+                    instance.pid,
+                    instance.ui_ports(),
+                )
+            },
+        )?;
     Some(NavigationCatalog {
         instance: CatalogInstance::Antigravity(instance),
         observed_at: Instant::now(),
@@ -1537,6 +1617,23 @@ mod liveness_tests {
     }
 
     #[test]
+    fn stall_detail_changes_only_at_minute_boundaries_after_sixty_seconds() {
+        for (ms, expected) in [
+            (5_999, "0m05s"),
+            (59_999, "0m59s"),
+            (60_000, "1m"),
+            (75_000, "1m"),
+            (119_999, "1m"),
+            (120_000, "2m"),
+        ] {
+            assert_eq!(
+                format_stall_detail(ms),
+                format!("等待模型响应已 {expected}（超 60s 无进展）")
+            );
+        }
+    }
+
+    #[test]
     fn stall_seeds_from_last_modified_and_reorders_ahead_of_healthy_working() {
         let mut progress = BTreeMap::new();
         let log = AntigravityLogSnapshot::default();
@@ -1551,7 +1648,7 @@ mod liveness_tests {
         assert_eq!(immediate[0].phase, FourAppSessionKind::NeedsAttention);
         assert_eq!(
             immediate[0].status_detail.as_deref(),
-            Some("等待模型响应已 1m15s（超 60s 无进展）")
+            Some("等待模型响应已 1m（超 60s 无进展）")
         );
 
         let mut progress2 = BTreeMap::new();
@@ -1577,7 +1674,7 @@ mod liveness_tests {
         assert_eq!(tick2[0].phase, FourAppSessionKind::NeedsAttention);
         assert_eq!(
             tick2[0].status_detail.as_deref(),
-            Some("等待模型响应已 1m05s（超 60s 无进展）")
+            Some("等待模型响应已 1m（超 60s 无进展）")
         );
         assert_eq!(
             tick2[1].place,
@@ -2124,31 +2221,140 @@ mod liveness_tests {
     }
 
     #[test]
-    fn antigravity_poll_cache_reuses_classification_when_raw_body_and_frontmost_unchanged() {
-        let mut cache = AntigravityPollCache::default();
-        let instance = AntigravityInstance {
+    fn antigravity_cadence_backs_off_only_after_a_stable_poll() {
+        let now = Instant::now();
+        let mut emitter = LiveCatalogEmitter::default();
+        let mut catalog = NavigationCatalog {
+            instance: CatalogInstance::Antigravity(test_instance()),
+            observed_at: now,
+            candidates: vec![make_ag_candidate(
+                "c1",
+                FourAppSessionKind::BlueDotCompleted,
+                10000,
+            )],
+            project_ids: BTreeMap::new(),
+            frontmost_acknowledged: None,
+        };
+        let mut tick = |cat: &NavigationCatalog| {
+            let emission = emitter.observe(Some(cat), cat.observed_at);
+            live_poller_wait_interval(emission.ag_needs_fast_poll(Some(cat)), false)
+        };
+        for phase in [
+            FourAppSessionKind::BlueDotCompleted,
+            FourAppSessionKind::Error,
+        ] {
+            catalog.candidates[0].phase = phase;
+            assert_eq!(tick(&catalog), Duration::from_millis(1500));
+            catalog.observed_at += Duration::from_secs(1);
+            assert_eq!(tick(&catalog), Duration::from_secs(4));
+            catalog.observed_at += Duration::from_secs(4);
+            assert_eq!(tick(&catalog), Duration::from_secs(4));
+        }
+        catalog
+            .candidates
+            .push(make_ag_candidate("c2", FourAppSessionKind::Working, 20000));
+        assert_eq!(tick(&catalog), Duration::from_millis(1500));
+        assert_eq!(tick(&catalog), Duration::from_millis(1500));
+    }
+
+    fn test_instance() -> AntigravityInstance {
+        AntigravityInstance {
             hub: "hub-1".into(),
             pid: 99,
             ui_port: 8443,
             http_port: 8080,
+        }
+    }
+
+    #[test]
+    fn frontmost_checks_follow_window_changes_and_unconfirmed_watermarks() {
+        let mut cache = AntigravityPollCache::default();
+        let mut seen = BTreeSet::new();
+        let mut transitions = BTreeMap::new();
+        let mut poll = |instance: &AntigravityInstance,
+                        status: &str,
+                        manual: bool,
+                        focus,
+                        selected: Option<&str>| {
+            let body = serde_json::to_vec(&serde_json::json!({"trajectorySummaries":{"c1":{
+                "summary":"Conv", "status":status, "lastModifiedTime":"2026-11-21T14:00:00Z",
+                "annotations":{"markedAsUnread":manual},
+                "workspaces":[{"workspaceFolderAbsoluteUri":"file:///ws/a"}]
+            }}}))
+            .unwrap();
+            let mut crawled = false;
+            let result = cache
+                .classify_and_confirm(
+                    instance,
+                    &body,
+                    &mut seen,
+                    &mut transitions,
+                    |_| focus,
+                    || {
+                        crawled = true;
+                        selected.map(str::to_owned)
+                    },
+                )
+                .unwrap();
+            (crawled, result.0[0].phase, result.2.is_some())
         };
+        let mut instance = test_instance();
+        let running = "CASCADE_RUN_STATUS_RUNNING";
+        let idle = "CASCADE_RUN_STATUS_IDLE";
+        let error = "CASCADE_RUN_STATUS_ERROR";
+        assert!(poll(&instance, running, false, Some(true), None).0);
+        assert!(!poll(&instance, running, false, Some(false), None).0);
+        assert!(poll(&instance, running, false, Some(true), None).0);
+        instance.ui_port += 1;
+        assert!(poll(&instance, running, false, Some(false), None).0);
+        assert_eq!(
+            poll(&instance, idle, false, Some(false), None),
+            (true, FourAppSessionKind::BlueDotCompleted, false)
+        );
+        assert_eq!(
+            poll(&instance, idle, false, Some(false), Some("c1")),
+            (true, FourAppSessionKind::Idle, true)
+        );
+        assert!(!poll(&instance, idle, false, Some(false), None).0);
+        assert_eq!(
+            poll(&instance, error, false, None, None),
+            (false, FourAppSessionKind::Error, false)
+        );
+        assert_eq!(
+            poll(&instance, error, false, Some(false), Some("c1")),
+            (true, FourAppSessionKind::Idle, true)
+        );
+        assert_eq!(
+            poll(&instance, idle, true, Some(false), Some("c1")),
+            (false, FourAppSessionKind::BlueDotCompleted, false)
+        );
+        assert_eq!(
+            poll(&instance, idle, true, Some(true), Some("c1")),
+            (true, FourAppSessionKind::BlueDotCompleted, false)
+        );
+    }
+
+    #[test]
+    fn antigravity_poll_cache_reuses_classification_when_raw_body_and_frontmost_unchanged() {
+        let mut cache = AntigravityPollCache::default();
+        let instance = test_instance();
         let payload = br#"{"trajectorySummaries":{"c1":{"summary":"Idle Conv","status":"CASCADE_RUN_STATUS_IDLE","lastModifiedTime":"2026-11-21T14:00:00Z","annotations":{"lastUserViewTime":"2026-11-21T14:05:00Z"},"workspaces":[{"workspaceFolderAbsoluteUri":"file:///ws/a"}]}}}"#;
         let mut seen = BTreeSet::new();
         let mut wms = BTreeMap::new();
         let first = cache
-            .classify_or_reuse(&instance, payload, None, &mut seen, &mut wms)
+            .classify_or_reuse(&instance, payload, &mut seen, &mut wms)
             .unwrap();
         assert_eq!(first.0.len(), 1);
         assert_eq!(first.0[0].phase, FourAppSessionKind::Idle);
 
         let second = cache
-            .classify_or_reuse(&instance, payload, None, &mut seen, &mut wms)
+            .classify_or_reuse(&instance, payload, &mut seen, &mut wms)
             .unwrap();
         assert_eq!(second.0, first.0);
 
         let changed_payload = br#"{"trajectorySummaries":{"c1":{"summary":"Working Conv","status":"CASCADE_RUN_STATUS_RUNNING","lastModifiedTime":"2026-11-21T14:06:00Z","workspaces":[{"workspaceFolderAbsoluteUri":"file:///ws/a"}]}}}"#;
         let third = cache
-            .classify_or_reuse(&instance, changed_payload, None, &mut seen, &mut wms)
+            .classify_or_reuse(&instance, changed_payload, &mut seen, &mut wms)
             .unwrap();
         assert_eq!(third.0.len(), 1);
         assert_eq!(third.0[0].phase, FourAppSessionKind::Working);

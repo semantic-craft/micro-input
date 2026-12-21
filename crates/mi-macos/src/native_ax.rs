@@ -152,6 +152,17 @@ pub fn observe_codex_live_window_signals() -> Option<crate::codex_sessions::Code
     None
 }
 
+#[cfg(not(target_os = "macos"))]
+#[derive(Debug, Default)]
+pub struct AntigravityFocus;
+
+#[cfg(not(target_os = "macos"))]
+impl AntigravityFocus {
+    pub fn window_changed(&mut self, _: i32) -> Option<bool> {
+        None
+    }
+}
+
 #[cfg(target_os = "macos")]
 pub(crate) use macos::{activate_focused_codex_window, observe_pid_focused_window, CursorControls};
 #[cfg(target_os = "macos")]
@@ -159,8 +170,8 @@ pub use macos::{
     frontmost_selected_antigravity_conversation,
     frontmost_selected_antigravity_conversation_for_ports,
     observe_antigravity_sidebar_conversations, observe_antigravity_sidebar_conversations_for_ports,
-    observe_codex_live_window_signals, observe_codex_window_state, NativeAxProvider,
-    NativeSessionNavigation,
+    observe_codex_live_window_signals, observe_codex_window_state, AntigravityFocus,
+    NativeAxProvider, NativeSessionNavigation,
 };
 
 #[cfg(target_os = "macos")]
@@ -461,6 +472,7 @@ mod macos {
             };
             let result = unsafe { Self::from_create(result) };
             if status != 0 {
+                invalidate_on_ax_error(status);
                 return Err(format!("blocked:ax_batch_{status}"));
             }
             let values = result.ok_or_else(|| blocked("ax_batch_missing"))?.array()?;
@@ -639,6 +651,7 @@ mod macos {
     }
 
     fn attribute_error(code: i32) -> Result<Option<()>, String> {
+        invalidate_on_ax_error(code);
         match code {
             0 => Ok(Some(())),
             -25205 | -25212 => Ok(None),
@@ -867,6 +880,9 @@ mod macos {
         purpose: ObservationPurpose,
         deadline: Instant,
     ) -> Result<WindowObservation, String> {
+        if purpose != ObservationPurpose::Controls {
+            crate::perf::inc_ag_ax_crawls();
+        }
         observe_tree(root, deadline, |element| {
             read_observed_node(
                 purpose,
@@ -1086,41 +1102,149 @@ mod macos {
         Ok(Some(data))
     }
 
+    #[derive(Default)]
+    struct AccessibilityCache(std::sync::Mutex<Vec<(i32, u64)>>);
+
+    static ACCESSIBILITY: AccessibilityCache =
+        AccessibilityCache(std::sync::Mutex::new(Vec::new()));
+
+    impl AccessibilityCache {
+        fn enable(
+            &self,
+            pid: i32,
+            start: u64,
+            activate: impl FnOnce() -> Result<bool, String>,
+        ) -> Result<(), String> {
+            let key = (pid, start);
+            if self.0.lock().unwrap().contains(&key) {
+                return Ok(());
+            }
+            // Never hold the lock across AX calls, including error invalidation.
+            if activate()? {
+                let mut entries = self.0.lock().unwrap();
+                entries.retain(|entry| entry.0 != pid);
+                if entries.len() >= 16 {
+                    entries.remove(0);
+                }
+                entries.push(key);
+            }
+            Ok(())
+        }
+    }
+
+    fn accessibility_trusted() -> bool {
+        let trusted = unsafe { AXIsProcessTrusted() };
+        if !trusted {
+            ACCESSIBILITY.0.lock().unwrap().clear();
+        }
+        trusted
+    }
+
+    fn invalidate_on_ax_error(code: i32) {
+        // InvalidUIElement, CannotComplete, APIDisabled. A failed child
+        // attribute read may no longer have a resolvable owner PID.
+        if matches!(code, -25202 | -25204 | -25211) {
+            ACCESSIBILITY.0.lock().unwrap().clear();
+        }
+    }
+
+    fn process_start_micros(pid: i32) -> Option<u64> {
+        let mut raw = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
+        let size = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
+        // SAFETY: PROC_PIDTBSDINFO writes proc_bsdinfo. Require the full record.
+        let written = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                raw.as_mut_ptr().cast(),
+                size,
+            )
+        };
+        if written != size {
+            return None;
+        }
+        let info = unsafe { raw.assume_init() };
+        Some(info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec)
+    }
+
     fn enable_application_accessibility_with(
         settable: impl Fn(&str) -> Result<bool, String>,
         read_bool: impl Fn(&str) -> Result<Option<bool>, String>,
         mut set_true: impl FnMut(&str) -> i32,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         if !settable("AXManualAccessibility")? {
-            return Ok(());
+            return Ok(false);
         }
         let manual_code = set_true("AXManualAccessibility");
         if manual_code != 0 {
             return Err(format!("unconfirmed:ax_set_{manual_code}"));
         }
         if read_bool("AXManualAccessibility")?.unwrap_or(false) {
-            return Ok(());
+            return Ok(true);
         }
         if !read_bool("AXEnhancedUserInterface")?.unwrap_or(false) {
             let enhanced_code = set_true("AXEnhancedUserInterface");
-            if enhanced_code != 0 && enhanced_code != -25208 {
+            if enhanced_code == -25208 {
+                return Ok(false);
+            }
+            if enhanced_code != 0 {
                 return Err(format!("unconfirmed:ax_set_{enhanced_code}"));
             }
+            // A successful write alone does not prove the setting stuck.
+            return Ok(matches!(
+                read_bool("AXEnhancedUserInterface"),
+                Ok(Some(true))
+            ));
         }
-        Ok(())
+        Ok(true)
     }
 
-    fn enable_application_accessibility(application: &Owned) -> Result<(), String> {
-        enable_application_accessibility_with(
-            |name| application.settable(name),
-            |name| application.bool_attr(name),
-            |name| {
-                let Some(attr) = Owned::text(name) else {
-                    return -25200;
-                };
-                unsafe { AXUIElementSetAttributeValue(application.0, attr.0, kCFBooleanTrue) }
-            },
-        )
+    fn enable_application_accessibility(pid: i32, application: &Owned) -> Result<(), String> {
+        let activate = || {
+            enable_application_accessibility_with(
+                |name| application.settable(name),
+                |name| application.bool_attr(name),
+                |name| {
+                    let Some(attr) = Owned::text(name) else {
+                        return -25200;
+                    };
+                    unsafe { AXUIElementSetAttributeValue(application.0, attr.0, kCFBooleanTrue) }
+                },
+            )
+        };
+        match process_start_micros(pid) {
+            Some(start) => ACCESSIBILITY.enable(pid, start, activate),
+            None => activate().map(|_| ()),
+        }
+    }
+
+    #[derive(Debug, Default)]
+    pub struct AntigravityFocus {
+        frontmost: bool,
+        window: Option<Owned>,
+    }
+
+    impl AntigravityFocus {
+        /// None when backgrounded. Compare actual AX windows, never titles or documents.
+        pub fn window_changed(&mut self, pid: i32) -> Option<bool> {
+            let previous = std::mem::take(self);
+            if pid <= 0
+                || crate::executor::frontmost_application_pid() != Some(pid)
+                || !accessibility_trusted()
+            {
+                return None;
+            }
+            let app = unsafe { Owned::from_create(AXUIElementCreateApplication(pid)) }?;
+            let window = app.attr("AXFocusedWindow").ok().flatten();
+            let changed = match (&previous.window, &window) {
+                (Some(a), Some(b)) => unsafe { CFEqual(a.0, b.0) == 0 },
+                _ => !previous.frontmost || previous.window.is_some() || window.is_some(),
+            };
+            self.frontmost = true;
+            self.window = window;
+            Some(changed)
+        }
     }
 
     pub fn frontmost_selected_antigravity_conversation(pid: i32, port: u16) -> Option<String> {
@@ -1140,7 +1264,7 @@ mod macos {
         if crate::executor::frontmost_application_pid() != Some(pid) {
             return None;
         }
-        if !unsafe { AXIsProcessTrusted() } {
+        if !accessibility_trusted() {
             return None;
         }
         let application = unsafe { Owned::from_create(AXUIElementCreateApplication(pid)) }?;
@@ -1148,7 +1272,7 @@ mod macos {
         if unsafe { AXUIElementSetMessagingTimeout(application.0, 0.2) } != 0 {
             return None;
         }
-        enable_application_accessibility(&application).ok()?;
+        enable_application_accessibility(pid, &application).ok()?;
         let mut attrs = application
             .attributes(&["AXFrontmost", "AXFocusedWindow", "AXWindows"], deadline)
             .ok()?
@@ -1209,7 +1333,7 @@ mod macos {
             prefer_focused: bool,
             mut include: impl FnMut(&Owned) -> Result<bool, String>,
         ) -> Result<Self, String> {
-            if !unsafe { AXIsProcessTrusted() } {
+            if !accessibility_trusted() {
                 return Err(blocked("accessibility_untrusted"));
             }
             let pid = crate::executor::find_pid_for_bundle_id(bundle)
@@ -1220,7 +1344,7 @@ mod macos {
             if unsafe { AXUIElementSetMessagingTimeout(application.0, 0.2) } != 0 {
                 return Err(blocked("ax_timeout_unavailable"));
             }
-            enable_application_accessibility(&application)?;
+            enable_application_accessibility(pid, &application)?;
             let mut attrs = application
                 .attributes(&["AXWindows", "AXFocusedWindow", "AXMainWindow"], deadline)?
                 .into_iter();
@@ -1273,7 +1397,7 @@ mod macos {
             Ok(window)
         }
         fn validate_container(&self) -> Result<String, String> {
-            if !unsafe { AXIsProcessTrusted() } {
+            if !accessibility_trusted() {
                 return Err(blocked("accessibility_untrusted"));
             }
             if self.application.pid() != Some(self.pid)
@@ -1339,7 +1463,7 @@ mod macos {
     }
 
     pub(crate) fn observe_pid_focused_window(pid: i32) -> Option<PidFocusedWindow> {
-        if pid <= 0 || !unsafe { AXIsProcessTrusted() } {
+        if pid <= 0 || !accessibility_trusted() {
             return None;
         }
         let application = unsafe { Owned::from_create(AXUIElementCreateApplication(pid)) }?;
@@ -1963,6 +2087,7 @@ mod macos {
         deadline: Instant,
         mut read_node: impl FnMut(&Owned) -> Result<Option<CodexAxNodeData>, String>,
     ) -> Result<Vec<CodexObservedNode>, String> {
+        crate::perf::inc_codex_ax_crawls();
         loop {
             let mut nodes = Vec::new();
             let mut pending = vec![(root.clone(), None, 0usize)];
@@ -2308,7 +2433,7 @@ mod macos {
 
     pub fn observe_codex_live_window_signals(
     ) -> Option<crate::codex_sessions::CodexLiveWindowSignals> {
-        if !unsafe { AXIsProcessTrusted() } {
+        if !accessibility_trusted() {
             return None;
         }
         let pid = crate::executor::find_pid_for_bundle_id("com.openai.codex")?;
@@ -2320,7 +2445,7 @@ mod macos {
         if unsafe { AXUIElementSetMessagingTimeout(application.0, 0.2) } != 0 {
             return None;
         }
-        enable_application_accessibility(&application).ok()?;
+        enable_application_accessibility(pid, &application).ok()?;
         let mut attrs = application
             .attributes(&["AXFrontmost", "AXFocusedWindow", "AXWindows"], deadline)
             .ok()?
@@ -7038,6 +7163,45 @@ mod macos {
                 vec![("open-sidebar".to_string(), None)]
             );
             assert_eq!(backend.pressed_links, vec!["target-link".to_string()]);
+        }
+
+        #[test]
+        fn accessibility_cache_tracks_each_process_and_retries_failures() {
+            let cache = AccessibilityCache::default();
+            let mut calls = 0;
+            for (pid, start) in [(10, 1), (20, 1), (10, 1), (10, 2)] {
+                cache
+                    .enable(pid, start, || {
+                        calls += 1;
+                        Ok(true)
+                    })
+                    .unwrap();
+            }
+            assert_eq!(calls, 3);
+            assert!(cache.enable(30, 1, || Err("failed".into())).is_err());
+            cache
+                .enable(30, 1, || {
+                    calls += 1;
+                    Ok(false)
+                })
+                .unwrap();
+            cache
+                .enable(30, 1, || {
+                    calls += 1;
+                    Ok(true)
+                })
+                .unwrap();
+            assert_eq!(calls, 5);
+        }
+
+        #[test]
+        fn accessibility_cache_requires_confirmed_enablement() {
+            assert!(!enable_application_accessibility_with(
+                |_| Ok(true),
+                |_| Ok(Some(false)),
+                |_| 0
+            )
+            .unwrap());
         }
 
         #[test]
