@@ -114,6 +114,23 @@ impl WorkbenchStore {
         )
     }
 
+    fn save_usb_startup_preview(&mut self) {
+        let plan = self
+            .document_store
+            .board_layer_plan()
+            .cloned()
+            .unwrap_or_default();
+        let startup = self
+            .document_store
+            .usb_startup_profile_id()
+            .map(str::to_owned);
+        let _ = self.document_store.save_board_configuration(
+            plan,
+            BoardPreviewSelection::UsbStartup,
+            startup,
+        );
+    }
+
     pub fn set_usb_startup_profile(
         &mut self,
         profile_id: Option<String>,
@@ -152,7 +169,7 @@ impl WorkbenchStore {
             .profiles
             .contains_key(profile_id)
         {
-            return Err(WorkbenchError::Routing("方案不存在".into()));
+            return Err(WorkbenchError::NotFound("方案不存在".into()));
         }
         self.set_browsed_profile(Some(profile_id.to_owned()));
         self.commit_local_update();
@@ -202,7 +219,7 @@ impl WorkbenchStore {
             .graph
             .profiles
             .get(profile_id)
-            .ok_or_else(|| WorkbenchError::Routing("Profile 不存在".to_string()))?
+            .ok_or_else(|| WorkbenchError::NotFound("Profile 不存在".to_string()))?
             .layer_order
             .first()
             .cloned();
@@ -214,16 +231,7 @@ impl WorkbenchStore {
             && !self.is_protected_oai_profile(profile_id)
             && self.document_store.board_preview_selection() != BoardPreviewSelection::UsbStartup
         {
-            let _ = self.document_store.save_board_configuration(
-                self.document_store
-                    .board_layer_plan()
-                    .cloned()
-                    .unwrap_or_default(),
-                BoardPreviewSelection::UsbStartup,
-                self.document_store
-                    .usb_startup_profile_id()
-                    .map(str::to_owned),
-            );
+            self.save_usb_startup_preview();
         }
         self.cancel_encoder_model_picker();
         let context_changed = self.selected_profile_id.as_deref() != Some(profile_id)
@@ -274,7 +282,7 @@ impl WorkbenchStore {
             .graph
             .profiles
             .get(profile_id)
-            .ok_or_else(|| WorkbenchError::Routing("Profile 不存在".to_string()))?;
+            .ok_or_else(|| WorkbenchError::NotFound("Profile 不存在".to_string()))?;
         let first_layer_id = profile.layer_order.first().cloned();
         let is_non_canonical = CanonicalAgent::from_profile_name(&profile.name).is_none();
 
@@ -282,16 +290,7 @@ impl WorkbenchStore {
             profile_id: profile_id.to_string(),
         })?;
         if self.document_store.board_preview_selection() != BoardPreviewSelection::UsbStartup {
-            let _ = self.document_store.save_board_configuration(
-                self.document_store
-                    .board_layer_plan()
-                    .cloned()
-                    .unwrap_or_default(),
-                BoardPreviewSelection::UsbStartup,
-                self.document_store
-                    .usb_startup_profile_id()
-                    .map(str::to_owned),
-            );
+            self.save_usb_startup_preview();
         }
         self.cancel_encoder_model_picker();
         self.v070_hardware.device_layer_override = None;
@@ -492,16 +491,7 @@ impl WorkbenchStore {
             .map_err(WorkbenchError::Storage)?;
         if enabled {
             if self.document_store.board_preview_selection() != BoardPreviewSelection::UsbStartup {
-                let _ = self.document_store.save_board_configuration(
-                    self.document_store
-                        .board_layer_plan()
-                        .cloned()
-                        .unwrap_or_default(),
-                    BoardPreviewSelection::UsbStartup,
-                    self.document_store
-                        .usb_startup_profile_id()
-                        .map(str::to_owned),
-                );
+                self.save_usb_startup_preview();
             }
             self.sync_six_layer_routing_context();
             self.sync_live_session_source();
@@ -538,14 +528,14 @@ impl WorkbenchStore {
     pub fn toggle_quick_switch_profile(&mut self, profile_id: &str) -> Result<(), WorkbenchError> {
         let doc = &self.document_store.host_store().draft.document;
         let Some(profile) = doc.editable.graph.profiles.get(profile_id) else {
-            return Err(WorkbenchError::Routing("Profile 不存在".to_string()));
+            return Err(WorkbenchError::NotFound("Profile 不存在".to_string()));
         };
         if profile
             .layer_order
             .iter()
             .any(|lid| doc.is_protected_oai_layer(lid))
         {
-            return Err(WorkbenchError::Routing(
+            return Err(WorkbenchError::Conflict(
                 "受保护原生方案不支持加入常用快切".to_string(),
             ));
         }
@@ -569,6 +559,17 @@ impl WorkbenchStore {
     }
 
     pub fn undo_draft(&mut self, redo: bool) -> Result<(), WorkbenchError> {
+        let draft = &self.document_store.draft;
+        if !(if redo { draft.can_redo } else { draft.can_undo }) {
+            return Err(WorkbenchError::Conflict(
+                if redo {
+                    "nothing to redo"
+                } else {
+                    "nothing to undo"
+                }
+                .into(),
+            ));
+        }
         self.document_store
             .update(|draft| draft.undo(redo))
             .map_err(WorkbenchError::Storage)?;
@@ -583,6 +584,31 @@ impl WorkbenchStore {
     }
 
     pub fn apply_profile_command(&mut self, cmd: ProfileCommand) -> Result<(), WorkbenchError> {
+        self.mutate_profile(cmd, true).map(|_| ())
+    }
+
+    pub(crate) fn mutate_profile(
+        &mut self,
+        cmd: ProfileCommand,
+        focus_created: bool,
+    ) -> Result<Option<String>, WorkbenchError> {
+        let graph = &self.document_store.draft.document.editable.graph;
+        match &cmd {
+            ProfileCommand::Create { name } => Self::validate_document_name(name)?,
+            ProfileCommand::InstallCodingAgentPresets => {}
+            ProfileCommand::Rename { profile_id, .. }
+            | ProfileCommand::Duplicate { profile_id, .. }
+            | ProfileCommand::Delete { profile_id }
+            | ProfileCommand::MoveUp { profile_id }
+            | ProfileCommand::MoveDown { profile_id } => {
+                if !graph.profiles.contains_key(profile_id) {
+                    return Err(WorkbenchError::NotFound(format!(
+                        "profile not found: {profile_id}"
+                    )));
+                }
+            }
+        }
+        let mut created = None;
         match cmd {
             ProfileCommand::Create { name } => {
                 let mut created_id = String::new();
@@ -592,24 +618,11 @@ impl WorkbenchStore {
                         Ok(())
                     })
                     .map_err(WorkbenchError::Storage)?;
-                if CanonicalAgent::from_profile_name(&name).is_none() {
-                    self.show_other_profiles = true;
-                }
-                self.selected_profile_id = Some(created_id.clone());
-                self.selected_layer_id = self
-                    .document_store
-                    .draft
-                    .document
-                    .editable
-                    .graph
-                    .profiles
-                    .get(&created_id)
-                    .and_then(|p| p.layer_order.first().cloned());
-                self.normalize_surface_for_current_layer();
-                self.sync_lighting_preview_after_document_change();
+                created = Some(created_id);
                 self.status_message = format!("已新建方案「{name}」");
             }
             ProfileCommand::Rename { profile_id, name } => {
+                Self::validate_document_name(&name)?;
                 self.document_store
                     .update(|draft| draft.rename_profile(&profile_id, &name))
                     .map_err(WorkbenchError::Storage)?;
@@ -631,6 +644,7 @@ impl WorkbenchStore {
                 } else {
                     name
                 };
+                Self::validate_document_name(&resolved_name)?;
                 let mut duplicated_id = String::new();
                 self.document_store
                     .update(|draft| {
@@ -638,21 +652,7 @@ impl WorkbenchStore {
                         Ok(())
                     })
                     .map_err(WorkbenchError::Storage)?;
-                if CanonicalAgent::from_profile_name(&resolved_name).is_none() {
-                    self.show_other_profiles = true;
-                }
-                self.selected_profile_id = Some(duplicated_id.clone());
-                self.selected_layer_id = self
-                    .document_store
-                    .draft
-                    .document
-                    .editable
-                    .graph
-                    .profiles
-                    .get(&duplicated_id)
-                    .and_then(|p| p.layer_order.first().cloned());
-                self.normalize_surface_for_current_layer();
-                self.sync_lighting_preview_after_document_change();
+                created = Some(duplicated_id);
                 self.status_message = format!("已复制方案「{resolved_name}」");
             }
             ProfileCommand::MoveUp { profile_id } => {
@@ -694,13 +694,14 @@ impl WorkbenchStore {
                 self.document_store
                     .update(|draft| draft.delete_profile(&profile_id))
                     .map_err(WorkbenchError::Storage)?;
+                self.stop_removed_preview();
                 if deleted_selected {
                     self.selected_profile_id = None;
                     self.selected_layer_id = None;
                 }
                 self.sync_routing_snapshot();
-                self.ensure_selected_profile_visible();
                 if deleted_selected {
+                    self.ensure_selected_profile_visible();
                     self.normalize_surface_for_current_layer();
                     self.sync_lighting_preview_after_document_change();
                 }
@@ -715,11 +716,21 @@ impl WorkbenchStore {
                 self.status_message = "已恢复默认软件方案".to_string();
             }
         }
+        if let Some(id) = created.as_ref().filter(|_| focus_created) {
+            let profile = &self.document_store.draft.document.editable.graph.profiles[id];
+            if CanonicalAgent::from_profile_name(&profile.name).is_none() {
+                self.show_other_profiles = true;
+            }
+            self.selected_profile_id = Some(id.clone());
+            self.selected_layer_id = profile.layer_order.first().cloned();
+            self.normalize_surface_for_current_layer();
+            self.sync_lighting_preview_after_document_change();
+        }
         self.sync_six_layer_routing_context();
         self.sync_live_session_source();
         self.sync_v070_session_sa_rgb();
         self.commit_runtime_update();
-        Ok(())
+        Ok(created)
     }
 
     pub fn apply_backup_command(
@@ -1111,7 +1122,7 @@ impl WorkbenchStore {
                 let pid = self
                     .selected_profile_id
                     .clone()
-                    .ok_or_else(|| WorkbenchError::Storage("未选择方案".to_string()))?;
+                    .ok_or_else(|| WorkbenchError::NotFound("未选择方案".to_string()))?;
                 self.document_store
                     .update(|draft| {
                         draft.mutate(|doc| {
@@ -1279,21 +1290,15 @@ impl WorkbenchStore {
                 Ok(())
             }
             CanvasAction::AssignSlotAction { slot, action_id } => {
-                self.ensure_layer_editable()?;
                 let (pid, lid) = self.require_selected_profile_and_layer()?;
-                let action = self.resolve_action_by_id(&action_id)?;
-                self.document_store
-                    .update(|draft| draft.assign(&json!(pid), &json!(lid), slot, action))
-                    .map_err(WorkbenchError::Storage)?;
-                self.refresh_four_app_lighting();
-                self.commit_runtime_update();
-                Ok(())
+                self.set_slot_action(&pid, &lid, Some(slot), None, Some(&action_id))
+                    .map(|_| ())
             }
             CanvasAction::UnlockBySwitchingOrCreatingCustomLayer => {
                 let pid = self
                     .selected_profile_id
                     .clone()
-                    .ok_or_else(|| WorkbenchError::Storage("未选择方案".to_string()))?;
+                    .ok_or_else(|| WorkbenchError::NotFound("未选择方案".to_string()))?;
                 let existing_editable = self
                     .document_store
                     .draft
@@ -1317,14 +1322,7 @@ impl WorkbenchStore {
                 let target_lid = if let Some(lid) = existing_editable {
                     lid
                 } else {
-                    let mut created_lid = String::new();
-                    self.document_store
-                        .update(|draft| {
-                            created_lid = draft.create_layer(&pid, "自定义层")?;
-                            Ok(())
-                        })
-                        .map_err(WorkbenchError::Storage)?;
-                    created_lid
+                    return self.create_layer(&pid, true, "自定义层").map(|_| ());
                 };
                 self.selected_layer_id = Some(target_lid);
                 self.v070_hardware.device_layer_override = None;
@@ -1335,6 +1333,94 @@ impl WorkbenchStore {
                 Ok(())
             }
         }
+    }
+
+    pub(crate) fn restore_default_layout(
+        &mut self,
+        pid: &str,
+        lid: &str,
+    ) -> Result<(), WorkbenchError> {
+        self.require_awake()?;
+        self.ensure_editable_target(pid, lid)?;
+        let profile_name = &self.document_store.draft.document.editable.graph.profiles[pid].name;
+        let mut template = Draft::default();
+        mi_model::preset::install_agent_starter_profiles(&mut template)
+            .map_err(WorkbenchError::Preset)?;
+
+        let graph = &template.document.editable.graph;
+        let template_layer = graph
+            .profiles
+            .values()
+            .find(|p| &p.name == profile_name)
+            .and_then(|p| p.layer_order.first())
+            .and_then(|id| graph.layers.get(id));
+
+        // A new custom layer has empty bindings and may lack joystick sectors.
+        // Reset only controls that actually belong to this layer.
+        self.document_store
+            .update(|draft| {
+                for slot in 0..20u32 {
+                    let logical = format!("logical-{slot}");
+                    if !draft.document.editable.graph.layers[lid]
+                        .controls
+                        .values()
+                        .any(|b| b.logical_control == logical)
+                    {
+                        continue;
+                    }
+                    let action = template_layer
+                        .and_then(|layer| {
+                            layer
+                                .controls
+                                .values()
+                                .find(|b| b.logical_control == logical)
+                        })
+                        .and_then(|b| b.action_id.as_ref())
+                        .and_then(|id| graph.actions.get(id));
+                    if let Some(action) = action {
+                        draft.assign(&json!(pid), &json!(lid), slot, action.clone())?;
+                    } else {
+                        draft.unassign(&json!(pid), &json!(lid), slot)?;
+                    }
+                }
+                let settings = template_layer.and_then(|layer| layer.control_settings.as_ref());
+                if let Some(cs) = settings {
+                    draft.set_control_settings(
+                        pid,
+                        lid,
+                        mi_model::control_settings::ControlSettings {
+                            joystick_mode: cs.joystick_mode.clone(),
+                            active_sectors: cs.active_sectors,
+                            encoder_hold_action_id: None,
+                        },
+                    )?;
+                }
+                if let Some(hold) = settings
+                    .and_then(|cs| cs.encoder_hold_action_id.as_ref())
+                    .and_then(|id| graph.actions.get(id))
+                {
+                    draft.assign_encoder_hold(&json!(pid), &json!(lid), hold.clone())?;
+                } else {
+                    draft.unassign_encoder_hold(&json!(pid), &json!(lid))?;
+                }
+                Ok(())
+            })
+            .map_err(WorkbenchError::Storage)?;
+        if self.selected_layer_id() == Some(lid) {
+            let _ = self.apply_routing_operation(RoutingOperation::BottomRowLayout {
+                layout: BottomRowLayout::Split,
+            });
+            self.slot_role_overrides.retain(|(p, _), _| p != pid);
+            self.keycap_overrides.retain(|(p, _), _| p != pid);
+            self.bottom_row_layout = BottomRowLayout::Split;
+            self.merge_wide_key.store(false, Ordering::SeqCst);
+            self.normalize_surface_for_current_layer();
+        }
+        self.sync_six_layer_routing_context();
+        let _ = self.maybe_sync_v070_active_profile_layer();
+        self.refresh_four_app_lighting();
+        self.commit_runtime_update();
+        Ok(())
     }
 
     pub fn dispatch_session_strip_action(
@@ -1432,105 +1518,8 @@ impl WorkbenchStore {
                 Ok(())
             }
             SessionStripAction::RestoreDefaultLayout => {
-                self.ensure_layer_editable()?;
                 let (pid, lid) = self.require_selected_profile_and_layer()?;
-                let profile_name = self
-                    .document_store
-                    .draft
-                    .document
-                    .editable
-                    .graph
-                    .profiles
-                    .get(&pid)
-                    .map(|p| p.name.clone())
-                    .unwrap_or_default();
-
-                let mut template = Draft::default();
-                mi_model::preset::install_agent_starter_profiles(&mut template)
-                    .map_err(WorkbenchError::Preset)?;
-
-                let template_layer_and_actions = template
-                    .document
-                    .editable
-                    .graph
-                    .profiles
-                    .values()
-                    .find(|p| p.name == profile_name)
-                    .and_then(|p| p.layer_order.first())
-                    .and_then(|tlid| {
-                        template
-                            .document
-                            .editable
-                            .graph
-                            .layers
-                            .get(tlid)
-                            .cloned()
-                            .map(|layer| (layer, template.document.editable.graph.actions.clone()))
-                    });
-
-                self.document_store
-                    .update(|draft| {
-                        if let Some((tlayer, tactions)) = template_layer_and_actions {
-                            for slot in 0..20u32 {
-                                let logical = format!("logical-{slot}");
-                                let maybe_action = tlayer
-                                    .controls
-                                    .values()
-                                    .find(|b| b.logical_control == logical)
-                                    .and_then(|b| b.action_id.as_ref())
-                                    .and_then(|aid| tactions.get(aid))
-                                    .cloned();
-                                if let Some(action) = maybe_action {
-                                    draft.assign(&json!(pid), &json!(lid), slot, action)?;
-                                } else {
-                                    draft.unassign(&json!(pid), &json!(lid), slot)?;
-                                }
-                            }
-                            if let Some(cs) = &tlayer.control_settings {
-                                draft.set_control_settings(
-                                    &pid,
-                                    &lid,
-                                    mi_model::control_settings::ControlSettings {
-                                        joystick_mode: cs.joystick_mode.clone(),
-                                        active_sectors: cs.active_sectors,
-                                        encoder_hold_action_id: None,
-                                    },
-                                )?;
-                                if let Some(hold_aid) = cs.encoder_hold_action_id.as_ref() {
-                                    if let Some(hold_action) = tactions.get(hold_aid).cloned() {
-                                        draft.assign_encoder_hold(
-                                            &json!(pid),
-                                            &json!(lid),
-                                            hold_action,
-                                        )?;
-                                    } else {
-                                        draft.unassign_encoder_hold(&json!(pid), &json!(lid))?;
-                                    }
-                                } else {
-                                    draft.unassign_encoder_hold(&json!(pid), &json!(lid))?;
-                                }
-                            } else {
-                                draft.unassign_encoder_hold(&json!(pid), &json!(lid))?;
-                            }
-                        } else {
-                            mi_model::preset::install_agent_starter_profiles(draft)?;
-                        }
-                        Ok(())
-                    })
-                    .map_err(WorkbenchError::Storage)?;
-                let _ = self.apply_routing_operation(RoutingOperation::BottomRowLayout {
-                    layout: BottomRowLayout::Split,
-                });
-                self.slot_role_overrides.retain(|(p, _), _| p != &pid);
-                self.keycap_overrides.retain(|(p, _), _| p != &pid);
-                self.bottom_row_layout = BottomRowLayout::Split;
-                self.merge_wide_key.store(false, Ordering::SeqCst);
-                self.normalize_surface_for_current_layer();
-                self.sync_six_layer_routing_context();
-                let _ = self.maybe_sync_v070_active_profile_layer();
-                self.refresh_four_app_lighting();
-                self.commit_runtime_update();
-                Ok(())
+                self.restore_default_layout(&pid, &lid)
             }
             SessionStripAction::ToggleLightingPopover => {
                 let settings = self.lighting_arbiter.settings_mut();
@@ -2288,7 +2277,7 @@ impl WorkbenchStore {
                     .profiles
                     .contains_key(&profile_id)
                 {
-                    return Err(WorkbenchError::Routing("Profile 不存在".to_string()));
+                    return Err(WorkbenchError::NotFound("Profile 不存在".to_string()));
                 }
                 self.pinned_favorites.assign_or_swap(slot, profile_id);
                 self.commit_runtime_update();

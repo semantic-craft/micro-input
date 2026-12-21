@@ -164,6 +164,7 @@ pub(crate) enum LightingPreviewState {
         deadline: Instant,
     },
     Stopping {
+        layer_id: String,
         generation: u64,
         join_handle: tokio::task::JoinHandle<()>,
     },
@@ -245,6 +246,36 @@ impl WorkbenchStore {
         !matches!(self.lighting_preview_state, LightingPreviewState::Idle)
     }
 
+    pub(super) fn preview_layer_id(&self) -> Option<&str> {
+        match &self.lighting_preview_state {
+            LightingPreviewState::Starting { layer_id, .. }
+            | LightingPreviewState::Active { layer_id, .. }
+            | LightingPreviewState::Stopping { layer_id, .. } => Some(layer_id),
+            LightingPreviewState::Idle => None,
+        }
+    }
+
+    pub(super) fn stop_removed_preview(&mut self) {
+        if self.preview_layer_id().is_some_and(|lid| {
+            !self
+                .document_store
+                .draft
+                .document
+                .editable
+                .graph
+                .layers
+                .contains_key(lid)
+        }) {
+            self.end_lighting_preview(LightingPreviewStopReason::LightingRemoved);
+        }
+    }
+
+    fn refresh_preview_modal(&mut self, layer_id: &str, error: Option<String>) {
+        if self.selected_layer_id() == Some(layer_id) {
+            self.refresh_open_lighting_modal(error);
+        }
+    }
+
     fn refresh_open_lighting_modal(&mut self, validation_error: Option<String>) {
         if matches!(
             self.active_modal,
@@ -275,38 +306,58 @@ impl WorkbenchStore {
         self.commit_runtime_update();
     }
 
-    fn acquire_lighting_preview_session(
-        &self,
-    ) -> Result<(Arc<DeviceSession>, Option<VendorBridgePreviewLease>), String> {
-        if self.firmware_update.reserved() {
-            return Err("固件更新流程正在占用设备，请结束后再试".to_string());
+    fn verified_preview_session(&self) -> Result<Option<Arc<DeviceSession>>, String> {
+        if !self
+            .config
+            .lighting_preview_starter
+            .requires_verified_session()
+        {
+            return Ok(None);
         }
         if self.six_layer_job.is_some() {
-            return Err("六层操作正在进行，请稍后重试灯光预览".to_string());
+            return Err("六层操作正在进行，请稍后重试灯光预览".into());
         }
-        if let Some(running) = &self.six_layer_running {
-            let (session, lease) = running.acquire_preview_session()?;
-            return Ok((session, Some(lease)));
-        }
-        let session = self
-            .device_session
-            .as_ref()
-            .ok_or_else(|| "尚未连接已核验的 USB 专用独占键盘，无法启动硬件灯光预览".to_string())?;
-        if session.is_disconnected() || !session.has_exclusive_vendor_link() {
-            return Err("需要已连接的 USB 专用独占会话".to_string());
-        }
-        if !self.hardware_rpc_verified {
-            return Err("正在核验 USB 键盘会话，请稍后再试".to_string());
-        }
+        let session = if let Some(running) = &self.six_layer_running {
+            // Inspect the same vendor link used by acquire_preview_session,
+            // leaving lease acquisition to the live start.
+            running
+                .live_vendor_session()
+                .filter(|_| running.receiver.failure().is_none())
+                .ok_or_else(|| "六层 USB 独占会话尚未就绪，无法启动硬件灯光预览".to_string())?
+        } else {
+            let session = self.device_session.as_ref().ok_or_else(|| {
+                "尚未连接已核验的 USB 专用独占键盘，无法启动硬件灯光预览".to_string()
+            })?;
+            if session.is_disconnected() || !session.has_exclusive_vendor_link() {
+                return Err("需要已连接的 USB 专用独占会话".to_string());
+            }
+            if !self.hardware_rpc_verified {
+                return Err("正在核验 USB 键盘会话，请稍后再试".to_string());
+            }
+            Arc::clone(session)
+        };
         if session.request_count() >= 900 {
             return Err("当前 USB 会话请求配额即将耗尽，请稍后重试预览".to_string());
         }
-        Ok((Arc::clone(session), None))
+        Ok(Some(session))
     }
 
-    pub(crate) fn begin_lighting_preview(&mut self) -> Result<(), WorkbenchError> {
-        self.require_awake()?;
-        self.ensure_layer_editable()?;
+    pub(crate) fn preflight_lighting_preview(
+        &self,
+        pid: &str,
+        lid: &str,
+        simulated: Option<&Lighting>,
+    ) -> Result<(Lighting, Option<Arc<DeviceSession>>), WorkbenchError> {
+        self.ensure_lighting_available()?;
+        self.check_layer(pid, lid)?;
+        if self
+            .document_store
+            .draft
+            .document
+            .is_protected_oai_layer(lid)
+        {
+            return Err(WorkbenchError::ProtectedLayerLocked);
+        }
         if self.is_lighting_preview_busy() {
             let msg = match self.lighting_preview_state {
                 LightingPreviewState::Starting { .. } => "灯光预览正在启动，请稍候",
@@ -315,39 +366,63 @@ impl WorkbenchStore {
                 LightingPreviewState::Idle => unreachable!(),
             }
             .to_string();
-            self.present_lighting_preview_start_error(msg.clone());
-            return Err(WorkbenchError::Routing(msg));
+            return Err(WorkbenchError::Conflict(msg));
         }
-        let (pid, lid) = self.require_selected_profile_and_layer()?;
-        let lights = match self.document_store.draft.document.lighting(&lid) {
-            Ok(lights) => lights,
-            Err(_) => {
-                let msg = "当前图层尚未配置双区灯效，请先初始化灯效后再预览".to_string();
-                self.present_lighting_preview_start_error(msg.clone());
-                return Err(WorkbenchError::Routing(msg));
-            }
+        let lights = match simulated {
+            Some(lights) => lights.clone(),
+            None => self
+                .document_store
+                .draft
+                .document
+                .lighting(lid)
+                .map_err(|_| {
+                    WorkbenchError::InvalidInput(
+                        "当前图层尚未配置双区灯效，请先初始化灯效后再预览".into(),
+                    )
+                })?,
         };
-        if let Err(err) = validate_lighting_for_preview(&lights) {
-            let msg = format!("当前灯光配置无效，无法启动硬件预览：{err}");
-            self.present_lighting_preview_start_error(msg.clone());
-            return Err(WorkbenchError::Routing(msg));
-        }
-        let (session, lease) = if self
+        validate_lighting_for_preview(&lights).map_err(|err| {
+            WorkbenchError::InvalidInput(format!("当前灯光配置无效，无法启动硬件预览：{err}"))
+        })?;
+        let session = self
+            .verified_preview_session()
+            .map_err(WorkbenchError::HardwareUnavailable)?;
+        Ok((lights, session))
+    }
+
+    pub(super) fn begin_lighting_preview(&mut self) -> Result<(), WorkbenchError> {
+        let (pid, lid) = self.require_selected_profile_and_layer()?;
+        self.start_layer_preview(&pid, &lid, true).map_err(|err| {
+            self.present_lighting_preview_start_error(err.to_string());
+            // Preserve the public editor's offline routing error contract.
+            match err {
+                WorkbenchError::HardwareUnavailable(msg) => WorkbenchError::Routing(msg),
+                other => other,
+            }
+        })
+    }
+
+    pub(crate) fn start_layer_preview(
+        &mut self,
+        pid: &str,
+        lid: &str,
+        open_editor: bool,
+    ) -> Result<(), WorkbenchError> {
+        let (lights, mut session) = self.preflight_lighting_preview(pid, lid, None)?;
+        let mut lease = None;
+        if self
             .config
             .lighting_preview_starter
             .requires_verified_session()
         {
-            match self.acquire_lighting_preview_session() {
-                Ok((session, lease)) => (Some(session), lease),
-                Err(msg) => {
-                    self.present_lighting_preview_start_error(msg.clone());
-                    return Err(WorkbenchError::Routing(msg));
-                }
+            if let Some(running) = &self.six_layer_running {
+                let (device, guard) = running
+                    .acquire_preview_session()
+                    .map_err(WorkbenchError::HardwareUnavailable)?;
+                session = Some(device);
+                lease = Some(guard);
             }
-        } else {
-            (None, None)
-        };
-
+        }
         self.sa_rgb_coordinator.sync(
             crate::v070_session_sa_rgb::DesiredTarget::Inactive,
             None,
@@ -366,8 +441,8 @@ impl WorkbenchStore {
         });
         self.lighting_preview_state = LightingPreviewState::Starting {
             generation,
-            profile_id: pid,
-            layer_id: lid,
+            profile_id: pid.to_owned(),
+            layer_id: lid.to_owned(),
             abort_handle: join_handle.abort_handle(),
             lease,
             latest_lights: lights,
@@ -376,8 +451,16 @@ impl WorkbenchStore {
         self.lighting_preview_active = false;
         self.lighting_preview_remaining_secs = 0;
         self.status_message = "正在启动 30 秒硬件灯光预览…".to_string();
-        let proj = self.build_lighting_modal_projection(None)?;
-        self.active_modal = Some(EditorModalProjection::LightingEditor(proj));
+        if open_editor
+            || (self.selected_layer_id() == Some(lid)
+                && matches!(
+                    self.active_modal,
+                    Some(EditorModalProjection::LightingEditor(_))
+                ))
+        {
+            let proj = self.build_lighting_modal_projection(None)?;
+            self.active_modal = Some(EditorModalProjection::LightingEditor(proj));
+        }
         self.commit_runtime_update();
         Ok(())
     }
@@ -393,6 +476,7 @@ impl WorkbenchStore {
                 }
             }
             LightingPreviewState::Starting {
+                layer_id,
                 abort_handle,
                 lease,
                 ..
@@ -401,12 +485,13 @@ impl WorkbenchStore {
                 drop(lease);
                 self.lighting_preview_active = false;
                 self.lighting_preview_remaining_secs = 0;
-                self.apply_preview_stop_copy(reason);
+                self.apply_preview_stop_copy(reason, &layer_id);
                 if self.should_resume_background_leds_after_stop(reason) {
                     self.resume_background_device_sync();
                 }
             }
             LightingPreviewState::Active {
+                layer_id,
                 generation,
                 handle,
                 lease,
@@ -420,46 +505,50 @@ impl WorkbenchStore {
                     let _ = inbox.send(HardwareLoopEvent::LightingPreviewEnded { generation });
                 });
                 self.lighting_preview_state = LightingPreviewState::Stopping {
+                    layer_id: layer_id.clone(),
                     generation,
                     join_handle,
                 };
                 self.lighting_preview_active = false;
                 self.lighting_preview_remaining_secs = 0;
-                self.apply_preview_stop_copy(reason);
+                self.apply_preview_stop_copy(reason, &layer_id);
             }
             LightingPreviewState::Stopping {
+                layer_id,
                 generation,
                 join_handle,
             } => {
                 self.lighting_preview_state = LightingPreviewState::Stopping {
+                    layer_id: layer_id.clone(),
                     generation,
                     join_handle,
                 };
                 self.lighting_preview_active = false;
                 self.lighting_preview_remaining_secs = 0;
                 if reason == LightingPreviewStopReason::UserRequested {
-                    self.refresh_open_lighting_modal(None);
+                    self.refresh_preview_modal(&layer_id, None);
                 }
             }
         }
     }
 
-    fn apply_preview_stop_copy(&mut self, reason: LightingPreviewStopReason) {
+    fn apply_preview_stop_copy(&mut self, reason: LightingPreviewStopReason, layer_id: &str) {
         match reason {
             LightingPreviewStopReason::UserRequested
             | LightingPreviewStopReason::LightingRemoved => {
                 self.status_message = "硬件灯光预览已停止（未自动恢复设备运行态灯效）".to_string();
-                self.refresh_open_lighting_modal(None);
+                self.refresh_preview_modal(layer_id, None);
             }
             LightingPreviewStopReason::Expired => {
                 self.status_message =
                     "30 秒硬件灯光预览已自动停止（未自动恢复设备运行态灯效）".to_string();
-                self.refresh_open_lighting_modal(None);
+                self.refresh_preview_modal(layer_id, None);
             }
             LightingPreviewStopReason::DeviceDisconnected => {
-                self.refresh_open_lighting_modal(Some(
-                    "设备连接已断开，灯光预览已停止（未自动恢复原灯效）".to_string(),
-                ));
+                self.refresh_preview_modal(
+                    layer_id,
+                    Some("设备连接已断开，灯光预览已停止（未自动恢复原灯效）".to_string()),
+                );
             }
             LightingPreviewStopReason::ModalClosed
             | LightingPreviewStopReason::ContextChanged
@@ -467,7 +556,7 @@ impl WorkbenchStore {
             | LightingPreviewStopReason::ExclusiveDeviceTransition
             | LightingPreviewStopReason::SystemSleep
             | LightingPreviewStopReason::SystemTerminate => {
-                self.refresh_open_lighting_modal(None);
+                self.refresh_preview_modal(layer_id, None);
             }
         }
     }
@@ -494,8 +583,9 @@ impl WorkbenchStore {
     }
 
     pub(crate) fn end_lighting_preview_blocking(&mut self, reason: LightingPreviewStopReason) {
+        let target = self.preview_layer_id().map(str::to_owned);
         let state = std::mem::replace(&mut self.lighting_preview_state, LightingPreviewState::Idle);
-        let was_running = !matches!(state, LightingPreviewState::Idle);
+
         match state {
             LightingPreviewState::Idle => {}
             LightingPreviewState::Starting {
@@ -540,8 +630,8 @@ impl WorkbenchStore {
         }
         self.lighting_preview_active = false;
         self.lighting_preview_remaining_secs = 0;
-        if was_running {
-            self.apply_preview_stop_copy(reason);
+        if let Some(lid) = target {
+            self.apply_preview_stop_copy(reason, &lid);
         }
     }
 
@@ -571,6 +661,7 @@ impl WorkbenchStore {
     }
 
     fn teardown_active_preview_on_unknown(&mut self, detail: String) -> String {
+        let target = self.preview_layer_id().map(str::to_owned);
         let state = std::mem::replace(&mut self.lighting_preview_state, LightingPreviewState::Idle);
         if let LightingPreviewState::Active { handle, lease, .. } = state {
             handle.detach_on_drop();
@@ -581,7 +672,9 @@ impl WorkbenchStore {
         self.lighting_preview_remaining_secs = 0;
         let msg = normalize_preview_unknown_error(&detail);
         self.status_message = msg.clone();
-        self.refresh_open_lighting_modal(Some(msg.clone()));
+        if let Some(lid) = target {
+            self.refresh_preview_modal(&lid, Some(msg.clone()));
+        }
         if self.system_lifecycle == SystemLifecycle::Awake {
             self.resume_background_device_sync();
         }
@@ -705,13 +798,11 @@ impl WorkbenchStore {
             } => Some((profile_id.clone(), layer_id.clone())),
             LightingPreviewState::Idle | LightingPreviewState::Stopping { .. } => None,
         };
-        let mut refreshed = false;
         let preview_err = if let Some((pid, lid)) = active_target {
             if self.selected_profile_id.as_deref() != Some(pid.as_str())
                 || self.selected_layer_id.as_deref() != Some(lid.as_str())
             {
                 self.end_lighting_preview(LightingPreviewStopReason::ContextChanged);
-                refreshed = true;
                 None
             } else {
                 self.sync_lighting_preview_for_layer(&lid)
@@ -719,9 +810,9 @@ impl WorkbenchStore {
         } else {
             None
         };
-        if !refreshed {
-            self.refresh_open_lighting_modal(preview_err);
-        }
+        // Foreground navigation deliberately retargets the open editor.
+        // Completion events for the old preview must not do that.
+        self.refresh_open_lighting_modal(preview_err);
     }
 
     pub(crate) fn handle_lighting_preview_started(
@@ -766,7 +857,7 @@ impl WorkbenchStore {
                         self.lighting_preview_active = false;
                         self.lighting_preview_remaining_secs = 0;
                         self.status_message = msg.clone();
-                        self.refresh_open_lighting_modal(Some(msg));
+                        self.refresh_preview_modal(&layer_id, Some(msg));
                         self.resume_background_device_sync();
                         return true;
                     }
@@ -778,7 +869,7 @@ impl WorkbenchStore {
                         self.lighting_preview_remaining_secs = 0;
                         self.status_message =
                             "硬件灯光预览已停止（未自动恢复设备运行态灯效）".to_string();
-                        self.refresh_open_lighting_modal(None);
+                        self.refresh_preview_modal(&layer_id, None);
                         self.resume_background_device_sync();
                         return true;
                     }
@@ -796,17 +887,17 @@ impl WorkbenchStore {
                             LightingPreviewPhase::Stopped => {
                                 self.status_message =
                                     "硬件灯光预览已停止（未自动恢复设备运行态灯效）".to_string();
-                                self.refresh_open_lighting_modal(None);
+                                self.refresh_preview_modal(&layer_id, None);
                             }
                             LightingPreviewPhase::Unknown(detail) => {
                                 let msg = normalize_preview_unknown_error(&detail);
                                 self.status_message = msg.clone();
-                                self.refresh_open_lighting_modal(Some(msg));
+                                self.refresh_preview_modal(&layer_id, Some(msg));
                             }
                             LightingPreviewPhase::Starting | LightingPreviewPhase::Active => {
                                 let msg = normalize_preview_unknown_error(&err);
                                 self.status_message = msg.clone();
-                                self.refresh_open_lighting_modal(Some(msg));
+                                self.refresh_preview_modal(&layer_id, Some(msg));
                             }
                         }
                         self.resume_background_device_sync();
@@ -819,7 +910,7 @@ impl WorkbenchStore {
                 self.lighting_preview_state = LightingPreviewState::Active {
                     generation,
                     profile_id,
-                    layer_id,
+                    layer_id: layer_id.clone(),
                     handle,
                     lease,
                     deadline,
@@ -828,7 +919,7 @@ impl WorkbenchStore {
                 self.lighting_preview_remaining_secs = remaining;
                 self.status_message =
                     "硬件灯光预览已开启（仅临时 lights.preview，不写入闪存）".to_string();
-                self.refresh_open_lighting_modal(None);
+                self.refresh_preview_modal(&layer_id, None);
                 true
             }
             Err(err) => {
@@ -837,7 +928,7 @@ impl WorkbenchStore {
                 self.lighting_preview_active = false;
                 self.lighting_preview_remaining_secs = 0;
                 self.status_message = msg.clone();
-                self.refresh_open_lighting_modal(Some(msg));
+                self.refresh_preview_modal(&layer_id, Some(msg));
                 self.resume_background_device_sync();
                 true
             }
@@ -845,19 +936,22 @@ impl WorkbenchStore {
     }
 
     pub(crate) fn handle_lighting_preview_ended(&mut self, generation: u64) -> bool {
-        let is_matching = matches!(
-            &self.lighting_preview_state,
-            LightingPreviewState::Stopping {
-                generation: cur, ..
-            } if *cur == generation
-        );
-        if !is_matching {
+        let LightingPreviewState::Stopping {
+            generation: cur,
+            layer_id,
+            ..
+        } = &self.lighting_preview_state
+        else {
+            return false;
+        };
+        if *cur != generation {
             return false;
         }
+        let layer_id = layer_id.clone();
         self.lighting_preview_state = LightingPreviewState::Idle;
         self.lighting_preview_active = false;
         self.lighting_preview_remaining_secs = 0;
-        self.refresh_open_lighting_modal(None);
+        self.refresh_preview_modal(&layer_id, None);
         if self.system_lifecycle == SystemLifecycle::Awake {
             self.resume_background_device_sync();
         }
@@ -893,7 +987,9 @@ impl WorkbenchStore {
                 {
                     self.lighting_preview_active = true;
                     self.lighting_preview_remaining_secs = next_remaining;
-                    self.refresh_open_lighting_modal(None);
+                    if self.preview_layer_id() == self.selected_layer_id() {
+                        self.refresh_open_lighting_modal(None);
+                    }
                     return true;
                 }
                 false
@@ -1549,6 +1645,50 @@ mod tests {
                 Ok(handle)
             })
         }
+    }
+
+    #[test]
+    fn background_preview_callbacks_leave_foreground_editor_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = WorkbenchStoreConfig::isolated(dir.path());
+        cfg.lighting_preview_starter = Arc::new(ControlledPreviewStarter {
+            next_gate: Mutex::new(None),
+            next_handle: Mutex::new(Some(Box::new(ControlledPreviewHandle {
+                phase: Mutex::new(LightingPreviewPhase::Active),
+                replace_err: None,
+                end_gate: None,
+            }))),
+        });
+        let mut store = WorkbenchStore::open(cfg).unwrap();
+        store
+            .dispatch_editor_action(EditorAction::OpenLightingEditor)
+            .unwrap();
+        let before = store.active_modal().unwrap().clone();
+        let pid = store.selected_profile_id().unwrap().to_owned();
+        let lid = store.create_layer(&pid, false, "Preview").unwrap();
+        store
+            .edit_lighting(
+                &pid,
+                &lid,
+                LightingZone::Backlight,
+                &[LightingEdit::Brightness(50)],
+                false,
+                false,
+            )
+            .unwrap();
+        store.start_layer_preview(&pid, &lid, false).unwrap();
+        wait_for_condition(|| {
+            store.poll_at(Instant::now());
+            store.lighting_preview_active
+        });
+        assert_eq!(store.active_modal(), Some(&before));
+        store.delete_layer(&pid, &lid).unwrap();
+        assert!(!store.lighting_preview_active);
+        wait_for_condition(|| {
+            store.poll_at(Instant::now());
+            !store.is_lighting_preview_busy()
+        });
+        assert_eq!(store.active_modal(), Some(&before));
     }
 
     #[test]

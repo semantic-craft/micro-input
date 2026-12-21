@@ -238,6 +238,14 @@ enum BoardRouting {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum WorkbenchError {
     #[error("{0}")]
+    NotFound(String),
+    #[error("{0}")]
+    Conflict(String),
+    #[error("{0}")]
+    InvalidInput(String),
+    #[error("{0}")]
+    HardwareUnavailable(String),
+    #[error("{0}")]
     Storage(String),
     #[error("{0}")]
     Routing(String),
@@ -487,10 +495,75 @@ struct HeldDictation {
     adapter: String,
 }
 
+/// DocumentStore keeps its load failure private. Track it at the workbench
+/// boundary so dry runs can reject a failed reopen without issuing an edit.
+#[derive(Default)]
+pub struct WorkbenchDocumentStore {
+    inner: DocumentStore,
+    state: DocumentLoadState,
+}
+
+#[derive(Default, PartialEq)]
+enum DocumentLoadState {
+    #[default]
+    InMemory,
+    Loaded,
+    Failed,
+}
+
+impl WorkbenchDocumentStore {
+    pub fn open(&mut self, path: PathBuf) -> Result<(), String> {
+        let result = self.inner.open(path);
+        self.state = if result.is_ok() {
+            DocumentLoadState::Loaded
+        } else {
+            DocumentLoadState::Failed
+        };
+        result
+    }
+
+    pub(crate) fn ensure_writable(&self) -> Result<(), WorkbenchError> {
+        let host = self.host_store();
+        if self.state == DocumentLoadState::Failed || self.draft.read_only || host.draft.read_only {
+            return Err(WorkbenchError::Conflict(
+                "local document is blocked and read-only".into(),
+            ));
+        }
+        // A device operation may have reserved the document after it opened.
+        if self.state == DocumentLoadState::Loaded || self.editing_device() {
+            if let Some(path) = self
+                .device_operation_paths()
+                .map_err(WorkbenchError::Storage)?
+                .first()
+            {
+                let document = mi_model::operation_record::OperationRecord::open(path)
+                    .and_then(|record| record.document_path())
+                    .map_err(WorkbenchError::Storage)?;
+                mi_model::operation_record::ensure_document_editable(&document)
+                    .map_err(WorkbenchError::Conflict)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl std::ops::Deref for WorkbenchDocumentStore {
+    type Target = DocumentStore;
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl std::ops::DerefMut for WorkbenchDocumentStore {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.inner
+    }
+}
+
 pub struct WorkbenchStore {
     pub(crate) firmware_update: crate::firmware_update::FirmwareUpdater,
     pub config: WorkbenchStoreConfig,
-    pub document_store: DocumentStore,
+    pub document_store: WorkbenchDocumentStore,
     pub ptt_controller: DictationControllerState,
     pub lighting_arbiter: FourAppLightingArbiter,
     pub slot_table: FourAppSlotTable,
@@ -616,7 +689,7 @@ impl WorkbenchStore {
         let now = Instant::now();
         let perf_baseline = crate::perf_telemetry::PerfTelemetryBaseline::new(now);
         ensure_private_document_dir(&config.document_dir)?;
-        let mut document_store = DocumentStore::default();
+        let mut document_store = WorkbenchDocumentStore::default();
         let workbench_path = config.workbench_json_path();
         if !config.isolated || workbench_path.exists() {
             document_store
@@ -973,7 +1046,7 @@ impl WorkbenchStore {
                     .first()
                     .cloned()
             })
-            .ok_or_else(|| WorkbenchError::Routing("没有可锁定的方案".to_string()))?;
+            .ok_or_else(|| WorkbenchError::Conflict("没有可锁定的方案".to_string()))?;
 
             let first_layer_id = profiles
                 .get(&target_pid)
@@ -1145,183 +1218,82 @@ impl WorkbenchStore {
         crate::agent_gateway::handle_request(self, request)
     }
 
-    pub(crate) fn observed_firmware_version_for_agent(&self) -> Option<String> {
-        self.observed_firmware_version()
-    }
-
-    pub(crate) fn has_active_v070_device_for_agent(&self) -> bool {
-        self.has_active_v070_device()
-    }
-
-    pub(crate) fn resolved_active_profile_id_for_agent(&self) -> Option<String> {
-        self.resolved_active_profile_id()
-    }
-
-    pub(crate) fn active_profile_display_name_for_agent(&self) -> String {
-        self.active_profile_display_name()
-    }
-
-    pub(crate) fn device_session_connected_for_agent(&self) -> bool {
-        self.device_session_connected()
-    }
-
-    pub(crate) fn resolve_action_by_id_for_agent(
-        &self,
-        action_id: &str,
-    ) -> Result<Action, WorkbenchError> {
-        self.resolve_action_by_id(action_id)
-    }
-
-    pub(crate) fn is_protected_oai_profile_for_agent(&self, profile_id: &str) -> bool {
-        self.is_protected_oai_profile(profile_id)
-    }
-
-    pub(crate) fn require_awake_for_agent(&self) -> Result<(), WorkbenchError> {
-        self.require_awake()
-    }
-
-    pub(crate) fn is_active_lighting_protected_with_selection_for_agent(
-        &self,
-        selected_profile_id: Option<&str>,
-        selected_layer_id: Option<&str>,
-    ) -> bool {
-        if self.six_layer_state.installation.is_some() || self.six_layer_running.is_some() {
-            return false;
-        }
-        let Some(active_pid) = self.resolved_active_profile_id() else {
-            return false;
-        };
-        let doc = &self.document_store.draft.document;
-        let Some(profile) = doc.editable.graph.profiles.get(&active_pid) else {
-            return false;
-        };
-        if selected_profile_id == Some(active_pid.as_str()) {
-            if let Some(lid) = selected_layer_id {
-                if profile.layer_order.iter().any(|id| id == lid) {
-                    return doc.is_protected_oai_layer(lid);
-                }
-            }
-        }
-        profile
-            .layer_order
-            .first()
-            .is_some_and(|lid| doc.is_protected_oai_layer(lid))
-    }
-
-    pub(crate) fn is_firmware_update_reserved_for_agent(&self) -> bool {
-        self.firmware_update.reserved() || self.firmware_update.projection.busy
-    }
-
-    pub(crate) fn is_document_store_blocked_for_agent(&mut self) -> bool {
-        self.document_store.draft.read_only
-            || self.document_store.host_store().draft.read_only
-            || self.document_store.host_store().favorite_actions().is_err()
-            || self.document_store.update(|_| Ok(())).is_err()
-    }
-
-    pub(crate) fn can_begin_lighting_preview_for_agent(
-        &self,
-        target_layer_id: &str,
-        simulated_lighting: Option<&mi_model::lighting::Lighting>,
-    ) -> Result<(), WorkbenchError> {
-        self.require_awake()?;
-        if self
-            .document_store
-            .draft
-            .document
-            .is_protected_oai_layer(target_layer_id)
-        {
-            return Err(WorkbenchError::ProtectedLayerLocked);
-        }
-        if self.is_lighting_preview_busy() {
-            return Err(WorkbenchError::Routing(
-                "灯光预览已在进行中或正在切换".into(),
+    pub(crate) fn ensure_controls_available(&self) -> Result<(), WorkbenchError> {
+        if self.firmware_update.reserved() {
+            return Err(WorkbenchError::Conflict(
+                "固件更新期间设备控制已暂停；请先结束固件更新流程".into(),
             ));
-        }
-        let lights = match simulated_lighting {
-            Some(simulated) => simulated.clone(),
-            None => self
-                .document_store
-                .draft
-                .document
-                .lighting(target_layer_id)
-                .map_err(|_| {
-                    WorkbenchError::Routing(
-                        "当前图层尚未配置双区灯效，请先初始化灯效后再预览".into(),
-                    )
-                })?,
-        };
-        if let Err(err) = lighting_preview_store::validate_lighting_for_preview(&lights) {
-            return Err(WorkbenchError::Routing(format!(
-                "当前灯光配置无效，无法启动硬件预览：{err}"
-            )));
-        }
-        if self
-            .config
-            .lighting_preview_starter
-            .requires_verified_session()
-        {
-            if self.firmware_update.reserved() {
-                return Err(WorkbenchError::Routing(
-                    "固件更新流程正在占用设备，请结束后再试".into(),
-                ));
-            }
-            if self.six_layer_job.is_some() {
-                return Err(WorkbenchError::Routing(
-                    "六层操作正在进行，请稍后重试灯光预览".into(),
-                ));
-            }
-            if let Some(running) = &self.six_layer_running {
-                if !running.readiness.configuration_observed
-                    || !running.readiness.keyboard_grabbed
-                    || running.receiver.failure().is_some()
-                {
-                    return Err(WorkbenchError::Routing(
-                        "六层 USB 独占会话尚未就绪，无法启动硬件灯光预览".into(),
-                    ));
-                }
-            } else {
-                let session = self.device_session.as_ref().ok_or_else(|| {
-                    WorkbenchError::Routing(
-                        "尚未连接已核验的 USB 专用独占键盘，无法启动硬件灯光预览".into(),
-                    )
-                })?;
-                if session.is_disconnected() || !session.has_exclusive_vendor_link() {
-                    return Err(WorkbenchError::Routing(
-                        "需要已连接的 USB 专用独占会话".into(),
-                    ));
-                }
-                if !self.hardware_rpc_verified {
-                    return Err(WorkbenchError::Routing(
-                        "正在核验 USB 键盘会话，请稍后再试".into(),
-                    ));
-                }
-                if session.request_count() >= 900 {
-                    return Err(WorkbenchError::Routing(
-                        "当前 USB 会话请求配额即将耗尽，请稍后重试预览".into(),
-                    ));
-                }
-            }
         }
         Ok(())
     }
 
-    pub(crate) fn preserve_modal_around<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
-        let prev_modal = self.active_modal.clone();
-        let out = f(self);
-        let keep_updated_lighting = matches!(
-            (&prev_modal, &self.active_modal),
-            (
-                Some(EditorModalProjection::LightingEditor(_)),
-                Some(EditorModalProjection::LightingEditor(_))
-            )
-        );
-        if !keep_updated_lighting && self.active_modal != prev_modal {
-            self.active_modal = prev_modal;
-            self.projection.active_modal = self.active_modal.clone();
-            self.commit_runtime_update();
+    pub(crate) fn device_refresh_command(&self) -> WorkbenchCommand {
+        if self.has_active_v070_device() {
+            WorkbenchCommand::V070Hardware(crate::V070HardwareAction::Refresh)
+        } else {
+            WorkbenchCommand::Device(DeviceWorkflowAction::ReadIdentity)
         }
-        out
+    }
+
+    pub(crate) fn ensure_lighting_available(&self) -> Result<(), WorkbenchError> {
+        self.ensure_controls_available()?;
+        if self.firmware_update.projection.busy {
+            return Err(WorkbenchError::Conflict(
+                "firmware update is reserving the device".into(),
+            ));
+        }
+        self.require_awake()
+            .map_err(|err| WorkbenchError::Conflict(err.to_string()))
+    }
+
+    pub(crate) fn lighting_protected_at(&self, pid: Option<String>, lid: Option<String>) -> bool {
+        let mut inputs = self.projection_inputs();
+        inputs.selected_profile_id = &pid;
+        inputs.selected_layer_id = &lid;
+        inputs.is_active_lighting_protected()
+    }
+
+    pub(crate) fn validate_document_name(name: &str) -> Result<(), WorkbenchError> {
+        if name.trim().is_empty() || name.len() > 256 {
+            return Err(WorkbenchError::InvalidInput(
+                "name must be 1..=256 bytes and not blank".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_layer(&self, pid: &str, lid: &str) -> Result<(), WorkbenchError> {
+        let graph = &self.document_store.draft.document.editable.graph;
+        let profile = graph
+            .profiles
+            .get(pid)
+            .ok_or_else(|| WorkbenchError::NotFound(format!("profile not found: {pid}")))?;
+        if !graph.layers.contains_key(lid) {
+            return Err(WorkbenchError::NotFound(format!("layer not found: {lid}")));
+        }
+        if !profile.layer_order.iter().any(|id| id == lid) {
+            return Err(WorkbenchError::InvalidInput(format!(
+                "layer {lid} does not belong to target profile {pid}"
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn ensure_editable_target(
+        &self,
+        pid: &str,
+        lid: &str,
+    ) -> Result<(), WorkbenchError> {
+        self.check_layer(pid, lid)?;
+        if self
+            .document_store
+            .draft
+            .document
+            .is_protected_oai_layer(lid)
+        {
+            return Err(WorkbenchError::ProtectedLayerLocked);
+        }
+        self.document_store.ensure_writable()
     }
 
     pub fn six_layer_state(&self) -> &crate::six_layer_runtime::SavedSixLayerState {
@@ -1377,21 +1349,17 @@ impl WorkbenchStore {
         now: Instant,
     ) -> Result<(), WorkbenchError> {
         self.update_now = now;
-        if self.firmware_update.reserved()
-            && !matches!(
-                command,
-                WorkbenchCommand::Firmware(_)
-                    | WorkbenchCommand::SystemWillSleep
-                    | WorkbenchCommand::SystemDidWake
-                    | WorkbenchCommand::SystemWillTerminate
-                    | WorkbenchCommand::CompetingInputAppRunningChanged { .. }
-                    | WorkbenchCommand::ForegroundAppChanged { .. }
-                    | WorkbenchCommand::MainWindowActiveChanged { .. }
-            )
-        {
-            return Err(WorkbenchError::Routing(
-                "固件更新期间设备控制已暂停；请先结束固件更新流程".into(),
-            ));
+        if !matches!(
+            command,
+            WorkbenchCommand::Firmware(_)
+                | WorkbenchCommand::SystemWillSleep
+                | WorkbenchCommand::SystemDidWake
+                | WorkbenchCommand::SystemWillTerminate
+                | WorkbenchCommand::CompetingInputAppRunningChanged { .. }
+                | WorkbenchCommand::ForegroundAppChanged { .. }
+                | WorkbenchCommand::MainWindowActiveChanged { .. }
+        ) {
+            self.ensure_controls_available()?;
         }
         if matches!(
             command,
@@ -1622,17 +1590,18 @@ impl WorkbenchStore {
     }
 
     fn effective_slot_for_surface(&self, surface: ControlSurfaceId) -> u32 {
+        self.slot_for_surface(self.selected_layer_id(), surface)
+    }
+
+    fn slot_for_surface(&self, layer_id: Option<&str>, surface: ControlSurfaceId) -> u32 {
         if surface == ControlSurfaceId::Joystick {
             return self.selected_joystick_direction.logical_sector_slot();
         }
-        if surface == ControlSurfaceId::Key10
+        if matches!(surface, ControlSurfaceId::Key10 | ControlSurfaceId::Key11)
             && self.current_bottom_row_layout() == BottomRowLayout::Merged
         {
             let doc = &self.document_store.draft.document;
-            let layer = self
-                .selected_layer_id
-                .as_ref()
-                .and_then(|lid| doc.editable.graph.layers.get(lid));
+            let layer = layer_id.and_then(|lid| doc.editable.graph.layers.get(lid));
             return resolve_merged_bottom_slot(doc, layer);
         }
         surface.primary_logical_slot()
@@ -1652,15 +1621,15 @@ impl WorkbenchStore {
         let pid = self
             .selected_profile_id
             .clone()
-            .ok_or_else(|| WorkbenchError::Storage("未选择方案".to_string()))?;
+            .ok_or_else(|| WorkbenchError::NotFound("未选择方案".to_string()))?;
         let lid = self
             .selected_layer_id
             .clone()
-            .ok_or_else(|| WorkbenchError::Storage("未选择图层".to_string()))?;
+            .ok_or_else(|| WorkbenchError::NotFound("未选择图层".to_string()))?;
         Ok((pid, lid))
     }
 
-    fn resolve_action_by_id(&self, action_id: &str) -> Result<Action, WorkbenchError> {
+    pub(crate) fn resolve_action_by_id(&self, action_id: &str) -> Result<Action, WorkbenchError> {
         if let Some(existing) = self
             .document_store
             .draft
@@ -1687,7 +1656,7 @@ impl WorkbenchStore {
         mi_model::draft::actions()
             .into_iter()
             .find(|a| a.id == action_id)
-            .ok_or_else(|| WorkbenchError::Storage(format!("未知动作 ID: {action_id}")))
+            .ok_or_else(|| WorkbenchError::NotFound(format!("unknown action_id: {action_id}")))
     }
 
     fn sync_routing_snapshot(&mut self) {
@@ -1854,7 +1823,7 @@ impl WorkbenchStore {
         }
     }
 
-    fn is_protected_oai_profile(&self, profile_id: &str) -> bool {
+    pub(crate) fn is_protected_oai_profile(&self, profile_id: &str) -> bool {
         self.projection_inputs()
             .is_protected_oai_profile(profile_id)
     }
@@ -1871,7 +1840,7 @@ impl WorkbenchStore {
         self.last_committed_stamp = Some(self.current_runtime_stamp());
     }
 
-    fn observed_firmware_version(&self) -> Option<String> {
+    pub(crate) fn observed_firmware_version(&self) -> Option<String> {
         self.last_hardware_auto_acceptance
             .as_ref()
             .filter(|_| self.hardware_rpc_verified && self.device_session_connected())
@@ -2175,7 +2144,7 @@ impl WorkbenchStore {
         });
     }
 
-    fn device_session_connected(&self) -> bool {
+    pub(crate) fn device_session_connected(&self) -> bool {
         if let Some(running) = &self.six_layer_running {
             return running.readiness.configuration_observed
                 && running.readiness.keyboard_grabbed
@@ -2254,7 +2223,7 @@ impl WorkbenchStore {
         }
     }
 
-    fn resolved_active_profile_id(&self) -> Option<String> {
+    pub(crate) fn resolved_active_profile_id(&self) -> Option<String> {
         self.projection_inputs().resolved_active_profile_id()
     }
 
@@ -2262,7 +2231,7 @@ impl WorkbenchStore {
         self.projection_inputs().active_desktop_agent_adapter()
     }
 
-    fn active_profile_display_name(&self) -> String {
+    pub(crate) fn active_profile_display_name(&self) -> String {
         self.projection_inputs().active_profile_display_name()
     }
 

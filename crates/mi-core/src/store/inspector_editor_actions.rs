@@ -140,21 +140,8 @@ impl WorkbenchStore {
                 let pid = self
                     .selected_profile_id
                     .clone()
-                    .ok_or_else(|| WorkbenchError::Storage("未选择方案".to_string()))?;
-                let mut created_lid = String::new();
-                self.document_store
-                    .update(|draft| {
-                        created_lid = draft.create_layer(&pid, &name)?;
-                        Ok(())
-                    })
-                    .map_err(WorkbenchError::Storage)?;
-                self.selected_layer_id = Some(created_lid);
-                self.v070_hardware.device_layer_override = None;
-                self.normalize_surface_for_current_layer();
-                self.sync_lighting_preview_after_document_change();
-                self.refresh_four_app_lighting();
-                self.commit_runtime_update();
-                Ok(())
+                    .ok_or_else(|| WorkbenchError::NotFound("未选择方案".to_string()))?;
+                self.create_layer(&pid, true, &name).map(|_| ())
             }
             InspectorAction::OpenEditor(editor_action) => {
                 self.dispatch_editor_action(editor_action)
@@ -233,25 +220,9 @@ impl WorkbenchStore {
                 Ok(())
             }
             InspectorAction::UnassignSelectedSlot => {
-                self.ensure_layer_editable()?;
                 let (pid, lid) = self.require_selected_profile_and_layer()?;
-                if self.selected_surface == ControlSurfaceId::EncoderHold {
-                    self.document_store
-                        .update(|draft| draft.unassign_encoder_hold(&json!(pid), &json!(lid)))
-                        .map_err(WorkbenchError::Storage)?;
-                    self.refresh_four_app_lighting();
-                    self.commit_runtime_update();
-                    return Ok(());
-                }
-                let slot = self.current_selected_slot();
-                self.document_store
-                    .update(|draft| draft.unassign(&json!(pid), &json!(lid), slot))
-                    .map_err(WorkbenchError::Storage)?;
-                self.slot_role_overrides
-                    .insert((pid, slot), KeycapRole::ActionKey);
-                self.refresh_four_app_lighting();
-                self.commit_runtime_update();
-                Ok(())
+                self.set_slot_action(&pid, &lid, None, None, None)
+                    .map(|_| ())
             }
             InspectorAction::ApplyKeycapIcon {
                 keycap,
@@ -366,7 +337,7 @@ impl WorkbenchStore {
                     let msg = "请先录入快捷键按键".to_string();
                     self.shortcut_recorder.validation_error = Some(msg.clone());
                     self.commit_runtime_update();
-                    return Err(WorkbenchError::Storage(msg));
+                    return Err(WorkbenchError::InvalidInput(msg));
                 }
                 if self.shortcut_recorder.modifiers.is_empty()
                     && matches!(raw_key.as_str(), "fn" | "globe" | "0x3f" | "apple_fn")
@@ -408,7 +379,7 @@ impl WorkbenchStore {
                         "target": target,
                     }),
                 };
-                action.validate().map_err(WorkbenchError::Storage)?;
+                action.validate().map_err(WorkbenchError::InvalidInput)?;
                 if is_encoder_hold {
                     self.document_store
                         .update(|draft| draft.assign_encoder_hold(&json!(pid), &json!(lid), action))
@@ -428,53 +399,9 @@ impl WorkbenchStore {
             }
             InspectorAction::AssignCatalogAction(action_id)
             | InspectorAction::BindExistingAction(action_id) => {
-                self.ensure_layer_editable()?;
                 let (pid, lid) = self.require_selected_profile_and_layer()?;
-                if self.selected_surface == ControlSurfaceId::EncoderHold {
-                    let exists_in_graph = self
-                        .document_store
-                        .draft
-                        .document
-                        .editable
-                        .graph
-                        .actions
-                        .contains_key(&action_id);
-                    if exists_in_graph {
-                        self.document_store
-                            .update(|draft| {
-                                draft.bind_existing_encoder_hold_action(
-                                    &pid,
-                                    &lid,
-                                    Some(&action_id),
-                                )
-                            })
-                            .map_err(WorkbenchError::Storage)?;
-                    } else {
-                        let action = self.resolve_action_by_id(&action_id)?;
-                        self.document_store
-                            .update(|draft| {
-                                draft.assign_encoder_hold(&json!(pid), &json!(lid), action)
-                            })
-                            .map_err(WorkbenchError::Storage)?;
-                    }
-                    self.commit_runtime_update();
-                    return Ok(());
-                }
-                let slot = self.current_selected_slot();
-                let action = self.resolve_action_by_id(&action_id)?;
-                self.document_store
-                    .update(|draft| draft.assign(&json!(pid), &json!(lid), slot, action))
-                    .map_err(WorkbenchError::Storage)?;
-                if action_id.starts_with("slot-open-") && slot < 6 {
-                    self.slot_role_overrides
-                        .insert((pid, slot), KeycapRole::TaskKey);
-                } else {
-                    self.slot_role_overrides
-                        .insert((pid, slot), KeycapRole::ActionKey);
-                }
-                self.sync_v070_session_sa_rgb();
-                self.commit_runtime_update();
-                Ok(())
+                self.set_slot_action(&pid, &lid, None, None, Some(&action_id))
+                    .map(|_| ())
             }
             InspectorAction::AssignCustomText {
                 name,
@@ -515,7 +442,7 @@ impl WorkbenchStore {
                         }),
                     }
                 };
-                action.validate().map_err(WorkbenchError::Storage)?;
+                action.validate().map_err(WorkbenchError::InvalidInput)?;
                 if is_encoder_hold {
                     self.document_store
                         .update(|draft| draft.assign_encoder_hold(&json!(pid), &json!(lid), action))
@@ -532,70 +459,198 @@ impl WorkbenchStore {
                 Ok(())
             }
             InspectorAction::RenameSelectedLayer { name } => {
-                self.ensure_layer_editable()?;
-                let (_, lid) = self.require_selected_profile_and_layer()?;
-                self.document_store
-                    .update(|draft| draft.rename_layer(&lid, &name))
-                    .map_err(WorkbenchError::Storage)?;
-                self.commit_runtime_update();
-                Ok(())
+                let (pid, lid) = self.require_selected_profile_and_layer()?;
+                self.rename_layer(&pid, &lid, &name)
             }
             InspectorAction::DuplicateSelectedLayer { name } => {
-                self.ensure_layer_editable()?;
                 let (pid, lid) = self.require_selected_profile_and_layer()?;
-                let resolved_name = if name.trim().is_empty() {
-                    let src_layer_name = self
-                        .document_store
-                        .draft
-                        .document
-                        .editable
-                        .graph
-                        .layers
-                        .get(&lid)
-                        .map(|l| l.name.as_str())
-                        .unwrap_or("默认层");
-                    format!("{src_layer_name} 副本")
-                } else {
-                    name
-                };
-                let mut created = String::new();
-                self.document_store
-                    .update(|draft| {
-                        created = draft.duplicate_layer(&pid, &lid, &resolved_name)?;
-                        Ok(())
-                    })
-                    .map_err(WorkbenchError::Storage)?;
-                self.selected_layer_id = Some(created);
-                self.v070_hardware.device_layer_override = None;
-                self.normalize_surface_for_current_layer();
-                self.sync_lighting_preview_after_document_change();
-                self.sync_v070_session_sa_rgb();
-                self.commit_runtime_update();
-                Ok(())
+                self.duplicate_layer(&pid, true, &lid, &name).map(|_| ())
             }
             InspectorAction::DeleteSelectedLayer => {
-                self.ensure_layer_editable()?;
                 let (pid, lid) = self.require_selected_profile_and_layer()?;
-                self.document_store
-                    .update(|draft| draft.delete_layer(&pid, &lid))
-                    .map_err(WorkbenchError::Storage)?;
-                self.selected_layer_id = self
-                    .document_store
-                    .draft
-                    .document
-                    .editable
-                    .graph
-                    .profiles
-                    .get(&pid)
-                    .and_then(|p| p.layer_order.first().cloned());
-                self.v070_hardware.device_layer_override = None;
-                self.normalize_surface_for_current_layer();
-                self.sync_lighting_preview_after_document_change();
-                self.sync_v070_session_sa_rgb();
-                self.commit_runtime_update();
-                Ok(())
+                self.delete_layer(&pid, &lid)
             }
         }
+    }
+
+    fn focus_layer(&mut self, lid: Option<String>) {
+        self.selected_layer_id = lid;
+        self.v070_hardware.device_layer_override = None;
+        self.normalize_surface_for_current_layer();
+        self.sync_lighting_preview_after_document_change();
+    }
+
+    pub(crate) fn create_layer(
+        &mut self,
+        pid: &str,
+        focus: bool,
+        name: &str,
+    ) -> Result<String, WorkbenchError> {
+        if !self
+            .document_store
+            .draft
+            .document
+            .editable
+            .graph
+            .profiles
+            .contains_key(pid)
+        {
+            return Err(WorkbenchError::NotFound(format!(
+                "profile not found: {pid}"
+            )));
+        }
+        self.document_store.ensure_writable()?;
+        Self::validate_document_name(name)?;
+        let mut created = String::new();
+        self.document_store
+            .update(|draft| {
+                created = draft.create_layer(pid, name)?;
+                Ok(())
+            })
+            .map_err(WorkbenchError::Storage)?;
+        if focus {
+            self.focus_layer(Some(created.clone()));
+        }
+        self.refresh_four_app_lighting();
+        self.commit_runtime_update();
+        Ok(created)
+    }
+
+    pub(crate) fn rename_layer(
+        &mut self,
+        pid: &str,
+        lid: &str,
+        name: &str,
+    ) -> Result<(), WorkbenchError> {
+        self.ensure_editable_target(pid, lid)?;
+        Self::validate_document_name(name)?;
+        self.document_store
+            .update(|draft| draft.rename_layer(lid, name))
+            .map_err(WorkbenchError::Storage)?;
+        self.commit_runtime_update();
+        Ok(())
+    }
+
+    pub(crate) fn duplicate_layer(
+        &mut self,
+        pid: &str,
+        focus: bool,
+        lid: &str,
+        name: &str,
+    ) -> Result<String, WorkbenchError> {
+        self.ensure_editable_target(pid, lid)?;
+        let name = if name.trim().is_empty() {
+            format!(
+                "{} 副本",
+                self.document_store.draft.document.editable.graph.layers[lid].name
+            )
+        } else {
+            name.to_owned()
+        };
+        Self::validate_document_name(&name)?;
+        let mut created = String::new();
+        self.document_store
+            .update(|draft| {
+                created = draft.duplicate_layer(pid, lid, &name)?;
+                Ok(())
+            })
+            .map_err(WorkbenchError::Storage)?;
+        if focus {
+            self.focus_layer(Some(created.clone()));
+        }
+        self.sync_v070_session_sa_rgb();
+        self.commit_runtime_update();
+        Ok(created)
+    }
+
+    pub(crate) fn delete_layer(&mut self, pid: &str, lid: &str) -> Result<(), WorkbenchError> {
+        self.ensure_editable_target(pid, lid)?;
+        self.document_store
+            .update(|draft| draft.delete_layer(pid, lid))
+            .map_err(WorkbenchError::Storage)?;
+        self.stop_removed_preview();
+        if self.selected_layer_id() == Some(lid) {
+            self.focus_layer(
+                self.document_store.draft.document.editable.graph.profiles[pid]
+                    .layer_order
+                    .first()
+                    .cloned(),
+            );
+        }
+        self.sync_v070_session_sa_rgb();
+        self.commit_runtime_update();
+        Ok(())
+    }
+
+    pub(crate) fn resolve_slot_target(
+        &self,
+        lid: &str,
+        slot: Option<u32>,
+        surface: Option<ControlSurfaceId>,
+    ) -> Result<(u32, ControlSurfaceId), WorkbenchError> {
+        if let Some(surface) = surface {
+            return Ok((self.slot_for_surface(Some(lid), surface), surface));
+        }
+        if let Some(slot) = slot {
+            let surface =
+                ControlSurfaceId::from_logical_slot(slot, self.current_bottom_row_layout())
+                    .ok_or_else(|| {
+                        WorkbenchError::InvalidInput(format!("slot {slot} out of range (0..20)"))
+                    })?;
+            return Ok((slot, surface));
+        }
+        let slot = if self.selected_layer_id() == Some(lid) {
+            self.current_selected_slot()
+        } else {
+            self.slot_for_surface(Some(lid), self.selected_surface)
+        };
+        Ok((slot, self.selected_surface))
+    }
+
+    pub(crate) fn set_slot_action(
+        &mut self,
+        pid: &str,
+        lid: &str,
+        slot: Option<u32>,
+        surface: Option<ControlSurfaceId>,
+        action_id: Option<&str>,
+    ) -> Result<u32, WorkbenchError> {
+        self.ensure_editable_target(pid, lid)?;
+        let (slot, surface) = self.resolve_slot_target(lid, slot, surface)?;
+        let hold = surface == ControlSurfaceId::EncoderHold;
+        let action = action_id
+            .map(|id| self.resolve_action_by_id(id))
+            .transpose()?;
+        self.document_store
+            .update(|draft| match (hold, action) {
+                (true, Some(_))
+                    if action_id.is_some_and(|id| {
+                        draft.document.editable.graph.actions.contains_key(id)
+                    }) =>
+                {
+                    draft.bind_existing_encoder_hold_action(pid, lid, action_id)
+                }
+                (true, Some(action)) => draft.assign_encoder_hold(&json!(pid), &json!(lid), action),
+                (true, None) => draft.unassign_encoder_hold(&json!(pid), &json!(lid)),
+                (false, Some(action)) => draft.assign(&json!(pid), &json!(lid), slot, action),
+                (false, None) => draft.unassign(&json!(pid), &json!(lid), slot),
+            })
+            .map_err(WorkbenchError::Storage)?;
+        if !hold && self.selected_layer_id() == Some(lid) {
+            let role = if slot < 6 && action_id.is_some_and(|id| id.starts_with("slot-open-")) {
+                KeycapRole::TaskKey
+            } else {
+                KeycapRole::ActionKey
+            };
+            self.slot_role_overrides
+                .insert((pid.to_owned(), slot), role);
+        }
+        if !hold {
+            self.sync_v070_session_sa_rgb();
+        }
+        self.refresh_four_app_lighting();
+        self.commit_runtime_update();
+        Ok(slot)
     }
 
     pub fn dispatch_editor_action(&mut self, action: EditorAction) -> Result<(), WorkbenchError> {
@@ -647,7 +702,7 @@ impl WorkbenchStore {
             EditorAction::ComparisonConfirmIdentity { current_snapshot } => {
                 let token = match &self.active_modal {
                     Some(EditorModalProjection::ReconnectComparison(m)) => m.token.clone(),
-                    _ => return Err(WorkbenchError::Storage("未打开重连比较窗口".to_string())),
+                    _ => return Err(WorkbenchError::Conflict("未打开重连比较窗口".to_string())),
                 };
                 let cmp = self
                     .document_store
@@ -665,7 +720,7 @@ impl WorkbenchStore {
             } => {
                 let token = match &self.active_modal {
                     Some(EditorModalProjection::ReconnectComparison(m)) => m.token.clone(),
-                    _ => return Err(WorkbenchError::Storage("未打开重连比较窗口".to_string())),
+                    _ => return Err(WorkbenchError::Conflict("未打开重连比较窗口".to_string())),
                 };
                 self.document_store
                     .resolve_comparison(&token, choice, &current_snapshot)
@@ -739,6 +794,103 @@ impl WorkbenchStore {
         }
     }
 
+    fn edit_selected_lighting(
+        &mut self,
+        zone: LightingZone,
+        edit: LightingEdit,
+        all_layers: bool,
+    ) -> Result<(), WorkbenchError> {
+        let (pid, lid) = self.require_selected_profile_and_layer()?;
+        self.edit_lighting(&pid, &lid, zone, &[edit], all_layers, true)
+    }
+
+    pub(crate) fn edit_lighting(
+        &mut self,
+        pid: &str,
+        lid: &str,
+        zone: LightingZone,
+        edits: &[LightingEdit],
+        all_layers: bool,
+        open_editor: bool,
+    ) -> Result<(), WorkbenchError> {
+        self.ensure_editable_target(pid, lid)?;
+        self.document_store
+            .update(|draft| {
+                ensure_layer_has_base_lighting(draft, pid, lid, all_layers)?;
+                for edit in edits {
+                    draft.edit_lighting(pid, lid, zone, edit.clone(), all_layers)?;
+                }
+                Ok(())
+            })
+            .map_err(WorkbenchError::Storage)?;
+        let preview_lid = self
+            .preview_layer_id()
+            .filter(|id| {
+                all_layers
+                    && self.document_store.draft.document.editable.graph.profiles[pid]
+                        .layer_order
+                        .iter()
+                        .any(|layer| layer == *id)
+            })
+            .unwrap_or(lid)
+            .to_owned();
+        let preview_err = edits
+            .iter()
+            .find_map(|edit| self.push_lighting_preview_edit(&preview_lid, zone, edit.clone()));
+        if open_editor {
+            self.lighting_apply_to_all_layers = all_layers;
+        }
+        self.finish_lighting_change(pid, lid, all_layers, open_editor, preview_err)
+    }
+
+    pub(crate) fn reset_layer_lighting(
+        &mut self,
+        pid: &str,
+        lid: &str,
+        open_editor: bool,
+    ) -> Result<(), WorkbenchError> {
+        self.ensure_editable_target(pid, lid)?;
+        self.document_store
+            .update(|draft| {
+                if draft.document.editable.source_refs.contains_key(lid) {
+                    draft.reset_lighting(lid)
+                } else {
+                    draft.mutate(|doc| {
+                        if let Some(layer) = doc.editable.graph.layers.get_mut(lid) {
+                            layer.lighting = None;
+                        }
+                        Ok(())
+                    })
+                }
+            })
+            .map_err(WorkbenchError::Storage)?;
+        let preview_err = self.sync_lighting_preview_for_layer(lid);
+        self.finish_lighting_change(pid, lid, false, open_editor, preview_err)
+    }
+
+    fn finish_lighting_change(
+        &mut self,
+        pid: &str,
+        lid: &str,
+        all_layers: bool,
+        open_editor: bool,
+        error: Option<String>,
+    ) -> Result<(), WorkbenchError> {
+        if open_editor
+            || (self.selected_profile_id() == Some(pid)
+                && (all_layers || self.selected_layer_id() == Some(lid))
+                && matches!(
+                    self.active_modal,
+                    Some(EditorModalProjection::LightingEditor(_))
+                ))
+        {
+            let proj = self.build_lighting_modal_projection(error)?;
+            self.active_modal = Some(EditorModalProjection::LightingEditor(proj));
+        }
+        self.commit_runtime_update();
+        Ok(())
+    }
+
     fn dispatch_mutating_editor_action(
         &mut self,
         action: EditorAction,
@@ -755,12 +907,13 @@ impl WorkbenchStore {
                         .graph
                         .actions
                         .get(&id)
-                        .ok_or_else(|| WorkbenchError::Storage("宏不存在".to_string()))?;
+                        .ok_or_else(|| WorkbenchError::NotFound("宏不存在".to_string()))?;
                     let ActionKind::LocalMacro { macro_sequence } =
-                        serde_json::from_value(act.payload.clone())
-                            .map_err(|_| WorkbenchError::Storage("不是有效的本地宏".to_string()))?
+                        serde_json::from_value(act.payload.clone()).map_err(|_| {
+                            WorkbenchError::InvalidInput("不是有效的本地宏".to_string())
+                        })?
                     else {
-                        return Err(WorkbenchError::Storage("不是有效的本地宏".to_string()));
+                        return Err(WorkbenchError::InvalidInput("不是有效的本地宏".to_string()));
                     };
                     let reference_summaries = self
                         .document_store
@@ -892,7 +1045,7 @@ impl WorkbenchStore {
                     modal.validation_error = Some(msg.clone());
                     self.active_modal = Some(EditorModalProjection::MacroEditor(modal));
                     self.commit_runtime_update();
-                    return Err(WorkbenchError::Storage(msg));
+                    return Err(WorkbenchError::Conflict(msg));
                 }
                 let events: Vec<MacroEvent> = modal.steps.iter().map(|s| s.event.clone()).collect();
                 let local_macro = LocalMacro {
@@ -903,7 +1056,7 @@ impl WorkbenchStore {
                     modal.validation_error = Some(err.clone());
                     self.active_modal = Some(EditorModalProjection::MacroEditor(modal));
                     self.commit_runtime_update();
-                    return Err(WorkbenchError::Storage(err));
+                    return Err(WorkbenchError::InvalidInput(err));
                 }
                 let trimmed_name = modal.name.trim();
                 let canonical_name = if modal.macro_id.is_none() && trimmed_name == "New Macro" {
@@ -1033,109 +1186,34 @@ impl WorkbenchStore {
                 zone,
                 effect,
                 all_layers,
-            } => {
-                let (pid, lid) = self.require_selected_profile_and_layer()?;
-                self.lighting_apply_to_all_layers = all_layers;
-                self.document_store
-                    .update(|draft| {
-                        ensure_layer_has_base_lighting(draft, &pid, &lid, all_layers)?;
-                        draft.edit_lighting(
-                            &pid,
-                            &lid,
-                            zone,
-                            LightingEdit::Effect(effect),
-                            all_layers,
-                        )
-                    })
-                    .map_err(WorkbenchError::Storage)?;
-                let preview_err =
-                    self.push_lighting_preview_edit(&lid, zone, LightingEdit::Effect(effect));
-                let proj = self.build_lighting_modal_projection(preview_err)?;
-                self.active_modal = Some(EditorModalProjection::LightingEditor(proj));
-                self.commit_runtime_update();
-                Ok(())
-            }
+            } => self.edit_selected_lighting(zone, LightingEdit::Effect(effect), all_layers),
             EditorAction::LightingEditBrightness {
                 zone,
                 brightness_percent,
                 all_layers,
-            } => {
-                let (pid, lid) = self.require_selected_profile_and_layer()?;
-                self.lighting_apply_to_all_layers = all_layers;
-                let clamped = brightness_percent.min(100);
-                self.document_store
-                    .update(|draft| {
-                        ensure_layer_has_base_lighting(draft, &pid, &lid, all_layers)?;
-                        draft.edit_lighting(
-                            &pid,
-                            &lid,
-                            zone,
-                            LightingEdit::Brightness(clamped),
-                            all_layers,
-                        )
-                    })
-                    .map_err(WorkbenchError::Storage)?;
-                let preview_err =
-                    self.push_lighting_preview_edit(&lid, zone, LightingEdit::Brightness(clamped));
-                let proj = self.build_lighting_modal_projection(preview_err)?;
-                self.active_modal = Some(EditorModalProjection::LightingEditor(proj));
-                self.commit_runtime_update();
-                Ok(())
-            }
+            } => self.edit_selected_lighting(
+                zone,
+                LightingEdit::Brightness(brightness_percent.min(100)),
+                all_layers,
+            ),
             EditorAction::LightingEditSpeed {
                 zone,
                 speed_percent,
                 all_layers,
-            } => {
-                let (pid, lid) = self.require_selected_profile_and_layer()?;
-                self.lighting_apply_to_all_layers = all_layers;
-                let clamped = speed_percent.min(100);
-                self.document_store
-                    .update(|draft| {
-                        ensure_layer_has_base_lighting(draft, &pid, &lid, all_layers)?;
-                        draft.edit_lighting(
-                            &pid,
-                            &lid,
-                            zone,
-                            LightingEdit::Speed(clamped),
-                            all_layers,
-                        )
-                    })
-                    .map_err(WorkbenchError::Storage)?;
-                let preview_err =
-                    self.push_lighting_preview_edit(&lid, zone, LightingEdit::Speed(clamped));
-                let proj = self.build_lighting_modal_projection(preview_err)?;
-                self.active_modal = Some(EditorModalProjection::LightingEditor(proj));
-                self.commit_runtime_update();
-                Ok(())
-            }
+            } => self.edit_selected_lighting(
+                zone,
+                LightingEdit::Speed(speed_percent.min(100)),
+                all_layers,
+            ),
             EditorAction::LightingEditMagic {
                 zone,
                 magic_percent,
                 all_layers,
-            } => {
-                let (pid, lid) = self.require_selected_profile_and_layer()?;
-                self.lighting_apply_to_all_layers = all_layers;
-                let clamped = magic_percent.min(100);
-                self.document_store
-                    .update(|draft| {
-                        ensure_layer_has_base_lighting(draft, &pid, &lid, all_layers)?;
-                        draft.edit_lighting(
-                            &pid,
-                            &lid,
-                            zone,
-                            LightingEdit::Magic(clamped),
-                            all_layers,
-                        )
-                    })
-                    .map_err(WorkbenchError::Storage)?;
-                let preview_err =
-                    self.push_lighting_preview_edit(&lid, zone, LightingEdit::Magic(clamped));
-                let proj = self.build_lighting_modal_projection(preview_err)?;
-                self.active_modal = Some(EditorModalProjection::LightingEditor(proj));
-                self.commit_runtime_update();
-                Ok(())
-            }
+            } => self.edit_selected_lighting(
+                zone,
+                LightingEdit::Magic(magic_percent.min(100)),
+                all_layers,
+            ),
             EditorAction::LightingEditColorHex {
                 zone,
                 color_hex,
@@ -1150,56 +1228,21 @@ impl WorkbenchStore {
                             self.active_modal = Some(EditorModalProjection::LightingEditor(proj));
                         }
                         self.commit_runtime_update();
-                        return Err(WorkbenchError::Storage(err));
+                        return Err(WorkbenchError::InvalidInput(err));
                     }
                 };
-                self.document_store
-                    .update(|draft| {
-                        ensure_layer_has_base_lighting(draft, &pid, &lid, all_layers)?;
-                        draft.edit_lighting(
-                            &pid,
-                            &lid,
-                            zone,
-                            LightingEdit::Color(rgb_u32),
-                            all_layers,
-                        )
-                    })
-                    .map_err(WorkbenchError::Storage)?;
-                let preview_err =
-                    self.push_lighting_preview_edit(&lid, zone, LightingEdit::Color(rgb_u32));
-                let proj = self.build_lighting_modal_projection(preview_err)?;
-                self.active_modal = Some(EditorModalProjection::LightingEditor(proj));
-                self.commit_runtime_update();
-                Ok(())
+                self.edit_lighting(
+                    &pid,
+                    &lid,
+                    zone,
+                    &[LightingEdit::Color(rgb_u32)],
+                    all_layers,
+                    true,
+                )
             }
             EditorAction::LightingResetLayer => {
-                let (_, lid) = self.require_selected_profile_and_layer()?;
-                let has_source = self
-                    .document_store
-                    .draft
-                    .document
-                    .editable
-                    .source_refs
-                    .contains_key(&lid);
-                self.document_store
-                    .update(|draft| {
-                        if has_source {
-                            draft.reset_lighting(&lid)
-                        } else {
-                            draft.mutate(|doc| {
-                                if let Some(layer) = doc.editable.graph.layers.get_mut(&lid) {
-                                    layer.lighting = None;
-                                }
-                                Ok(())
-                            })
-                        }
-                    })
-                    .map_err(WorkbenchError::Storage)?;
-                let preview_err = self.sync_lighting_preview_for_layer(&lid);
-                let proj = self.build_lighting_modal_projection(preview_err)?;
-                self.active_modal = Some(EditorModalProjection::LightingEditor(proj));
-                self.commit_runtime_update();
-                Ok(())
+                let (pid, lid) = self.require_selected_profile_and_layer()?;
+                self.reset_layer_lighting(&pid, &lid, true)
             }
             EditorAction::LightingBeginPreview => self.begin_lighting_preview(),
             EditorAction::OpenMultiEditor { multi_id } => {
@@ -1270,7 +1313,7 @@ impl WorkbenchStore {
                     modal.validation_error = Some(err.clone());
                     self.active_modal = Some(EditorModalProjection::MultiEditor(modal));
                     self.commit_runtime_update();
-                    return Err(WorkbenchError::Storage(err));
+                    return Err(WorkbenchError::InvalidInput(err));
                 }
                 let trimmed_name = modal.name.trim();
                 let canonical_name = if modal.multi_id.is_none() && trimmed_name == "New Multi" {
@@ -1412,14 +1455,14 @@ impl WorkbenchStore {
     fn take_macro_modal(&self) -> Result<MacroEditorModalProjection, WorkbenchError> {
         match &self.active_modal {
             Some(EditorModalProjection::MacroEditor(m)) => Ok(m.clone()),
-            _ => Err(WorkbenchError::Storage("未打开宏编辑器".to_string())),
+            _ => Err(WorkbenchError::Conflict("未打开宏编辑器".to_string())),
         }
     }
 
     fn take_multi_modal(&self) -> Result<MultiEditorModalProjection, WorkbenchError> {
         match &self.active_modal {
             Some(EditorModalProjection::MultiEditor(m)) => Ok(m.clone()),
-            _ => Err(WorkbenchError::Storage("未打开 Multi 编辑器".to_string())),
+            _ => Err(WorkbenchError::Conflict("未打开 Multi 编辑器".to_string())),
         }
     }
 
@@ -1452,6 +1495,8 @@ impl WorkbenchStore {
                 &l.underglow,
             )
         });
+        let preview_active =
+            self.lighting_preview_active && self.preview_layer_id() == Some(lid.as_str());
         Ok(LightingEditorModalProjection {
             profile_id: pid,
             layer_id: lid.clone(),
@@ -1461,8 +1506,12 @@ impl WorkbenchStore {
             has_lighting,
             backlight,
             underglow,
-            preview_active: self.lighting_preview_active,
-            preview_remaining_secs: self.lighting_preview_remaining_secs,
+            preview_active,
+            preview_remaining_secs: if preview_active {
+                self.lighting_preview_remaining_secs
+            } else {
+                0
+            },
             validation_error,
         })
     }
@@ -1500,11 +1549,13 @@ impl WorkbenchStore {
                 .graph
                 .actions
                 .get(&id)
-                .ok_or_else(|| WorkbenchError::Storage("Multi 动作不存在".to_string()))?;
+                .ok_or_else(|| WorkbenchError::NotFound("Multi 动作不存在".to_string()))?;
             let ActionKind::LocalMulti { multi } = serde_json::from_value(act.payload.clone())
-                .map_err(|_| WorkbenchError::Storage("不是有效的 Multi 动作".to_string()))?
+                .map_err(|_| WorkbenchError::InvalidInput("不是有效的 Multi 动作".to_string()))?
             else {
-                return Err(WorkbenchError::Storage("不是有效的 Multi 动作".to_string()));
+                return Err(WorkbenchError::InvalidInput(
+                    "不是有效的 Multi 动作".to_string(),
+                ));
             };
             let refs = [&multi.tap, &multi.double_tap, &multi.hold, &multi.tap_hold];
             let branches: [MultiBranchSlotProjection; 4] = std::array::from_fn(|idx| {
@@ -1628,7 +1679,7 @@ impl WorkbenchStore {
         match target {
             MultiBranchTarget::Macro { action_id } => {
                 if !graph_actions.contains_key(action_id) {
-                    return Err(WorkbenchError::Storage(format!(
+                    return Err(WorkbenchError::NotFound(format!(
                         "未找到引用的宏 {action_id}"
                     )));
                 }

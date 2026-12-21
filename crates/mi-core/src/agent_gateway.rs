@@ -29,7 +29,6 @@ use serde_json::{json, Map, Value};
 use crate::canvas::{CanvasAction, ControlSurfaceId};
 use crate::editors::{EditorAction, EditorModalProjection};
 use crate::header::HeaderAction;
-use crate::inspector::InspectorAction;
 use crate::lighting_arbiter::{sha256_hex, FourAppAgentPhase};
 use crate::session_strip::{
     AmbientColorPreset, LightingBrightnessPreset, LightingTimeoutPreset, SessionStripAction,
@@ -261,11 +260,11 @@ fn build_status_value(store: &WorkbenchStore) -> Value {
         "mode": "live",
         "document_revision": store.document_store.draft.revision,
         "host_revision": store.document_store.host_revision(),
-        "active_profile_id": store.resolved_active_profile_id_for_agent(),
-        "active_profile_name": sanitize_external_text(&store.active_profile_display_name_for_agent()).0,
+        "active_profile_id": store.resolved_active_profile_id(),
+        "active_profile_name": sanitize_external_text(&store.active_profile_display_name()).0,
         "selected_profile_id": store.selected_profile_id(),
         "selected_layer_id": store.selected_layer_id(),
-        "device_connected": store.device_session_connected_for_agent(),
+        "device_connected": store.device_session_connected(),
         "accessibility_trusted": proj.header.accessibility_trusted,
         "host_execution_enabled": store.document_store.host_execution_enabled(),
         "competing_input_app_running": proj.status_menu.competing_host_notice.is_some(),
@@ -283,7 +282,7 @@ fn build_profiles_section(store: &WorkbenchStore) -> Value {
     let doc = &store.document_store.draft.document;
     let graph = &doc.editable.graph;
     let proj = store.projection();
-    let active_id = store.resolved_active_profile_id_for_agent();
+    let active_id = store.resolved_active_profile_id();
     let selected_id = store.selected_profile_id();
     let quick_ids: BTreeSet<&str> = proj
         .sidebar
@@ -297,7 +296,7 @@ fn build_profiles_section(store: &WorkbenchStore) -> Value {
         .iter()
         .filter_map(|pid| {
             let profile = graph.profiles.get(pid)?;
-            let is_protected = store.is_protected_oai_profile_for_agent(pid);
+            let is_protected = store.is_protected_oai_profile(pid);
             let canonical = crate::sidebar::CanonicalAgent::from_profile_name(&profile.name);
             let display_name = canonical
                 .map(|a| a.display_name().to_string())
@@ -489,10 +488,10 @@ fn build_device_section(store: &WorkbenchStore) -> Value {
         .then(|| UntrustedExternalText::from_raw(&v070.device_name.name));
 
     json!({
-        "connected": store.device_session_connected_for_agent(),
+        "connected": store.device_session_connected(),
         "hardware_rpc_verified": store.hardware_rpc_verified,
         "summary": UntrustedExternalText::from_raw(&proj.device_summary),
-        "firmware_version": store.observed_firmware_version_for_agent().map(|v| sanitize_external_text(&v).0),
+        "firmware_version": store.observed_firmware_version().map(|v| sanitize_external_text(&v).0),
         "v070_supported": v070.supported,
         "v070_synced": v070.synced,
         "v070_busy": v070.busy,
@@ -547,7 +546,7 @@ fn handle_query(store: &WorkbenchStore, query: AgentQuery) -> AgentRpcResponse {
                     draft,
                     pid,
                     store.selected_profile_id(),
-                    store.resolved_active_profile_id_for_agent().as_deref(),
+                    store.resolved_active_profile_id().as_deref(),
                 ) {
                     Ok(value) => AgentRpcResponse::ok(value),
                     Err(err) => AgentRpcResponse::err(AgentErrorCode::NotFound, err, None),
@@ -661,13 +660,13 @@ fn handle_query(store: &WorkbenchStore, query: AgentQuery) -> AgentRpcResponse {
             AgentRpcResponse::ok(json!({
                 "document_revision": store.document_store.draft.revision,
                 "host_revision": store.document_store.host_revision(),
-                "device_connected": store.device_session_connected_for_agent(),
+                "device_connected": store.device_session_connected(),
                 "hardware_rpc_verified": store.hardware_rpc_verified,
                 "accessibility_trusted": proj.header.accessibility_trusted,
                 "host_execution_enabled": store.document_store.host_execution_enabled(),
                 "command_execution_enabled": store.document_store.command_execution_enabled(),
                 "competing_input_app_running": proj.status_menu.competing_host_notice.is_some(),
-                "firmware_version": store.observed_firmware_version_for_agent().map(|v| sanitize_external_text(&v).0),
+                "firmware_version": store.observed_firmware_version().map(|v| sanitize_external_text(&v).0),
                 "status_message": sanitize_external_text(store.status_message()).0,
                 "last_exported_diagnostics": last_diag,
                 "runtime_perf": store.runtime_perf_report(),
@@ -902,29 +901,24 @@ fn parse_lighting_preview(value: &Value) -> Option<LightingPreviewArg> {
 }
 
 fn map_workbench_error(err: WorkbenchError) -> AgentRpcResponse {
-    match err {
-        WorkbenchError::ProtectedLayerLocked => AgentRpcResponse::err(
-            AgentErrorCode::Conflict,
-            "protected native OAI layer is locked for editing",
-            None,
-        ),
-        other => {
-            let msg = redact_user_paths(&other.to_string());
-            let code = if msg.contains("不存在") || msg.contains("未知") {
-                AgentErrorCode::NotFound
-            } else if msg.contains("无法撤销")
-                || msg.contains("无法重做")
-                || msg.contains("最后一个")
-                || msg.contains("受保护")
-                || msg.contains("固件更新")
-            {
-                AgentErrorCode::Conflict
-            } else {
-                AgentErrorCode::RuntimeError
-            };
-            AgentRpcResponse::err(code, msg, None)
+    let code = match &err {
+        WorkbenchError::NotFound(_) => AgentErrorCode::NotFound,
+        WorkbenchError::Conflict(_) | WorkbenchError::ProtectedLayerLocked => {
+            AgentErrorCode::Conflict
         }
-    }
+        WorkbenchError::InvalidInput(_) => AgentErrorCode::InvalidRequest,
+        WorkbenchError::HardwareUnavailable(_) => AgentErrorCode::HardwareError,
+        WorkbenchError::Storage(_) | WorkbenchError::Routing(_) | WorkbenchError::Preset(_) => {
+            AgentErrorCode::RuntimeError
+        }
+    };
+    let message = match err {
+        WorkbenchError::ProtectedLayerLocked => {
+            "protected native OAI layer is locked for editing".into()
+        }
+        other => redact_user_paths(&other.to_string()),
+    };
+    AgentRpcResponse::err(code, message, None)
 }
 
 struct PreparedIntent {
@@ -1047,11 +1041,7 @@ struct LightingChanges {
     session_sa_rgb_sync: Option<bool>,
     zone: LightingZone,
     all_layers: bool,
-    effect: Option<LightingEffect>,
-    brightness_percent: Option<u8>,
-    speed_percent: Option<u8>,
-    magic_percent: Option<u8>,
-    color_hex: Option<String>,
+    edits: Vec<LightingEdit>,
     preview: Option<LightingPreviewArg>,
 }
 
@@ -1094,20 +1084,7 @@ fn resolve_target_profile_and_layer(
     };
     let lid = match explicit_lid {
         Some(l) => {
-            if !graph.layers.contains_key(&l) {
-                return Err(AgentRpcResponse::err(
-                    AgentErrorCode::NotFound,
-                    format!("layer not found: {l}"),
-                    None,
-                ));
-            }
-            if !profile.layer_order.iter().any(|id| id == &l) {
-                return Err(AgentRpcResponse::err(
-                    AgentErrorCode::InvalidRequest,
-                    format!("layer {l} does not belong to target profile {pid}"),
-                    None,
-                ));
-            }
+            store.check_layer(&pid, &l).map_err(map_workbench_error)?;
             l
         }
         None => if store.selected_profile_id() == Some(pid.as_str()) {
@@ -1125,34 +1102,8 @@ fn resolve_target_profile_and_layer(
     Ok((pid, lid))
 }
 
-fn ensure_layer_not_protected(
-    store: &WorkbenchStore,
-    layer_id: &str,
-) -> Result<(), AgentRpcResponse> {
-    if store
-        .document_store
-        .draft
-        .document
-        .is_protected_oai_layer(layer_id)
-    {
-        return Err(AgentRpcResponse::err(
-            AgentErrorCode::Conflict,
-            "protected native OAI layer is locked for editing",
-            None,
-        ));
-    }
-    Ok(())
-}
-
 fn validate_document_name(name: &str) -> Result<(), AgentRpcResponse> {
-    if name.trim().is_empty() || name.len() > 256 {
-        return Err(AgentRpcResponse::err(
-            AgentErrorCode::InvalidRequest,
-            "name must be 1..=256 bytes and not blank",
-            None,
-        ));
-    }
-    Ok(())
+    WorkbenchStore::validate_document_name(name).map_err(map_workbench_error)
 }
 
 fn optional_document_name(
@@ -1181,7 +1132,9 @@ fn validate_layer_lighting_edits(
     changes: &LightingChanges,
 ) -> Result<Lighting, AgentRpcResponse> {
     let doc = &store.document_store.draft.document;
-    ensure_layer_not_protected(store, lid)?;
+    store
+        .ensure_editable_target(pid, lid)
+        .map_err(map_workbench_error)?;
     let profile = doc.editable.graph.profiles.get(pid).ok_or_else(|| {
         AgentRpcResponse::err(AgentErrorCode::NotFound, "profile not found", None)
     })?;
@@ -1200,32 +1153,10 @@ fn validate_layer_lighting_edits(
         let mut simulated = doc
             .lighting(target_lid)
             .unwrap_or_else(|_| Lighting::creator_micro_2_defaults());
-        if let Some(effect) = changes.effect {
+        for edit in &changes.edits {
             simulated
-                .edit(changes.zone, LightingEdit::Effect(effect))
-                .map_err(|e| AgentRpcResponse::err(AgentErrorCode::InvalidRequest, e, None))?;
-        }
-        if let Some(bp) = changes.brightness_percent {
-            simulated
-                .edit(changes.zone, LightingEdit::Brightness(bp.min(100)))
-                .map_err(|e| AgentRpcResponse::err(AgentErrorCode::InvalidRequest, e, None))?;
-        }
-        if let Some(sp) = changes.speed_percent {
-            simulated
-                .edit(changes.zone, LightingEdit::Speed(sp.min(100)))
-                .map_err(|e| AgentRpcResponse::err(AgentErrorCode::InvalidRequest, e, None))?;
-        }
-        if let Some(mp) = changes.magic_percent {
-            simulated
-                .edit(changes.zone, LightingEdit::Magic(mp.min(100)))
-                .map_err(|e| AgentRpcResponse::err(AgentErrorCode::InvalidRequest, e, None))?;
-        }
-        if let Some(hex) = changes.color_hex.as_deref() {
-            let rgb = color_from_hex(hex)
-                .map_err(|e| AgentRpcResponse::err(AgentErrorCode::InvalidRequest, e, None))?;
-            simulated
-                .edit(changes.zone, LightingEdit::Color(rgb))
-                .map_err(|e| AgentRpcResponse::err(AgentErrorCode::InvalidRequest, e, None))?;
+                .edit(changes.zone, edit.clone())
+                .map_err(|e| map_workbench_error(WorkbenchError::InvalidInput(e)))?;
         }
         if target_lid == lid {
             target_lighting = Some(simulated);
@@ -1235,11 +1166,14 @@ fn validate_layer_lighting_edits(
 }
 
 fn prepare_intent(
-    store: &mut WorkbenchStore,
+    store: &WorkbenchStore,
     tier: AllowTier,
     intent: &str,
     args: &Map<String, Value>,
 ) -> Result<PreparedIntent, AgentRpcResponse> {
+    store
+        .ensure_controls_available()
+        .map_err(map_workbench_error)?;
     let graph = &store.document_store.draft.document.editable.graph;
     match intent {
         "switch_profile" => {
@@ -1430,7 +1364,9 @@ fn prepare_intent(
             let name = require_str(args, "name")?.to_string();
             validate_document_name(&name)?;
             let (profile_id, layer_id) = resolve_target_profile_and_layer(store, args, false)?;
-            ensure_layer_not_protected(store, &layer_id)?;
+            store
+                .ensure_editable_target(&profile_id, &layer_id)
+                .map_err(map_workbench_error)?;
             Ok(PreparedIntent {
                 tier,
                 target_fingerprint: format!("rename_layer:{profile_id}:{layer_id}:{name}"),
@@ -1450,7 +1386,9 @@ fn prepare_intent(
         "duplicate_layer" => {
             let explicit_name = optional_document_name(args, "name")?;
             let (profile_id, layer_id) = resolve_target_profile_and_layer(store, args, false)?;
-            ensure_layer_not_protected(store, &layer_id)?;
+            store
+                .ensure_editable_target(&profile_id, &layer_id)
+                .map_err(map_workbench_error)?;
             if explicit_name.is_none() {
                 let src_layer_name = graph
                     .layers
@@ -1480,14 +1418,8 @@ fn prepare_intent(
         "bind_slot_action" => {
             let action_id = require_str(args, "action_id")?.to_string();
             let resolved = store
-                .resolve_action_by_id_for_agent(&action_id)
-                .map_err(|_| {
-                    AgentRpcResponse::err(
-                        AgentErrorCode::NotFound,
-                        format!("unknown action_id: {action_id}"),
-                        None,
-                    )
-                })?;
+                .resolve_action_by_id(&action_id)
+                .map_err(map_workbench_error)?;
             if is_denied_slot_action(&resolved) {
                 return Err(AgentRpcResponse::err(
                     AgentErrorCode::PolicyDenied,
@@ -1502,7 +1434,9 @@ fn prepare_intent(
                 ));
             }
             let (profile_id, layer_id) = resolve_target_profile_and_layer(store, args, false)?;
-            ensure_layer_not_protected(store, &layer_id)?;
+            store
+                .ensure_editable_target(&profile_id, &layer_id)
+                .map_err(map_workbench_error)?;
             let slot = optional_u32(args, "slot")?;
             if let Some(s) = slot {
                 if s >= 20 {
@@ -1532,7 +1466,7 @@ fn prepare_intent(
                     "action": "bind_slot_action",
                     "profile_id": profile_id,
                     "layer_id": layer_id,
-                    "slot": slot.or_else(|| store.selected_binding_slot()),
+                    "slot": store.resolve_slot_target(&layer_id,slot,surface).map_err(map_workbench_error)?.0,
                     "surface": surface,
                     "action_id": action_id,
                     "action_name": sanitize_external_text(&resolved.name).0,
@@ -1548,7 +1482,9 @@ fn prepare_intent(
         }
         "unbind_slot" => {
             let (profile_id, layer_id) = resolve_target_profile_and_layer(store, args, false)?;
-            ensure_layer_not_protected(store, &layer_id)?;
+            store
+                .ensure_editable_target(&profile_id, &layer_id)
+                .map_err(map_workbench_error)?;
             let slot = optional_u32(args, "slot")?;
             if let Some(s) = slot {
                 if s >= 20 {
@@ -1576,7 +1512,7 @@ fn prepare_intent(
                     "action": "unbind_slot",
                     "profile_id": profile_id,
                     "layer_id": layer_id,
-                    "slot": slot.or_else(|| store.selected_binding_slot()),
+                    "slot": store.resolve_slot_target(&layer_id,slot,surface).map_err(map_workbench_error)?.0,
                     "surface": surface,
                 }),
                 plan: IntentPlan::UnbindSlot {
@@ -1658,15 +1594,23 @@ fn prepare_intent(
             let brightness_percent = optional_u8(args, "brightness_percent")?;
             let speed_percent = optional_u8(args, "speed_percent")?;
             let magic_percent = optional_u8(args, "magic_percent")?;
-            let color_hex = optional_str(args, "color_hex")?.map(str::to_owned);
-            if let Some(hex) = color_hex.as_deref() {
-                if mi_model::lighting::color_from_hex(hex).is_err() {
-                    return Err(AgentRpcResponse::err(
-                        AgentErrorCode::InvalidRequest,
-                        format!("invalid color_hex: {hex}"),
-                        None,
-                    ));
-                }
+            let mut edits = Vec::new();
+            if let Some(v) = effect {
+                edits.push(LightingEdit::Effect(v));
+            }
+            if let Some(v) = brightness_percent {
+                edits.push(LightingEdit::Brightness(v.min(100)));
+            }
+            if let Some(v) = speed_percent {
+                edits.push(LightingEdit::Speed(v.min(100)));
+            }
+            if let Some(v) = magic_percent {
+                edits.push(LightingEdit::Magic(v.min(100)));
+            }
+            if let Some(hex) = optional_str(args, "color_hex")? {
+                let color = color_from_hex(hex)
+                    .map_err(|e| map_workbench_error(WorkbenchError::InvalidInput(e)))?;
+                edits.push(LightingEdit::Color(color));
             }
             let preview = match args.get("preview") {
                 None | Some(Value::Null) => None,
@@ -1687,11 +1631,7 @@ fn prepare_intent(
                 || brightness.is_some()
                 || timeout.is_some()
                 || session_sa_rgb_sync.is_some()
-                || effect.is_some()
-                || brightness_percent.is_some()
-                || speed_percent.is_some()
-                || magic_percent.is_some()
-                || color_hex.is_some()
+                || !edits.is_empty()
                 || preview.is_some();
             if !any_change {
                 return Err(AgentRpcResponse::err(
@@ -1714,38 +1654,25 @@ fn prepare_intent(
                 session_sa_rgb_sync,
                 zone,
                 all_layers,
-                effect,
-                brightness_percent,
-                speed_percent,
-                magic_percent,
-                color_hex,
+                edits,
                 preview,
             };
             store
-                .require_awake_for_agent()
+                .ensure_lighting_available()
                 .map_err(map_workbench_error)?;
-            if store.is_firmware_update_reserved_for_agent() {
-                return Err(AgentRpcResponse::err(
-                    AgentErrorCode::Conflict,
-                    "firmware update is reserving the device",
-                    None,
-                ));
-            }
-            let has_layer_edit = changes.effect.is_some()
-                || changes.brightness_percent.is_some()
-                || changes.speed_percent.is_some()
-                || changes.magic_percent.is_some()
-                || changes.color_hex.is_some();
+            let has_layer_edit = !changes.edits.is_empty();
             let wants_layer_preview =
                 matches!(changes.preview, Some(LightingPreviewArg::BeginLayer));
-            if (changes.session_sa_rgb_sync.is_some() || has_layer_edit)
-                && store.is_document_store_blocked_for_agent()
-            {
-                return Err(AgentRpcResponse::err(
-                    AgentErrorCode::Conflict,
-                    "local document is blocked and read-only",
-                    None,
-                ));
+            if changes.session_sa_rgb_sync.is_some() {
+                store
+                    .document_store
+                    .ensure_writable()
+                    .map_err(map_workbench_error)?;
+                store
+                    .document_store
+                    .host_store()
+                    .favorite_actions()
+                    .map_err(|e| map_workbench_error(WorkbenchError::Conflict(e)))?;
             }
             if (has_layer_edit || wants_layer_preview) && has_transactional_modal(store) {
                 return Err(AgentRpcResponse::err(
@@ -1763,15 +1690,8 @@ fn prepare_intent(
                 };
                 if wants_layer_preview {
                     store
-                        .can_begin_lighting_preview_for_agent(&lid, simulated_lighting.as_ref())
-                        .map_err(|err| match err {
-                            WorkbenchError::ProtectedLayerLocked => map_workbench_error(err),
-                            other => AgentRpcResponse::err(
-                                AgentErrorCode::HardwareError,
-                                redact_user_paths(&other.to_string()),
-                                None,
-                            ),
-                        })?;
+                        .preflight_lighting_preview(&pid, &lid, simulated_lighting.as_ref())
+                        .map_err(map_workbench_error)?;
                 }
                 changes.target_profile_id = Some(pid);
                 changes.target_layer_id = Some(lid);
@@ -1780,16 +1700,17 @@ fn prepare_intent(
                 changes.preview,
                 Some(LightingPreviewArg::TestPhase(_) | LightingPreviewArg::ClearAll)
             ) {
-                let post_profile = changes
-                    .target_profile_id
-                    .as_deref()
-                    .or_else(|| store.selected_profile_id());
-                let post_layer = changes
-                    .target_layer_id
-                    .as_deref()
-                    .or_else(|| store.selected_layer_id());
-                if store
-                    .is_active_lighting_protected_with_selection_for_agent(post_profile, post_layer)
+                if store.is_active_lighting_protected()
+                    || store.lighting_protected_at(
+                        changes
+                            .target_profile_id
+                            .clone()
+                            .or_else(|| store.selected_profile_id().map(str::to_owned)),
+                        changes
+                            .target_layer_id
+                            .clone()
+                            .or_else(|| store.selected_layer_id().map(str::to_owned)),
+                    )
                 {
                     return Err(AgentRpcResponse::err(
                         AgentErrorCode::Conflict,
@@ -1894,7 +1815,7 @@ fn prepare_intent(
             target_fingerprint: "refresh_device".into(),
             preview: json!({
                 "action": "refresh_device",
-                "v070_connected": store.has_active_v070_device_for_agent(),
+                "v070_connected": matches!(store.device_refresh_command(),WorkbenchCommand::V070Hardware(_)),
             }),
             plan: IntentPlan::RefreshDevice,
         }),
@@ -1913,6 +1834,11 @@ fn prepare_intent(
                     None,
                 ));
             };
+            if store.selected_profile_id() == Some(&profile_id) && store.active_modal().is_some() {
+                return Err(map_workbench_error(WorkbenchError::Conflict(
+                    "cannot delete an in-use profile".into(),
+                )));
+            }
             Ok(PreparedIntent {
                 tier,
                 target_fingerprint: format!("delete_profile:{profile_id}"),
@@ -1927,12 +1853,19 @@ fn prepare_intent(
         }
         "delete_layer" => {
             let (profile_id, layer_id) = resolve_target_profile_and_layer(store, args, false)?;
-            ensure_layer_not_protected(store, &layer_id)?;
+            store
+                .ensure_editable_target(&profile_id, &layer_id)
+                .map_err(map_workbench_error)?;
             let layer_name = graph
                 .layers
                 .get(&layer_id)
                 .map(|l| sanitize_external_text(&l.name).0)
                 .unwrap_or_default();
+            if store.selected_layer_id() == Some(&layer_id) && store.active_modal().is_some() {
+                return Err(map_workbench_error(WorkbenchError::Conflict(
+                    "cannot delete an in-use layer".into(),
+                )));
+            }
             Ok(PreparedIntent {
                 tier,
                 target_fingerprint: format!("delete_layer:{profile_id}:{layer_id}"),
@@ -1963,6 +1896,13 @@ fn prepare_intent(
                     None,
                 ));
             };
+            if !summary.references.is_empty()
+                || matches!(store.active_modal(),Some(EditorModalProjection::MacroEditor(m)) if m.macro_id.as_ref() == Some(&macro_id))
+            {
+                return Err(map_workbench_error(WorkbenchError::Conflict(
+                    "cannot delete an in-use macro".into(),
+                )));
+            }
             Ok(PreparedIntent {
                 tier,
                 target_fingerprint: format!("delete_macro:{macro_id}"),
@@ -1989,6 +1929,13 @@ fn prepare_intent(
                     None,
                 ));
             };
+            if !summary.references.is_empty()
+                || matches!(store.active_modal(),Some(EditorModalProjection::MultiEditor(m)) if m.multi_id.as_ref() == Some(&multi_id))
+            {
+                return Err(map_workbench_error(WorkbenchError::Conflict(
+                    "cannot delete an in-use multi".into(),
+                )));
+            }
             Ok(PreparedIntent {
                 tier,
                 target_fingerprint: format!("delete_multi:{multi_id}"),
@@ -2020,7 +1967,9 @@ fn prepare_intent(
         }
         "restore_default_layout" => {
             let (profile_id, layer_id) = resolve_target_profile_and_layer(store, args, false)?;
-            ensure_layer_not_protected(store, &layer_id)?;
+            store
+                .ensure_editable_target(&profile_id, &layer_id)
+                .map_err(map_workbench_error)?;
             Ok(PreparedIntent {
                 tier,
                 target_fingerprint: format!("restore_default_layout:{profile_id}:{layer_id}"),
@@ -2044,7 +1993,9 @@ fn prepare_intent(
                 ));
             }
             let (profile_id, layer_id) = resolve_target_profile_and_layer(store, args, false)?;
-            ensure_layer_not_protected(store, &layer_id)?;
+            store
+                .ensure_editable_target(&profile_id, &layer_id)
+                .map_err(map_workbench_error)?;
             Ok(PreparedIntent {
                 tier,
                 target_fingerprint: format!("reset_layer_lighting:{profile_id}:{layer_id}"),
@@ -2135,7 +2086,7 @@ fn handle_act(store: &mut WorkbenchStore, req: AgentActRequest, now: Instant) ->
         Err(resp) => return resp,
     };
 
-    let active_profile_id = store.resolved_active_profile_id_for_agent();
+    let active_profile_id = store.resolved_active_profile_id();
     if prepared.tier == AllowTier::ConfirmRequired {
         let binding = ConfirmBinding {
             intent: intent.clone(),
@@ -2217,7 +2168,7 @@ fn handle_act(store: &mut WorkbenchStore, req: AgentActRequest, now: Instant) ->
             "intent": intent,
             "document_revision": store.document_store.draft.revision,
             "host_revision": store.document_store.host_revision(),
-            "active_profile_id": store.resolved_active_profile_id_for_agent(),
+            "active_profile_id": store.resolved_active_profile_id(),
             "selected_profile_id": store.selected_profile_id(),
             "selected_layer_id": store.selected_layer_id(),
             "selected_binding_slot": store.selected_binding_slot(),
@@ -2227,29 +2178,24 @@ fn handle_act(store: &mut WorkbenchStore, req: AgentActRequest, now: Instant) ->
     }
 }
 
-fn select_layer_and_slot_if_requested(
+fn create_profile(
     store: &mut WorkbenchStore,
-    layer_id: Option<String>,
-    slot: Option<u32>,
-    surface: Option<ControlSurfaceId>,
-) -> Result<(), AgentRpcResponse> {
-    if let Some(lid) = layer_id {
-        store
-            .dispatch_command(WorkbenchCommand::Canvas(CanvasAction::SelectLayer(lid)))
-            .map_err(map_workbench_error)?;
-    }
-    if let Some(surf) = surface {
-        store
-            .dispatch_command(WorkbenchCommand::Canvas(CanvasAction::SelectSurface(surf)))
-            .map_err(map_workbench_error)?;
-    } else if let Some(slot_idx) = slot {
-        store
-            .dispatch_command(WorkbenchCommand::Canvas(CanvasAction::SelectLogicalSlot(
-                slot_idx,
-            )))
-            .map_err(map_workbench_error)?;
-    }
-    Ok(())
+    command: ProfileCommand,
+) -> Result<Value, AgentRpcResponse> {
+    let id = store
+        .mutate_profile(command, false)
+        .map_err(map_workbench_error)?
+        .ok_or_else(|| {
+            AgentRpcResponse::err(
+                AgentErrorCode::RuntimeError,
+                "missing created profile",
+                None,
+            )
+        })?;
+    let layer = store.document_store.draft.document.editable.graph.profiles[&id]
+        .layer_order
+        .first();
+    Ok(json!({"created_profile_id":id,"created_layer_id":layer}))
 }
 
 fn execute_plan(store: &mut WorkbenchStore, plan: IntentPlan) -> Result<Value, AgentRpcResponse> {
@@ -2287,103 +2233,67 @@ fn execute_plan(store: &mut WorkbenchStore, plan: IntentPlan) -> Result<Value, A
             Ok(json!({ "layer_id": layer_id }))
         }
         IntentPlan::SelectSlot { slot, surface } => {
-            select_layer_and_slot_if_requested(store, None, slot, surface)?;
+            if let Some(action) = surface
+                .map(CanvasAction::SelectSurface)
+                .or_else(|| slot.map(CanvasAction::SelectLogicalSlot))
+            {
+                store
+                    .dispatch_command(WorkbenchCommand::Canvas(action))
+                    .map_err(map_workbench_error)?;
+            }
             Ok(json!({
                 "selected_surface": store.projection().canvas.selected_surface,
                 "selected_slot": store.selected_binding_slot(),
             }))
         }
         IntentPlan::CreateProfile { name } => {
-            store
-                .dispatch_command(WorkbenchCommand::Sidebar(SidebarAction::Profile(
-                    ProfileCommand::Create { name },
-                )))
-                .map_err(map_workbench_error)?;
-            Ok(json!({ "created_profile_id": store.selected_profile_id() }))
+            create_profile(store, ProfileCommand::Create { name })
+        }
+        IntentPlan::DuplicateProfile { profile_id, name } => {
+            create_profile(store, ProfileCommand::Duplicate { profile_id, name })
         }
         IntentPlan::RenameProfile { profile_id, name } => {
             store
-                .dispatch_command(WorkbenchCommand::Sidebar(SidebarAction::Profile(
+                .mutate_profile(
                     ProfileCommand::Rename {
                         profile_id: profile_id.clone(),
                         name,
                     },
-                )))
+                    false,
+                )
                 .map_err(map_workbench_error)?;
-            Ok(json!({ "profile_id": profile_id }))
-        }
-        IntentPlan::DuplicateProfile { profile_id, name } => {
-            store
-                .dispatch_command(WorkbenchCommand::Sidebar(SidebarAction::Profile(
-                    ProfileCommand::Duplicate { profile_id, name },
-                )))
-                .map_err(map_workbench_error)?;
-            Ok(json!({ "created_profile_id": store.selected_profile_id() }))
+            Ok(json!({"profile_id":profile_id}))
         }
         IntentPlan::CreateLayer { profile_id, name } => {
-            if let Some(pid) = profile_id {
-                store
-                    .dispatch_command(WorkbenchCommand::Sidebar(SidebarAction::BrowseProfile(pid)))
-                    .map_err(map_workbench_error)?;
-            }
-            store
-                .dispatch_command(WorkbenchCommand::Inspector(
-                    InspectorAction::CreateCustomLayer { name },
-                ))
+            let pid = profile_id
+                .or_else(|| store.selected_profile_id().map(str::to_owned))
+                .ok_or_else(|| {
+                    map_workbench_error(WorkbenchError::NotFound("no profile selected".into()))
+                })?;
+            let created = store
+                .create_layer(&pid, false, &name)
                 .map_err(map_workbench_error)?;
-            Ok(json!({ "created_layer_id": store.selected_layer_id() }))
+            Ok(json!({"created_layer_id":created}))
         }
         IntentPlan::RenameLayer {
             profile_id,
             layer_id,
             name,
         } => {
-            if store.selected_profile_id() != Some(profile_id.as_str()) {
-                store
-                    .dispatch_command(WorkbenchCommand::Sidebar(SidebarAction::BrowseProfile(
-                        profile_id,
-                    )))
-                    .map_err(map_workbench_error)?;
-            }
-            if store.selected_layer_id() != Some(layer_id.as_str()) {
-                store
-                    .dispatch_command(WorkbenchCommand::Canvas(CanvasAction::SelectLayer(
-                        layer_id,
-                    )))
-                    .map_err(map_workbench_error)?;
-            }
             store
-                .dispatch_command(WorkbenchCommand::Inspector(
-                    InspectorAction::RenameSelectedLayer { name },
-                ))
+                .rename_layer(&profile_id, &layer_id, &name)
                 .map_err(map_workbench_error)?;
-            Ok(json!({ "layer_id": store.selected_layer_id() }))
+            Ok(json!({"layer_id":layer_id}))
         }
         IntentPlan::DuplicateLayer {
             profile_id,
             layer_id,
             name,
         } => {
-            if store.selected_profile_id() != Some(profile_id.as_str()) {
-                store
-                    .dispatch_command(WorkbenchCommand::Sidebar(SidebarAction::BrowseProfile(
-                        profile_id,
-                    )))
-                    .map_err(map_workbench_error)?;
-            }
-            if store.selected_layer_id() != Some(layer_id.as_str()) {
-                store
-                    .dispatch_command(WorkbenchCommand::Canvas(CanvasAction::SelectLayer(
-                        layer_id,
-                    )))
-                    .map_err(map_workbench_error)?;
-            }
-            store
-                .dispatch_command(WorkbenchCommand::Inspector(
-                    InspectorAction::DuplicateSelectedLayer { name },
-                ))
+            let created = store
+                .duplicate_layer(&profile_id, false, &layer_id, &name)
                 .map_err(map_workbench_error)?;
-            Ok(json!({ "created_layer_id": store.selected_layer_id() }))
+            Ok(json!({"created_layer_id":created}))
         }
         IntentPlan::BindSlotAction {
             profile_id,
@@ -2392,25 +2302,10 @@ fn execute_plan(store: &mut WorkbenchStore, plan: IntentPlan) -> Result<Value, A
             surface,
             action_id,
         } => {
-            if store.selected_profile_id() != Some(profile_id.as_str()) {
-                store
-                    .dispatch_command(WorkbenchCommand::Sidebar(SidebarAction::BrowseProfile(
-                        profile_id,
-                    )))
-                    .map_err(map_workbench_error)?;
-            }
-            let target_layer =
-                (store.selected_layer_id() != Some(layer_id.as_str())).then_some(layer_id);
-            select_layer_and_slot_if_requested(store, target_layer, slot, surface)?;
-            store
-                .dispatch_command(WorkbenchCommand::Inspector(
-                    InspectorAction::AssignCatalogAction(action_id.clone()),
-                ))
+            let slot = store
+                .set_slot_action(&profile_id, &layer_id, slot, surface, Some(&action_id))
                 .map_err(map_workbench_error)?;
-            Ok(json!({
-                "action_id": action_id,
-                "slot": store.selected_binding_slot(),
-            }))
+            Ok(json!({"action_id":action_id,"slot":slot}))
         }
         IntentPlan::UnbindSlot {
             profile_id,
@@ -2418,22 +2313,10 @@ fn execute_plan(store: &mut WorkbenchStore, plan: IntentPlan) -> Result<Value, A
             slot,
             surface,
         } => {
-            if store.selected_profile_id() != Some(profile_id.as_str()) {
-                store
-                    .dispatch_command(WorkbenchCommand::Sidebar(SidebarAction::BrowseProfile(
-                        profile_id,
-                    )))
-                    .map_err(map_workbench_error)?;
-            }
-            let target_layer =
-                (store.selected_layer_id() != Some(layer_id.as_str())).then_some(layer_id);
-            select_layer_and_slot_if_requested(store, target_layer, slot, surface)?;
-            store
-                .dispatch_command(WorkbenchCommand::Inspector(
-                    InspectorAction::UnassignSelectedSlot,
-                ))
+            let slot = store
+                .set_slot_action(&profile_id, &layer_id, slot, surface, None)
                 .map_err(map_workbench_error)?;
-            Ok(json!({ "slot": store.selected_binding_slot() }))
+            Ok(json!({"slot":slot}))
         }
         IntentPlan::SetLighting(changes) => {
             if let Some(enabled) = changes.session_sa_rgb_sync {
@@ -2499,99 +2382,24 @@ fn execute_plan(store: &mut WorkbenchStore, plan: IntentPlan) -> Result<Value, A
                     ))
                     .map_err(map_workbench_error)?;
             }
-            let has_layer_edit = changes.effect.is_some()
-                || changes.brightness_percent.is_some()
-                || changes.speed_percent.is_some()
-                || changes.magic_percent.is_some()
-                || changes.color_hex.is_some();
-            let wants_layer_preview =
-                matches!(changes.preview, Some(LightingPreviewArg::BeginLayer));
-            if has_layer_edit || wants_layer_preview {
-                store.preserve_modal_around(|store| -> Result<(), AgentRpcResponse> {
-                    if let Some(pid) = changes.target_profile_id.as_deref() {
-                        if store.selected_profile_id() != Some(pid) {
-                            store
-                                .dispatch_command(WorkbenchCommand::Sidebar(
-                                    SidebarAction::BrowseProfile(pid.to_string()),
-                                ))
-                                .map_err(map_workbench_error)?;
-                        }
-                    }
-                    if let Some(lid) = changes.target_layer_id.as_deref() {
-                        if store.selected_layer_id() != Some(lid) {
-                            store
-                                .dispatch_command(WorkbenchCommand::Canvas(
-                                    CanvasAction::SelectLayer(lid.to_string()),
-                                ))
-                                .map_err(map_workbench_error)?;
-                        }
-                    }
-                    if has_layer_edit {
-                        if let Some(effect) = changes.effect {
-                            store
-                                .dispatch_command(WorkbenchCommand::Editor(
-                                    EditorAction::LightingEditEffect {
-                                        zone: changes.zone,
-                                        effect,
-                                        all_layers: changes.all_layers,
-                                    },
-                                ))
-                                .map_err(map_workbench_error)?;
-                        }
-                        if let Some(brightness_percent) = changes.brightness_percent {
-                            store
-                                .dispatch_command(WorkbenchCommand::Editor(
-                                    EditorAction::LightingEditBrightness {
-                                        zone: changes.zone,
-                                        brightness_percent,
-                                        all_layers: changes.all_layers,
-                                    },
-                                ))
-                                .map_err(map_workbench_error)?;
-                        }
-                        if let Some(speed_percent) = changes.speed_percent {
-                            store
-                                .dispatch_command(WorkbenchCommand::Editor(
-                                    EditorAction::LightingEditSpeed {
-                                        zone: changes.zone,
-                                        speed_percent,
-                                        all_layers: changes.all_layers,
-                                    },
-                                ))
-                                .map_err(map_workbench_error)?;
-                        }
-                        if let Some(magic_percent) = changes.magic_percent {
-                            store
-                                .dispatch_command(WorkbenchCommand::Editor(
-                                    EditorAction::LightingEditMagic {
-                                        zone: changes.zone,
-                                        magic_percent,
-                                        all_layers: changes.all_layers,
-                                    },
-                                ))
-                                .map_err(map_workbench_error)?;
-                        }
-                        if let Some(color_hex) = changes.color_hex {
-                            store
-                                .dispatch_command(WorkbenchCommand::Editor(
-                                    EditorAction::LightingEditColorHex {
-                                        zone: changes.zone,
-                                        color_hex,
-                                        all_layers: changes.all_layers,
-                                    },
-                                ))
-                                .map_err(map_workbench_error)?;
-                        }
-                    }
-                    if wants_layer_preview {
-                        store
-                            .dispatch_command(WorkbenchCommand::Editor(
-                                EditorAction::LightingBeginPreview,
-                            ))
-                            .map_err(map_workbench_error)?;
-                    }
-                    Ok(())
-                })?;
+            if let (Some(pid), Some(lid)) = (&changes.target_profile_id, &changes.target_layer_id) {
+                if !changes.edits.is_empty() {
+                    store
+                        .edit_lighting(
+                            pid,
+                            lid,
+                            changes.zone,
+                            &changes.edits,
+                            changes.all_layers,
+                            false,
+                        )
+                        .map_err(map_workbench_error)?;
+                }
+                if matches!(changes.preview, Some(LightingPreviewArg::BeginLayer)) {
+                    store
+                        .start_layer_preview(pid, lid, false)
+                        .map_err(map_workbench_error)?;
+                }
             }
             if let Some(preview) = changes.preview {
                 match preview {
@@ -2688,15 +2496,9 @@ fn execute_plan(store: &mut WorkbenchStore, plan: IntentPlan) -> Result<Value, A
             }))
         }
         IntentPlan::RefreshDevice => {
-            if store.has_active_v070_device_for_agent() {
-                store
-                    .dispatch_command(WorkbenchCommand::V070Hardware(V070HardwareAction::Refresh))
-                    .map_err(map_workbench_error)?;
-            } else {
-                store
-                    .dispatch_command(WorkbenchCommand::Device(DeviceWorkflowAction::ReadIdentity))
-                    .map_err(map_workbench_error)?;
-            }
+            store
+                .dispatch_command(store.device_refresh_command())
+                .map_err(map_workbench_error)?;
             Ok(build_device_section(store))
         }
         IntentPlan::ExportDiagnostics => {
@@ -2713,7 +2515,7 @@ fn execute_plan(store: &mut WorkbenchStore, plan: IntentPlan) -> Result<Value, A
             Ok(json!({
                 "basename": basename,
                 "redacted_path": redact_user_paths(raw),
-                "device_connected": store.device_session_connected_for_agent(),
+                "device_connected": store.device_session_connected(),
             }))
         }
         IntentPlan::DeleteProfile { profile_id } => {
@@ -2731,19 +2533,7 @@ fn execute_plan(store: &mut WorkbenchStore, plan: IntentPlan) -> Result<Value, A
             layer_id,
         } => {
             store
-                .dispatch_command(WorkbenchCommand::Sidebar(SidebarAction::BrowseProfile(
-                    profile_id,
-                )))
-                .map_err(map_workbench_error)?;
-            store
-                .dispatch_command(WorkbenchCommand::Canvas(CanvasAction::SelectLayer(
-                    layer_id.clone(),
-                )))
-                .map_err(map_workbench_error)?;
-            store
-                .dispatch_command(WorkbenchCommand::Inspector(
-                    InspectorAction::DeleteSelectedLayer,
-                ))
+                .delete_layer(&profile_id, &layer_id)
                 .map_err(map_workbench_error)?;
             Ok(json!({ "deleted_layer_id": layer_id }))
         }
@@ -2776,19 +2566,7 @@ fn execute_plan(store: &mut WorkbenchStore, plan: IntentPlan) -> Result<Value, A
             layer_id,
         } => {
             store
-                .dispatch_command(WorkbenchCommand::Sidebar(SidebarAction::BrowseProfile(
-                    profile_id,
-                )))
-                .map_err(map_workbench_error)?;
-            store
-                .dispatch_command(WorkbenchCommand::Canvas(CanvasAction::SelectLayer(
-                    layer_id.clone(),
-                )))
-                .map_err(map_workbench_error)?;
-            store
-                .dispatch_command(WorkbenchCommand::SessionStrip(
-                    SessionStripAction::RestoreDefaultLayout,
-                ))
+                .restore_default_layout(&profile_id, &layer_id)
                 .map_err(map_workbench_error)?;
             Ok(json!({ "restored_layer_id": layer_id }))
         }
@@ -2796,25 +2574,9 @@ fn execute_plan(store: &mut WorkbenchStore, plan: IntentPlan) -> Result<Value, A
             profile_id,
             layer_id,
         } => {
-            store.preserve_modal_around(|store| -> Result<(), AgentRpcResponse> {
-                if store.selected_profile_id() != Some(profile_id.as_str()) {
-                    store
-                        .dispatch_command(WorkbenchCommand::Sidebar(SidebarAction::BrowseProfile(
-                            profile_id,
-                        )))
-                        .map_err(map_workbench_error)?;
-                }
-                if store.selected_layer_id() != Some(layer_id.as_str()) {
-                    store
-                        .dispatch_command(WorkbenchCommand::Canvas(CanvasAction::SelectLayer(
-                            layer_id.clone(),
-                        )))
-                        .map_err(map_workbench_error)?;
-                }
-                store
-                    .dispatch_command(WorkbenchCommand::Editor(EditorAction::LightingResetLayer))
-                    .map_err(map_workbench_error)
-            })?;
+            store
+                .reset_layer_lighting(&profile_id, &layer_id, false)
+                .map_err(map_workbench_error)?;
             Ok(json!({ "reset_layer_id": layer_id }))
         }
         IntentPlan::ConfirmStagedPresetImport => {
@@ -2831,6 +2593,46 @@ fn execute_plan(store: &mut WorkbenchStore, plan: IntentPlan) -> Result<Value, A
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rpc_mapping_ignores_error_message_contents() {
+        for (error, code) in [
+            (
+                WorkbenchError::NotFound("conflict".into()),
+                AgentErrorCode::NotFound,
+            ),
+            (
+                WorkbenchError::Conflict("不存在".into()),
+                AgentErrorCode::Conflict,
+            ),
+            (
+                WorkbenchError::InvalidInput("固件更新".into()),
+                AgentErrorCode::InvalidRequest,
+            ),
+            (
+                WorkbenchError::HardwareUnavailable("未知".into()),
+                AgentErrorCode::HardwareError,
+            ),
+            (
+                WorkbenchError::Storage("无法撤销".into()),
+                AgentErrorCode::RuntimeError,
+            ),
+            (
+                WorkbenchError::Routing("受保护".into()),
+                AgentErrorCode::RuntimeError,
+            ),
+            (
+                WorkbenchError::Preset("最后一个".into()),
+                AgentErrorCode::RuntimeError,
+            ),
+            (
+                WorkbenchError::ProtectedLayerLocked,
+                AgentErrorCode::Conflict,
+            ),
+        ] {
+            assert_eq!(map_workbench_error(error).error.unwrap().code, code);
+        }
+    }
 
     #[test]
     fn confirm_token_store_enforces_ttl_single_use_revision_binding_and_capacity() {

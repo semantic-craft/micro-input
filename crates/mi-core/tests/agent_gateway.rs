@@ -566,7 +566,7 @@ fn safe_actions_expected_revision_dry_run_and_undo_redo_work_end_to_end() {
         harness
             .call(act_req(
                 "bind_slot_action",
-                json!({ "layer_id": layer_id, "slot": 2, "action_id": "save" }),
+                json!({ "profile_id": created_pid, "layer_id": layer_id, "slot": 2, "action_id": "save" }),
                 None,
                 false,
                 None,
@@ -590,7 +590,7 @@ fn safe_actions_expected_revision_dry_run_and_undo_redo_work_end_to_end() {
         harness
             .call(act_req(
                 "unbind_slot",
-                json!({ "layer_id": layer_id, "slot": 2 }),
+                json!({ "profile_id": created_pid, "layer_id": layer_id, "slot": 2 }),
                 None,
                 false,
                 None,
@@ -1287,7 +1287,10 @@ fn cross_profile_layer_id_rejected_without_desyncing_selection() {
         .as_str()
         .unwrap()
         .to_string();
-    let l1_id = p1["selected_layer_id"].as_str().unwrap().to_string();
+    let l1_id = p1["outcome"]["created_layer_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     let p2 = harness
         .call(act_req(
@@ -1299,7 +1302,10 @@ fn cross_profile_layer_id_rejected_without_desyncing_selection() {
         ))
         .result
         .unwrap();
-    let l2_id = p2["selected_layer_id"].as_str().unwrap().to_string();
+    let l2_id = p2["outcome"]["created_layer_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     assert!(
         harness
@@ -1525,7 +1531,10 @@ fn sanitizes_prompt_prefix_action_and_status_active_profile_name() {
         .as_str()
         .unwrap()
         .to_string();
-    let lid = created["selected_layer_id"].as_str().unwrap().to_string();
+    let lid = created["outcome"]["created_layer_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
     assert!(
         store
             .handle_agent_rpc(AgentRpcRequest::new(act_req(
@@ -2001,7 +2010,10 @@ fn name_length_preflight_rejects_oversized_and_blank_names_before_selection_chan
         .as_str()
         .unwrap()
         .to_string();
-    let l1_id = p1["selected_layer_id"].as_str().unwrap().to_string();
+    let l1_id = p1["outcome"]["created_layer_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     let p2 = store
         .handle_agent_rpc(AgentRpcRequest::new(act_req(
@@ -2017,7 +2029,10 @@ fn name_length_preflight_rejects_oversized_and_blank_names_before_selection_chan
         .as_str()
         .unwrap()
         .to_string();
-    let l2_id = p2["selected_layer_id"].as_str().unwrap().to_string();
+    let l2_id = p2["outcome"]["created_layer_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     assert!(
         store
@@ -2135,7 +2150,7 @@ fn set_lighting_post_selection_protected_preview_and_blocked_layer_edit_fail_ato
         .as_str()
         .unwrap()
         .to_string();
-    let other_lid = other_created["selected_layer_id"]
+    let other_lid = other_created["outcome"]["created_layer_id"]
         .as_str()
         .unwrap()
         .to_string();
@@ -2253,4 +2268,247 @@ fn set_lighting_post_selection_protected_preview_and_blocked_layer_edit_fail_ato
             "lighting_enabled must remain untouched when document_store is blocked"
         );
     }
+}
+
+#[test]
+fn background_mutations_keep_foreground_selection_and_editor() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = WorkbenchStore::open_isolated(dir.path()).unwrap();
+    store
+        .dispatch_command(WorkbenchCommand::Canvas(
+            mi_core::CanvasAction::SelectLogicalSlot(4),
+        ))
+        .unwrap();
+    store
+        .dispatch_command(WorkbenchCommand::Editor(
+            mi_core::EditorAction::OpenMacroEditor { macro_id: None },
+        ))
+        .unwrap();
+    let pid = store.selected_profile_id().unwrap().to_owned();
+    let lid = store.selected_layer_id().unwrap().to_owned();
+    let modal = store.active_modal().unwrap().clone();
+    let mut run = |intent: &str, args: Value, confirm: bool| {
+        let token = confirm.then(|| {
+            store
+                .handle_agent_rpc(AgentRpcRequest::new(act_req(
+                    intent,
+                    args.clone(),
+                    None,
+                    true,
+                    None,
+                )))
+                .result
+                .unwrap()["confirm_token"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        });
+        let response = store.handle_agent_rpc(AgentRpcRequest::new(act_req(
+            intent, args, None, false, token,
+        )));
+        assert!(response.ok, "{intent}: {:?}", response.error);
+        assert_eq!(store.selected_profile_id(), Some(pid.as_str()), "{intent}");
+        assert_eq!(store.selected_layer_id(), Some(lid.as_str()), "{intent}");
+        assert_eq!(store.selected_binding_slot(), Some(4), "{intent}");
+        assert_eq!(store.active_modal(), Some(&modal), "{intent}");
+        assert_eq!(
+            store.projection().active_modal.as_ref(),
+            Some(&modal),
+            "{intent}"
+        );
+        response.result.unwrap()["outcome"].clone()
+    };
+    let target =
+        run("create_profile", json!({"name":"Background"}), false)["created_profile_id"].clone();
+    let layer = run(
+        "create_layer",
+        json!({"profile_id":target,"name":"Second"}),
+        false,
+    )["created_layer_id"]
+        .clone();
+    let ids = json!({"profile_id":target,"layer_id":layer});
+    run(
+        "rename_layer",
+        json!({"profile_id":target,"layer_id":layer,"name":"Renamed"}),
+        false,
+    );
+    let copy = run("duplicate_layer", ids.clone(), false)["created_layer_id"].clone();
+    run(
+        "unbind_slot",
+        json!({"profile_id":target,"layer_id":layer,"slot":3}),
+        false,
+    );
+    let bound = run(
+        "bind_slot_action",
+        json!({"profile_id":target,"layer_id":layer,"slot":2,"action_id":"save"}),
+        false,
+    );
+    assert_eq!(bound["slot"], 2);
+    run(
+        "set_lighting",
+        json!({"profile_id":target,"layer_id":layer,"effect":"solid","brightness_percent":62}),
+        false,
+    );
+    run(
+        "reset_layer_lighting",
+        json!({"profile_id":target,"layer_id":copy}),
+        true,
+    );
+    run(
+        "delete_layer",
+        json!({"profile_id":target,"layer_id":copy}),
+        true,
+    );
+    let doc = &store.document_store.draft.document;
+    let id = layer.as_str().unwrap();
+    assert_eq!(doc.editable.graph.layers[id].name, "Renamed");
+    assert!(doc.lighting(id).is_ok());
+    assert!(!doc
+        .editable
+        .graph
+        .layers
+        .contains_key(copy.as_str().unwrap()));
+    let slot = store.handle_agent_rpc(AgentRpcRequest::new(AgentRpcOp::Query(AgentQuery {
+        target: AgentQueryTarget::Slot,
+        profile_id: Some(target.as_str().unwrap().into()),
+        layer_id: Some(id.into()),
+        slot: Some(2),
+        filter: None,
+        limit: None,
+    })));
+    assert_eq!(slot.result.unwrap()["bound_action"]["action_id"], "save");
+}
+
+#[test]
+fn domain_errors_survive_misleading_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = WorkbenchStore::open_isolated(dir.path()).unwrap();
+    for (intent, args, code) in [
+        ("redo", json!({}), AgentErrorCode::Conflict),
+        (
+            "bind_slot_action",
+            json!({"action_id":"无法撤销"}),
+            AgentErrorCode::NotFound,
+        ),
+        (
+            "rename_layer",
+            json!({"name":"x".repeat(257)}),
+            AgentErrorCode::InvalidRequest,
+        ),
+    ] {
+        let response = store.handle_agent_rpc(AgentRpcRequest::new(act_req(
+            intent, args, None, false, None,
+        )));
+        assert_eq!(response.error.map(|e| e.code), Some(code), "{intent}");
+    }
+}
+
+#[test]
+fn background_restore_only_resets_the_target_layer() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = WorkbenchStore::open_isolated(dir.path()).unwrap();
+    let mut act = |intent: &str, args: Value, dry_run: bool, token: Option<String>| {
+        let response = store.handle_agent_rpc(AgentRpcRequest::new(act_req(
+            intent, args, None, dry_run, token,
+        )));
+        assert!(response.ok, "{intent}: {:?}", response.error);
+        response.result.unwrap()
+    };
+    act(
+        "set_bottom_row_layout",
+        json!({"layout":"merged"}),
+        false,
+        None,
+    );
+    let created = act("create_profile", json!({"name":"Custom"}), false, None);
+    let pid = created["outcome"]["created_profile_id"].as_str().unwrap();
+    let lid = created["outcome"]["created_layer_id"].as_str().unwrap();
+    act(
+        "bind_slot_action",
+        json!({"profile_id":pid,"layer_id":lid,"slot":2,"action_id":"save"}),
+        false,
+        None,
+    );
+    let target = json!({"profile_id":pid,"layer_id":lid});
+    let dry = act("restore_default_layout", target.clone(), true, None);
+    act(
+        "restore_default_layout",
+        target,
+        false,
+        Some(dry["confirm_token"].as_str().unwrap().into()),
+    );
+    assert_eq!(
+        store.projection().canvas.bottom_row_layout,
+        mi_model::host_router::BottomRowLayout::Merged
+    );
+    assert!(
+        store.document_store.draft.document.editable.graph.layers[lid]
+            .controls
+            .values()
+            .all(|binding| binding.action_id.is_none())
+    );
+}
+
+#[test]
+fn preference_corruption_does_not_lock_draft_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = WorkbenchStore::open_isolated(dir.path()).unwrap();
+    std::fs::write(dir.path().join("workbench.preferences.json"), b"{bad").unwrap();
+    store
+        .document_store
+        .open(dir.path().join("workbench.json"))
+        .unwrap();
+    assert!(store.document_store.favorite_actions().is_err());
+    let pid = store
+        .document_store
+        .draft
+        .document
+        .editable
+        .graph
+        .profile_order[0]
+        .clone();
+    let response = store.handle_agent_rpc(AgentRpcRequest::new(act_req(
+        "create_layer",
+        json!({"profile_id":pid,"name":"Editable"}),
+        None,
+        false,
+        None,
+    )));
+    assert!(response.ok, "{:?}", response.error);
+}
+
+#[test]
+fn background_binding_keeps_foreground_session_key_role() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = WorkbenchStore::open_isolated(dir.path()).unwrap();
+    store
+        .dispatch_session_strip_action(mi_core::SessionStripAction::BindTopSixAsSessionKeys)
+        .unwrap();
+    assert_eq!(
+        store.projection().canvas.keycap_cells[0].slot_role,
+        "TaskKey"
+    );
+    let created = store
+        .handle_agent_rpc(AgentRpcRequest::new(act_req(
+            "create_layer",
+            json!({"name":"Other layer"}),
+            None,
+            false,
+            None,
+        )))
+        .result
+        .unwrap();
+    let lid = &created["outcome"]["created_layer_id"];
+    let bind = store.handle_agent_rpc(AgentRpcRequest::new(act_req(
+        "bind_slot_action",
+        json!({"layer_id":lid,"slot":0,"action_id":"save"}),
+        None,
+        false,
+        None,
+    )));
+    assert!(bind.ok, "{:?}", bind.error);
+    assert_eq!(
+        store.projection().canvas.keycap_cells[0].slot_role,
+        "TaskKey"
+    );
 }
