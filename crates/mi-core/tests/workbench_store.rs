@@ -1469,6 +1469,18 @@ fn check_usb_host_routing(managed: bool, initial_layer: u32, case: UsbRoutingCas
     assert!(seen.contains(&"v.oai.rgbcfg".to_string()));
     assert!(seen.contains(&"lights.preview".to_string()));
     assert!(seen.contains(&"v.oai.thstatus".to_string()));
+    std::thread::sleep(Duration::from_millis(120));
+    let seen_after_settle = methods_seen.lock().unwrap().clone();
+    for lighting_rpc in ["v.oai.rgbcfg", "lights.preview", "v.oai.thstatus"] {
+        assert_eq!(
+            seen_after_settle
+                .iter()
+                .filter(|m| m.as_str() == lighting_rpc)
+                .count(),
+            1,
+            "auto-acceptance must not re-send duplicate {lighting_rpc} RPCs: {seen_after_settle:?}"
+        );
+    }
 
     assert_eq!(
         store.projection().sidebar.board_layers.observed_layer,

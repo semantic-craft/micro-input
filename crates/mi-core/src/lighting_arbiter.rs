@@ -1272,6 +1272,12 @@ impl FourAppLightingArbiter {
         self.last_synced_payload_digest = None;
         self.hardware_synced = false;
     }
+
+    pub fn mark_hardware_synced(&mut self, device_id: &str, digest: String) {
+        self.last_synced_payload_digest = Some(digest);
+        self.last_synced_device_id = Some(device_id.to_owned());
+        self.hardware_synced = true;
+    }
 }
 
 #[cfg(test)]

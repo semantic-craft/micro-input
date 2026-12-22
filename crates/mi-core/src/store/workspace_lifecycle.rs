@@ -365,6 +365,7 @@ mod tests {
             HardwareLoopEvent::HardwareAutoAccepted {
                 session_id: current.id,
                 receipt: receipt.clone(),
+                synced_lighting_digest: None,
             },
             Instant::now(),
         );
@@ -396,6 +397,7 @@ mod tests {
             HardwareLoopEvent::HardwareAutoAccepted {
                 session_id: old_session_id,
                 receipt: stale,
+                synced_lighting_digest: None,
             },
             HardwareLoopEvent::Input(input),
             HardwareLoopEvent::Disconnected {

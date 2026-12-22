@@ -191,6 +191,7 @@ pub enum HardwareLoopEvent {
     HardwareAutoAccepted {
         session_id: u64,
         receipt: HardwareAutoAcceptanceReceipt,
+        synced_lighting_digest: Option<String>,
     },
     LiveCandidatesUpdated {
         epoch: u64,

@@ -598,7 +598,7 @@ impl WorkbenchStore {
         let accept_tx = self.hardware_event_tx.clone();
         let initial_lighting = self.lighting_arbiter.hardware_payload().cloned();
         self.tokio_runtime.spawn(async move {
-            if let Some(receipt) = run_automatic_hardware_acceptance(
+            if let Some((receipt, synced_lighting_digest)) = run_automatic_hardware_acceptance(
                 &accept_session,
                 &accept_target,
                 initial_lighting.as_deref(),
@@ -608,6 +608,7 @@ impl WorkbenchStore {
                 let _ = accept_tx.send(HardwareLoopEvent::HardwareAutoAccepted {
                     session_id: accept_session.id,
                     receipt,
+                    synced_lighting_digest,
                 });
             }
         });
@@ -898,6 +899,7 @@ impl WorkbenchStore {
             HardwareLoopEvent::HardwareAutoAccepted {
                 session_id,
                 receipt,
+                synced_lighting_digest,
             } => {
                 if self
                     .device_session
@@ -924,8 +926,14 @@ impl WorkbenchStore {
                             let _ = fs::rename(tmp, path);
                         }
                     }
+                    let device_path = receipt.device_path.clone();
                     self.last_hardware_auto_acceptance = Some(receipt);
-                    self.lighting_arbiter.invalidate_hardware_cache();
+                    if let Some(digest) = synced_lighting_digest {
+                        self.lighting_arbiter
+                            .mark_hardware_synced(&device_path, digest);
+                    } else {
+                        self.lighting_arbiter.invalidate_hardware_cache();
+                    }
                     self.refresh_four_app_lighting();
                     if let Some(session) = self
                         .device_session
@@ -1079,7 +1087,7 @@ async fn run_automatic_hardware_acceptance(
     session: &DeviceSession,
     target: &mi_transport::HidCandidate,
     initial_lighting: Option<&HardwareLightingSyncPayload>,
-) -> Option<HardwareAutoAcceptanceReceipt> {
+) -> Option<(HardwareAutoAcceptanceReceipt, Option<String>)> {
     let identity = session.read_identity_info().await.ok()?;
     let _config = session.read_config_snapshot().await.ok()?;
     let snap = session.snapshot()?;
@@ -1103,6 +1111,9 @@ async fn run_automatic_hardware_acceptance(
     };
     let (rgbcfg_ok, preview_ok, thstatus_ok) =
         sync_hardware_lighting_to_session(session, payload).await;
+    let synced_lighting_digest = (rgbcfg_ok && preview_ok && thstatus_ok)
+        .then(|| payload.validated_digest().ok())
+        .flatten();
     let receipt = HardwareAutoAcceptanceReceipt {
         schema_version: 1,
         status: "PASS".to_string(),
@@ -1129,7 +1140,7 @@ async fn run_automatic_hardware_acceptance(
             .map(|d| d.as_millis())
             .unwrap_or(0),
     };
-    Some(receipt)
+    Some((receipt, synced_lighting_digest))
 }
 
 pub(super) fn parse_iso8601_utc_ms(raw: &str) -> u64 {
