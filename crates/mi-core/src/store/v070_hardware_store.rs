@@ -637,11 +637,27 @@ impl WorkbenchStore {
             .sync(target, Some(session), &self.tokio_runtime);
     }
 
+    pub fn preview_v070_session_sa_rgb_target(&self) -> DesiredTarget {
+        self.resolve_v070_session_sa_rgb_target()
+    }
+
     fn resolve_v070_session_sa_rgb_target(&self) -> DesiredTarget {
         if !self.lighting_arbiter.settings().lighting_enabled {
             return DesiredTarget::UrgentClear(UrgentClearReason::OptInDisabled);
         }
         let glow_on_working = self.lighting_arbiter.settings().glow_on_working_sessions;
+        let unified_active = self.effective_unified_inbox();
+        let unified_slot_kinds = || {
+            self.session_navigation
+                .unified_slot_table
+                .slot_session_kinds(&self.lighting_arbiter.acknowledged_watermarks)
+                .map(|kind| {
+                    crate::v070_session_sa_rgb::filter_session_kind_for_lighting(
+                        kind,
+                        glow_on_working,
+                    )
+                })
+        };
         let slot_kinds_for_source = |source: crate::store::LiveSessionSource| {
             self.slot_table_for_source(source)
                 .slot_session_kinds(&self.lighting_arbiter.acknowledged_watermarks)
@@ -699,23 +715,27 @@ impl WorkbenchStore {
             ) {
                 return DesiredTarget::UrgentClear(UrgentClearReason::ProtectedLayer);
             }
-            let board_source = if self.document_store.unified_profile_mode() {
-                self.document_store
-                    .locked_profile_id()
-                    .or_else(|| self.document_store.host_active_profile_id())
-                    .map(|pid| self.source_for_profile_id(&pid))
-                    .unwrap_or_else(|| source_for_board_route(route))
-            } else if let Some(locked_id) = self.document_store.locked_profile_id() {
-                self.source_for_profile_id(&locked_id)
-            } else if self.six_layer_user_pinned {
-                self.document_store
-                    .host_active_profile_id()
-                    .map(|pid| self.source_for_profile_id(&pid))
-                    .unwrap_or_else(|| source_for_board_route(route))
+            let slot_kinds = if unified_active {
+                unified_slot_kinds()
             } else {
-                source_for_board_route(route)
+                let board_source = if self.document_store.unified_profile_mode() {
+                    self.document_store
+                        .locked_profile_id()
+                        .or_else(|| self.document_store.host_active_profile_id())
+                        .map(|pid| self.source_for_profile_id(&pid))
+                        .unwrap_or_else(|| source_for_board_route(route))
+                } else if let Some(locked_id) = self.document_store.locked_profile_id() {
+                    self.source_for_profile_id(&locked_id)
+                } else if self.six_layer_user_pinned {
+                    self.document_store
+                        .host_active_profile_id()
+                        .map(|pid| self.source_for_profile_id(&pid))
+                        .unwrap_or_else(|| source_for_board_route(route))
+                } else {
+                    source_for_board_route(route)
+                };
+                slot_kinds_for_source(board_source)
             };
-            let slot_kinds = slot_kinds_for_source(board_source);
             let compiled_layer = running.installation.plan.compiled_board_layer(board_layer);
             return map_layer_lighting_resolution(resolve_desired_for_device_layer(
                 &compiled_layer,
@@ -738,15 +758,19 @@ impl WorkbenchStore {
                 .profiles
                 .get(usize::from(p))
                 .and_then(|prof| prof.layers.get(usize::from(layer_1_based - 1)))?;
-            let board_source = mi_model::board_layers::BoardLayer::try_from(layer_1_based)
-                .ok()
-                .and_then(|bl| {
-                    self.document_store
-                        .board_layer_plan()
-                        .map(|plan| source_for_board_route(plan.route(bl)))
-                })
-                .unwrap_or_else(|| self.desired_live_session_source());
-            let slot_kinds = slot_kinds_for_source(board_source);
+            let slot_kinds = if unified_active {
+                unified_slot_kinds()
+            } else {
+                let board_source = mi_model::board_layers::BoardLayer::try_from(layer_1_based)
+                    .ok()
+                    .and_then(|bl| {
+                        self.document_store
+                            .board_layer_plan()
+                            .map(|plan| source_for_board_route(plan.route(bl)))
+                    })
+                    .unwrap_or_else(|| self.desired_live_session_source());
+                slot_kinds_for_source(board_source)
+            };
             Some(map_layer_lighting_resolution(
                 resolve_desired_for_device_layer(dev_layer, &slot_kinds, fallback_sa),
             ))
@@ -771,7 +795,11 @@ impl WorkbenchStore {
         let Some(profile) = doc.editable.graph.profiles.get(&active_pid) else {
             return DesiredTarget::Active(std::collections::BTreeMap::new());
         };
-        let slot_kinds = slot_kinds_for_source(self.source_for_profile_id(&active_pid));
+        let slot_kinds = if unified_active {
+            unified_slot_kinds()
+        } else {
+            slot_kinds_for_source(self.source_for_profile_id(&active_pid))
+        };
 
         if let Some(l) = self.v070_hardware.device_layer_override.filter(|&l| l >= 1) {
             if let Some(lid) = profile.layer_order.get(usize::from(l - 1)) {

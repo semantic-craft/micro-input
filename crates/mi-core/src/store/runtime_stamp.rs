@@ -169,6 +169,7 @@ pub(crate) struct RuntimeCommitStamp {
     board_config_hash: u64,
     slot_role_overrides_hash: u64,
     unified_profile_mode: bool,
+    unified_inbox_mode: bool,
     side_button_behavior_hash: u64,
     quick_switch_profile_ids_hash: u64,
     scroll_channel_available: bool,
@@ -327,14 +328,23 @@ impl WorkbenchStore {
                 h.write_u64(cand.updated_at_ms);
                 h.write_opt_str(cand.status_detail.as_deref());
             }
+            match table.intent_bound_agent() {
+                Some(agent) => {
+                    h.write_u8(1);
+                    h.write_u8(agent as u8);
+                }
+                None => h.write_u8(0),
+            }
         }
         let mut h = Fnv1a::new();
+        h.write_bool(self.effective_unified_inbox());
         h.write_u8(match self.desired_live_session_source() {
             LiveSessionSource::Antigravity => 0,
             LiveSessionSource::Codex => 1,
         });
         write_table(&mut h, &self.slot_table);
         write_table(&mut h, &self.codex_slot_table);
+        write_table(&mut h, &self.session_navigation.unified_slot_table);
         h.finish()
     }
 
@@ -368,6 +378,19 @@ impl WorkbenchStore {
         }
         h.write_bool(self.lighting_arbiter.hardware_synced);
         h.write_opt_str(self.lighting_arbiter.last_synced_payload_digest.as_deref());
+        match self.lighting_arbiter.unified_inbox_radar() {
+            None => h.write_u8(0),
+            Some(radar) => {
+                h.write_u8(1);
+                h.write_u64(u64::from(radar.urgent_count));
+                h.write_bool(radar.has_error);
+                h.write_u8(match radar.load_tier {
+                    crate::agent_inbox_bus::CognitiveLoadTier::Calm => 0,
+                    crate::agent_inbox_bus::CognitiveLoadTier::SlowPulse => 1,
+                    crate::agent_inbox_bus::CognitiveLoadTier::FastAlert => 2,
+                });
+            }
+        }
         h.finish()
     }
 
@@ -513,6 +536,7 @@ impl WorkbenchStore {
             board_config_hash: self.board_config_hash(),
             slot_role_overrides_hash: self.slot_role_overrides_hash(),
             unified_profile_mode: self.document_store.unified_profile_mode(),
+            unified_inbox_mode: self.effective_unified_inbox(),
             side_button_behavior_hash: fnv1a_str(self.document_store.side_button_behavior()),
             quick_switch_profile_ids_hash: self.quick_switch_profile_ids_hash(),
             scroll_channel_available: self.v070_hardware.scroll_channel_available,

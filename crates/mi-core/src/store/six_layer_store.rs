@@ -12,6 +12,9 @@ struct SixLayerInputs {
     locked: Option<String>,
     active: Option<String>,
     unified: bool,
+    unified_inbox: bool,
+    intent_bound_agent: Option<CanonicalAgent>,
+    has_urgent_inbox: bool,
     pinned: bool,
     layout: BottomRowLayout,
     commands: bool,
@@ -34,6 +37,17 @@ impl ProjectionInputs<'_> {
         // Canonical fallback searches the editor, while action resolution uses the host.
         let editor = &self.document_store.draft;
         let host = &self.document_store.host_store().draft;
+        let unified_inbox = self.effective_unified_inbox();
+        let intent_bound_agent = if unified_inbox {
+            self.slot_table.intent_bound_agent()
+        } else {
+            None
+        };
+        let has_urgent_inbox = unified_inbox
+            && crate::agent_inbox_bus::AgentInboxBus::has_urgent(
+                self.slot_table.candidates(),
+                self.acknowledged_watermarks,
+            );
         let inputs = SixLayerInputs {
             editor: (editor.document_id.clone(), editor.revision),
             host: (host.document_id.clone(), host.revision),
@@ -48,6 +62,9 @@ impl ProjectionInputs<'_> {
             locked: self.document_store.locked_profile_id(),
             active: self.document_store.host_active_profile_id(),
             unified: self.unified_profile_mode,
+            unified_inbox,
+            intent_bound_agent,
+            has_urgent_inbox,
             pinned: self.six_layer_user_pinned,
             layout: self.bottom_row_layout,
             commands: self.command_execution_enabled,
@@ -307,6 +324,10 @@ impl WorkbenchStore {
         })
     }
 
+    pub fn current_six_layer_routing_mode(&self) -> six_layer_runtime::SixLayerRoutingMode {
+        self.build_six_layer_routing_mode()
+    }
+
     pub(crate) fn build_six_layer_routing_mode(&self) -> six_layer_runtime::SixLayerRoutingMode {
         let inputs = self.projection_inputs();
         let mut cache = inputs.six_layer_derivations();
@@ -317,6 +338,57 @@ impl WorkbenchStore {
     }
 
     fn derive_six_layer_routing_mode(&self) -> six_layer_runtime::SixLayerRoutingMode {
+        if self.effective_unified_inbox() {
+            let fallback_profile_id = self
+                .document_store
+                .locked_profile_id()
+                .or_else(|| self.document_store.host_active_profile_id())
+                .or_else(|| self.find_canonical_profile_id(CanonicalAgent::Antigravity));
+            let host_doc = &self.document_store.host_store().draft.document;
+            let active_profile_agent = fallback_profile_id
+                .as_deref()
+                .and_then(|pid| host_doc.editable.graph.profiles.get(pid))
+                .and_then(|p| CanonicalAgent::from_profile_name(&p.name))
+                .unwrap_or(CanonicalAgent::Antigravity);
+            let explicit_bound = self
+                .session_navigation
+                .unified_slot_table
+                .intent_bound_agent();
+            let bound_agent = explicit_bound.unwrap_or(active_profile_agent);
+            let target_profile_id = if let Some(bound) = explicit_bound {
+                self.default_host_profile_id(bound)
+                    .or_else(|| self.find_canonical_profile_id(bound))
+                    .or(fallback_profile_id)
+            } else {
+                fallback_profile_id
+                    .or_else(|| self.default_host_profile_id(bound_agent))
+                    .or_else(|| self.find_canonical_profile_id(bound_agent))
+            };
+            if let Some(mut plan) = target_profile_id
+                .as_deref()
+                .and_then(|pid| self.compile_profile_twenty_slots(pid))
+            {
+                if bound_agent != CanonicalAgent::OtherApps {
+                    plan.bundle_id = Some(bound_agent.bundle_id().to_string());
+                }
+                for idx in 0..6usize {
+                    plan.actions[idx] = Some(ResolvedHostAction::AgentCommand {
+                        adapter: "unified-inbox".to_string(),
+                        command: format!("slot-open:{idx}"),
+                    });
+                }
+                if crate::agent_inbox_bus::AgentInboxBus::has_urgent(
+                    self.session_navigation.unified_slot_table.candidates(),
+                    &self.lighting_arbiter.acknowledged_watermarks,
+                ) {
+                    plan.actions[6] = Some(ResolvedHostAction::AgentCommand {
+                        adapter: "unified-inbox".to_string(),
+                        command: "slot-open:0".to_string(),
+                    });
+                }
+                return six_layer_runtime::SixLayerRoutingMode::Locked(Box::new(plan));
+            }
+        }
         if self.document_store.unified_profile_mode() {
             if let Some(active_id) = self
                 .document_store

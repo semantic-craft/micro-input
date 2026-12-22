@@ -245,6 +245,22 @@ impl WorkbenchStore {
         if context_changed {
             self.sync_lighting_preview_after_document_change();
         }
+        if self.effective_unified_inbox() {
+            let explicit_agent = self
+                .document_store
+                .host_store()
+                .draft
+                .document
+                .editable
+                .graph
+                .profiles
+                .get(profile_id)
+                .and_then(|p| CanonicalAgent::from_profile_name(&p.name))
+                .filter(|a| *a != CanonicalAgent::OtherApps);
+            self.session_navigation
+                .unified_slot_table
+                .set_intent_bound_agent(explicit_agent);
+        }
         self.sync_six_layer_routing_context();
         let _ = self.maybe_sync_v070_active_profile_layer();
         self.sync_live_session_source();
@@ -306,6 +322,22 @@ impl WorkbenchStore {
             if context_changed {
                 self.sync_lighting_preview_after_document_change();
             }
+        }
+        if self.effective_unified_inbox() {
+            let explicit_agent = self
+                .document_store
+                .host_store()
+                .draft
+                .document
+                .editable
+                .graph
+                .profiles
+                .get(profile_id)
+                .and_then(|p| CanonicalAgent::from_profile_name(&p.name))
+                .filter(|a| *a != CanonicalAgent::OtherApps);
+            self.session_navigation
+                .unified_slot_table
+                .set_intent_bound_agent(explicit_agent);
         }
         self.sync_six_layer_routing_context();
         let _ = self.maybe_sync_v070_active_profile_layer();
@@ -496,16 +528,24 @@ impl WorkbenchStore {
             if self.document_store.board_preview_selection() != BoardPreviewSelection::UsbStartup {
                 self.save_usb_startup_preview();
             }
+            if self.effective_unified_inbox() {
+                self.rebuild_unified_inbox_table();
+            }
             self.sync_six_layer_routing_context();
             self.sync_live_session_source();
+            self.refresh_navigation_revision();
             self.refresh_four_app_lighting();
             let _ = self.maybe_sync_v070_active_profile_layer();
             self.status_message = "已启用单方案自动切层模式".to_string();
         } else {
             self.six_layer_user_pinned = false;
             self.v070_hardware.pending_auto_layer_sync = None;
+            self.session_navigation
+                .unified_slot_table
+                .set_intent_bound_agent(None);
             self.sync_six_layer_routing_context();
             self.sync_live_session_source();
+            self.refresh_navigation_revision();
             self.refresh_four_app_lighting();
             self.status_message = "已切换至传统六层板载档位模式".to_string();
         }
@@ -1524,6 +1564,18 @@ impl WorkbenchStore {
                     .candidates()
                     .iter()
                     .chain(self.codex_slot_table.candidates().iter())
+                    .chain(
+                        self.session_navigation
+                            .unified_slot_table
+                            .candidates()
+                            .iter(),
+                    )
+                    .chain(
+                        self.session_navigation
+                            .extra_inbox_feeds
+                            .values()
+                            .flat_map(|feed| feed.iter()),
+                    )
                     .filter(|c| c.is_unacknowledged(acks_before) && !c.watermark.is_empty())
                     .map(|c| (c.place.clone(), c.watermark.clone()))
                     .collect();
@@ -1533,6 +1585,10 @@ impl WorkbenchStore {
                 let acks = self.lighting_arbiter.acknowledged_watermarks.clone();
                 self.slot_table.refresh_with_watermarks(&acks);
                 self.codex_slot_table.refresh_with_watermarks(&acks);
+                if self.effective_unified_inbox() {
+                    self.rebuild_unified_inbox_table();
+                    self.sync_six_layer_routing_context();
+                }
                 self.refresh_navigation_revision();
                 self.lighting_arbiter.settings_mut().manual_preview_phase = None;
                 self.refresh_four_app_lighting();
@@ -1636,6 +1692,79 @@ impl WorkbenchStore {
                 self.commit_runtime_update();
                 Ok(())
             }
+            SessionStripAction::SetUnifiedInboxMode(enabled) => {
+                self.document_store
+                    .set_unified_inbox_mode(enabled)
+                    .map_err(WorkbenchError::Storage)?;
+                if enabled && self.effective_unified_inbox() {
+                    self.rebuild_unified_inbox_table();
+                    self.status_message = "已启用跨应用统一收件箱模式".to_string();
+                } else if !enabled {
+                    self.session_navigation
+                        .unified_slot_table
+                        .set_intent_bound_agent(None);
+                    self.cancel_encoder_model_picker();
+                    self.status_message = "已关闭跨应用统一收件箱模式".to_string();
+                } else {
+                    self.status_message =
+                        "已保存统一收件箱偏好（单方案模式启用后生效）".to_string();
+                }
+                self.sync_six_layer_routing_context();
+                self.sync_live_session_source();
+                self.refresh_navigation_revision();
+                self.refresh_four_app_lighting();
+                self.commit_runtime_update();
+                Ok(())
+            }
+            SessionStripAction::SetIntentBoundAgent(slug_opt) => {
+                let parsed = match slug_opt.as_deref() {
+                    None => None,
+                    Some(raw) => Some(
+                        crate::agent_inbox_bus::parse_canonical_agent_slug(raw).ok_or_else(
+                            || WorkbenchError::Routing(format!("未知的目标代理标识：{raw}")),
+                        )?,
+                    ),
+                };
+                self.session_navigation
+                    .unified_slot_table
+                    .set_intent_bound_agent(parsed);
+                self.cancel_encoder_model_picker();
+                self.sync_six_layer_routing_context();
+                self.refresh_four_app_lighting();
+                self.commit_runtime_update();
+                Ok(())
+            }
+        }
+    }
+
+    pub fn ingest_inbox_feed(
+        &mut self,
+        agent: CanonicalAgent,
+        candidates: Vec<FourAppLiveCandidate>,
+    ) {
+        match agent {
+            CanonicalAgent::Antigravity => {
+                self.ingest_candidates_for_source(LiveSessionSource::Antigravity, candidates);
+            }
+            CanonicalAgent::Codex => {
+                self.ingest_candidates_for_source(LiveSessionSource::Codex, candidates);
+            }
+            other => {
+                if candidates.is_empty() {
+                    self.session_navigation.extra_inbox_feeds.remove(&other);
+                } else {
+                    self.session_navigation
+                        .extra_inbox_feeds
+                        .insert(other, candidates);
+                }
+                if self.effective_unified_inbox() {
+                    self.rebuild_unified_inbox_table();
+                    self.sync_six_layer_routing_context();
+                    self.refresh_navigation_revision();
+                    self.refresh_four_app_lighting();
+                    self.commit_runtime_update();
+                }
+            }
         }
     }
 
@@ -1647,6 +1776,10 @@ impl WorkbenchStore {
         let acks = self.lighting_arbiter.acknowledged_watermarks.clone();
         self.slot_table_for_source_mut(source)
             .update_candidates(candidates, &acks);
+        if self.effective_unified_inbox() {
+            self.rebuild_unified_inbox_table();
+            self.sync_six_layer_routing_context();
+        }
         self.refresh_navigation_revision();
         self.refresh_four_app_lighting();
         self.commit_runtime_update();
@@ -1680,6 +1813,10 @@ impl WorkbenchStore {
             let acks = self.lighting_arbiter.acknowledged_watermarks.clone();
             self.codex_slot_table.update_candidates(codex_cands, &acks);
             self.slot_table.update_candidates(ag_cands, &acks);
+            if self.effective_unified_inbox() {
+                self.rebuild_unified_inbox_table();
+                self.sync_six_layer_routing_context();
+            }
             self.refresh_navigation_revision();
             self.refresh_four_app_lighting();
             self.commit_runtime_update();
@@ -1727,6 +1864,10 @@ impl WorkbenchStore {
         };
         let ag_snapshots = self.slot_table.lighting_snapshots(acks);
         let codex_snapshots = self.codex_slot_table.lighting_snapshots(acks);
+        let unified_snapshots = self
+            .session_navigation
+            .unified_slot_table
+            .lighting_snapshots(acks);
         let snapshots_for_layer = |control_layer: u8| {
             std::array::from_fn(|slot_idx| {
                 let Some((profile_id, action)) = ctx.resolve_control(plan, control_layer, slot_idx)
@@ -1743,6 +1884,9 @@ impl WorkbenchStore {
                 else {
                     return empty_snapshot();
                 };
+                if adapter == "unified-inbox" {
+                    return unified_snapshots[target_idx].clone();
+                }
                 let source = if adapter == "codex" {
                     LiveSessionSource::Codex
                 } else {
@@ -1764,6 +1908,23 @@ impl WorkbenchStore {
 
     pub fn refresh_four_app_lighting(&mut self) {
         let acks = self.lighting_arbiter.acknowledged_watermarks.clone();
+        let radar = if self.effective_unified_inbox() {
+            let (urgent_count, has_error, load_tier) =
+                crate::agent_inbox_bus::AgentInboxBus::summarize_table(
+                    &self.session_navigation.unified_slot_table,
+                    &acks,
+                );
+            Some(crate::lighting_arbiter::UnifiedInboxRadarState {
+                urgent_count,
+                has_error,
+                load_tier,
+            })
+        } else {
+            None
+        };
+        self.lighting_arbiter.set_unified_inbox_radar(radar);
+        let dictation_active =
+            self.ptt_controller.is_active || self.live_executor.dictation_active();
         let snapshots = self.active_slot_table().lighting_snapshots(&acks);
         let live_phase = self.derive_live_lighting_phase(&acks);
         let is_protected = self.is_active_lighting_protected();
@@ -1775,7 +1936,7 @@ impl WorkbenchStore {
             let result = self.lighting_arbiter.recompute_feedback(
                 live_phase,
                 &snapshots,
-                false,
+                dictation_active,
                 is_protected,
                 preview_busy,
                 is_split,
@@ -1814,7 +1975,7 @@ impl WorkbenchStore {
         let result = self.lighting_arbiter.update_feedback(
             live_phase,
             &snapshots,
-            false,
+            dictation_active,
             is_protected,
             preview_busy,
             is_split,

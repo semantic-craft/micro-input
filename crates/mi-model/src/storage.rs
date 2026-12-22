@@ -517,6 +517,22 @@ impl DocumentStore {
         }
         Ok(changed)
     }
+    pub fn unified_inbox_mode(&self) -> bool {
+        self.host_store().preferences.value.unified_inbox_mode
+    }
+    pub fn set_unified_inbox_mode(&mut self, enabled: bool) -> Result<bool, String> {
+        if let Some(host) = &mut self.host {
+            return host.set_unified_inbox_mode(enabled);
+        }
+        if self.blocked {
+            return Err("本地文档未载入，跨应用统一收件箱模式偏好未保存".into());
+        }
+        let changed = self.preferences.set_unified_inbox_mode(enabled)?;
+        if changed {
+            self.host_state_revision += 1;
+        }
+        Ok(changed)
+    }
     pub fn side_button_behavior(&self) -> &str {
         match self
             .host_store()
@@ -984,6 +1000,10 @@ const fn is_true(v: &bool) -> bool {
     *v
 }
 
+const fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 fn default_side_button_behavior() -> String {
     SIDE_BUTTON_BEHAVIOR_CYCLE.to_string()
 }
@@ -1050,6 +1070,8 @@ struct HostPreferences {
     pub silent_at_login: bool,
     #[serde(default = "default_true")]
     unified_profile_mode: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    unified_inbox_mode: bool,
     #[serde(default = "default_side_button_behavior")]
     side_button_behavior: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1079,6 +1101,7 @@ impl Default for HostPreferences {
             ui_language: crate::i18n::UiLanguagePreference::System,
             silent_at_login: true,
             unified_profile_mode: true,
+            unified_inbox_mode: false,
             side_button_behavior: default_side_button_behavior(),
             quick_switch_profile_ids: Vec::new(),
         }
@@ -1165,6 +1188,7 @@ impl HostPreferencesStore {
                                 ui_language: crate::i18n::UiLanguagePreference::System,
                                 silent_at_login: true,
                                 unified_profile_mode: true,
+                                unified_inbox_mode: false,
                                 side_button_behavior: default_side_button_behavior(),
                                 quick_switch_profile_ids: Vec::new(),
                             }
@@ -1324,6 +1348,15 @@ impl HostPreferencesStore {
         self.save_with_sync(next, true)?;
         Ok(true)
     }
+    fn set_unified_inbox_mode(&mut self, enabled: bool) -> Result<bool, String> {
+        if self.value.unified_inbox_mode == enabled {
+            return Ok(false);
+        }
+        let mut next = self.value.clone();
+        next.unified_inbox_mode = enabled;
+        self.save_with_sync(next, true)?;
+        Ok(true)
+    }
     fn set_side_button_behavior(&mut self, behavior: &str) -> Result<bool, String> {
         if self.value.side_button_behavior == behavior {
             return Ok(false);
@@ -1448,6 +1481,7 @@ mod tests {
         assert!(!store.v070_auto_layer_sync_enabled());
         assert!(!store.v070_session_sa_rgb_sync_enabled());
         assert!(store.unified_profile_mode());
+        assert!(!store.unified_inbox_mode());
         assert_eq!(store.side_button_behavior(), "cycle_quick_profiles");
         assert!(store.quick_switch_profile_ids().is_empty());
     }
@@ -1466,6 +1500,7 @@ mod tests {
         let mut store = DocumentStore::default();
         store.open(doc_path.clone()).unwrap();
         assert!(store.unified_profile_mode());
+        assert!(!store.unified_inbox_mode());
         assert_eq!(store.side_button_behavior(), "cycle_quick_profiles");
         assert!(store.quick_switch_profile_ids().is_empty());
 
@@ -1481,11 +1516,41 @@ mod tests {
         let mut reopened = DocumentStore::default();
         reopened.open(doc_path).unwrap();
         assert!(!reopened.unified_profile_mode());
+        assert!(!reopened.unified_inbox_mode());
         assert_eq!(reopened.side_button_behavior(), "ignore");
         assert_eq!(
             reopened.quick_switch_profile_ids(),
             &["p1".to_string(), "p2".to_string()]
         );
+    }
+
+    #[test]
+    fn unified_inbox_mode_defaults_false_persists_and_omits_when_false() {
+        let dir = tempfile::tempdir().unwrap();
+        let doc_path = dir.path().join("workbench.json");
+        let prefs_path = dir.path().join("workbench.preferences.json");
+        fs::write(
+            &prefs_path,
+            r#"{"schema_version":1,"favorites":[],"hardware_profile_slots":[null,null,null,null],"active_hardware_slot":0}"#,
+        )
+        .unwrap();
+
+        let mut store = DocumentStore::default();
+        store.open(doc_path.clone()).unwrap();
+        assert!(!store.unified_inbox_mode());
+        assert!(!store.set_unified_inbox_mode(false).unwrap());
+        assert!(store.set_unified_inbox_mode(true).unwrap());
+        assert!(store.unified_inbox_mode());
+        assert!(!store.set_unified_inbox_mode(true).unwrap());
+
+        let mut reopened = DocumentStore::default();
+        reopened.open(doc_path).unwrap();
+        assert!(reopened.unified_inbox_mode());
+        assert!(reopened.set_unified_inbox_mode(false).unwrap());
+        assert!(!reopened.unified_inbox_mode());
+
+        let saved_json = fs::read_to_string(&prefs_path).unwrap();
+        assert!(!saved_json.contains("unified_inbox_mode"));
     }
 
     #[test]

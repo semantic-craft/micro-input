@@ -1,8 +1,10 @@
+use crate::agent_inbox_bus::CognitiveLoadTier;
 use crate::session_strip::{AmbientColorPreset, LightingBrightnessPreset, LightingTimeoutPreset};
 use mi_model::navigation_history::NavigationPlace;
 use mi_proto::lighting_candidate::{
     self, LightingPreviewCandidate, LightingZoneCandidate, OaiKeyStatusEntry,
 };
+use mi_proto::v070_capabilities::SaRgbEffect;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -87,6 +89,13 @@ pub struct FourAppSlotSnapshot {
     pub status: String,
     pub place: Option<NavigationPlace>,
     pub watermark: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnifiedInboxRadarState {
+    pub urgent_count: u32,
+    pub has_error: bool,
+    pub load_tier: CognitiveLoadTier,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -206,6 +215,8 @@ struct HardwareFrame {
     // Six-layer ambient sync overrides the displayed zones, not this base frame.
     base_zones: DualZoneLightingFeedback,
     key_brightness: f64,
+    radar: Option<UnifiedInboxRadarState>,
+    dictation_active: bool,
     payload: Arc<HardwareLightingSyncPayload>,
     digest: Option<String>,
 }
@@ -229,6 +240,8 @@ pub struct FourAppLightingArbiter {
     last_recomputed_slots: Vec<FourAppSlotSnapshot>,
     last_six_layer_entries: Option<Arc<[OaiKeyStatusEntry]>>,
     desired_frame: Option<DesiredFrame>,
+    unified_inbox_radar: Option<UnifiedInboxRadarState>,
+    last_dictation_active: bool,
 }
 
 impl Default for FourAppLightingArbiter {
@@ -257,6 +270,76 @@ impl FourAppLightingArbiter {
             last_recomputed_slots: Vec::new(),
             last_six_layer_entries: None,
             desired_frame: None,
+            unified_inbox_radar: None,
+            last_dictation_active: false,
+        }
+    }
+
+    pub fn set_unified_inbox_radar(&mut self, radar: Option<UnifiedInboxRadarState>) {
+        self.unified_inbox_radar = radar;
+    }
+
+    pub fn unified_inbox_radar(&self) -> Option<UnifiedInboxRadarState> {
+        self.unified_inbox_radar
+    }
+
+    fn unified_radar_underglow(
+        &self,
+        radar: UnifiedInboxRadarState,
+        dictation_active: bool,
+        clamped_scale: f64,
+    ) -> (String, String, f64, f64) {
+        if dictation_active {
+            return (
+                "#8800FF".into(),
+                "solid".into(),
+                (1.0 * clamped_scale).min(1.0),
+                0.5,
+            );
+        }
+        match radar.load_tier {
+            CognitiveLoadTier::Calm => {
+                if self.settings.only_glow_on_attention_or_completed {
+                    ("#000000".into(), "off".into(), 0.0, 0.0)
+                } else {
+                    (
+                        self.settings.ambient_color.hex().to_string(),
+                        "solid".into(),
+                        (0.35 * clamped_scale).clamp(0.0, 1.0),
+                        0.25,
+                    )
+                }
+            }
+            CognitiveLoadTier::SlowPulse => {
+                let color = if !self.settings.session_lighting_linked {
+                    self.settings.ambient_color.hex()
+                } else if radar.has_error {
+                    "#FF2200"
+                } else {
+                    "#FFAA00"
+                };
+                (
+                    color.into(),
+                    "breath".into(),
+                    (0.85 * clamped_scale).clamp(0.0, 1.0),
+                    0.45,
+                )
+            }
+            CognitiveLoadTier::FastAlert => {
+                let color = if !self.settings.session_lighting_linked {
+                    self.settings.ambient_color.hex()
+                } else if radar.has_error {
+                    "#FF2200"
+                } else {
+                    "#FFAA00"
+                };
+                (
+                    color.into(),
+                    "breath".into(),
+                    (1.0 * clamped_scale).clamp(0.0, 1.0),
+                    0.90,
+                )
+            }
         }
     }
 
@@ -586,6 +669,7 @@ impl FourAppLightingArbiter {
         }
 
         let clamped_scale = self.settings.brightness_scale.clamp(0.15, 1.0);
+        self.last_dictation_active = dictation_active;
         self.last_recomputed_slots = slots.to_vec();
         let attention_slots: Vec<&FourAppSlotSnapshot> = slots
             .iter()
@@ -720,6 +804,17 @@ impl FourAppLightingArbiter {
                 (dual_zone.underglow_brightness * clamped_scale).clamp(0.0, 1.0);
         }
 
+        if self.settings.lighting_enabled && self.settings.manual_preview_phase.is_none() {
+            if let Some(radar) = self.unified_inbox_radar {
+                let (ug_color, ug_effect, ug_brightness, ug_speed) =
+                    self.unified_radar_underglow(radar, dictation_active, clamped_scale);
+                dual_zone.underglow_color = ug_color;
+                dual_zone.underglow_effect = ug_effect;
+                dual_zone.underglow_brightness = ug_brightness;
+                dual_zone.underglow_speed = ug_speed;
+            }
+        }
+
         self.per_key_feedback = self.derive_per_key_feedback(slots, dictation_active);
         let mut full_keys = self.derive_full_keypad_feedback(
             slots,
@@ -804,7 +899,10 @@ impl FourAppLightingArbiter {
         };
         if self.full_keypad_feedback == full_keys
             && self.hardware_frame.as_ref().is_some_and(|frame| {
-                frame.key_brightness == key_brightness && frame.base_zones == dual_zone
+                frame.key_brightness == key_brightness
+                    && frame.base_zones == dual_zone
+                    && frame.radar == self.unified_inbox_radar
+                    && frame.dictation_active == dictation_active
             })
         {
             self.dual_zone_feedback = Some(dual_zone);
@@ -812,7 +910,7 @@ impl FourAppLightingArbiter {
             return LightingUpdateResult::Applied;
         }
 
-        let entries = full_keys
+        let mut entries: Vec<OaiKeyStatusEntry> = full_keys
             .iter()
             .map(|item| {
                 let hex = item.color.as_str();
@@ -829,6 +927,48 @@ impl FourAppLightingArbiter {
                 )
             })
             .collect();
+        if self.settings.lighting_enabled
+            && self.settings.manual_preview_phase.is_none()
+            && !dictation_active
+        {
+            if let Some(radar) = self
+                .unified_inbox_radar
+                .filter(|r| r.load_tier != CognitiveLoadTier::Calm)
+            {
+                let mut best: Option<((u8, usize), usize)> = None;
+                for idx in 0..6usize.min(entries.len()).min(full_keys.len()) {
+                    let entry = &entries[idx];
+                    if entry.c == 0 || entry.b <= 0.0 || entry.e == 0 {
+                        continue;
+                    }
+                    let urgency = match (radar.load_tier, radar.has_error, full_keys[idx].phase) {
+                        (CognitiveLoadTier::FastAlert, true, FourAppAgentPhase::Error) => 0u8,
+                        (CognitiveLoadTier::FastAlert, true, FourAppAgentPhase::AwaitingInput) => {
+                            1u8
+                        }
+                        (_, _, FourAppAgentPhase::AwaitingInput) => 0u8,
+                        (_, _, FourAppAgentPhase::Error) => 1u8,
+                        _ => 2u8,
+                    };
+                    let rank = (urgency, idx);
+                    if best.is_none_or(|(best_rank, _)| rank < best_rank) {
+                        best = Some((rank, idx));
+                    }
+                }
+                if let Some((_, ambient_idx)) = best {
+                    let (ug_color, _, ug_brightness, ug_speed) =
+                        self.unified_radar_underglow(radar, false, clamped_scale);
+                    entries[ambient_idx].sa = true;
+                    // `mi-proto` maps firmware `"breath"` to index 4 (`SaRgbEffect::Breath`, whereas 2 is `"snake"`).
+                    entries[ambient_idx].e = SaRgbEffect::Breath.as_u8();
+                    if let Some(rgb) = parse_hex_rgb(&ug_color).filter(|&rgb| rgb != 0) {
+                        entries[ambient_idx].c = rgb;
+                    }
+                    entries[ambient_idx].b = ug_brightness.clamp(0.01, 1.0);
+                    entries[ambient_idx].s = ug_speed.clamp(0.0, 1.0);
+                }
+            }
+        }
         let zone = |effect: &str, color: &str, brightness: f64, speed: f64| LightingZoneCandidate {
             effect: Some(effect.to_owned()),
             color: parse_hex_rgb(color),
@@ -855,6 +995,8 @@ impl FourAppLightingArbiter {
         self.hardware_frame = Some(HardwareFrame {
             base_zones: dual_zone,
             key_brightness,
+            radar: self.unified_inbox_radar,
+            dictation_active,
             payload: Arc::new(HardwareLightingSyncPayload { preview, entries }),
             digest: None,
         });
@@ -1045,6 +1187,7 @@ impl FourAppLightingArbiter {
 
         let mut entries = Vec::with_capacity(SIX_LAYER_SESSION_KEYS.len());
         let mut best_ambient: Option<((u8, u8, usize), usize)> = None;
+        let mut best_lit_fallback: Option<((u8, usize), usize)> = None;
         for (layer_num, layer_offset, layer_slots) in [
             (1u8, 0usize, layer1_slots),
             (2u8, 6usize, layer2_slots),
@@ -1056,9 +1199,29 @@ impl FourAppLightingArbiter {
                 let (entry, lit_phase) =
                     self.six_layer_slot_entry(key, layer_slots.get(slot_idx), lit_brightness);
                 if entry.c != 0 && entry.b > 0.0 && entry.e != 0 {
-                    let urgency = match lit_phase {
-                        Some(FourAppAgentPhase::AwaitingInput) => Some(0u8),
-                        Some(FourAppAgentPhase::Error) => Some(1u8),
+                    let fallback_rank = (u8::from(layer_num != preferred_layer), entry_idx);
+                    if best_lit_fallback.is_none_or(|(best_rank, _)| fallback_rank < best_rank) {
+                        best_lit_fallback = Some((fallback_rank, entry_idx));
+                    }
+                    let urgency = match (self.unified_inbox_radar, lit_phase) {
+                        (
+                            Some(UnifiedInboxRadarState {
+                                load_tier: CognitiveLoadTier::FastAlert,
+                                has_error: true,
+                                ..
+                            }),
+                            Some(FourAppAgentPhase::Error),
+                        ) => Some(0u8),
+                        (
+                            Some(UnifiedInboxRadarState {
+                                load_tier: CognitiveLoadTier::FastAlert,
+                                has_error: true,
+                                ..
+                            }),
+                            Some(FourAppAgentPhase::AwaitingInput),
+                        ) => Some(1u8),
+                        (_, Some(FourAppAgentPhase::AwaitingInput)) => Some(0u8),
+                        (_, Some(FourAppAgentPhase::Error)) => Some(1u8),
                         _ => None,
                     };
                     if let Some(u) = urgency {
@@ -1071,7 +1234,25 @@ impl FourAppLightingArbiter {
                 entries.push(entry);
             }
         }
-        if let Some((_, ambient_idx)) = best_ambient {
+        if let Some(radar) = self.unified_inbox_radar {
+            if !self.last_dictation_active && radar.load_tier != CognitiveLoadTier::Calm {
+                let chosen_idx = best_ambient
+                    .map(|(_, idx)| idx)
+                    .or_else(|| best_lit_fallback.map(|(_, idx)| idx));
+                if let Some(ambient_idx) = chosen_idx {
+                    let (ug_color, _, ug_brightness, ug_speed) =
+                        self.unified_radar_underglow(radar, false, clamped_scale);
+                    entries[ambient_idx].sa = true;
+                    // `mi-proto` maps firmware `"breath"` to index 4 (`SaRgbEffect::Breath`, whereas 2 is `"snake"`).
+                    entries[ambient_idx].e = SaRgbEffect::Breath.as_u8();
+                    if let Some(rgb) = parse_hex_rgb(&ug_color).filter(|&rgb| rgb != 0) {
+                        entries[ambient_idx].c = rgb;
+                    }
+                    entries[ambient_idx].b = ug_brightness.clamp(0.01, 1.0);
+                    entries[ambient_idx].s = ug_speed.clamp(0.0, 1.0);
+                }
+            }
+        } else if let Some((_, ambient_idx)) = best_ambient {
             entries[ambient_idx].sa = true;
         }
         entries
@@ -1174,6 +1355,28 @@ impl FourAppLightingArbiter {
         let Some(frame) = &self.hardware_frame else {
             return;
         };
+        if self.last_dictation_active {
+            if let Some(dual) = &mut self.dual_zone_feedback {
+                if *dual != frame.base_zones {
+                    dual.clone_from(&frame.base_zones);
+                }
+            }
+            return;
+        }
+        if let Some(radar) = self.unified_inbox_radar {
+            if self.settings.manual_preview_phase.is_none() && self.settings.lighting_enabled {
+                let scale = self.settings.brightness_scale.clamp(0.15, 1.0);
+                let (ug_color, ug_effect, ug_brightness, ug_speed) =
+                    self.unified_radar_underglow(radar, false, scale);
+                if let Some(dual) = &mut self.dual_zone_feedback {
+                    dual.underglow_color = ug_color;
+                    dual.underglow_effect = ug_effect;
+                    dual.underglow_brightness = ug_brightness;
+                    dual.underglow_speed = ug_speed;
+                }
+                return;
+            }
+        }
         let Some(dual) = &mut self.dual_zone_feedback else {
             return;
         };
@@ -1265,6 +1468,7 @@ impl FourAppLightingArbiter {
         self.last_six_layer_entries = None;
         self.last_synced_payload_digest = None;
         self.hardware_synced = false;
+        self.last_dictation_active = false;
         self.last_update_result = LightingUpdateResult::Released;
     }
 

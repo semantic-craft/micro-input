@@ -166,7 +166,16 @@ impl ProjectionInputs<'_> {
             })
             .collect()
     }
+    pub(super) fn effective_unified_inbox(&self) -> bool {
+        self.unified_profile_mode && self.document_store.unified_inbox_mode()
+    }
+
     pub(super) fn active_canonical_agent(&self) -> Option<CanonicalAgent> {
+        if self.effective_unified_inbox() {
+            if let Some(bound) = self.slot_table.intent_bound_agent() {
+                return Some(bound);
+            }
+        }
         let pid = self.resolved_active_profile_id()?;
         let profile = self
             .document_store
@@ -1452,6 +1461,7 @@ impl ProjectionInputs<'_> {
             .and_then(|lid| graph.layers.get(lid));
         let is_selected_protected = self.is_selected_layer_protected();
         let is_lighting_protected = self.is_active_lighting_protected();
+        let effective_unified_inbox = self.effective_unified_inbox();
         let acks = &self.acknowledged_watermarks;
 
         let mut completed_blue_dot_pills = Vec::new();
@@ -1493,11 +1503,12 @@ impl ProjectionInputs<'_> {
         let working_count = working_pills.len();
 
         let indexed_controls = index_layer_controls(layer);
-        let top_six_bound_as_session_keys = (0..6u32).all(|slot| {
-            resolve_indexed_slot(doc, &indexed_controls, slot)
-                .1
-                .is_some_and(|a| is_slot_open_action_for_slot(a, slot as usize))
-        });
+        let top_six_bound_as_session_keys = effective_unified_inbox
+            || (0..6u32).all(|slot| {
+                resolve_indexed_slot(doc, &indexed_controls, slot)
+                    .1
+                    .is_some_and(|a| is_slot_open_action_for_slot(a, slot as usize))
+            });
 
         let binding_ids = ["AG00", "AG01", "AG02", "AG03", "AG04", "AG05"];
 
@@ -1514,11 +1525,16 @@ impl ProjectionInputs<'_> {
             let agent_monogram = agent
                 .map(|a| a.badge_monogram_localized(locale).to_string())
                 .unwrap_or_default();
+            let agent_badge = agent
+                .map(crate::agent_inbox_bus::agent_badge)
+                .unwrap_or_default()
+                .to_string();
             let is_unread_blue_dot = cand.is_some_and(|c| c.is_unread_blue_dot(acks));
             let is_working_animated = kind == FourAppSessionKind::Working;
-            let is_bound_to_top_key = resolve_indexed_slot(doc, &indexed_controls, idx as u32)
-                .1
-                .is_some_and(|a| is_slot_open_action_for_slot(a, idx));
+            let is_bound_to_top_key = effective_unified_inbox
+                || resolve_indexed_slot(doc, &indexed_controls, idx as u32)
+                    .1
+                    .is_some_and(|a| is_slot_open_action_for_slot(a, idx));
             let led_color_hex = if is_lighting_protected || !self.lighting_settings.lighting_enabled
             {
                 "#000000".to_string()
@@ -1550,6 +1566,7 @@ impl ProjectionInputs<'_> {
                 kind,
                 agent,
                 agent_monogram,
+                agent_badge,
                 title,
                 subtitle,
                 place: slot.place.clone(),
@@ -1577,6 +1594,20 @@ impl ProjectionInputs<'_> {
             suspended_by_protected_layer: is_lighting_protected,
         };
 
+        let intent_bound_agent = if effective_unified_inbox {
+            self.slot_table
+                .intent_bound_agent()
+                .and_then(crate::agent_inbox_bus::canonical_agent_slug)
+                .map(str::to_owned)
+        } else {
+            None
+        };
+        let inbox_urgent_count = if effective_unified_inbox {
+            crate::agent_inbox_bus::AgentInboxBus::count_urgent(self.slot_table.candidates(), acks)
+        } else {
+            0
+        };
+
         SessionStripProjection {
             slots,
             completed_blue_dot_pills,
@@ -1588,6 +1619,9 @@ impl ProjectionInputs<'_> {
             top_six_bound_as_session_keys,
             can_mutate_layout: can_edit_draft && !is_selected_protected,
             lighting_popover,
+            unified_inbox_mode: effective_unified_inbox,
+            intent_bound_agent,
+            inbox_urgent_count,
         }
     }
 

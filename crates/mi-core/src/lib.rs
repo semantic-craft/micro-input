@@ -1,4 +1,5 @@
 pub mod agent_gateway;
+pub mod agent_inbox_bus;
 pub mod canvas;
 pub mod editors;
 pub mod encoder_model_picker;
@@ -22,6 +23,10 @@ pub mod store;
 pub mod v070_hardware;
 pub mod v070_session_sa_rgb;
 
+pub use agent_inbox_bus::{
+    agent_badge, canonical_agent_slug, parse_canonical_agent_slug, AgentInboxBus,
+    CognitiveLoadTier, MergedInboxFrame,
+};
 pub use canvas::{
     format_concise_keycap_caption, format_concise_keycap_caption_localized, CanvasAction,
     CanvasLayerTab, CanvasProjection, CanvasRect, ControlCellProjection, ControlSurfaceId,
@@ -53,7 +58,7 @@ pub use inspector::{
 };
 pub use lighting_arbiter::{
     sha256_hex, DualZoneLightingFeedback, FourAppAgentPhase, FourAppLightingArbiter,
-    FourAppSlotSnapshot, LightingUpdateResult, PerKeyLightingFeedback,
+    FourAppSlotSnapshot, LightingUpdateResult, PerKeyLightingFeedback, UnifiedInboxRadarState,
 };
 pub use mi_model::host_router::BottomRowLayout;
 pub use mi_model::{ResolvedLocale, UiLanguagePreference};

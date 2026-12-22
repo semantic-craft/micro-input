@@ -35,6 +35,14 @@ impl WorkbenchStore {
             .filter(|pid| profiles.contains_key(pid))
     }
 
+    pub fn effective_unified_inbox(&self) -> bool {
+        self.document_store.unified_profile_mode() && self.document_store.unified_inbox_mode()
+    }
+
+    pub fn unified_slot_table(&self) -> &FourAppSlotTable {
+        &self.session_navigation.unified_slot_table
+    }
+
     pub fn slot_table_for_source(&self, source: LiveSessionSource) -> &FourAppSlotTable {
         match source {
             LiveSessionSource::Antigravity => &self.slot_table,
@@ -53,10 +61,16 @@ impl WorkbenchStore {
     }
 
     pub fn active_slot_table(&self) -> &FourAppSlotTable {
+        if self.effective_unified_inbox() {
+            return &self.session_navigation.unified_slot_table;
+        }
         self.slot_table_for_source(self.desired_live_session_source())
     }
 
     pub fn active_slot_table_mut(&mut self) -> &mut FourAppSlotTable {
+        if self.effective_unified_inbox() {
+            return &mut self.session_navigation.unified_slot_table;
+        }
         let source = self.desired_live_session_source();
         self.slot_table_for_source_mut(source)
     }

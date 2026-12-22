@@ -168,10 +168,12 @@ pub(crate) struct SlotRevision {
     pub revision: u64,
     pub antigravity_revision: u64,
     pub codex_revision: u64,
+    pub unified_revision: u64,
     pub changed_at: Instant,
     targets: Vec<Option<NavigationPlace>>,
     antigravity_targets: Vec<Option<NavigationPlace>>,
     codex_targets: Vec<Option<NavigationPlace>>,
+    unified_targets: Vec<Option<NavigationPlace>>,
     instance: Option<CatalogInstance>,
     antigravity_instance: Option<CatalogInstance>,
     codex_instance: Option<CatalogInstance>,
@@ -190,10 +192,12 @@ impl Default for SlotRevision {
             revision: 0,
             antigravity_revision: 0,
             codex_revision: 0,
+            unified_revision: 0,
             changed_at: Instant::now(),
             targets: Vec::new(),
             antigravity_targets: Vec::new(),
             codex_targets: Vec::new(),
+            unified_targets: Vec::new(),
             instance: None,
             antigravity_instance: None,
             codex_instance: None,
@@ -254,6 +258,8 @@ pub(super) struct SessionNavigation {
     pub catalog: Option<NavigationCatalog>,
     pub antigravity_catalog: Option<NavigationCatalog>,
     pub codex_catalog: Option<NavigationCatalog>,
+    pub unified_slot_table: FourAppSlotTable,
+    pub extra_inbox_feeds: BTreeMap<CanonicalAgent, Vec<FourAppLiveCandidate>>,
     pub dispatch: NavigationDispatch,
     intents: mpsc::Receiver<PhysicalNavigationIntent>,
     queued_intents: std::collections::VecDeque<PhysicalNavigationIntent>,
@@ -309,6 +315,8 @@ impl Default for SessionNavigation {
             catalog: None,
             antigravity_catalog: None,
             codex_catalog: None,
+            unified_slot_table: FourAppSlotTable::new(),
+            extra_inbox_feeds: BTreeMap::new(),
             dispatch: NavigationDispatch {
                 slots: Arc::new(Mutex::new(SlotRevision::default())),
                 tx,
@@ -330,6 +338,64 @@ impl Drop for SessionNavigation {
 }
 
 impl WorkbenchStore {
+    pub fn unified_slot_revision(&self) -> u64 {
+        self.session_navigation
+            .dispatch
+            .slots
+            .lock()
+            .unwrap()
+            .unified_revision
+    }
+
+    pub fn slot_revisions_snapshot(&self) -> (u64, u64, u64, u64) {
+        let slots = self.session_navigation.dispatch.slots.lock().unwrap();
+        (
+            slots.revision,
+            slots.antigravity_revision,
+            slots.codex_revision,
+            slots.unified_revision,
+        )
+    }
+
+    pub fn activate_slot_with_revision(&mut self, slot_index: usize, revision: u64, binding: &str) {
+        self.request_navigation_command(
+            NavigationCommand::Slot(slot_index),
+            Some(revision),
+            None,
+            "unified-inbox".into(),
+            binding.into(),
+        );
+    }
+
+    pub(super) fn rebuild_unified_inbox_table(
+        &mut self,
+    ) -> crate::agent_inbox_bus::MergedInboxFrame {
+        let acks = self.lighting_arbiter.acknowledged_watermarks.clone();
+        let pinned_slots = self
+            .session_navigation
+            .unified_slot_table
+            .slot_table()
+            .slots()
+            .to_vec();
+        let extra_slices: Vec<&[FourAppLiveCandidate]> = self
+            .session_navigation
+            .extra_inbox_feeds
+            .values()
+            .map(Vec::as_slice)
+            .collect();
+        let frame = crate::agent_inbox_bus::AgentInboxBus::merge(
+            self.slot_table.candidates(),
+            self.codex_slot_table.candidates(),
+            &extra_slices,
+            &pinned_slots,
+            &acks,
+        );
+        self.session_navigation
+            .unified_slot_table
+            .update_candidates(frame.ranked_candidates.clone(), &acks);
+        frame
+    }
+
     pub(super) fn sync_active_navigation_catalog_mirror(&mut self) {
         let active = self.desired_live_session_source();
         self.session_navigation.catalog = match active {
@@ -356,6 +422,12 @@ impl WorkbenchStore {
             LiveSessionSource::Antigravity => (ag_instance, ag_slots),
             LiveSessionSource::Codex => (codex_instance, codex_slots),
         };
+        let unified_active = self.effective_unified_inbox();
+        let unified_slots = self
+            .session_navigation
+            .unified_slot_table
+            .slot_table()
+            .slots();
 
         let mut current = self.session_navigation.dispatch.slots.lock().unwrap();
         let same_slice =
@@ -367,6 +439,37 @@ impl WorkbenchStore {
                         .zip(slots)
                         .all(|(target, slot)| target == &slot.place)
             };
+        if unified_active {
+            let ag_inst_changed = current.antigravity_instance.as_ref() != ag_instance;
+            let codex_inst_changed = current.codex_instance.as_ref() != codex_instance;
+            let unified_targets_changed = !same_slice(&current.unified_targets, unified_slots);
+            let mirrored = current.unified_revision > 0
+                && current.revision == current.unified_revision
+                && current.antigravity_revision == current.unified_revision
+                && current.codex_revision == current.unified_revision;
+            if !unified_targets_changed && !ag_inst_changed && !codex_inst_changed && mirrored {
+                return;
+            }
+            let next_rev = current
+                .unified_revision
+                .max(current.revision)
+                .max(current.antigravity_revision)
+                .max(current.codex_revision)
+                + 1;
+            current.unified_targets = unified_slots.iter().map(|s| s.place.clone()).collect();
+            current.targets = current.unified_targets.clone();
+            current.antigravity_targets = ag_slots.iter().map(|s| s.place.clone()).collect();
+            current.codex_targets = codex_slots.iter().map(|s| s.place.clone()).collect();
+            current.antigravity_instance = ag_instance.cloned();
+            current.codex_instance = codex_instance.cloned();
+            current.instance = active_instance.cloned();
+            current.unified_revision = next_rev;
+            current.revision = next_rev;
+            current.antigravity_revision = next_rev;
+            current.codex_revision = next_rev;
+            current.changed_at = Instant::now();
+            return;
+        }
         let ag_changed = current.antigravity_instance.as_ref() != ag_instance
             || !same_slice(&current.antigravity_targets, ag_slots);
         let codex_changed = current.codex_instance.as_ref() != codex_instance
@@ -401,10 +504,25 @@ impl WorkbenchStore {
         }
         while self.session_navigation.intents.try_recv().is_ok() {}
         self.session_navigation.queued_intents.clear();
+        let unified_active = self.effective_unified_inbox();
         let mut slots = self.session_navigation.dispatch.slots.lock().unwrap();
-        slots.revision += 1;
-        slots.antigravity_revision += 1;
-        slots.codex_revision += 1;
+        if unified_active {
+            let next = slots
+                .unified_revision
+                .max(slots.revision)
+                .max(slots.antigravity_revision)
+                .max(slots.codex_revision)
+                + 1;
+            slots.unified_revision = next;
+            slots.revision = next;
+            slots.antigravity_revision = next;
+            slots.codex_revision = next;
+        } else {
+            slots.revision += 1;
+            slots.antigravity_revision += 1;
+            slots.codex_revision += 1;
+            slots.unified_revision += 1;
+        }
         slots.changed_at = Instant::now();
     }
 
@@ -423,13 +541,28 @@ impl WorkbenchStore {
             .queued_intents
             .retain(|intent| intent.source != Some(source));
         let desired = self.desired_live_session_source();
+        let unified_active = self.effective_unified_inbox();
         let mut slots = self.session_navigation.dispatch.slots.lock().unwrap();
-        match source {
-            LiveSessionSource::Antigravity => slots.antigravity_revision += 1,
-            LiveSessionSource::Codex => slots.codex_revision += 1,
-        }
-        if desired == source {
-            slots.revision += 1;
+        if unified_active {
+            let next = slots
+                .unified_revision
+                .max(slots.revision)
+                .max(slots.antigravity_revision)
+                .max(slots.codex_revision)
+                + 1;
+            slots.unified_revision = next;
+            slots.revision = next;
+            slots.antigravity_revision = next;
+            slots.codex_revision = next;
+        } else {
+            match source {
+                LiveSessionSource::Antigravity => slots.antigravity_revision += 1,
+                LiveSessionSource::Codex => slots.codex_revision += 1,
+            }
+            if desired == source {
+                slots.revision += 1;
+            }
+            slots.unified_revision += 1;
         }
         slots.changed_at = Instant::now();
     }
@@ -461,16 +594,32 @@ impl WorkbenchStore {
         }
         while self.session_navigation.intents.try_recv().is_ok() {}
         self.session_navigation.queued_intents.clear();
+        let unified_active = self.effective_unified_inbox();
         let mut slots = self.session_navigation.dispatch.slots.lock().unwrap();
-        slots.revision += 1;
-        slots.antigravity_revision += 1;
-        slots.codex_revision += 1;
+        if unified_active {
+            let next = slots
+                .unified_revision
+                .max(slots.revision)
+                .max(slots.antigravity_revision)
+                .max(slots.codex_revision)
+                + 1;
+            slots.unified_revision = next;
+            slots.revision = next;
+            slots.antigravity_revision = next;
+            slots.codex_revision = next;
+        } else {
+            slots.revision += 1;
+            slots.antigravity_revision += 1;
+            slots.codex_revision += 1;
+            slots.unified_revision += 1;
+        }
         slots.changed_at = Instant::now();
     }
 
     pub(super) fn navigation_foreground_changed(&mut self, bundle: Option<&str>) {
         if self.document_store.locked_profile_id().is_some()
             || self.foreground_bundle_id.as_deref() == bundle
+            || (self.effective_unified_inbox() && self.session_navigation.pending.is_none())
         {
             return;
         }
@@ -564,6 +713,10 @@ impl WorkbenchStore {
                 let acks = self.lighting_arbiter.acknowledged_watermarks.clone();
                 self.slot_table_for_source_mut(source)
                     .refresh_with_watermarks(&acks);
+                if self.effective_unified_inbox() {
+                    self.rebuild_unified_inbox_table();
+                    self.sync_six_layer_routing_context();
+                }
                 self.refresh_navigation_revision();
                 self.refresh_four_app_lighting();
                 self.commit_runtime_update();
@@ -583,6 +736,10 @@ impl WorkbenchStore {
             let acks = self.lighting_arbiter.acknowledged_watermarks.clone();
             self.slot_table_for_source_mut(source)
                 .refresh_with_watermarks(&acks);
+            if self.effective_unified_inbox() {
+                self.rebuild_unified_inbox_table();
+                self.sync_six_layer_routing_context();
+            }
             self.refresh_navigation_revision();
             self.refresh_four_app_lighting();
             self.commit_runtime_update();
@@ -658,15 +815,20 @@ impl WorkbenchStore {
             binding,
             commit,
         } = req;
+        let unified_active = self.effective_unified_inbox();
         let target_source = intent_source.unwrap_or_else(|| self.source_for_profile_id(&profile));
         if !matches!(
             command,
             NavigationCommand::Back | NavigationCommand::Forward
         ) && revision.is_some_and(|rev| {
             let slots = self.session_navigation.dispatch.slots.lock().unwrap();
-            let expected = match intent_source {
-                Some(src) => slots.revision_for_source(src),
-                None => slots.revision,
+            let expected = if unified_active {
+                slots.unified_revision
+            } else {
+                match intent_source {
+                    Some(src) => slots.revision_for_source(src),
+                    None => slots.revision,
+                }
             };
             rev != expected
         }) {
@@ -680,6 +842,13 @@ impl WorkbenchStore {
         }
         let mut history = self.navigation_history.clone();
         let place = match command {
+            NavigationCommand::Slot(index) if unified_active => self
+                .session_navigation
+                .unified_slot_table
+                .slot_table()
+                .slots()
+                .get(index)
+                .and_then(|s| s.place.clone()),
             NavigationCommand::Slot(index) => self
                 .slot_table_for_source(target_source)
                 .slot_table()
@@ -713,6 +882,46 @@ impl WorkbenchStore {
             );
             return;
         };
+        if unified_active && matches!(command, NavigationCommand::Slot(_)) {
+            if self.session_navigation.pending.is_some() {
+                self.navigation_rejected_with_commit(
+                    &profile,
+                    &binding,
+                    "blocked:session_navigation_busy",
+                    commit,
+                );
+                return;
+            }
+            if input_generation
+                .as_ref()
+                .is_some_and(|lease| !self.navigation_input_valid(lease))
+            {
+                self.navigation_rejected_with_commit(
+                    &profile,
+                    &binding,
+                    "blocked:session_input_retired",
+                    commit,
+                );
+                return;
+            }
+            if self.live_executor.has_unconfirmed_cleanup() {
+                self.navigation_rejected_with_commit(
+                    &profile,
+                    &binding,
+                    self.live_executor
+                        .cleanup_reason()
+                        .unwrap_or("宿主动作清理未确认"),
+                    commit,
+                );
+                return;
+            }
+            let target_agent = crate::session_strip::agent_for_place(&place);
+            self.session_navigation
+                .unified_slot_table
+                .set_intent_bound_agent(Some(target_agent));
+            self.sync_six_layer_routing_context();
+            self.cancel_encoder_model_picker();
+        }
         if matches!(command, NavigationCommand::Slot(_)) {
             history.visit(place.clone());
         }
@@ -727,6 +936,14 @@ impl WorkbenchStore {
     }
 
     pub(super) fn request_session_navigation(&mut self, place: NavigationPlace) {
+        if self.effective_unified_inbox() {
+            let target_agent = crate::session_strip::agent_for_place(&place);
+            self.session_navigation
+                .unified_slot_table
+                .set_intent_bound_agent(Some(target_agent));
+            self.sync_six_layer_routing_context();
+            self.cancel_encoder_model_picker();
+        }
         let mut history = self.navigation_history.clone();
         history.visit(place.clone());
         self.begin_session_navigation_with_commit(
@@ -989,6 +1206,10 @@ impl WorkbenchStore {
                 let acks = self.lighting_arbiter.acknowledged_watermarks.clone();
                 self.slot_table.refresh_with_watermarks(&acks);
                 self.codex_slot_table.refresh_with_watermarks(&acks);
+                if self.effective_unified_inbox() {
+                    self.rebuild_unified_inbox_table();
+                    self.sync_six_layer_routing_context();
+                }
                 self.refresh_navigation_revision();
                 self.refresh_four_app_lighting();
                 (

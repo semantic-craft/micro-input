@@ -136,6 +136,8 @@ impl FourAppLiveCandidate {
 pub struct FourAppSlotTable {
     inner: SlotTable,
     candidates: Vec<FourAppLiveCandidate>,
+    #[serde(default)]
+    intent_bound_agent: Option<CanonicalAgent>,
 }
 
 impl FourAppSlotTable {
@@ -143,7 +145,16 @@ impl FourAppSlotTable {
         Self {
             inner: SlotTable::new(),
             candidates: Vec::new(),
+            intent_bound_agent: None,
         }
+    }
+
+    pub fn intent_bound_agent(&self) -> Option<CanonicalAgent> {
+        self.intent_bound_agent
+    }
+
+    pub fn set_intent_bound_agent(&mut self, agent: Option<CanonicalAgent>) {
+        self.intent_bound_agent = agent;
     }
 
     pub fn slot_table(&self) -> &SlotTable {
@@ -320,6 +331,7 @@ pub fn agent_for_place(place: &NavigationPlace) -> CanonicalAgent {
             "dsh" | "dsh-desktop" => CanonicalAgent::DeepseekHarness,
             "codex" => CanonicalAgent::Codex,
             "rex" => CanonicalAgent::Rex,
+            "cursor" => CanonicalAgent::Cursor,
             _ => CanonicalAgent::Antigravity,
         },
     }
@@ -492,6 +504,8 @@ pub struct SessionSlotCardProjection {
     pub kind: FourAppSessionKind,
     pub agent: Option<CanonicalAgent>,
     pub agent_monogram: String,
+    #[serde(default)]
+    pub agent_badge: String,
     pub title: String,
     pub subtitle: String,
     pub place: Option<NavigationPlace>,
@@ -517,6 +531,12 @@ pub struct SessionStripProjection {
     pub top_six_bound_as_session_keys: bool,
     pub can_mutate_layout: bool,
     pub lighting_popover: SimpleLightingPopoverProjection,
+    #[serde(default)]
+    pub unified_inbox_mode: bool,
+    #[serde(default)]
+    pub intent_bound_agent: Option<String>,
+    #[serde(default)]
+    pub inbox_urgent_count: u32,
 }
 
 impl Default for SessionStripProjection {
@@ -531,6 +551,7 @@ impl Default for SessionStripProjection {
                 kind: FourAppSessionKind::Idle,
                 agent: None,
                 agent_monogram: String::new(),
+                agent_badge: String::new(),
                 title: String::new(),
                 subtitle: String::new(),
                 place: None,
@@ -550,6 +571,9 @@ impl Default for SessionStripProjection {
             top_six_bound_as_session_keys: false,
             can_mutate_layout: true,
             lighting_popover: SimpleLightingPopoverProjection::default(),
+            unified_inbox_mode: false,
+            intent_bound_agent: None,
+            inbox_urgent_count: 0,
         }
     }
 }
@@ -572,4 +596,6 @@ pub enum SessionStripAction {
     SetBrightnessPreset(LightingBrightnessPreset),
     SetAutoOffTimeout(LightingTimeoutPreset),
     TriggerTestLighting(Option<FourAppAgentPhase>),
+    SetUnifiedInboxMode(bool),
+    SetIntentBoundAgent(Option<String>),
 }
