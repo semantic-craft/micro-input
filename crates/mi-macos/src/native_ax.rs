@@ -260,6 +260,94 @@ mod macos {
         Ok(())
     }
 
+    struct FocusedAncestorNode<E> {
+        pid: Option<i32>,
+        role: Option<String>,
+        hidden: bool,
+        window: Option<E>,
+        parent: Option<E>,
+        web_area_url: Option<String>,
+        web_area_title: Option<String>,
+    }
+
+    struct FocusedInputScope<'a, E> {
+        scope: &'a E,
+        window: &'a E,
+        pid: i32,
+        require_antigravity_hub_web_area: bool,
+        deadline: Instant,
+    }
+
+    fn resolve_focused_input_path<E: Clone>(
+        focused: E,
+        ctx: &FocusedInputScope<'_, E>,
+        same: impl Fn(&E, &E) -> bool,
+        mut read_node: impl FnMut(&E) -> Result<FocusedAncestorNode<E>, String>,
+    ) -> Result<Option<Vec<E>>, String> {
+        let mut chain: Vec<E> = Vec::new();
+        let mut current = focused;
+        let mut scope_pos = None;
+        let mut reached_window = false;
+        for _ in 0..=MAX_DEPTH {
+            if Instant::now() >= ctx.deadline {
+                return Ok(None);
+            }
+            if chain.iter().any(|seen| same(seen, &current)) {
+                return Ok(None);
+            }
+            let node = read_node(&current)?;
+            if Instant::now() >= ctx.deadline {
+                return Ok(None);
+            }
+            if node.pid != Some(ctx.pid) || node.role.is_none() || node.hidden {
+                return Ok(None);
+            }
+            if node
+                .window
+                .as_ref()
+                .is_some_and(|owner| !same(owner, ctx.window))
+            {
+                return Ok(None);
+            }
+            if ctx.require_antigravity_hub_web_area
+                && node.role.as_deref() == Some("AXWebArea")
+                && !is_antigravity_hub_web_area(
+                    node.web_area_url.as_deref(),
+                    node.web_area_title.as_deref(),
+                )
+            {
+                return Ok(None);
+            }
+            let pos = chain.len();
+            let is_scope = same(&current, ctx.scope);
+            let is_window = same(&current, ctx.window);
+            chain.push(current);
+            if is_scope && scope_pos.is_none() {
+                scope_pos = Some(pos);
+            }
+            if is_window {
+                reached_window = true;
+                break;
+            }
+            let Some(parent) = node.parent else {
+                return Ok(None);
+            };
+            current = parent;
+        }
+        if !reached_window {
+            return Ok(None);
+        }
+        let Some(scope_idx) = scope_pos else {
+            return Ok(None);
+        };
+        let mut path: Vec<E> = chain.into_iter().take(scope_idx + 1).collect();
+        path.reverse();
+        if path.len() > MAX_DEPTH + 1 {
+            return Ok(None);
+        }
+        Ok(Some(path))
+    }
+
     #[repr(C)]
     #[derive(Clone, Copy, Debug, Default)]
     struct Point {
@@ -818,13 +906,48 @@ mod macos {
         nodes: Vec<ObservedNode>,
     }
 
+    const MAX_SESSION_DOCUMENTS_EMPTY_WEB_AREA_DEPTH: usize = 2;
+
+    fn is_session_documents_container_role(role: &str) -> bool {
+        matches!(
+            role,
+            "AXWindow"
+                | "AXSheet"
+                | "AXDialog"
+                | "AXDrawer"
+                | "AXPopover"
+                | "AXGroup"
+                | "AXSplitGroup"
+                | "AXTabGroup"
+                | "AXScrollArea"
+                | "AXLayoutArea"
+                | "AXWebArea"
+                | "AXApplication"
+                | "AXUnknown"
+        )
+    }
+
     fn observe_tree(
         root: Owned,
         deadline: Instant,
+        read_node: impl FnMut(&Owned) -> Result<Option<NodeData>, String>,
+    ) -> Result<WindowObservation, String> {
+        observe_tree_with_limit(root, deadline, None, read_node)
+    }
+
+    fn observe_tree_with_limit(
+        root: Owned,
+        deadline: Instant,
+        max_empty_web_area_depth: Option<usize>,
         mut read_node: impl FnMut(&Owned) -> Result<Option<NodeData>, String>,
     ) -> Result<WindowObservation, String> {
         loop {
-            match observe_tree_once(root.clone(), deadline, &mut read_node) {
+            match observe_tree_once_with_limit(
+                root.clone(),
+                deadline,
+                max_empty_web_area_depth,
+                &mut read_node,
+            ) {
                 Err(error) if invalid_ax_observation(&error) => {
                     let remaining = deadline
                         .checked_duration_since(Instant::now())
@@ -843,15 +966,25 @@ mod macos {
         )
     }
 
+    #[cfg(test)]
     fn observe_tree_once(
         root: Owned,
         deadline: Instant,
+        read_node: impl FnMut(&Owned) -> Result<Option<NodeData>, String>,
+    ) -> Result<WindowObservation, String> {
+        observe_tree_once_with_limit(root, deadline, None, read_node)
+    }
+
+    fn observe_tree_once_with_limit(
+        root: Owned,
+        deadline: Instant,
+        max_empty_web_area_depth: Option<usize>,
         mut read_node: impl FnMut(&Owned) -> Result<Option<NodeData>, String>,
     ) -> Result<WindowObservation, String> {
         let mut nodes = Vec::new();
-        let mut pending = vec![(root, None, 0)];
+        let mut pending = vec![(root, None, 0usize, 0usize)];
         let mut visited = 0;
-        while let Some((element, parent, depth)) = pending.pop() {
+        while let Some((element, parent, depth, empty_web_area_depth)) = pending.pop() {
             visited += 1;
             if visited > MAX_NODES || depth > MAX_DEPTH {
                 return Err(blocked("ax_tree_limit"));
@@ -865,12 +998,38 @@ mod macos {
             if Instant::now() >= deadline {
                 return Err(blocked("ax_snapshot_timeout"));
             }
+            let next_empty_web_area_depth = if let Some(limit) = max_empty_web_area_depth {
+                if data.role == "AXWebArea" {
+                    if data
+                        .url
+                        .as_deref()
+                        .is_some_and(|url| !url.trim().is_empty())
+                        || empty_web_area_depth >= limit
+                    {
+                        data.children.clear();
+                        empty_web_area_depth
+                    } else {
+                        empty_web_area_depth + 1
+                    }
+                } else if empty_web_area_depth > 0 {
+                    if empty_web_area_depth >= limit {
+                        data.children.clear();
+                        empty_web_area_depth
+                    } else {
+                        empty_web_area_depth + 1
+                    }
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
             if visited + pending.len() + data.children.len() > MAX_NODES {
                 return Err(blocked("ax_tree_limit"));
             }
             let index = nodes.len();
             for child in std::mem::take(&mut data.children).into_iter().rev() {
-                pending.push((child, Some(index), depth + 1));
+                pending.push((child, Some(index), depth + 1, next_empty_web_area_depth));
             }
             nodes.push(ObservedNode {
                 element,
@@ -895,7 +1054,9 @@ mod macos {
         if purpose != ObservationPurpose::Controls {
             crate::perf::inc_ag_ax_crawls();
         }
-        observe_tree(root, deadline, |element| {
+        let max_empty_web_area_depth = (purpose == ObservationPurpose::SessionDocuments)
+            .then_some(MAX_SESSION_DOCUMENTS_EMPTY_WEB_AREA_DEPTH);
+        observe_tree_with_limit(root, deadline, max_empty_web_area_depth, |element| {
             read_observed_node(
                 purpose,
                 |names| element.attributes(names, deadline),
@@ -937,15 +1098,21 @@ mod macos {
                 | "AXPopUpButton"
                 | "AXMenuItem"
         );
-        let children =
-            if input || (purpose == ObservationPurpose::Sessions && role == "AXStaticText") {
-                Vec::new()
-            } else {
-                raw_children
-                    .map(|value| value.array())
-                    .transpose()?
-                    .unwrap_or_default()
-            };
+        let defer_session_doc_web_area_children =
+            purpose == ObservationPurpose::SessionDocuments && role == "AXWebArea";
+        let skip_children = input
+            || (purpose == ObservationPurpose::Sessions && role == "AXStaticText")
+            || (purpose == ObservationPurpose::SessionDocuments
+                && !is_session_documents_container_role(&role));
+        let children = if skip_children || defer_session_doc_web_area_children {
+            Vec::new()
+        } else {
+            raw_children
+                .as_ref()
+                .map(|value| value.array())
+                .transpose()?
+                .unwrap_or_default()
+        };
         let status_group = role == "AXGroup" && subrole.as_deref() == Some("AXApplicationStatus");
         let session_container = purpose == ObservationPurpose::Sessions
             && !children.is_empty()
@@ -1144,11 +1311,14 @@ mod macos {
                     .flatten()
                     .map(lenient_url_attribute)
                     .transpose()?;
-                let should_prune = (purpose == ObservationPurpose::SessionDocuments
-                    && data.url.as_deref().is_some_and(|url| !url.is_empty()))
-                    || (purpose == ObservationPurpose::Sessions
-                        && !is_antigravity_hub_web_area(data.url.as_deref(), None));
-                if should_prune {
+                if purpose == ObservationPurpose::SessionDocuments {
+                    if data.url.as_deref().is_none_or(|url| url.trim().is_empty()) {
+                        data.children = raw_children
+                            .map(|value| value.array())
+                            .transpose()?
+                            .unwrap_or_default();
+                    }
+                } else if !is_antigravity_hub_web_area(data.url.as_deref(), None) {
                     data.children.clear();
                 }
             }
@@ -1337,9 +1507,14 @@ mod macos {
         }
         let focused = attrs.next().flatten();
         let windows = attrs.next().flatten()?.array().ok()?;
-        let mut visible = Vec::new();
-        for element in windows {
-            let mut win_attrs = element
+        let focused_window = focused.as_ref().and_then(|focused| {
+            let in_windows = windows
+                .iter()
+                .any(|window| unsafe { CFEqual(window.0, focused.0) } != 0);
+            if !in_windows {
+                return None;
+            }
+            let mut win_attrs = focused
                 .attributes(&["AXRole", "AXMinimized"], deadline)
                 .ok()?
                 .into_iter();
@@ -1347,19 +1522,31 @@ mod macos {
             let minimized = bool_attribute(win_attrs.next().flatten())
                 .ok()?
                 .unwrap_or(false);
-            if role == "AXWindow" && !minimized {
-                visible.push(element);
+            (role == "AXWindow" && !minimized).then(|| focused.clone())
+        });
+        let window = match focused_window {
+            Some(window) => window,
+            None => {
+                let mut visible = Vec::new();
+                for element in windows {
+                    let mut win_attrs = element
+                        .attributes(&["AXRole", "AXMinimized"], deadline)
+                        .ok()?
+                        .into_iter();
+                    let role = text_attribute(win_attrs.next().flatten()).ok()??;
+                    let minimized = bool_attribute(win_attrs.next().flatten())
+                        .ok()?
+                        .unwrap_or(false);
+                    if role == "AXWindow" && !minimized {
+                        visible.push(element);
+                    }
+                }
+                if visible.len() != 1 {
+                    return None;
+                }
+                visible.swap_remove(0)
             }
-        }
-        let index = focused
-            .as_ref()
-            .and_then(|focused| {
-                visible
-                    .iter()
-                    .position(|window| unsafe { CFEqual(window.0, focused.0) } != 0)
-            })
-            .or_else(|| (visible.len() == 1).then_some(0))?;
-        let window = visible.swap_remove(index);
+        };
         let observation =
             observe_window_until(window, ObservationPurpose::SessionDocuments, deadline).ok()?;
         let nav_window = crate::session_navigation::SessionNavigationWindow {
@@ -4048,6 +4235,7 @@ mod macos {
             let pid = captured.pid;
             let window = captured.element.clone();
             self.elements.clear();
+            self.control_paths.clear();
             let window_id = if let Some((_, _, id)) =
                 self.windows.iter().find(|(bundle, old, _)| {
                     bundle == bundle_id && unsafe { CFEqual(old.0, window.0) } != 0
@@ -4497,6 +4685,113 @@ mod macos {
         ) -> Result<ManagedControl, String> {
             self.checked_exact_control(target, control)
                 .map(|(metadata, _)| metadata)
+        }
+        fn read_focused_input(
+            &mut self,
+            target: &ManagedWindowIdentity,
+        ) -> Result<Option<ManagedControl>, String> {
+            let (application, window) = self.validate(target)?;
+            if self
+                .target
+                .as_ref()
+                .is_none_or(|current| current.identity != *target)
+            {
+                self.target = self.target_for(target).cloned();
+                self.elements.clear();
+                self.control_paths.clear();
+            }
+            let scope = self
+                .target_for(target)
+                .ok_or_else(|| blocked("ax_target_missing"))?
+                .scope
+                .clone();
+            let Ok(Some(focused)) = application.attr("AXFocusedUIElement") else {
+                return Ok(None);
+            };
+            if focused.pid() != Some(target.pid) {
+                return Ok(None);
+            }
+            let deadline = Instant::now() + Duration::from_millis(300);
+            let Ok(Some(node_data)) = Self::read_single_control_node(&focused, deadline) else {
+                return Ok(None);
+            };
+            if node_data.role != "AXTextArea"
+                || !node_data.enabled
+                || !node_data.editable
+                || !node_data.focused
+            {
+                return Ok(None);
+            }
+            let require_ag_hub = target.bundle_id == ManagedAdapter::Antigravity.bundle_id();
+            let same = |left: &Owned, right: &Owned| unsafe { CFEqual(left.0, right.0) } != 0;
+            let scope_ctx = FocusedInputScope {
+                scope: &scope,
+                window: &window,
+                pid: target.pid,
+                require_antigravity_hub_web_area: require_ag_hub,
+                deadline,
+            };
+            let path = match resolve_focused_input_path(focused, &scope_ctx, same, |node| {
+                let mut attrs = node
+                    .attributes(&["AXRole", "AXHidden", "AXWindow", "AXParent"], deadline)?
+                    .into_iter();
+                let role = text_attribute(attrs.next().flatten())?;
+                let hidden = bool_attribute(attrs.next().flatten())?.unwrap_or(false);
+                let owner_window = attrs.next().flatten();
+                let parent = attrs.next().flatten();
+                let (web_area_url, web_area_title) =
+                    if require_ag_hub && role.as_deref() == Some("AXWebArea") {
+                        let mut web_attrs = node
+                            .attributes(&["AXURL", "AXTitle"], deadline)?
+                            .into_iter();
+                        let url = web_attrs
+                            .next()
+                            .flatten()
+                            .map(lenient_url_attribute)
+                            .transpose()?;
+                        let title = lenient_text_attribute(web_attrs.next().flatten())?;
+                        (url, title)
+                    } else {
+                        (None, None)
+                    };
+                Ok(FocusedAncestorNode {
+                    pid: node.pid(),
+                    role,
+                    hidden,
+                    window: owner_window,
+                    parent,
+                    web_area_url,
+                    web_area_title,
+                })
+            }) {
+                Ok(Some(path)) => path,
+                Ok(None) | Err(_) => return Ok(None),
+            };
+            let mut path_ids = Vec::with_capacity(path.len());
+            for element in &path {
+                path_ids.push(self.register(element)?);
+            }
+            let Some(&id) = path_ids.last() else {
+                return Ok(None);
+            };
+            let Some(control) = self.control_from_node_data(id, node_data) else {
+                return Ok(None);
+            };
+            self.control_paths.retain(|(existing, _)| *existing != id);
+            self.control_paths.push((id, path_ids));
+            self.validate(target)?;
+            Ok(Some(control))
+        }
+        fn try_capture_focused_input(
+            &mut self,
+            bundle_id: &str,
+            activation: WindowActivationPolicy,
+        ) -> Result<Option<(ManagedWindowIdentity, ManagedControl)>, String> {
+            let (identity, _) = self.register_captured_window(bundle_id, activation)?;
+            match self.read_focused_input(&identity)? {
+                Some(control) => Ok(Some((identity, control))),
+                None => Ok(None),
+            }
         }
         fn focus(&mut self, target: &ManagedWindowIdentity, control: u64) -> Result<(), String> {
             let (metadata, element) = self.checked_exact_control(target, control)?;
@@ -10300,6 +10595,317 @@ mod macos {
                     .expect("restore original Project sidebar grouping");
                 assert_no_open_grouping_menus("after restore Project");
             }
+        }
+
+        #[test]
+        fn session_documents_prunes_web_area_dom_toolbars_and_deep_empty_wrappers() {
+            let mut visited = Vec::new();
+            let observation = observe_tree_once_with_limit(
+                Owned::text("window").unwrap(),
+                Instant::now() + Duration::from_secs(1),
+                Some(MAX_SESSION_DOCUMENTS_EMPTY_WEB_AREA_DEPTH),
+                |element| {
+                    let id = element.string().unwrap();
+                    visited.push(id.clone());
+                    read_observed_node(
+                        ObservationPurpose::SessionDocuments,
+                        |names| match (id.as_str(), names) {
+                            ("window", ["AXRole", "AXSubrole", "AXHidden", "AXChildren"]) => {
+                                Ok(vec![
+                                    Owned::text("AXWindow"),
+                                    None,
+                                    None,
+                                    ax_array(&["toolbar", "root-group"]),
+                                ])
+                            }
+                            ("toolbar", ["AXRole", "AXSubrole", "AXHidden", "AXChildren"]) => {
+                                Ok(vec![
+                                    Owned::text("AXToolbar"),
+                                    None,
+                                    None,
+                                    ax_array(&["toolbar-btn-1", "toolbar-btn-2"]),
+                                ])
+                            }
+                            ("root-group", ["AXRole", "AXSubrole", "AXHidden", "AXChildren"]) => {
+                                Ok(vec![
+                                    Owned::text("AXGroup"),
+                                    None,
+                                    None,
+                                    ax_array(&[
+                                        "hub-web",
+                                        "bootstrap-web",
+                                        "catcher-web",
+                                        "wrapper-web",
+                                        "blank-dom-web",
+                                    ]),
+                                ])
+                            }
+                            ("hub-web", ["AXRole", "AXSubrole", "AXHidden", "AXChildren"]) => {
+                                Ok(vec![
+                                    Owned::text("AXWebArea"),
+                                    None,
+                                    None,
+                                    ax_array(&["hub-dom-0", "hub-dom-1", "hub-dom-2"]),
+                                ])
+                            }
+                            ("hub-web", ["AXURL"]) => {
+                                Ok(vec![Owned::text("https://127.0.0.1:4321/c/conv-active")])
+                            }
+                            (
+                                "bootstrap-web",
+                                ["AXRole", "AXSubrole", "AXHidden", "AXChildren"],
+                            ) => Ok(vec![
+                                Owned::text("AXWebArea"),
+                                None,
+                                None,
+                                ax_array(&["bootstrap-dom-0"]),
+                            ]),
+                            ("bootstrap-web", ["AXURL"]) => {
+                                Ok(vec![Owned::text("https://127.0.0.1:4321/")])
+                            }
+                            ("catcher-web", ["AXRole", "AXSubrole", "AXHidden", "AXChildren"]) => {
+                                Ok(vec![
+                                    Owned::text("AXWebArea"),
+                                    None,
+                                    None,
+                                    ax_array(&["catcher-dom-0"]),
+                                ])
+                            }
+                            ("catcher-web", ["AXURL"]) => {
+                                Ok(vec![Owned::text("data:text/html,catcher")])
+                            }
+                            ("wrapper-web", ["AXRole", "AXSubrole", "AXHidden", "AXChildren"]) => {
+                                Ok(vec![
+                                    Owned::text("AXWebArea"),
+                                    None,
+                                    None,
+                                    ax_array(&["wrapped-conv-web"]),
+                                ])
+                            }
+                            ("wrapper-web", ["AXURL"]) => Ok(vec![Owned::text("")]),
+                            (
+                                "wrapped-conv-web",
+                                ["AXRole", "AXSubrole", "AXHidden", "AXChildren"],
+                            ) => Ok(vec![
+                                Owned::text("AXWebArea"),
+                                None,
+                                None,
+                                ax_array(&["wrapped-dom-0"]),
+                            ]),
+                            ("wrapped-conv-web", ["AXURL"]) => {
+                                Ok(vec![Owned::text("https://127.0.0.1:4321/c/wrapped")])
+                            }
+                            (
+                                "blank-dom-web",
+                                ["AXRole", "AXSubrole", "AXHidden", "AXChildren"],
+                            ) => Ok(vec![
+                                Owned::text("AXWebArea"),
+                                None,
+                                None,
+                                ax_array(&["blank-dom-d1"]),
+                            ]),
+                            ("blank-dom-web", ["AXURL"]) => Ok(vec![None]),
+                            ("blank-dom-d1", ["AXRole", "AXSubrole", "AXHidden", "AXChildren"]) => {
+                                Ok(vec![
+                                    Owned::text("AXGroup"),
+                                    None,
+                                    None,
+                                    ax_array(&["blank-dom-d2"]),
+                                ])
+                            }
+                            ("blank-dom-d2", ["AXRole", "AXSubrole", "AXHidden", "AXChildren"]) => {
+                                Ok(vec![
+                                    Owned::text("AXGroup"),
+                                    None,
+                                    None,
+                                    ax_array(&["blank-dom-d3-forbidden"]),
+                                ])
+                            }
+                            (other, batch) => {
+                                panic!("SessionDocuments must prune {other}: {batch:?}")
+                            }
+                        },
+                        |_| panic!("SessionDocuments never checks settable"),
+                        || panic!("SessionDocuments never queries actions"),
+                    )
+                },
+            )
+            .unwrap();
+
+            assert_eq!(
+                selected_web_area_urls(&observation),
+                vec![
+                    "https://127.0.0.1:4321/c/conv-active".to_string(),
+                    "https://127.0.0.1:4321/".to_string(),
+                    "data:text/html,catcher".to_string(),
+                    "https://127.0.0.1:4321/c/wrapped".to_string(),
+                ]
+            );
+            assert!(
+                !visited
+                    .iter()
+                    .any(|id| id.contains("toolbar-btn") || id.contains("dom-0") || id.contains("forbidden")),
+                "must never visit toolbar widgets, DOM children inside URL'd AXWebAreas, or deep DOM inside blank AXWebAreas: {visited:?}"
+            );
+            assert_eq!(
+                visited.len(),
+                11,
+                "expected minimal container skeleton only: {visited:?}"
+            );
+        }
+
+        #[test]
+        fn resolve_focused_input_path_validates_scope_window_and_antigravity_hub_web_area() {
+            let deadline = Instant::now() + Duration::from_secs(1);
+            let same = |a: &&str, b: &&str| a == b;
+
+            // 1. Valid focused AXTextArea inside Antigravity hub AXWebArea and narrowed scope.
+            let mut visited = 0usize;
+            let path = resolve_focused_input_path(
+                "textarea",
+                &FocusedInputScope {
+                    scope: &"pane",
+                    window: &"window",
+                    pid: 42,
+                    require_antigravity_hub_web_area: true,
+                    deadline,
+                },
+                same,
+                |node| {
+                    visited += 1;
+                    Ok(match *node {
+                        "textarea" => FocusedAncestorNode {
+                            pid: Some(42),
+                            role: Some("AXTextArea".into()),
+                            hidden: false,
+                            window: Some("window"),
+                            parent: Some("pane"),
+                            web_area_url: None,
+                            web_area_title: None,
+                        },
+                        "pane" => FocusedAncestorNode {
+                            pid: Some(42),
+                            role: Some("AXGroup".into()),
+                            hidden: false,
+                            window: Some("window"),
+                            parent: Some("hub-web"),
+                            web_area_url: None,
+                            web_area_title: None,
+                        },
+                        "hub-web" => FocusedAncestorNode {
+                            pid: Some(42),
+                            role: Some("AXWebArea".into()),
+                            hidden: false,
+                            window: Some("window"),
+                            parent: Some("window"),
+                            web_area_url: Some("https://127.0.0.1:61037/c/conv-1".into()),
+                            web_area_title: Some("My Chat - Antigravity".into()),
+                        },
+                        "window" => FocusedAncestorNode {
+                            pid: Some(42),
+                            role: Some("AXWindow".into()),
+                            hidden: false,
+                            window: Some("window"),
+                            parent: None,
+                            web_area_url: None,
+                            web_area_title: None,
+                        },
+                        other => panic!("unexpected node {other}"),
+                    })
+                },
+            )
+            .unwrap();
+            assert_eq!(path, Some(vec!["pane", "textarea"]));
+            assert_eq!(visited, 4);
+
+            // 2. Guest/iframe AXWebArea in Antigravity is rejected by shallow fast-path.
+            let guest_rejected = resolve_focused_input_path(
+                "guest-textarea",
+                &FocusedInputScope {
+                    scope: &"window",
+                    window: &"window",
+                    pid: 42,
+                    require_antigravity_hub_web_area: true,
+                    deadline,
+                },
+                same,
+                |node| {
+                    Ok(match *node {
+                        "guest-textarea" => FocusedAncestorNode {
+                            pid: Some(42),
+                            role: Some("AXTextArea".into()),
+                            hidden: false,
+                            window: Some("window"),
+                            parent: Some("guest-web"),
+                            web_area_url: None,
+                            web_area_title: None,
+                        },
+                        "guest-web" => FocusedAncestorNode {
+                            pid: Some(42),
+                            role: Some("AXWebArea".into()),
+                            hidden: false,
+                            window: Some("window"),
+                            parent: Some("window"),
+                            web_area_url: Some("https://example.com/form".into()),
+                            web_area_title: Some("Example".into()),
+                        },
+                        other => panic!("must stop on guest web area before {other}"),
+                    })
+                },
+            )
+            .unwrap();
+            assert_eq!(guest_rejected, None);
+
+            // 3. Hidden ancestor, wrong PID, wrong owner window, or missing scope all reject.
+            let hidden_rejected = resolve_focused_input_path(
+                "textarea",
+                &FocusedInputScope {
+                    scope: &"window",
+                    window: &"window",
+                    pid: 42,
+                    require_antigravity_hub_web_area: false,
+                    deadline,
+                },
+                same,
+                |node| {
+                    Ok(FocusedAncestorNode {
+                        pid: Some(42),
+                        role: Some("AXGroup".into()),
+                        hidden: *node == "hidden-parent",
+                        window: Some("window"),
+                        parent: (*node == "textarea").then_some("hidden-parent"),
+                        web_area_url: None,
+                        web_area_title: None,
+                    })
+                },
+            )
+            .unwrap();
+            assert_eq!(hidden_rejected, None);
+
+            let out_of_scope = resolve_focused_input_path(
+                "textarea",
+                &FocusedInputScope {
+                    scope: &"other-pane",
+                    window: &"window",
+                    pid: 42,
+                    require_antigravity_hub_web_area: false,
+                    deadline,
+                },
+                same,
+                |node| {
+                    Ok(FocusedAncestorNode {
+                        pid: Some(42),
+                        role: Some("AXGroup".into()),
+                        hidden: false,
+                        window: Some("window"),
+                        parent: (*node == "textarea").then_some("window"),
+                        web_area_url: None,
+                        web_area_title: None,
+                    })
+                },
+            )
+            .unwrap();
+            assert_eq!(out_of_scope, None);
         }
     }
 }

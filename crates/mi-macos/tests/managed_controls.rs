@@ -8269,3 +8269,245 @@ fn codex_dial_commands_use_the_managed_popover_without_global_keys() {
         );
     }
 }
+
+#[test]
+fn focus_input_fast_path_skips_full_crawls_when_focused_textarea_is_already_valid() {
+    struct FastPathState {
+        identity: ManagedWindowIdentity,
+        focused_input: Option<ManagedControl>,
+        window_controls: Vec<ManagedControl>,
+        captures: usize,
+        reads: usize,
+        fast_captures: usize,
+        fast_reads: usize,
+        read_controls: usize,
+        focus_calls: Vec<u64>,
+        read_control_unfocused_remaining: usize,
+    }
+
+    #[derive(Clone)]
+    struct FastPathProvider(Arc<Mutex<FastPathState>>);
+
+    impl ManagedAxProvider for FastPathProvider {
+        fn capture(
+            &mut self,
+            bundle_id: &str,
+            _scope: CaptureScope,
+            activation: WindowActivationPolicy,
+        ) -> Result<ManagedWindow, String> {
+            assert_eq!(activation, WindowActivationPolicy::InteractiveBringToFront);
+            let mut st = self.0.lock().unwrap();
+            assert_eq!(bundle_id, st.identity.bundle_id);
+            st.captures += 1;
+            Ok(ManagedWindow {
+                identity: st.identity.clone(),
+                controls: st.window_controls.clone(),
+            })
+        }
+
+        fn read(&mut self, target: &ManagedWindowIdentity) -> Result<ManagedWindow, String> {
+            let mut st = self.0.lock().unwrap();
+            assert_eq!(*target, st.identity);
+            st.reads += 1;
+            Ok(ManagedWindow {
+                identity: st.identity.clone(),
+                controls: st.window_controls.clone(),
+            })
+        }
+
+        fn read_control(
+            &mut self,
+            target: &ManagedWindowIdentity,
+            control: u64,
+        ) -> Result<ManagedControl, String> {
+            let mut st = self.0.lock().unwrap();
+            assert_eq!(*target, st.identity);
+            st.read_controls += 1;
+            let mut item = st
+                .window_controls
+                .iter()
+                .find(|c| c.id == control)
+                .cloned()
+                .ok_or_else(|| blocked("ax_control_removed"))?;
+            if st.read_control_unfocused_remaining > 0 {
+                st.read_control_unfocused_remaining -= 1;
+                item.focused = false;
+            } else {
+                item.focused = true;
+            }
+            Ok(item)
+        }
+
+        fn read_focused_input(
+            &mut self,
+            target: &ManagedWindowIdentity,
+        ) -> Result<Option<ManagedControl>, String> {
+            let mut st = self.0.lock().unwrap();
+            assert_eq!(*target, st.identity);
+            st.fast_reads += 1;
+            Ok(st.focused_input.clone())
+        }
+
+        fn try_capture_focused_input(
+            &mut self,
+            bundle_id: &str,
+            activation: WindowActivationPolicy,
+        ) -> Result<Option<(ManagedWindowIdentity, ManagedControl)>, String> {
+            assert_eq!(activation, WindowActivationPolicy::InteractiveBringToFront);
+            let mut st = self.0.lock().unwrap();
+            assert_eq!(bundle_id, st.identity.bundle_id);
+            st.fast_captures += 1;
+            Ok(st
+                .focused_input
+                .clone()
+                .map(|control| (st.identity.clone(), control)))
+        }
+
+        fn press(&mut self, _: &ManagedWindowIdentity, _: u64) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn focus(&mut self, target: &ManagedWindowIdentity, control: u64) -> Result<(), String> {
+            let mut st = self.0.lock().unwrap();
+            assert_eq!(*target, st.identity);
+            st.focus_calls.push(control);
+            Ok(())
+        }
+
+        fn scroll(
+            &mut self,
+            _: &ManagedWindowIdentity,
+            _: &DialScrollRequest,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn shortcut(
+            &mut self,
+            _: &ManagedWindowIdentity,
+            _: u64,
+            _: u16,
+            _: &[String],
+        ) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn insert_text(
+            &mut self,
+            _: &ManagedWindowIdentity,
+            _: u64,
+            _: &str,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn submit(&mut self, _: &ManagedWindowIdentity, _: u64) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    let focused_textarea = ManagedControl {
+        id: 42,
+        role: "AXTextArea".into(),
+        label: String::new(),
+        enabled: true,
+        pressable: false,
+        editable: true,
+        focused: true,
+        expanded: None,
+    };
+    let provider = FastPathProvider(Arc::new(Mutex::new(FastPathState {
+        identity: ManagedWindowIdentity {
+            bundle_id: "com.google.antigravity".into(),
+            pid: 30483,
+            window_id: 1,
+            scope_id: 0,
+            title: "Antigravity".into(),
+        },
+        focused_input: Some(focused_textarea.clone()),
+        window_controls: vec![focused_textarea],
+        captures: 0,
+        reads: 0,
+        fast_captures: 0,
+        fast_reads: 0,
+        read_controls: 0,
+        focus_calls: Vec::new(),
+        read_control_unfocused_remaining: 0,
+    })));
+    let controls =
+        ManagedAxControls::with_readback_timeout(provider.clone(), Duration::from_millis(200));
+
+    // 1. focus_input hits try_capture_focused_input and skips BOTH full crawls.
+    controls.focus_input("antigravity").unwrap();
+    {
+        let st = provider.0.lock().unwrap();
+        assert_eq!(st.fast_captures, 1);
+        assert_eq!(
+            st.captures, 0,
+            "must bypass full capture crawl on focused input"
+        );
+        assert_eq!(st.reads, 0, "must bypass full read crawl on focused input");
+        assert_eq!(st.focus_calls, vec![42]);
+        assert_eq!(st.read_controls, 1);
+    }
+
+    // 2. shortcut hits read_focused_input inside focus_in_window, avoiding 2nd full crawl.
+    controls
+        .shortcut("antigravity", 0x28, &["command".into()])
+        .unwrap();
+    {
+        let st = provider.0.lock().unwrap();
+        assert_eq!(st.captures, 1);
+        assert_eq!(st.fast_reads, 1);
+        assert_eq!(st.reads, 0, "focus_in_window must bypass full read crawl");
+    }
+
+    // 3. Adaptive short backoff confirms on 2nd read_control well below the old 25ms first sleep.
+    {
+        let mut st = provider.0.lock().unwrap();
+        st.read_control_unfocused_remaining = 1;
+        st.read_controls = 0;
+    }
+    let started = std::time::Instant::now();
+    controls.focus_input("antigravity").unwrap();
+    let elapsed = started.elapsed();
+    assert_eq!(provider.0.lock().unwrap().read_controls, 2);
+    assert!(
+        elapsed < Duration::from_millis(20),
+        "adaptive short backoff should confirm well under 25ms, took {elapsed:?}"
+    );
+
+    // 4. When no input is focused, fast path falls back to full capture + read and rejects ambiguity.
+    {
+        let mut st = provider.0.lock().unwrap();
+        st.focused_input = None;
+        st.window_controls = vec![
+            ManagedControl {
+                id: 10,
+                role: "AXTextArea".into(),
+                label: String::new(),
+                enabled: true,
+                pressable: false,
+                editable: true,
+                focused: false,
+                expanded: None,
+            },
+            ManagedControl {
+                id: 11,
+                role: "AXTextArea".into(),
+                label: String::new(),
+                enabled: true,
+                pressable: false,
+                editable: true,
+                focused: false,
+                expanded: None,
+            },
+        ];
+        st.reads = 0;
+    }
+    assert_eq!(
+        controls.focus_input("antigravity").unwrap_err(),
+        "blocked:ambiguous_or_missing_input"
+    );
+    assert_eq!(provider.0.lock().unwrap().reads, 1);
+}

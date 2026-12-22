@@ -1,5 +1,6 @@
 mod readback;
 mod sqlite_ro;
+pub mod wal_watch;
 
 pub use readback::{
     build_codex_thread_deeplink, read_codex_thread_fingerprint, verify_codex_window_readback,
@@ -15,6 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 #[cfg(test)]
 use std::ffi::{c_char, c_int, CStr, CString};
 use std::path::{Path, PathBuf};
+pub use wal_watch::{CodexWalEvent, CodexWalWaker, CodexWalWatcher};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CodexObservedStatus {
@@ -120,18 +122,313 @@ struct HistoryDb {
     db: SqliteDb,
 }
 
+const MAX_IN_PROGRESS_PRIORITY_THREADS: usize = 256;
+const MAX_FAILED_PRIORITY_THREADS: usize = 64;
+const MAX_TRACKED_PRIORITY_THREADS_PER_STATUS: usize = 4096;
+
+#[derive(Debug, Clone)]
+struct PriorityTurnTracker {
+    schema_version: i64,
+    max_seen_rowid: i64,
+    max_seen_anchor: Option<String>,
+    in_progress: BTreeMap<String, i64>,
+    failed: BTreeMap<String, i64>,
+    in_progress_truncated: bool,
+    failed_truncated: bool,
+    #[cfg(test)]
+    full_scans: u64,
+}
+
+impl PriorityTurnTracker {
+    fn top_entries(map: &BTreeMap<String, i64>, limit: usize) -> Vec<(String, i64)> {
+        let mut entries: Vec<(String, i64)> = map
+            .iter()
+            .map(|(tid, &rowid)| (tid.clone(), rowid))
+            .collect();
+        entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+        entries.truncate(limit);
+        entries
+    }
+
+    fn record_entry(
+        map: &mut BTreeMap<String, i64>,
+        truncated: &mut bool,
+        thread_id: String,
+        rowid: i64,
+    ) {
+        if thread_id.is_empty() {
+            return;
+        }
+        map.entry(thread_id)
+            .and_modify(|existing| {
+                if rowid > *existing {
+                    *existing = rowid;
+                }
+            })
+            .or_insert(rowid);
+        if map.len() > MAX_TRACKED_PRIORITY_THREADS_PER_STATUS {
+            if let Some(evict_key) = map
+                .iter()
+                .min_by(|a, b| a.1.cmp(b.1).then_with(|| a.0.cmp(b.0)))
+                .map(|(k, _)| k.clone())
+            {
+                map.remove(&evict_key);
+                *truncated = true;
+            }
+        }
+    }
+
+    fn read_tail_anchor(db: &SqliteDb) -> Result<(i64, Option<String>), String> {
+        let mut stmt =
+            db.prepare("SELECT rowid, thread_id FROM thread_turns ORDER BY rowid DESC LIMIT 1")?;
+        if stmt.step()? {
+            Ok((stmt.col_int64(0), Some(stmt.col_text(1)?)))
+        } else {
+            Ok((0, None))
+        }
+    }
+
+    fn full_scan(db: &SqliteDb) -> Result<Self, String> {
+        crate::perf::inc_codex_priority_scans();
+        let schema_version = db.schema_version()?;
+        let (max_seen_rowid, max_seen_anchor) = Self::read_tail_anchor(db)?;
+        let mut stmt = db.prepare(&format!(
+            "WITH ranked AS (
+                SELECT thread_id, status, MAX(rowid) AS max_rowid,
+                       ROW_NUMBER() OVER (PARTITION BY status ORDER BY MAX(rowid) DESC) AS rank
+                FROM thread_turns WHERE status IN ('inProgress', 'failed')
+                GROUP BY status, thread_id
+             )
+             SELECT status, thread_id, max_rowid FROM ranked
+             WHERE rank <= {}",
+            MAX_TRACKED_PRIORITY_THREADS_PER_STATUS + 1
+        ))?;
+        let mut in_progress = BTreeMap::new();
+        let mut failed = BTreeMap::new();
+        let mut in_progress_truncated = false;
+        let mut failed_truncated = false;
+        while stmt.step()? {
+            let status = stmt.col_text(0)?;
+            let thread_id = stmt.col_text(1)?;
+            let max_rowid = stmt.col_int64(2);
+            if thread_id.is_empty() {
+                continue;
+            }
+            match status.as_str() {
+                "inProgress" => {
+                    if in_progress.len() < MAX_TRACKED_PRIORITY_THREADS_PER_STATUS {
+                        in_progress.insert(thread_id, max_rowid);
+                    } else {
+                        in_progress_truncated = true;
+                    }
+                }
+                "failed" => {
+                    if failed.len() < MAX_TRACKED_PRIORITY_THREADS_PER_STATUS {
+                        failed.insert(thread_id, max_rowid);
+                    } else {
+                        failed_truncated = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(Self {
+            schema_version,
+            max_seen_rowid,
+            max_seen_anchor,
+            in_progress,
+            failed,
+            in_progress_truncated,
+            failed_truncated,
+            #[cfg(test)]
+            full_scans: 1,
+        })
+    }
+
+    fn reset_with_full_scan(&mut self, db: &SqliteDb) -> Result<(), String> {
+        #[cfg(test)]
+        let prev_scans = self.full_scans;
+        *self = Self::full_scan(db)?;
+        #[cfg(test)]
+        {
+            self.full_scans = prev_scans + 1;
+        }
+        Ok(())
+    }
+
+    fn refresh_in_tx(&mut self, db: &SqliteDb) -> Result<(), String> {
+        if db.schema_version()? != self.schema_version {
+            return self.reset_with_full_scan(db);
+        }
+        let (current_max_rowid, current_anchor) = Self::read_tail_anchor(db)?;
+        if current_max_rowid < self.max_seen_rowid {
+            return self.reset_with_full_scan(db);
+        }
+        if self.max_seen_rowid > 0 {
+            let mut anchor_stmt =
+                db.prepare("SELECT thread_id FROM thread_turns WHERE rowid = ?1")?;
+            anchor_stmt.bind_int64(1, self.max_seen_rowid)?;
+            let anchor_matches =
+                anchor_stmt.step()? && Some(anchor_stmt.col_text(0)?) == self.max_seen_anchor;
+            if !anchor_matches {
+                return self.reset_with_full_scan(db);
+            }
+        }
+
+        let old_max_seen_rowid = self.max_seen_rowid;
+        let mut next = self.clone();
+
+        if current_max_rowid > old_max_seen_rowid {
+            let mut tail =
+                db.prepare("SELECT rowid, thread_id, status FROM thread_turns WHERE rowid > ?1")?;
+            tail.bind_int64(1, old_max_seen_rowid)?;
+            while tail.step()? {
+                let rowid = tail.col_int64(0);
+                let thread_id = tail.col_text(1)?;
+                let status = tail.col_text(2)?;
+                match status.as_str() {
+                    "inProgress" => Self::record_entry(
+                        &mut next.in_progress,
+                        &mut next.in_progress_truncated,
+                        thread_id,
+                        rowid,
+                    ),
+                    "failed" => Self::record_entry(
+                        &mut next.failed,
+                        &mut next.failed_truncated,
+                        thread_id,
+                        rowid,
+                    ),
+                    _ => {}
+                }
+            }
+        }
+
+        let mut by_rowid =
+            db.prepare("SELECT thread_id, status FROM thread_turns WHERE rowid = ?1")?;
+        let mut by_thread = None;
+        let mut verified: BTreeSet<(i64, &'static str)> = BTreeSet::new();
+
+        loop {
+            let mut to_check: Vec<(&'static str, String, i64)> = Vec::new();
+            for (tid, rowid) in
+                Self::top_entries(&next.in_progress, MAX_IN_PROGRESS_PRIORITY_THREADS)
+            {
+                if rowid <= old_max_seen_rowid && !verified.contains(&(rowid, "inProgress")) {
+                    to_check.push(("inProgress", tid, rowid));
+                }
+            }
+            for (tid, rowid) in Self::top_entries(&next.failed, MAX_FAILED_PRIORITY_THREADS) {
+                if rowid <= old_max_seen_rowid && !verified.contains(&(rowid, "failed")) {
+                    to_check.push(("failed", tid, rowid));
+                }
+            }
+            if to_check.is_empty() {
+                break;
+            }
+
+            let mut changed_threads: BTreeSet<String> = BTreeSet::new();
+            for (expected_status, thread_id, rowid) in to_check {
+                by_rowid.reset()?;
+                by_rowid.bind_int64(1, rowid)?;
+                if by_rowid.step()? {
+                    let actual_tid = by_rowid.col_text(0)?;
+                    let actual_status = by_rowid.col_text(1)?;
+                    if actual_tid == thread_id && actual_status == expected_status {
+                        verified.insert((rowid, expected_status));
+                    } else {
+                        if actual_tid != thread_id && !actual_tid.is_empty() {
+                            changed_threads.insert(actual_tid);
+                        }
+                        changed_threads.insert(thread_id);
+                    }
+                } else {
+                    changed_threads.insert(thread_id);
+                }
+            }
+
+            if changed_threads.is_empty() {
+                break;
+            }
+
+            let stmt = match by_thread.as_mut() {
+                Some(stmt) => stmt,
+                None => by_thread.insert(db.prepare(
+                    "SELECT rowid, status FROM thread_turns WHERE thread_id = ?1 AND status IN ('inProgress', 'failed')",
+                )?),
+            };
+
+            let mut need_full_scan = false;
+            for tid in changed_threads {
+                stmt.reset()?;
+                stmt.bind_text(1, &tid)?;
+                let mut new_ip: Option<i64> = None;
+                let mut new_fail: Option<i64> = None;
+                while stmt.step()? {
+                    let rowid = stmt.col_int64(0);
+                    let status = stmt.col_text(1)?;
+                    match status.as_str() {
+                        "inProgress" => new_ip = Some(new_ip.map_or(rowid, |m| m.max(rowid))),
+                        "failed" => new_fail = Some(new_fail.map_or(rowid, |m| m.max(rowid))),
+                        _ => {}
+                    }
+                }
+
+                let old_ip = next.in_progress.get(&tid).copied();
+                match new_ip {
+                    Some(rowid) => {
+                        next.in_progress.insert(tid.clone(), rowid);
+                        verified.insert((rowid, "inProgress"));
+                    }
+                    None => {
+                        next.in_progress.remove(&tid);
+                    }
+                }
+                if new_ip < old_ip && next.in_progress_truncated {
+                    need_full_scan = true;
+                }
+
+                let old_fail = next.failed.get(&tid).copied();
+                match new_fail {
+                    Some(rowid) => {
+                        next.failed.insert(tid.clone(), rowid);
+                        verified.insert((rowid, "failed"));
+                    }
+                    None => {
+                        next.failed.remove(&tid);
+                    }
+                }
+                if new_fail < old_fail && next.failed_truncated {
+                    need_full_scan = true;
+                }
+            }
+
+            if need_full_scan {
+                return self.reset_with_full_scan(db);
+            }
+        }
+
+        next.max_seen_rowid = current_max_rowid;
+        next.max_seen_anchor = current_anchor;
+        *self = next;
+        Ok(())
+    }
+
+    fn raw_priority_turn_ids(&self) -> BTreeSet<String> {
+        let mut ids = BTreeSet::new();
+        for (tid, _) in Self::top_entries(&self.in_progress, MAX_IN_PROGRESS_PRIORITY_THREADS) {
+            ids.insert(tid);
+        }
+        for (tid, _) in Self::top_entries(&self.failed, MAX_FAILED_PRIORITY_THREADS) {
+            ids.insert(tid);
+        }
+        ids
+    }
+}
+
+#[cfg(test)]
 fn load_raw_priority_turn_ids(db: &SqliteDb) -> Result<BTreeSet<String>, String> {
-    crate::perf::inc_codex_priority_scans();
-    db.query_text_set(
-        "WITH ranked AS (
-            SELECT thread_id, status,
-                   ROW_NUMBER() OVER (PARTITION BY status ORDER BY MAX(rowid) DESC) AS rank
-            FROM thread_turns WHERE status IN ('inProgress', 'failed')
-            GROUP BY status, thread_id
-         )
-         SELECT thread_id FROM ranked
-         WHERE rank <= CASE status WHEN 'inProgress' THEN 256 ELSE 64 END",
-    )
+    Ok(PriorityTurnTracker::full_scan(db)?.raw_priority_turn_ids())
 }
 
 struct CodexDbs {
@@ -440,9 +737,9 @@ struct StateSlice {
 }
 
 fn load_state(db: &SqliteDb) -> Result<StateSlice, String> {
-    let archived_ids = db.query_text_set(
-        "SELECT id FROM threads WHERE archived != 0 ORDER BY rowid DESC LIMIT 4096",
-    )?;
+    // Use `archived = 1` without `ORDER BY rowid DESC` so SQLite serves this
+    // query directly from the partial covering index `idx_threads_archive_*`.
+    let archived_ids = db.query_text_set("SELECT id FROM threads WHERE archived = 1 LIMIT 4096")?;
     let (child_thread_ids, parent_map) = db.load_parent_hierarchy()?;
     Ok(StateSlice {
         archived_ids,
@@ -505,6 +802,8 @@ fn load_catalog(db: &SqliteDb) -> Result<CatalogSlice, String> {
 
 #[derive(Debug)]
 struct HistorySlice {
+    fresh: bool,
+    tracker: PriorityTurnTracker,
     raw_priority_turn_ids: BTreeSet<String>,
     latest_turns: BTreeMap<String, Option<LatestTurnRow>>,
 }
@@ -527,15 +826,29 @@ fn observe_history(
         pending_automation_ids,
         rows,
     } = catalog;
-    if history.is_none() {
-        *history = Some(HistorySlice {
-            raw_priority_turn_ids: load_raw_priority_turn_ids(db)?,
-            latest_turns: BTreeMap::new(),
-        });
+    match history.as_mut() {
+        None => {
+            let tracker = PriorityTurnTracker::full_scan(db)?;
+            let raw_priority_turn_ids = tracker.raw_priority_turn_ids();
+            *history = Some(HistorySlice {
+                fresh: true,
+                tracker,
+                raw_priority_turn_ids,
+                latest_turns: BTreeMap::new(),
+            });
+        }
+        Some(slice) if !slice.fresh => {
+            slice.tracker.refresh_in_tx(db)?;
+            slice.raw_priority_turn_ids = slice.tracker.raw_priority_turn_ids();
+            slice.latest_turns.clear();
+            slice.fresh = true;
+        }
+        Some(_) => {}
     }
     let HistorySlice {
         raw_priority_turn_ids,
         latest_turns,
+        ..
     } = history.as_mut().unwrap();
     let priority_turn_ids = expand_priority_ids_with_roots(raw_priority_turn_ids, parent_map);
     let mut stmt = db.prepare(
@@ -692,6 +1005,35 @@ fn file_identity(path: &Path) -> Option<FileIdentity> {
     })
 }
 
+trait ReaderSlice: Sized {
+    fn is_fresh(&self) -> bool {
+        true
+    }
+
+    fn invalidate_on_version_change(slot: &mut Option<Self>) {
+        *slot = None;
+    }
+}
+
+impl ReaderSlice for CatalogSlice {}
+impl ReaderSlice for StateSlice {}
+
+impl ReaderSlice for HistorySlice {
+    fn is_fresh(&self) -> bool {
+        self.fresh
+    }
+
+    fn invalidate_on_version_change(slot: &mut Option<Self>) {
+        if let Some(slice) = slot.as_mut() {
+            slice.fresh = false;
+            slice.latest_turns.clear();
+        }
+    }
+}
+
+#[cfg(test)]
+impl ReaderSlice for BTreeSet<String> {}
+
 #[derive(Debug)]
 struct Reader<T> {
     path: PathBuf,
@@ -701,7 +1043,11 @@ struct Reader<T> {
     data: Option<T>,
 }
 
-impl<T> Reader<T> {
+impl<T: ReaderSlice> Reader<T> {
+    fn is_fresh(&self) -> bool {
+        self.data.as_ref().is_some_and(T::is_fresh)
+    }
+
     fn sync(slot: &mut Option<Self>, path: PathBuf) -> Result<&mut Self, String> {
         let identity = file_identity(&path);
         if !slot
@@ -726,7 +1072,7 @@ impl<T> Reader<T> {
         // when the WAL is recycled or a writer publishes after its last write().
         let before = reader.db.data_version()?;
         if reader.version != Some(before) {
-            reader.data = None;
+            T::invalidate_on_version_change(&mut reader.data);
         }
         reader.version = Some(before);
         Ok(reader)
@@ -742,7 +1088,7 @@ impl<T> Reader<T> {
         let (before, result) = self.db.transaction(|db| {
             let version = db.data_version()?;
             if previous != Some(version) {
-                self.data = None;
+                T::invalidate_on_version_change(&mut self.data);
             }
             Ok((version, f(db, &mut self.data)?))
         })?;
@@ -754,7 +1100,7 @@ impl<T> Reader<T> {
     }
 
     fn load(&mut self, load: impl FnOnce(&SqliteDb) -> Result<T, String>) -> Result<&T, String> {
-        if self.data.is_none() {
+        if !self.is_fresh() {
             self.read(|db, data| {
                 *data = Some(load(db)?);
                 Ok(())
@@ -773,6 +1119,8 @@ pub struct CodexObservationCache {
     missing: Option<(PathBuf, String)>,
     cache_hits: u64,
     db_reads: u64,
+    #[cfg(test)]
+    retired_history_full_scans: u64,
 }
 
 impl CodexObservationCache {
@@ -810,11 +1158,25 @@ impl CodexObservationCache {
         let cached = self.cached.take();
         let catalog = Reader::sync(&mut self.catalog, sqlite_dir.join("codex.db"))?;
         let state = Reader::sync(&mut self.state, codex_home.join("state_5.sqlite"))?;
+        #[cfg(test)]
+        let prev_history_identity = self.history.as_ref().map(|r| r.identity);
+        #[cfg(test)]
+        let prev_history_scans = self
+            .history
+            .as_ref()
+            .and_then(|r| r.data.as_ref())
+            .map_or(0, |h| h.tracker.full_scans);
         let history = Reader::sync(
             &mut self.history,
             codex_home.join("thread_history_1.sqlite"),
         )?;
-        if catalog.data.is_some() && state.data.is_some() && history.data.is_some() {
+        #[cfg(test)]
+        if prev_history_identity.is_some_and(|old| old != history.identity) {
+            self.retired_history_full_scans = self
+                .retired_history_full_scans
+                .saturating_add(prev_history_scans);
+        }
+        if catalog.is_fresh() && state.is_fresh() && history.is_fresh() {
             if let Some((old_limit, rows)) = cached {
                 if old_limit == limit {
                     self.cache_hits = self.cache_hits.saturating_add(1);
@@ -845,6 +1207,16 @@ impl CodexObservationCache {
 
     pub fn stats(&self) -> (u64, u64) {
         (self.cache_hits, self.db_reads)
+    }
+
+    #[cfg(test)]
+    fn history_full_scans(&self) -> u64 {
+        let active = self
+            .history
+            .as_ref()
+            .and_then(|r| r.data.as_ref())
+            .map_or(0, |h| h.tracker.full_scans);
+        self.retired_history_full_scans.saturating_add(active)
     }
 }
 

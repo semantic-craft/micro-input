@@ -23,7 +23,7 @@ pub use codex_sessions::{
     apply_codex_window_signals, build_codex_thread_deeplink, observe_codex_threads,
     read_codex_thread_fingerprint, verify_codex_window_readback, CodexLiveWindowSignals,
     CodexObservationCache, CodexObservedStatus, CodexThreadFingerprint, CodexThreadObservation,
-    CodexWindowSnapshot,
+    CodexWalEvent, CodexWalWaker, CodexWalWatcher, CodexWindowSnapshot,
 };
 pub use diagnostics::{write_private_json, DiagnosticRedactor};
 pub use executor::{

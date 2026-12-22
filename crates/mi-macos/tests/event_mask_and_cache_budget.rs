@@ -246,6 +246,7 @@ fn large_wal_priority_and_poll_budget() {
     assert_eq!(delta.codex_priority_scans, 0);
     assert!(delta.codex_stamp_file_reads > 0);
 
+    let before_concurrent_wal = perf::snapshot_counters();
     std::thread::scope(|scope| {
         let (ready, start) = std::sync::mpsc::sync_channel(0);
         let history = &history;
@@ -270,6 +271,11 @@ fn large_wal_priority_and_poll_budget() {
     let updated = cache.observe(dir.path(), 2).unwrap();
     assert_eq!((&*updated[0].thread_id, &updated[0].status), (b, &Error));
     assert_eq!((&*updated[1].thread_id, &updated[1].status), (a, &Working));
+    let concurrent_delta = perf::snapshot_counters().saturating_delta_since(&before_concurrent_wal);
+    assert_eq!(
+        concurrent_delta.codex_priority_scans, 0,
+        "incremental watermark must track WAL status transitions without full table scans"
+    );
     writer.exec("PRAGMA busy_timeout=1; PRAGMA wal_checkpoint(TRUNCATE);");
     assert_eq!(
         std::fs::metadata(history.with_extension("sqlite-wal"))

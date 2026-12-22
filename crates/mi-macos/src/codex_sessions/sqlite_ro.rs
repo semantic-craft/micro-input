@@ -153,6 +153,14 @@ impl SqliteDb {
         Ok(stmt.col_int64(0))
     }
 
+    pub(super) fn schema_version(&self) -> Result<i64, String> {
+        let mut stmt = self.prepare("PRAGMA schema_version")?;
+        if !stmt.step()? {
+            return Err("blocked:codex_sqlite_missing_schema_version".into());
+        }
+        Ok(stmt.col_int64(0))
+    }
+
     pub(super) fn transaction<T>(
         &self,
         read: impl FnOnce(&Self) -> Result<T, String>,

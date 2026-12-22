@@ -144,6 +144,19 @@ pub(crate) mod provider {
                 .find(|item| item.id == control)
                 .ok_or_else(|| blocked("ax_control_removed"))
         }
+        fn read_focused_input(
+            &mut self,
+            _target: &ManagedWindowIdentity,
+        ) -> Result<Option<ManagedControl>, String> {
+            Ok(None)
+        }
+        fn try_capture_focused_input(
+            &mut self,
+            _bundle_id: &str,
+            _activation: WindowActivationPolicy,
+        ) -> Result<Option<(ManagedWindowIdentity, ManagedControl)>, String> {
+            Ok(None)
+        }
         fn press(&mut self, target: &ManagedWindowIdentity, control: u64) -> Result<(), String>;
         fn focus(&mut self, target: &ManagedWindowIdentity, control: u64) -> Result<(), String>;
         fn focus_control(
@@ -902,6 +915,24 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
             .provider
             .lock()
             .map_err(|_| blocked("ax_lock_poisoned"))?;
+        if let Some((identity, control)) =
+            provider.try_capture_focused_input(adapter.bundle_id(), InteractiveBringToFront)?
+        {
+            if identity.bundle_id == adapter.bundle_id()
+                && control.role == "AXTextArea"
+                && control.enabled
+                && control.editable
+                && control.focused
+            {
+                return confirm_focused_input(
+                    &mut *provider,
+                    &identity,
+                    control.id,
+                    self.readback_timeout,
+                )
+                .map(|_| ());
+            }
+        }
         let window = capture(
             &mut *provider,
             adapter,
@@ -3044,12 +3075,7 @@ fn dismiss_sidebar_menus_with_escape<P: provider::ManagedAxProvider>(
     let _ = provider.send_window_key(target, 0x35, &[]);
 }
 
-fn focus_in_window<P: provider::ManagedAxProvider>(
-    provider: &mut P,
-    target: &ManagedWindowIdentity,
-    timeout: Duration,
-) -> Result<u64, String> {
-    let window = read(provider, target)?;
+fn select_input_control(window: &ManagedWindow) -> Result<u64, String> {
     let candidates: Vec<_> = window
         .controls
         .iter()
@@ -3077,9 +3103,18 @@ fn focus_in_window<P: provider::ManagedAxProvider>(
         }
         _ => return Err(blocked("ambiguous_or_missing_input")),
     };
-    let id = control.id;
+    Ok(control.id)
+}
+
+fn confirm_focused_input<P: provider::ManagedAxProvider>(
+    provider: &mut P,
+    target: &ManagedWindowIdentity,
+    id: u64,
+    timeout: Duration,
+) -> Result<u64, String> {
     provider.focus(target, id)?;
     let deadline = Instant::now() + timeout;
+    let mut backoff_ms = 2u64;
     loop {
         let control = provider
             .read_control(target, id)
@@ -3087,11 +3122,35 @@ fn focus_in_window<P: provider::ManagedAxProvider>(
         if control.id == id && control.editable && control.focused {
             return Ok(id);
         }
-        if Instant::now() >= deadline {
+        let now = Instant::now();
+        if now >= deadline {
             return Err("unconfirmed:input_focus".into());
         }
-        std::thread::sleep(Duration::from_millis(25));
+        let remaining = deadline.saturating_duration_since(now);
+        std::thread::sleep(remaining.min(Duration::from_millis(backoff_ms)));
+        backoff_ms = match backoff_ms {
+            2 => 5,
+            5 => 10,
+            _ => 25,
+        };
     }
+}
+
+fn focus_in_window<P: provider::ManagedAxProvider>(
+    provider: &mut P,
+    target: &ManagedWindowIdentity,
+    timeout: Duration,
+) -> Result<u64, String> {
+    let id = if let Some(control) = provider.read_focused_input(target)? {
+        if control.role == "AXTextArea" && control.enabled && control.editable && control.focused {
+            control.id
+        } else {
+            select_input_control(&read(provider, target)?)?
+        }
+    } else {
+        select_input_control(&read(provider, target)?)?
+    };
+    confirm_focused_input(provider, target, id, timeout)
 }
 
 pub(crate) fn insert_at_utf16_selection(
