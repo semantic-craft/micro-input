@@ -18,18 +18,18 @@ Micro Input 是面向 macOS（Apple Silicon, macOS 14+）的原生 **AI Coding �
 app/MicroInput/Sources/
   MicroInput/          # App 入口、Sparkle、ServiceManagement、生命周期
   MicroInputCoreFFI/   # C 头文件桥接与 libmi_ffi 绑定
-  MicroInputUI/        # SwiftUI/AppKit 视图、状态投影渲染、AccessibilityRegistry（禁 import Sparkle/ServiceManagement）
+  MicroInputUI/        # SwiftUI/AppKit 视图、状态投影渲染、ModelPickerHUD 被动浮层、AccessibilityRegistry（禁 import Sparkle/ServiceManagement）
 
 crates/                # 有向无环依赖（自底向上）
   mi-model             # 纯领域模型：六层预设、动作库、持久化文档与恢复迁移（零 OS/IO 依赖）
   mi-proto             # 硬件线协议编解码：64B Report 0x06、v0.7.0 能力与帧结构
   mi-transport         # 底层 USB HID 传输抽象（严禁依赖 mi-model / mi-proto / mi-macos）
   mi-ipc               # 私有 Unix Domain Socket 协议与连接原语（全仓唯一允许非测试 UnixStream::connect）
-  mi-session           # 硬件 RPC 会话队列（50ms 节拍）、配置写入、安全固件刷写（含 espflash，中期拆出至按需子进程）
+  mi-session           # 硬件 RPC 会话队列（50ms 节拍）与配置写入；默认构建不含 espflash/serialport（仅经可选 firmware-flash feature 供 mi-cli 按需子进程启用）
   mi-macos             # macOS 宿主原语：受控 AX 观察与聚焦、Codex 只读 SQLite + WAL 监听、HostOsDriver、性能计数器
-  mi-core              # 顶层编排：WorkbenchStore、Antigravity/Codex 状态收集、六层运行态、Karabiner 兼容层、灯效仲裁、agent.sock 服务
-  mi-ffi               # 极薄 C-ABI 边界：固定 11 个 extern "C" 导出函数，全部由 ffi_guard 拦截 panic（禁 UniFFI）
-  mi-cli               # `mi` CLI 与 4 工具 stdio MCP（mi_snapshot / mi_query / mi_act / mi_doctor）
+  mi-core              # 顶层编排：WorkbenchStore、agent_inbox_bus 统一收件箱与意图绑定路由、本地模型/推理档位 HUD 状态机、Antigravity/Codex 状态收集、六层运行态、Karabiner 兼容层、灯效仲裁、agent.sock 服务
+  mi-ffi               # 极薄 C-ABI 边界：固定 11 个 extern "C" 导出函数，全部由 ffi_guard 拦截 panic（禁 UniFFI，零 espflash/serialport 依赖）
+  mi-cli               # `mi` CLI、4 工具 stdio MCP（mi_snapshot / mi_query / mi_act / mi_doctor）及按需隐藏固件刷写子进程（firmware-flash）
 ```
 
 **核心分层规则**：
@@ -47,15 +47,15 @@ flowchart LR
   AG["Antigravity Local Daemon (127.0.0.1)"] -->|"HTTP/1.0 gzip + 强类型流式零 DOM"| CORE
   CX["Codex Read-Only SQLite"] -->|"kqueue WAL + rowid 水位"| MAC["mi-macos"]
   MAC <-->|"AX 校验/聚焦 · HostOsDriver"| CORE
-  CORE -->|"FfiWakeCallback + JSON 切片"| FFI["mi-ffi (11 符号 C-ABI)"]
-  FFI <-->|"CoreCommand / 投影刷新"| UI["SwiftUI / AppKit 薄壳"]
-  CLI["mi CLI / 4-Tool MCP"] <-->|"agent.sock (0600 + getpeereid)"| CORE
+  CORE -->|"FfiWakeCallback + HotSlice / EditorSlice"| FFI["mi-ffi (11 符号 C-ABI)"]
+  FFI <-->|"CoreCommand / ModelPickerHUD / 投影刷新"| UI["SwiftUI / AppKit 薄壳"]
+  CLI["mi CLI / 4-Tool MCP / 按需刷机助手"] <-->|"agent.sock (0600 + getpeereid)"| CORE
 ```
 
 1. **硬件输入与灯效反馈**：Creator Micro 2 暴露 4 组 HID 接口（Keyboard、Mouse、Consumer、Vendor `0xFF00`）。本应用仅独占 Vendor `0xFF00` 完成双向状态/灯效/RAM 切层，Layers 2–4 借瘦身后的 Karabiner 兼容层转发事件，**绝不抢占标准 Keyboard HID**，确保 Layers 5–6 标准打字与 Secure Input 原生可用。
-2. **多 Agent 状态观测**：Antigravity 状态通过本机 `127.0.0.1` 摘要接口（启用 gzip 与强类型流式零 DOM 解析）与子代理待审批上卷收集；Codex 通过长连接只读 SQLite、`kqueue` WAL 监听与 `rowid` 增量水位收集。各数据源独立线程隔离，互不饿死。
-3. **受控桌面执行**：执行动作经 `mi-macos` 的有界 AX 观察与 `HostOsDriver` 原语完成；`SessionDocuments` 剪除 `AXWebArea` 内部 DOM 子树，输入框聚焦经容器身份复核与歧义拒绝后触发。
-4. **C-ABI 与外部自动化**：后台状态变化经 `FfiWakeCallback` 异步唤醒主线程拉取投影（演进为常驻 `HotSlice` + 开窗按需 `EditorSlice`）；本地 `agent.sock`（`0600` 权限 + `getpeereid` 校验）向 `mi` CLI 与 MCP 客户端暴露只读快照与受三档策略门禁保护的动作接口。
+2. **多 Agent 状态观测与统一收件箱总线**：Antigravity 状态通过本机 `127.0.0.1` 摘要接口（启用 HTTP/1.0 gzip 与强类型流式零 DOM 解析）与子代理待审批上卷收集；Codex 通过长连接只读 SQLite、`kqueue` WAL 监听（过滤父目录无关文件噪波）与 `rowid` 增量水位收集。`agent_inbox_bus` 将跨 Agent 可行动会话汇总至统一收件箱并维护独立于前台焦点的意图绑定路由（`intent_bound_agent`），各数据源独立线程隔离，互不饿死。
+3. **受控桌面执行与本地模型浮层**：执行动作经 `mi-macos` 的有界 AX 观察与 `HostOsDriver` 原语完成；`SessionDocuments` 剪除 `AXWebArea` 内部 DOM 子树，输入框聚焦经容器身份复核与歧义拒绝后触发。旋钮切模型采用 `<2 ms` 本地优先状态机与不抢焦点被动浮层 `ModelPickerHUD`（浏览零远程派发、按压一次性原子提交、AX 回退 fail-closed）。
+4. **C-ABI、窗口可见性门控与外部自动化**：后台状态变化经 `FfiWakeCallback` 异步唤醒主线程拉取投影（关窗期卸载 `EditorSlice` 与窗口宿主，仅维持轻量 `HotSlice` 与被动浮层零空转）；固件串口刷写经 `mi-cli` 按需子进程隔离，常驻 `mi-ffi` 保持零 `espflash`/`serialport` 依赖；本地 `agent.sock`（`0600` 权限 + `getpeereid` 校验）向 `mi` CLI 与 MCP 客户端暴露只读快照与受三档策略门禁保护的动作接口。
 
 ## 4. 六条不可妥协的架构不变量
 

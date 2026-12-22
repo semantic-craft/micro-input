@@ -871,7 +871,7 @@ final class MicroInputTests: XCTestCase {
         let dir = try makeIsolatedTempDir("engine-version")
         defer { try? FileManager.default.removeItem(at: dir) }
         let store = CoreStore(isolatedDirectory: dir.path)
-        XCTAssertEqual(store.header.engineVersion, "0.15.0")
+        XCTAssertEqual(store.header.engineVersion, "0.15.1")
     }
 
     func testUpdateLaunchPolicyResolvesSymlinksRejectsEphemeralBundlesAndWrongBundleId() throws {
