@@ -4717,7 +4717,7 @@ fn cursor_merged_vendor_dictation_releases_after_both_switches_or_pause() {
         &routing,
         &tx,
         None,
-        |_| {
+        |_, _| {
             sequence += 1;
             let (control, released) = match sequence {
                 1 => (10, false),
@@ -4850,7 +4850,7 @@ fn encoder_dispatch_uses_exact_deadlines_without_5ms_spin() {
         &routing,
         &tx,
         None,
-        |timeout| {
+        |_, timeout| {
             timeouts.borrow_mut().push(timeout);
             step += 1;
             let (control, released) = match step {
@@ -4983,7 +4983,7 @@ fn encoder_dispatch_cancels_active_dictation_immediately_on_policy_disable_and_d
                 &t_routing,
                 &tx,
                 None,
-                |timeout| t_receiver.next_wait(timeout),
+                |wake_epoch, timeout| t_receiver.next_wait_since(wake_epoch, timeout),
                 || t_receiver.failure().map_or(Ok(()), Err),
                 |profile, binding, action, _| mi_macos::HostActionReceipt {
                     action_type: "agent_command".into(),
@@ -5033,4 +5033,130 @@ fn encoder_dispatch_cancels_active_dictation_immediately_on_policy_disable_and_d
         receiver.wake_waiters();
         handle.join().unwrap();
     }
+}
+
+#[test]
+fn encoder_dispatch_never_loses_wakeup_between_state_check_and_wait() {
+    let mut draft = mi_model::draft::Draft::default();
+    mi_model::preset::install_agent_starter_profiles(&mut draft).unwrap();
+    let id = |name: &str| {
+        draft
+            .document
+            .editable
+            .graph
+            .profiles
+            .iter()
+            .find(|(_, profile)| profile.name == name)
+            .unwrap()
+            .0
+            .clone()
+    };
+    let desired =
+        BoardLayerPlan::recommended(id("Codex"), id("Antigravity"), id("DeepSeek Coder (DSH)"));
+    let plan =
+        AppliedSixLayerPlan::compile(&desired, &draft.document, BottomRowLayout::Split, true)
+            .unwrap();
+    let receiver = UserCommandReceiver::bind().unwrap();
+    receiver.arm().unwrap();
+    let stop = AtomicBool::new(false);
+    let policy = ExecutionPolicy::default();
+    policy.set(true, true, Instant::now() - Duration::from_secs(1));
+    let observed = AtomicU8::new(1);
+    let first = AtomicBool::new(false);
+    let mut actions: [Option<ResolvedHostAction>; 20] = std::array::from_fn(|_| None);
+    actions[10] = Some(ResolvedHostAction::AgentCommand {
+        adapter: "cursor".into(),
+        command: "push-to-talk".into(),
+    });
+    let routing = Mutex::new(RoutingContext {
+        mode: SixLayerRoutingMode::Locked(Box::new(PinnedProfilePlan {
+            profile_id: "cursor-profile".into(),
+            bundle_id: Some("com.todesktop.230313mzl4w4u92".into()),
+            actions,
+            encoder_hold_action: None,
+        })),
+        bundle_id: Some("com.todesktop.230313mzl4w4u92".into()),
+    });
+    let (tx, rx) = std::sync::mpsc::sync_channel(16);
+    let mut step = 0usize;
+    let released = std::cell::Cell::new(false);
+    let race_elapsed = std::cell::Cell::new(Duration::ZERO);
+
+    execute_clicks_with_encoder_picker_wait(
+        &receiver,
+        &plan,
+        &stop,
+        &policy,
+        &observed,
+        &first,
+        &routing,
+        &tx,
+        None,
+        |wake_epoch, timeout| {
+            step += 1;
+            match step {
+                1 => Ok(Some(mi_transport::Activation {
+                    control: 10,
+                    released: false,
+                    layer_override: Some(1),
+                    generation: receiver.generation().into(),
+                    received_sequence: 1,
+                    received_at: Instant::now(),
+                })),
+                2 => {
+                    // Simulate policy disable + wake_waiters firing AFTER the loop's
+                    // top-of-iteration checks and BEFORE entering next_wait_since(120s).
+                    assert!(
+                        timeout.is_some_and(|d| d > Duration::from_secs(100)),
+                        "expected ~120s PTT wait timeout, got {timeout:?}"
+                    );
+                    policy.set(false, false, Instant::now());
+                    receiver.wake_waiters();
+                    let started = Instant::now();
+                    let next = receiver.next_wait_since(wake_epoch, timeout);
+                    race_elapsed.set(started.elapsed());
+                    next
+                }
+                _ => {
+                    stop.store(true, Ordering::Release);
+                    Ok(None)
+                }
+            }
+        },
+        || Ok(()),
+        |profile, binding, action, _| mi_macos::HostActionReceipt {
+            action_type: "agent_command".into(),
+            binding_id: binding.into(),
+            detail: format!("{action:?}"),
+            outcome: "executed".into(),
+            profile_id: profile.into(),
+            target: "cursor".into(),
+            text_byte_len: None,
+            timestamp_ms: 0,
+        },
+        || {
+            released.set(true);
+            Some(mi_macos::HostActionReceipt {
+                action_type: "agent_command".into(),
+                binding_id: "AG10".into(),
+                detail: "released".into(),
+                outcome: "executed".into(),
+                profile_id: "cursor-profile".into(),
+                target: "cursor".into(),
+                text_byte_len: None,
+                timestamp_ms: 0,
+            })
+        },
+        || {},
+    );
+
+    assert!(released.get(), "dictation must release on next iteration");
+    assert!(
+        race_elapsed.get() < Duration::from_millis(50),
+        "latched wake_epoch must prevent sleeping through the 120s timeout, elapsed={:?}",
+        race_elapsed.get()
+    );
+    let details: Vec<_> = rx.try_iter().map(|r| r.detail).collect();
+    assert_eq!(details.len(), 2);
+    assert_eq!(details[1], "released");
 }

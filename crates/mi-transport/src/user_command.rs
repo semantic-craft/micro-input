@@ -158,6 +158,7 @@ struct Queue {
     armed: bool,
     failure: Option<String>,
     sequence: u64,
+    wake_epoch: u64,
     events: VecDeque<Activation>,
 }
 
@@ -357,8 +358,13 @@ impl UserCommandReceiver {
     }
 
     pub fn wake_waiters(&self) {
-        let _guard = self.queue.lock().unwrap();
+        let mut queue = self.queue.lock().unwrap();
+        queue.wake_epoch = queue.wake_epoch.wrapping_add(1);
         self.wake.notify_all();
+    }
+
+    pub fn wake_epoch(&self) -> u64 {
+        self.queue.lock().unwrap().wake_epoch
     }
 
     pub fn is_retired(&self) -> bool {
@@ -433,11 +439,30 @@ impl UserCommandReceiver {
     }
 
     pub fn next_wait(&self, timeout: Option<Duration>) -> Result<Option<Activation>, String> {
+        self.next_wait_inner(None, timeout)
+    }
+
+    pub fn next_wait_since(
+        &self,
+        seen_wake_epoch: u64,
+        timeout: Option<Duration>,
+    ) -> Result<Option<Activation>, String> {
+        self.next_wait_inner(Some(seen_wake_epoch), timeout)
+    }
+
+    fn next_wait_inner(
+        &self,
+        seen_wake_epoch: Option<u64>,
+        timeout: Option<Duration>,
+    ) -> Result<Option<Activation>, String> {
         let mut queue = self.queue.lock().unwrap();
         if let Some(event) = Self::pop_next_locked(&mut queue)? {
             return Ok(Some(event));
         }
         if self.stop.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        if seen_wake_epoch.is_some_and(|seen| queue.wake_epoch != seen) {
             return Ok(None);
         }
         match timeout {
@@ -536,6 +561,7 @@ fn invalidate(queue: &Mutex<Queue>, wake: &Condvar, reason: &str) {
     queue.events.clear();
     queue.armed = false;
     queue.failure = Some(reason.into());
+    queue.wake_epoch = queue.wake_epoch.wrapping_add(1);
     wake.notify_all();
 }
 
@@ -759,6 +785,39 @@ mod tests {
                 l1_events[1].released
             ),
             (15, Some(1), true)
+        );
+    }
+
+    #[test]
+    fn wake_waiters_before_next_wait_since_never_loses_wakeup() {
+        let receiver = UserCommandReceiver::bind().unwrap();
+        receiver.arm().unwrap();
+
+        let captured_epoch = receiver.wake_epoch();
+        receiver.wake_waiters();
+        assert_ne!(receiver.wake_epoch(), captured_epoch);
+
+        let started = Instant::now();
+        let waited = receiver
+            .next_wait_since(captured_epoch, Some(Duration::from_secs(120)))
+            .unwrap();
+        assert!(waited.is_none());
+        assert!(
+            started.elapsed() < Duration::from_millis(50),
+            "stale wake epoch must return immediately without sleeping, elapsed={:?}",
+            started.elapsed()
+        );
+
+        let current_epoch = receiver.wake_epoch();
+        let sleep_started = Instant::now();
+        let timed_out = receiver
+            .next_wait_since(current_epoch, Some(Duration::from_millis(25)))
+            .unwrap();
+        assert!(timed_out.is_none());
+        assert!(
+            sleep_started.elapsed() >= Duration::from_millis(15),
+            "matching wake epoch must wait until timeout, elapsed={:?}",
+            sleep_started.elapsed()
         );
     }
 }

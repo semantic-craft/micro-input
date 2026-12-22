@@ -246,7 +246,7 @@ pub(super) fn execute_clicks_with_encoder_picker(
         routing,
         receipts,
         navigation,
-        |timeout| match next() {
+        |_, timeout| match next() {
             Ok(Some(event)) => Ok(Some(event)),
             Ok(None) => {
                 thread::sleep(
@@ -276,7 +276,10 @@ pub(super) fn execute_clicks_with_encoder_picker_wait(
     routing: &Mutex<RoutingContext>,
     receipts: &std::sync::mpsc::SyncSender<mi_macos::HostActionReceipt>,
     navigation: Option<&NavigationDispatch>,
-    mut next_timeout: impl FnMut(Option<Duration>) -> Result<Option<mi_transport::Activation>, String>,
+    mut next_timeout: impl FnMut(
+        u64,
+        Option<Duration>,
+    ) -> Result<Option<mi_transport::Activation>, String>,
     mut check_connection: impl FnMut() -> Result<(), String>,
     mut execute: impl FnMut(
         &str,
@@ -371,7 +374,11 @@ pub(super) fn execute_clicks_with_encoder_picker_wait(
     };
 
     let mut needs_wake = false;
-    while !stop.load(Ordering::Acquire) {
+    loop {
+        let wake_epoch = receiver.wake_epoch();
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
         if needs_wake {
             needs_wake = false;
             wake();
@@ -443,7 +450,7 @@ pub(super) fn execute_clicks_with_encoder_picker_wait(
         };
         let wait_timeout =
             next_deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
-        let event = match next_timeout(wait_timeout) {
+        let event = match next_timeout(wake_epoch, wait_timeout) {
             Ok(Some(event)) => event,
             Ok(None) => continue,
             Err(_) => {

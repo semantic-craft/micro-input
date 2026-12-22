@@ -610,6 +610,7 @@ impl WorkbenchStore {
             }
         }
         let mut created = None;
+        let mut needs_lighting_refresh = false;
         match cmd {
             ProfileCommand::Create { name } => {
                 let mut created_id = String::new();
@@ -735,6 +736,7 @@ impl WorkbenchStore {
                                 .cloned()
                         });
                     let _ = self.document_store.set_host_active_profile(fallback);
+                    needs_lighting_refresh = true;
                 }
                 self.sync_routing_snapshot();
                 if deleted_selected {
@@ -764,7 +766,10 @@ impl WorkbenchStore {
             self.sync_lighting_preview_after_document_change();
         }
         self.sync_six_layer_routing_context();
-        self.sync_live_session_source();
+        let source_changed = self.sync_live_session_source();
+        if needs_lighting_refresh && !source_changed {
+            self.refresh_four_app_lighting();
+        }
         self.sync_v070_session_sa_rgb();
         self.commit_runtime_update();
         Ok(created)

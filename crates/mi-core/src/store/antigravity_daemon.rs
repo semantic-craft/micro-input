@@ -1443,12 +1443,13 @@ mod typed_trajectories {
     pub(super) struct StreamedTrajectories {
         pub(super) parent_map: BTreeMap<String, String>,
         pub(super) waiting_sources: Vec<String>,
+        pub(super) pruned_ids: Vec<String>,
         pub(super) top_level: Vec<(String, AgTrajectorySummary)>,
     }
 
     struct SummariesMapSeed<'a> {
-        seen_running_ids: &'a mut BTreeSet<String>,
-        completed_transition_watermarks: &'a mut BTreeMap<String, String>,
+        seen_running_ids: &'a BTreeSet<String>,
+        completed_transition_watermarks: &'a BTreeMap<String, String>,
     }
 
     impl<'de> DeserializeSeed<'de> for SummariesMapSeed<'_> {
@@ -1523,8 +1524,11 @@ mod typed_trajectories {
                 let side_or_commit = trajectory_type.ends_with("SIDE_QUESTION")
                     || trajectory_type.ends_with("COMMIT_MESSAGE_GENERATION");
                 if archived || is_subagent_ann || hidden_meta || side_or_commit {
-                    self.seen_running_ids.remove(&cid);
-                    self.completed_transition_watermarks.remove(&cid);
+                    if self.seen_running_ids.contains(&cid)
+                        || self.completed_transition_watermarks.contains_key(&cid)
+                    {
+                        out.pruned_ids.push(cid);
+                    }
                     continue;
                 }
                 out.top_level.push((cid, item));
@@ -1563,8 +1567,8 @@ mod typed_trajectories {
     }
 
     pub(super) struct ResponseSeed<'a> {
-        pub(super) seen_running_ids: &'a mut BTreeSet<String>,
-        pub(super) completed_transition_watermarks: &'a mut BTreeMap<String, String>,
+        pub(super) seen_running_ids: &'a BTreeSet<String>,
+        pub(super) completed_transition_watermarks: &'a BTreeMap<String, String>,
     }
 
     impl<'de> DeserializeSeed<'de> for ResponseSeed<'_> {
@@ -1660,6 +1664,10 @@ fn classify_streamed_antigravity_trajectories(
     seen_running_ids: &mut BTreeSet<String>,
     completed_transition_watermarks: &mut BTreeMap<String, String>,
 ) -> ClassifiedAntigravityTrajectories {
+    for cid in streamed.pruned_ids {
+        seen_running_ids.remove(&cid);
+        completed_transition_watermarks.remove(&cid);
+    }
     let mut descendant_waiting_cids: BTreeSet<String> = BTreeSet::new();
     for start_cid in &streamed.waiting_sources {
         let mut visited = BTreeSet::new();
@@ -3364,6 +3372,68 @@ mod liveness_tests {
         assert_eq!(
             antigravity_poller_wait_interval(false, 0, Duration::from_secs(12)),
             Duration::from_secs(15)
+        );
+    }
+
+    #[test]
+    fn truncated_or_malformed_trajectories_payload_leaves_tracking_state_untouched() {
+        let mut seen = BTreeSet::from(["archived-cid".to_string(), "other-cid".to_string()]);
+        let mut watermarks = BTreeMap::from([
+            ("archived-cid".to_string(), "wm-archived".to_string()),
+            ("other-cid".to_string(), "wm-other".to_string()),
+        ]);
+
+        // Truncated right after an archived entry that would otherwise prune tracking state.
+        let truncated = br#"{"trajectorySummaries":{"archived-cid":{"annotations":{"archived":true}},"next-cid":{"summary":"unterminated"#;
+        assert!(parse_and_classify_antigravity_trajectories(
+            truncated,
+            None,
+            &mut seen,
+            &mut watermarks,
+        )
+        .is_none());
+        assert!(
+            seen.contains("archived-cid"),
+            "truncated JSON must not prune seen_running_ids"
+        );
+        assert_eq!(
+            watermarks.get("archived-cid").map(String::as_str),
+            Some("wm-archived"),
+            "truncated JSON must not prune completed_transition_watermarks"
+        );
+
+        // Trailing garbage after a valid root object (rejected by de.end()) must also be atomic.
+        let trailing_garbage =
+            br#"{"trajectorySummaries":{"archived-cid":{"annotations":{"archived":true}}}} trailing"#;
+        assert!(parse_and_classify_antigravity_trajectories(
+            trailing_garbage,
+            None,
+            &mut seen,
+            &mut watermarks,
+        )
+        .is_none());
+        assert!(seen.contains("archived-cid"));
+        assert_eq!(
+            watermarks.get("archived-cid").map(String::as_str),
+            Some("wm-archived")
+        );
+
+        // Once a complete valid JSON payload arrives, archived-cid is pruned cleanly.
+        let valid =
+            br#"{"trajectorySummaries":{"archived-cid":{"annotations":{"archived":true}}}}"#;
+        assert!(parse_and_classify_antigravity_trajectories(
+            valid,
+            None,
+            &mut seen,
+            &mut watermarks,
+        )
+        .is_some());
+        assert!(!seen.contains("archived-cid"));
+        assert!(!watermarks.contains_key("archived-cid"));
+        assert!(seen.contains("other-cid"));
+        assert_eq!(
+            watermarks.get("other-cid").map(String::as_str),
+            Some("wm-other")
         );
     }
 }

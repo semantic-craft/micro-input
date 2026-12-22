@@ -768,7 +768,7 @@ impl RunningSixLayer {
                 &routing,
                 &tx,
                 navigation.as_ref(),
-                |timeout| receiver.next_wait(timeout),
+                |wake_epoch, timeout| receiver.next_wait_since(wake_epoch, timeout),
                 || {
                     if transport
                         .as_ref()
