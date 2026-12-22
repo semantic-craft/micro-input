@@ -153,6 +153,7 @@ public struct SessionSlotModel: Identifiable, Equatable, Sendable {
     public let status: String
     public let kind: String
     public let agentMonogram: String
+    public let agentBadge: String
     public let title: String
     public let subtitle: String
     public let isUnreadBlueDot: Bool
@@ -169,6 +170,7 @@ public struct SessionSlotModel: Identifiable, Equatable, Sendable {
         status: String,
         kind: String,
         agentMonogram: String,
+        agentBadge: String = "",
         title: String,
         subtitle: String,
         isUnreadBlueDot: Bool,
@@ -184,6 +186,7 @@ public struct SessionSlotModel: Identifiable, Equatable, Sendable {
         self.status = status
         self.kind = kind
         self.agentMonogram = agentMonogram
+        self.agentBadge = agentBadge
         self.title = title
         self.subtitle = subtitle
         self.isUnreadBlueDot = isUnreadBlueDot
@@ -192,6 +195,14 @@ public struct SessionSlotModel: Identifiable, Equatable, Sendable {
         self.ledColorHex = ledColorHex
         self.hasAssignedPlace = hasAssignedPlace
         self.statusDetail = statusDetail
+    }
+
+    public var effectiveAgentBadge: String {
+        let trimmed = agentBadge.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            return trimmed.uppercased()
+        }
+        return agentMonogram.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
     }
 }
 
@@ -470,7 +481,7 @@ public enum ActiveModalModel: Identifiable, Equatable {
     }
 }
 
-public struct CheatSheetCellModel: Identifiable, Equatable {
+public struct CheatSheetCellModel: Identifiable, Equatable, Sendable {
     public var id: String { bindingId }
     public let bindingId: String
     public let controlName: String
@@ -493,7 +504,7 @@ public struct CheatSheetCellModel: Identifiable, Equatable {
     }
 }
 
-public struct CheatSheetModel: Equatable {
+public struct CheatSheetModel: Equatable, Sendable {
     public var profileName: String = ""
     public var routingSummary: String = ""
     public var joystickMode: String = "logical_sectors"
@@ -768,6 +779,9 @@ public struct SessionStripSliceModel: Equatable {
     public var topSixBoundAsSessionKeys: Bool = false
     public var canMutateSessionLayout: Bool = true
     public var simpleLighting: SimpleLightingModel = SimpleLightingModel()
+    public var unifiedInboxMode: Bool = false
+    public var intentBoundAgent: String? = nil
+    public var inboxUrgentCount: Int = 0
     public init() {}
 }
 
@@ -830,10 +844,78 @@ public struct StatusMenuSliceModel: Equatable {
     }
 }
 
-public struct OverlaySliceModel: Equatable {
+public struct ModelHudRow: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let label: String
+    public let isCurrent: Bool
+
+    public init(id: String, label: String, isCurrent: Bool = false) {
+        self.id = id
+        self.label = label
+        self.isCurrent = isCurrent
+    }
+}
+
+public struct ModelEffortHudProjection: Equatable, Sendable {
+    public let agentId: String
+    public let agentLabel: String
+    public let models: [ModelHudRow]
+    public let selectedModelIndex: Int
+    public let efforts: [String]
+    public let selectedEffortIndex: Int
+    public let isAxFallback: Bool
+    public let hintText: String
+
+    public init(
+        agentId: String,
+        agentLabel: String,
+        models: [ModelHudRow],
+        selectedModelIndex: Int = 0,
+        efforts: [String] = [],
+        selectedEffortIndex: Int = 0,
+        isAxFallback: Bool = false,
+        hintText: String = ""
+    ) {
+        self.agentId = agentId
+        self.agentLabel = agentLabel
+        self.models = models
+        self.selectedModelIndex = selectedModelIndex
+        self.efforts = efforts
+        self.selectedEffortIndex = selectedEffortIndex
+        self.isAxFallback = isAxFallback
+        self.hintText = hintText
+    }
+}
+
+public enum ActiveHudContent: Equatable, Sendable {
+    case hidden
+    case suppressedByActiveWorkbench
+    case passiveToast(profileName: String, modeSummary: String)
+    case interactiveCheatSheet(CheatSheetModel)
+    case modelEffortPicker(ModelEffortHudProjection)
+}
+
+public struct OverlaySliceModel: Equatable, Sendable {
     public var cheatSheetVisible: Bool = false
     public var cheatSheet: CheatSheetModel? = nil
-    public init() {}
+    public var content: ActiveHudContent = .hidden
+
+    public var modelEffortPicker: ModelEffortHudProjection? {
+        if case .modelEffortPicker(let projection) = content {
+            return projection
+        }
+        return nil
+    }
+
+    public init(
+        cheatSheetVisible: Bool = false,
+        cheatSheet: CheatSheetModel? = nil,
+        content: ActiveHudContent = .hidden
+    ) {
+        self.cheatSheetVisible = cheatSheetVisible
+        self.cheatSheet = cheatSheet
+        self.content = content
+    }
 }
 
 public struct FooterSliceModel: Equatable {
@@ -1036,7 +1118,7 @@ extension JoystickSectorModel: Decodable {
 extension SessionSlotModel: Decodable {
     private enum CodingKeys: String, CodingKey {
         case slotIndex = "slot_index", keyBindingId = "key_binding_id", mode, status, kind
-        case agentMonogram = "agent_monogram", title, subtitle
+        case agentMonogram = "agent_monogram", agentBadge = "agent_badge", title, subtitle
         case isUnreadBlueDot = "is_unread_blue_dot", isWorkingAnimated = "is_working_animated"
         case isBoundToTopKey = "is_bound_to_top_key", ledColorHex = "led_color_hex"
         case hasAssignedPlace = "place", statusDetail = "status_detail"
@@ -1050,6 +1132,7 @@ extension SessionSlotModel: Decodable {
         status = c.lossy(.status, "Idle")
         kind = c.lossy(.kind, "Idle")
         agentMonogram = c.lossy(.agentMonogram, "")
+        agentBadge = c.lossy(.agentBadge, "")
         title = c.lossy(.title, "")
         subtitle = c.lossy(.subtitle, "")
         isUnreadBlueDot = c.lossy(.isUnreadBlueDot, false)
@@ -1750,6 +1833,8 @@ extension SessionStripSliceModel: Decodable {
         case unreadCompletedCount = "unread_completed_count", workingCount = "working_count"
         case topSixBoundAsSessionKeys = "top_six_bound_as_session_keys"
         case canMutateSessionLayout = "can_mutate_layout", simpleLighting = "lighting_popover"
+        case unifiedInboxMode = "unified_inbox_mode", intentBoundAgent = "intent_bound_agent"
+        case inboxUrgentCount = "inbox_urgent_count"
     }
 
     public init(from decoder: Decoder) throws {
@@ -1761,6 +1846,9 @@ extension SessionStripSliceModel: Decodable {
         topSixBoundAsSessionKeys = c.lossy(.topSixBoundAsSessionKeys, topSixBoundAsSessionKeys)
         canMutateSessionLayout = c.lossy(.canMutateSessionLayout, canMutateSessionLayout)
         simpleLighting = c.lossy(.simpleLighting, simpleLighting)
+        unifiedInboxMode = c.lossy(.unifiedInboxMode, unifiedInboxMode)
+        intentBoundAgent = c.lossyOpt(.intentBoundAgent)
+        inboxUrgentCount = c.lossy(.inboxUrgentCount, inboxUrgentCount)
     }
 }
 
@@ -1828,18 +1916,95 @@ extension StatusMenuSliceModel: Decodable {
     }
 }
 
-extension OverlaySliceModel: Decodable {
+extension ModelHudRow: Decodable {
     private enum CodingKeys: String, CodingKey {
-        case content
-    }
-    private enum ContentKeys: String, CodingKey {
-        case InteractiveCheatSheet
+        case id, label, isCurrent = "is_current"
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        let content = try? c.nestedContainer(keyedBy: ContentKeys.self, forKey: .content)
-        cheatSheet = content?.lossyOpt(.InteractiveCheatSheet)
+        id = c.lossy(.id, "")
+        label = c.lossy(.label, "")
+        isCurrent = c.lossy(.isCurrent, false)
+    }
+}
+
+extension ModelEffortHudProjection: Decodable {
+    private enum CodingKeys: String, CodingKey {
+        case agentId = "agent_id", agentLabel = "agent_label", models
+        case selectedModelIndex = "selected_model_index", efforts
+        case selectedEffortIndex = "selected_effort_index", isAxFallback = "is_ax_fallback"
+        case hintText = "hint_text"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        agentId = c.lossy(.agentId, "")
+        agentLabel = c.lossy(.agentLabel, "")
+        models = c.lossyArray(.models)
+        selectedModelIndex = c.lossy(.selectedModelIndex, 0)
+        efforts = c.lossy(.efforts, [])
+        selectedEffortIndex = c.lossy(.selectedEffortIndex, 0)
+        isAxFallback = c.lossy(.isAxFallback, false)
+        hintText = c.lossy(.hintText, "")
+    }
+}
+
+extension ActiveHudContent: Decodable {
+    private enum VariantKeys: String, CodingKey {
+        case PassiveToast, InteractiveCheatSheet, ModelEffortPicker
+    }
+    private enum PassiveToastKeys: String, CodingKey {
+        case profileName = "profile_name", modeSummary = "mode_summary"
+    }
+
+    public init(from decoder: Decoder) throws {
+        if let single = try? decoder.singleValueContainer(),
+           let raw = try? single.decode(String.self)
+        {
+            switch raw {
+            case "SuppressedByActiveWorkbench":
+                self = .suppressedByActiveWorkbench
+            default:
+                self = .hidden
+            }
+            return
+        }
+        if let keyed = try? decoder.container(keyedBy: VariantKeys.self) {
+            if let picker: ModelEffortHudProjection = keyed.lossyOpt(.ModelEffortPicker) {
+                self = .modelEffortPicker(picker)
+                return
+            }
+            if let sheet: CheatSheetModel = keyed.lossyOpt(.InteractiveCheatSheet) {
+                self = .interactiveCheatSheet(sheet)
+                return
+            }
+            if let toast = try? keyed.nestedContainer(keyedBy: PassiveToastKeys.self, forKey: .PassiveToast) {
+                self = .passiveToast(
+                    profileName: toast.lossy(.profileName, ""),
+                    modeSummary: toast.lossy(.modeSummary, "")
+                )
+                return
+            }
+        }
+        self = .hidden
+    }
+}
+
+extension OverlaySliceModel: Decodable {
+    private enum CodingKeys: String, CodingKey {
+        case content
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let decodedContent: ActiveHudContent = c.lossy(.content, .hidden)
+        content = decodedContent
+        if case .interactiveCheatSheet(let sheet) = decodedContent {
+            cheatSheet = sheet
+        } else {
+            cheatSheet = nil
+        }
     }
 }
 

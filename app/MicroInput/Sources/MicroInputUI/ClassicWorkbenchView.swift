@@ -45,6 +45,21 @@ public struct ClassicWorkbenchView: View {
                 VStack(spacing: 0) {
                     WorkbenchHeaderBarView(store: store)
                     Rectangle().fill(UITheme.hairlineBorder).frame(height: 1)
+                    if store.sidebar.unifiedProfileMode && store.sessionStrip.unifiedInboxMode {
+                        UnifiedInboxSlotBadgesRow(
+                            slots: store.sessionStrip.sessionSlots,
+                            urgentCount: store.sessionStrip.inboxUrgentCount,
+                            compact: false,
+                            locale: store.locale
+                        ) { slotIndex in
+                            guard let index = UInt(exactly: slotIndex) else { return }
+                            store.send(.sessionStrip(.activateSlot(index)))
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 6)
+                        .background(UITheme.subtleSurface)
+                        Rectangle().fill(UITheme.hairlineBorder).frame(height: 1)
+                    }
                     if destination == .keyboard {
                         CreatorMicroStageView(
                             store: store,
@@ -145,7 +160,9 @@ struct WorkbenchHeaderBarView: View {
 
     var body: some View {
         let h = store.header
+        let ss = store.sessionStrip
         let isReady = (h.readyKind == "Ready")
+        let intentBoundSlug = ss.intentBoundAgent?.trimmingCharacters(in: .whitespacesAndNewlines)
 
         HStack(spacing: 10) {
             HStack(spacing: 7) {
@@ -161,6 +178,14 @@ struct WorkbenchHeaderBarView: View {
             .padding(.vertical, 6)
             .background(Capsule().fill(UITheme.subtleSurface))
             .overlay(Capsule().stroke(UITheme.hairlineBorder, lineWidth: 1))
+
+            if store.sidebar.unifiedProfileMode,
+               ss.unifiedInboxMode,
+               let boundSlug = intentBoundSlug,
+               !boundSlug.isEmpty
+            {
+                IntentBoundAgentPill(agentSlug: boundSlug, locale: store.locale, compact: false)
+            }
 
             if h.showConnectButton {
                 Button(store.tr("连接键盘")) {
@@ -350,6 +375,22 @@ private struct WorkbenchSidebarView: View {
                 VStack(alignment: .leading, spacing: 10) {
                     SettingsSectionHeader(store.tr("方案选项"))
                     SettingsCard {
+                        SettingsRow(
+                            store.tr("跨 Agent 统一收件箱"),
+                            subtitle: store.tr("将 Antigravity、Codex、Rex 与 Cursor 会话按紧急度合并至顶排 6 键，并按意图锁定下排快捷键"),
+                            showsDivider: true
+                        ) {
+                            Toggle(
+                                "",
+                                isOn: Binding(
+                                    get: { store.sessionStrip.unifiedInboxMode },
+                                    set: { store.send(.sessionStrip(.setUnifiedInboxMode($0))) }
+                                )
+                            )
+                            .labelsHidden()
+                            .toggleStyle(NeutralSwitchToggleStyle(allowsKeyboardFocus: false))
+                            .accessibilityIdentifier(AccessibilityID.sessionsUnifiedInboxToggle)
+                        }
                         SettingsRow(
                             store.tr("显示其他自定义方案"),
                             subtitle: store.tr("在上方列表中一并显示原厂备份与自建方案"),

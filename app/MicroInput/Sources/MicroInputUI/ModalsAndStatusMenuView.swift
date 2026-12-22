@@ -28,7 +28,10 @@ public struct StatusMenuPopoverView: View {
 
     public var body: some View {
         let sm = store.statusMenu
+        let ss = store.sessionStrip
         let locale = store.locale
+        let effectiveUnifiedInbox = sm.unifiedProfileMode && ss.unifiedInboxMode
+        let intentBoundSlug = ss.intentBoundAgent?.trimmingCharacters(in: .whitespacesAndNewlines)
 
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .center, spacing: 12) {
@@ -41,6 +44,9 @@ public struct StatusMenuPopoverView: View {
                             Image(systemName: "lock.fill")
                                 .font(.system(size: 12, weight: .semibold))
                                 .foregroundStyle(UITheme.textPrimary)
+                        }
+                        if effectiveUnifiedInbox, let boundSlug = intentBoundSlug, !boundSlug.isEmpty {
+                            IntentBoundAgentPill(agentSlug: boundSlug, locale: locale, compact: true)
                         }
                     }
                     Text(sm.displaySubtitle(locale: locale))
@@ -59,6 +65,18 @@ public struct StatusMenuPopoverView: View {
                 .toggleStyle(NeutralSwitchToggleStyle(showsLabel: true, allowsKeyboardFocus: false))
                 .fixedSize()
                 .accessibilityIdentifier(AccessibilityID.popoverExecutionToggle)
+            }
+
+            if effectiveUnifiedInbox {
+                UnifiedInboxSlotBadgesRow(
+                    slots: ss.sessionSlots,
+                    urgentCount: ss.inboxUrgentCount,
+                    compact: true,
+                    locale: locale
+                ) { slotIndex in
+                    guard let index = UInt(exactly: slotIndex) else { return }
+                    store.send(.sessionStrip(.activateSlot(index)))
+                }
             }
 
             StatusMenuHardwareStrip(
@@ -199,6 +217,36 @@ public struct StatusMenuPopoverView: View {
             Rectangle().fill(UITheme.rowDivider).frame(height: 1)
 
             VStack(spacing: 6) {
+                if sm.unifiedProfileMode {
+                    HStack {
+                        HStack(spacing: 6) {
+                            Text(store.tr("统一收件箱"))
+                                .font(UITheme.captionMedium)
+                                .foregroundStyle(UITheme.textPrimary)
+                            if ss.unifiedInboxMode && ss.inboxUrgentCount > 0 {
+                                Text("\(ss.inboxUrgentCount)")
+                                    .font(UITheme.monoBadge)
+                                    .foregroundStyle(UITheme.textPrimary)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1)
+                                    .background(Capsule().fill(UITheme.subtleSurface))
+                                    .overlay(Capsule().stroke(UITheme.hairlineBorder, lineWidth: 1))
+                            }
+                        }
+                        Spacer()
+                        Toggle(
+                            "",
+                            isOn: Binding(
+                                get: { ss.unifiedInboxMode },
+                                set: { store.send(.sessionStrip(.setUnifiedInboxMode($0))) }
+                            )
+                        )
+                        .labelsHidden()
+                        .toggleStyle(NeutralSwitchToggleStyle(allowsKeyboardFocus: false))
+                        .accessibilityIdentifier(AccessibilityID.sessionsUnifiedInboxToggle)
+                    }
+                }
+
                 HStack {
                     Text(L10n.destinationTitle(WorkbenchDestination.radial.rawValue, locale))
                         .font(UITheme.captionMedium)
@@ -293,6 +341,207 @@ public struct StatusMenuPopoverView: View {
         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(AccessibilityID.popoverRoot)
+    }
+}
+
+public enum UnifiedInboxAgentPresenter {
+    public static func badge(for slug: String) -> String {
+        switch slug.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "antigravity":
+            return "AG"
+        case "codex":
+            return "CX"
+        case "rex":
+            return "RX"
+        case "cursor":
+            return "CU"
+        case "dsh", "dsh-desktop", "deepseek_harness", "deepseek-harness":
+            return "DSH"
+        default:
+            let cleaned = slug.trimmingCharacters(in: .whitespacesAndNewlines)
+                .filter { $0.isLetter || $0.isNumber }
+            let prefix = String(cleaned.prefix(2)).uppercased()
+            return prefix.isEmpty ? "AI" : prefix
+        }
+    }
+
+    public static func displayName(for slug: String, locale: ResolvedLocale) -> String {
+        switch slug.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "antigravity":
+            return "Antigravity"
+        case "codex":
+            return "Codex"
+        case "rex":
+            return "Rex"
+        case "cursor":
+            return "Cursor"
+        case "dsh", "dsh-desktop", "deepseek_harness", "deepseek-harness":
+            return DesktopAgent.displayName("DeepSeek Harness", locale: locale)
+        default:
+            return slug.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+    }
+}
+
+public struct IntentBoundAgentPill: View {
+    public let agentSlug: String
+    public var locale: ResolvedLocale
+    public var compact: Bool
+
+    public init(agentSlug: String, locale: ResolvedLocale = .zhHans, compact: Bool = false) {
+        self.agentSlug = agentSlug
+        self.locale = locale
+        self.compact = compact
+    }
+
+    public var body: some View {
+        let badge = UnifiedInboxAgentPresenter.badge(for: agentSlug)
+        let name = UnifiedInboxAgentPresenter.displayName(for: agentSlug, locale: locale)
+        HStack(spacing: 4) {
+            Image(systemName: "scope")
+                .font(.system(size: compact ? 9.5 : 10, weight: .semibold))
+                .foregroundStyle(UITheme.textSecondary)
+            Text("[\(badge)]")
+                .font(.system(size: compact ? 10 : 10.5, weight: .semibold, design: .monospaced))
+                .foregroundStyle(UITheme.textPrimary)
+            if !compact && !name.isEmpty {
+                Text(name)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(UITheme.textSecondary)
+                    .lineLimit(1)
+            }
+        }
+        .padding(.horizontal, compact ? 6 : 8)
+        .padding(.vertical, compact ? 2 : 4)
+        .background(Capsule().fill(UITheme.subtleSurface))
+        .overlay(Capsule().strokeBorder(UITheme.hairlineBorder, lineWidth: 1))
+        .clipShape(Capsule())
+        .fixedSize()
+        .help(L10n.tr("当前按键意图锁定目标代理", locale))
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier(AccessibilityID.sessionsIntentBoundBadge)
+        .accessibilityValue(agentSlug)
+    }
+}
+
+public struct UnifiedInboxSlotBadgesRow: View {
+    public let slots: [SessionSlotModel]
+    public let urgentCount: Int
+    public var compact: Bool
+    public var locale: ResolvedLocale
+    public var onActivateSlot: (Int) -> Void
+
+    public init(
+        slots: [SessionSlotModel],
+        urgentCount: Int = 0,
+        compact: Bool = false,
+        locale: ResolvedLocale = .zhHans,
+        onActivateSlot: @escaping (Int) -> Void
+    ) {
+        self.slots = slots
+        self.urgentCount = urgentCount
+        self.compact = compact
+        self.locale = locale
+        self.onActivateSlot = onActivateSlot
+    }
+
+    private func indicatorColor(for slot: SessionSlotModel) -> Color {
+        switch slot.kind {
+        case "Error":
+            return UITheme.statusErrorText
+        case "NeedsAttention":
+            return UITheme.statusWarningText
+        case "Working":
+            return UITheme.statusSuccess
+        case "BlueDotCompleted":
+            return UITheme.textPrimary
+        default:
+            return UITheme.textMuted
+        }
+    }
+
+    public var body: some View {
+        let populated = slots.prefix(6).filter { !$0.effectiveAgentBadge.isEmpty || $0.hasAssignedPlace }
+        HStack(spacing: compact ? 4 : 6) {
+            if !compact {
+                HStack(spacing: 5) {
+                    Text(L10n.tr("统一收件箱", locale))
+                        .font(UITheme.micro)
+                        .foregroundStyle(UITheme.textSecondary)
+                    if urgentCount > 0 {
+                        Text("\(urgentCount)")
+                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(UITheme.textPrimary)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Capsule().fill(UITheme.surface))
+                            .overlay(Capsule().stroke(UITheme.strongBorder, lineWidth: 1))
+                    }
+                }
+                .fixedSize()
+            }
+
+            if populated.isEmpty {
+                Text(L10n.tr("等待跨代理会话接入", locale))
+                    .font(UITheme.micro)
+                    .foregroundStyle(UITheme.textMuted)
+                    .lineLimit(1)
+            } else {
+                ForEach(populated) { slot in
+                    let badge = slot.effectiveAgentBadge.isEmpty ? "AI" : slot.effectiveAgentBadge
+                    Button {
+                        onActivateSlot(slot.slotIndex)
+                    } label: {
+                        HStack(spacing: compact ? 2.5 : 4) {
+                            Circle()
+                                .fill(indicatorColor(for: slot))
+                                .frame(width: compact ? 4.5 : 5, height: compact ? 4.5 : 5)
+                            Text("\(slot.slotIndex + 1)")
+                                .font(.system(size: compact ? 9 : 10, weight: .medium, design: .monospaced))
+                                .foregroundStyle(UITheme.textMuted)
+                                .fixedSize()
+                            Text("[\(badge)]")
+                                .font(.system(size: compact ? 9.5 : 10.5, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(UITheme.textPrimary)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.82)
+                                .fixedSize()
+                            if !compact && !slot.title.isEmpty {
+                                Text(slot.title)
+                                    .font(.system(size: 11.5, weight: .regular))
+                                    .foregroundStyle(UITheme.textSecondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                                    .frame(minWidth: 0, maxWidth: 84, alignment: .leading)
+                                    .layoutPriority(-1)
+                            }
+                        }
+                        .padding(.horizontal, compact ? 4 : 7)
+                        .padding(.vertical, compact ? 3 : 4)
+                        .background(
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .fill(UITheme.surface)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .strokeBorder(
+                                    (slot.kind == "NeedsAttention" || slot.kind == "Error")
+                                        ? UITheme.strongBorder
+                                        : UITheme.hairlineBorder,
+                                    lineWidth: 1
+                                )
+                        )
+                        .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .focusEffectDisabled()
+                    .help(slot.title.isEmpty ? "[\(badge)]" : "[\(badge)] \(slot.title)")
+                }
+            }
+
+            Spacer(minLength: 0)
+        }
     }
 }
 

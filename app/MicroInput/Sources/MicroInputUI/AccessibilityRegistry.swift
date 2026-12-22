@@ -44,6 +44,20 @@ public enum AccessibilityID {
     }
     public static let sessionsAcknowledgeAll = "mi.sessions.acknowledge-all"
     public static let sessionsLightingFilter = "mi.sessions.lighting-filter"
+    public static let sessionsUnifiedInboxToggle = "mi.sessions.unified-inbox-toggle"
+    public static let sessionsIntentBoundBadge = "mi.sessions.intent-bound-badge"
+
+    public static let hudModelPickerPanel = "mi.hud.model-picker.panel"
+    public static let hudModelPickerAgentBadge = "mi.hud.model-picker.agent-badge"
+    public static func hudModelPickerRow(_ id: String) -> String {
+        let slug = sanitizeSegment(id)
+        return "mi.hud.model-picker.row.\(slug.isEmpty ? "item" : slug)"
+    }
+    public static func hudModelPickerEffortChip(_ id: String) -> String {
+        let slug = sanitizeSegment(id)
+        return "mi.hud.model-picker.effort.\(slug.isEmpty ? "item" : slug)"
+    }
+    public static let hudModelPickerFallbackHint = "mi.hud.model-picker.fallback-hint"
 
     public static let inspectorRoot = "mi.inspector.root"
     public static let inspectorUnlockProtected = "mi.inspector.unlock-protected"
@@ -422,6 +436,11 @@ public enum AccessibilityID {
         boardBannerEnableExecution,
         sessionsAcknowledgeAll,
         sessionsLightingFilter,
+        sessionsUnifiedInboxToggle,
+        sessionsIntentBoundBadge,
+        hudModelPickerPanel,
+        hudModelPickerAgentBadge,
+        hudModelPickerFallbackHint,
         inspectorRoot,
         inspectorUnlockProtected,
         inspectorSlotRolePicker,

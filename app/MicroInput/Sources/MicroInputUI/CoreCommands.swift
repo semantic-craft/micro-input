@@ -287,6 +287,8 @@ extension CoreCommand {
         case setBrightnessPreset(LightingBrightnessPreset)
         case setAutoOffTimeout(LightingTimeoutPreset)
         case triggerTestLighting(FourAppAgentPhase?)
+        case setUnifiedInboxMode(Bool)
+        case setIntentBoundAgent(String?)
 
         public func encode(to encoder: Encoder) throws {
             switch self {
@@ -307,6 +309,8 @@ extension CoreCommand {
             case .setBrightnessPreset(let value): try encoder.encodeValue(["SetBrightnessPreset": value])
             case .setAutoOffTimeout(let value): try encoder.encodeValue(["SetAutoOffTimeout": value])
             case .triggerTestLighting(let value): try encoder.encodeValue(["TriggerTestLighting": value])
+            case .setUnifiedInboxMode(let value): try encoder.encodeValue(["SetUnifiedInboxMode": value])
+            case .setIntentBoundAgent(let value): try encoder.encodeValue(["SetIntentBoundAgent": value])
             }
         }
     }
@@ -527,13 +531,27 @@ extension CoreCommand {
     public enum Overlay: Encodable, Sendable {
         case closeCheatSheet
         case toggleCheatSheet
+        case dismissModelEffortHud
 
         public func encode(to encoder: Encoder) throws {
             switch self {
             case .closeCheatSheet: try encoder.encodeValue("CloseCheatSheet")
             case .toggleCheatSheet: try encoder.encodeValue("ToggleCheatSheet")
+            case .dismissModelEffortHud: try encoder.encodeValue("DismissModelEffortHud")
             }
         }
+    }
+
+    public static func setUnifiedInboxMode(enabled: Bool) -> CoreCommand {
+        .sessionStrip(.setUnifiedInboxMode(enabled))
+    }
+
+    public static func setIntentBoundAgent(agent: String?) -> CoreCommand {
+        .sessionStrip(.setIntentBoundAgent(agent))
+    }
+
+    public static var dismissModelEffortHud: CoreCommand {
+        .overlay(.dismissModelEffortHud)
     }
 }
 
