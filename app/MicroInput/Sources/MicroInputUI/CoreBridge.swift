@@ -102,7 +102,9 @@ public final class CoreStore {
 
     @ObservationIgnored private let projectionDecoder = JSONDecoder()
     @ObservationIgnored private let commandEncoder = JSONEncoder()
+    private static let idleHousekeepingThresholdMs: UInt32 = 5_000
 
+    public private(set) var isWorkbenchWindowVisible: Bool
     public private(set) var header: HeaderSliceModel = HeaderSliceModel()
     public private(set) var sidebar: SidebarSliceModel = SidebarSliceModel()
     public private(set) var canvas: CanvasSliceModel = CanvasSliceModel()
@@ -130,6 +132,7 @@ public final class CoreStore {
             box.handle = mi_core_new(nil)
         }
         self.lifecycle = box
+        self.isWorkbenchWindowVisible = isolatedDirectory != nil
         refreshProjection()
         if isolatedDirectory == nil && !LaunchOriginDetector.isIsolatedOrVerifyEnvironment() {
             syncSystemLocale(Locale.preferredLanguages)
@@ -170,6 +173,10 @@ public final class CoreStore {
         lifecycle.currentPollIntervalMs
     }
 
+    internal var hasActivePollTimerForTest: Bool {
+        lifecycle.timer != nil
+    }
+
     private func startEventLoops(observeWorkspace: Bool) {
         if let h = lifecycle.handle {
             let relay = CoreWakeRelay(store: self)
@@ -197,15 +204,26 @@ public final class CoreStore {
 
     private func reschedulePollTimerIfNeeded() {
         guard lifecycle.wakeRelay != nil, let h = lifecycle.handle else { return }
-        let requestedMs = max(UInt32(40), mi_core_next_poll_interval_ms(h))
+        let rawRequestedMs = mi_core_next_poll_interval_ms(h)
+        // Park purely on CoreWakeRelay (FfiWakeCallback) whenever Rust reports
+        // idle (0 or >= 5s housekeeping fallback) with no active deadline/trust-retry.
+        guard rawRequestedMs > 0 && rawRequestedMs < Self.idleHousekeepingThresholdMs else {
+            lifecycle.timer?.invalidate()
+            lifecycle.timer = nil
+            lifecycle.currentPollIntervalMs = 0
+            return
+        }
+        let requestedMs = max(UInt32(40), rawRequestedMs)
         if lifecycle.timer != nil && lifecycle.currentPollIntervalMs == requestedMs {
             return
         }
         lifecycle.timer?.invalidate()
         let interval = Double(requestedMs) / 1000.0
-        let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: interval, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, self.lifecycle.timer != nil else { return }
+                self.lifecycle.timer = nil
+                self.lifecycle.currentPollIntervalMs = 0
                 self.pollHardware()
             }
         }
@@ -284,12 +302,41 @@ public final class CoreStore {
         send(.header(.setSilentAtLogin(silent: silent)))
     }
 
+    public func setWorkbenchWindowVisible(_ visible: Bool) {
+        send(.setWorkbenchWindowVisible(visible: visible))
+    }
+
+    public func releaseEditorSlices() {
+        let emptySidebar = SidebarSliceModel()
+        if sidebar != emptySidebar { sidebar = emptySidebar }
+        let emptyCanvas = CanvasSliceModel()
+        if canvas != emptyCanvas { canvas = emptyCanvas }
+        let emptyInspector = InspectorSliceModel()
+        if inspector != emptyInspector { inspector = emptyInspector }
+        let emptyV070 = V070HardwareSliceModel()
+        if v070Hardware != emptyV070 { v070Hardware = emptyV070 }
+        if activeModal != nil { activeModal = nil }
+    }
+
     public func prepareForTermination() {
         send(.systemWillTerminate)
     }
 
     public func send(_ command: CoreCommand) {
-        guard let h = lifecycle.handle else { return }
+        switch command {
+        case .setWorkbenchWindowVisible(let visible):
+            isWorkbenchWindowVisible = visible
+        case .statusMenu(.openMainWorkbenchWindow):
+            isWorkbenchWindowVisible = true
+        default:
+            break
+        }
+        guard let h = lifecycle.handle else {
+            if !isWorkbenchWindowVisible {
+                releaseEditorSlices()
+            }
+            return
+        }
         var terminated: Data
         do {
             terminated = try commandEncoder.encode(command)
@@ -304,6 +351,9 @@ public final class CoreStore {
         }
         if let cStr = updatedPtr {
             applyProjectionCStr(cStr)
+        }
+        if !isWorkbenchWindowVisible {
+            releaseEditorSlices()
         }
         reschedulePollTimerIfNeeded()
     }
@@ -321,17 +371,21 @@ public final class CoreStore {
 
     func commitDomainSlices(from next: WorkbenchSlicesPayload) {
         if header != next.header { header = next.header }
-        if sidebar != next.sidebar { sidebar = next.sidebar }
-        if canvas != next.canvas { canvas = next.canvas }
         if sessionStrip != next.sessionStrip { sessionStrip = next.sessionStrip }
-        if inspector != next.inspector { inspector = next.inspector }
         if statusMenu != next.statusMenu { statusMenu = next.statusMenu }
         if overlay != next.overlay { overlay = next.overlay }
         if footer != next.footer { footer = next.footer }
         if firmware != next.firmware { firmware = next.firmware }
-        if v070Hardware != next.v070Hardware { v070Hardware = next.v070Hardware }
-        if activeModal != next.activeModal { activeModal = next.activeModal }
         if locale != next.header.resolvedLocale { locale = next.header.resolvedLocale }
+        if isWorkbenchWindowVisible {
+            if sidebar != next.sidebar { sidebar = next.sidebar }
+            if canvas != next.canvas { canvas = next.canvas }
+            if inspector != next.inspector { inspector = next.inspector }
+            if v070Hardware != next.v070Hardware { v070Hardware = next.v070Hardware }
+            if activeModal != next.activeModal { activeModal = next.activeModal }
+        } else {
+            releaseEditorSlices()
+        }
     }
 
     nonisolated static func decodeJSONSlice<T: Decodable>(_ type: T.Type, from json: [String: Any]) -> T? {

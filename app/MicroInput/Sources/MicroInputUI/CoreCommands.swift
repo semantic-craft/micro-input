@@ -21,6 +21,7 @@ public enum CoreCommand: Encodable, Sendable {
     case competingInputAppRunningChanged(running: Bool)
     case foregroundAppChanged(bundleId: String?)
     case mainWindowActiveChanged(active: Bool)
+    case setWorkbenchWindowVisible(visible: Bool)
 
     private enum CodingKeys: CodingKey { case domain, action }
 
@@ -58,6 +59,8 @@ public enum CoreCommand: Encodable, Sendable {
             try encodeAction("foreground_app_changed", ["bundle_id": bundleId])
         case .mainWindowActiveChanged(let active):
             try encodeAction("main_window_active_changed", ["active": active])
+        case .setWorkbenchWindowVisible(let visible):
+            try encodeAction("set_workbench_window_visible", ["visible": visible])
         }
     }
 }

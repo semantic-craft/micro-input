@@ -892,3 +892,155 @@ struct SessionKeyStatusView: View {
             .foregroundStyle(sessionSlot?.isUnreadBlueDot == true ? UITheme.textPrimary : UITheme.textSecondary)
     }
 }
+
+/// Manages lazy creation and full SwiftUI/AppKit teardown of the main workbench
+/// window so silent menu-bar boot and post-close residency do not pin
+/// NSHostingController, CoreAnimation layers, or Metal textures in memory.
+@MainActor
+public final class WorkbenchWindowHost: NSObject, NSWindowDelegate {
+    private let store: CoreStore
+    private let navigation: WorkbenchNavigationModel
+    private let updater: SoftwareUpdateController
+    private let launchAtLogin: LaunchAtLoginController
+    private let onBeforeOpen: () -> Void
+    private let onWindowBecameKey: () -> Void
+    private let onWindowDidDeminiaturize: () -> Void
+
+    public private(set) var window: NSWindow?
+    public private(set) var lastWindowFrame: NSRect?
+
+    public init(
+        store: CoreStore,
+        navigation: WorkbenchNavigationModel,
+        updater: SoftwareUpdateController,
+        launchAtLogin: LaunchAtLoginController,
+        onBeforeOpen: @escaping () -> Void = {},
+        onWindowBecameKey: @escaping () -> Void = {},
+        onWindowDidDeminiaturize: @escaping () -> Void = {}
+    ) {
+        self.store = store
+        self.navigation = navigation
+        self.updater = updater
+        self.launchAtLogin = launchAtLogin
+        self.onBeforeOpen = onBeforeOpen
+        self.onWindowBecameKey = onWindowBecameKey
+        self.onWindowDidDeminiaturize = onWindowDidDeminiaturize
+        super.init()
+    }
+
+    public var isMainWindowActive: Bool {
+        guard let win = window else { return false }
+        return win.isVisible && !win.isMiniaturized && (win.isKeyWindow || (win.isMainWindow && NSApp?.isActive == true))
+    }
+
+    @discardableResult
+    public func openWindow(activateApp: Bool = true) -> NSWindow {
+        onBeforeOpen()
+        store.setWorkbenchWindowVisible(true)
+        if let win = window {
+            if win.isMiniaturized {
+                win.deminiaturize(nil)
+            }
+            win.makeKeyAndOrderFront(nil)
+            win.makeFirstResponder(nil)
+            if activateApp {
+                NSApp?.activate(ignoringOtherApps: true)
+            }
+            store.send(.mainWindowActiveChanged(active: true))
+            return win
+        }
+
+        let initialRect = lastWindowFrame ?? NSRect(x: 0, y: 0, width: 1180, height: 740)
+        let win = NSWindow(
+            contentRect: initialRect,
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        win.title = "Micro Input"
+        win.isReleasedWhenClosed = false
+        win.delegate = self
+
+        let hosting = NSHostingController(
+            rootView: WorkbenchRootView(
+                store: store,
+                navigation: navigation,
+                updater: updater,
+                launchAtLogin: launchAtLogin
+            )
+            .onAppear {
+                IsolatedStartupProbe.emitWorkbenchReadyOnce()
+            }
+        )
+        hosting.sizingOptions = []
+        win.contentViewController = hosting
+        win.minSize = NSSize(width: 820, height: 640)
+        if let savedFrame = lastWindowFrame {
+            win.setFrame(savedFrame, display: false)
+        } else {
+            win.setContentSize(NSSize(width: 1180, height: 740))
+            win.center()
+        }
+
+        win.makeKeyAndOrderFront(nil)
+        win.makeFirstResponder(nil)
+        if activateApp {
+            NSApp?.activate(ignoringOtherApps: true)
+        }
+        self.window = win
+        store.send(.mainWindowActiveChanged(active: true))
+        return win
+    }
+
+    public func closeAndReleaseWindow() {
+        guard let win = window else {
+            store.setWorkbenchWindowVisible(false)
+            return
+        }
+        win.close()
+        if window === win {
+            tearDown(closingWindow: win)
+        }
+    }
+
+    private func tearDown(closingWindow: NSWindow) {
+        lastWindowFrame = closingWindow.frame
+        closingWindow.delegate = nil
+        closingWindow.contentViewController = nil
+        closingWindow.contentView = nil
+        window = nil
+        store.setWorkbenchWindowVisible(false)
+        store.send(.mainWindowActiveChanged(active: false))
+    }
+
+    public func windowWillClose(_ notification: Notification) {
+        guard let closingWindow = notification.object as? NSWindow,
+              closingWindow === window
+        else {
+            return
+        }
+        tearDown(closingWindow: closingWindow)
+    }
+
+    public func windowDidBecomeKey(_ notification: Notification) {
+        guard (notification.object as? NSWindow) === window else { return }
+        onWindowBecameKey()
+        store.send(.mainWindowActiveChanged(active: true))
+    }
+
+    public func windowDidResignKey(_ notification: Notification) {
+        guard (notification.object as? NSWindow) === window else { return }
+        store.send(.mainWindowActiveChanged(active: false))
+    }
+
+    public func windowDidMiniaturize(_ notification: Notification) {
+        guard (notification.object as? NSWindow) === window else { return }
+        store.send(.mainWindowActiveChanged(active: false))
+    }
+
+    public func windowDidDeminiaturize(_ notification: Notification) {
+        guard (notification.object as? NSWindow) === window else { return }
+        onWindowDidDeminiaturize()
+        store.send(.mainWindowActiveChanged(active: true))
+    }
+}

@@ -2461,6 +2461,7 @@ impl WorkbenchStore {
                 Ok(())
             }
             StatusMenuAction::OpenMainWorkbenchWindow => {
+                self.workbench_window_visible = true;
                 self.set_main_workbench_window_active(true);
                 self.status_message = "已打开主工作台窗口".to_string();
                 self.commit_runtime_update();

@@ -100,6 +100,8 @@ final class MicroInputTests: XCTestCase {
             (.systemWillTerminate, #"{"domain":"system_will_terminate"}"#),
             (.foregroundAppChanged(bundleId: nil), #"{"action":{"bundle_id":null},"domain":"foreground_app_changed"}"#),
             (.mainWindowActiveChanged(active: false), #"{"action":{"active":false},"domain":"main_window_active_changed"}"#),
+            (.setWorkbenchWindowVisible(visible: false), #"{"action":{"visible":false},"domain":"set_workbench_window_visible"}"#),
+            (.setWorkbenchWindowVisible(visible: true), #"{"action":{"visible":true},"domain":"set_workbench_window_visible"}"#),
             (.header(.undo), #"{"action":"Undo","domain":"header"}"#),
             (.header(.setUiLanguage(language: .zhHans)), #"{"action":{"SetUiLanguage":{"language":"zh-Hans"}},"domain":"header"}"#),
             (.sidebar(.setBoardLayerProfile(layer: .five, profileId: nil)),
@@ -1862,7 +1864,7 @@ final class MicroInputTests: XCTestCase {
     }
 
     @MainActor
-    func testCoreStoreUsesSlowIdlePollIntervalAndSwitchesToFastOnActiveDeadline() throws {
+    func testCoreStoreUsesZeroIdlePollingAndSwitchesToOneShotOnActiveDeadline() throws {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("mi-adaptive-poll-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -1872,18 +1874,105 @@ final class MicroInputTests: XCTestCase {
 
         XCTAssertEqual(
             store.activePollIntervalMsForTest,
-            5_000,
-            "Idle isolated CoreStore must schedule slow 5s housekeeping timer"
+            0,
+            "Idle CoreStore must eliminate periodic polling and rely on FfiWakeCallback"
+        )
+        XCTAssertFalse(
+            store.hasActivePollTimerForTest,
+            "Idle CoreStore must not hold an active RunLoop timer"
         )
 
+        store.setWorkbenchWindowVisible(false)
+        XCTAssertEqual(store.activePollIntervalMsForTest, 0)
+        XCTAssertFalse(store.hasActivePollTimerForTest)
+
         store.send(.mainWindowActiveChanged(active: false))
-        let agRow = try XCTUnwrap(store.sidebar.sidebarRows.first(where: { $0.rawName == "Antigravity" }))
-        store.send(.statusMenu(.selectProfile(agRow.profileId)))
+        let agId = try XCTUnwrap(store.statusMenu.favorites2x2.first(where: { $0.title == "Antigravity" })?.profileId)
+        store.send(.statusMenu(.selectProfile(agId)))
         XCTAssertEqual(
             store.activePollIntervalMsForTest,
             120,
-            "Expiring passive notice must switch CoreStore timer to fast 120ms cadence"
+            "Expiring passive notice must arm fast 120ms timer even while window is closed"
         )
+        XCTAssertTrue(store.hasActivePollTimerForTest)
+    }
+
+    @MainActor
+    func testWindowVisibilityGatingAndWorkbenchWindowHostTeardownRehydratesOnReopen() throws {
+        let dir = try makeIsolatedTempDir("window-teardown")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = CoreStore(isolatedDirectory: dir.path, pollInIsolation: true)
+        defer { store.stopEventLoops() }
+
+        XCTAssertTrue(store.isWorkbenchWindowVisible)
+        XCTAssertEqual(store.canvas.keycapCells.count, 13)
+        XCTAssertEqual(store.sidebar.sidebarRows.count, 6)
+        XCTAssertEqual(store.inspector.editableInspector?.filteredKeycaps.count, 34)
+
+        // Closing visibility releases heavy editor slices while keeping hot slices live.
+        store.setWorkbenchWindowVisible(false)
+        XCTAssertFalse(store.isWorkbenchWindowVisible)
+        XCTAssertTrue(store.canvas.keycapCells.isEmpty)
+        XCTAssertTrue(store.sidebar.sidebarRows.isEmpty)
+        XCTAssertTrue(store.inspector.editableInspector?.filteredKeycaps.isEmpty ?? true)
+        XCTAssertTrue(store.inspector.editableInspector?.filteredActions.isEmpty ?? true)
+        XCTAssertNil(store.activeModal)
+        XCTAssertEqual(store.statusMenu.activeProfileName, "Antigravity")
+        XCTAssertNotNil(store.statusMenu.cheatSheetPreview)
+        XCTAssertEqual(store.sessionStrip.sessionSlots.count, 6)
+        XCTAssertFalse(store.hasActivePollTimerForTest)
+
+        // Mutating hot slices while closed updates header/statusMenu without repopulating editor slices.
+        store.send(.statusMenu(.setHostExecutionEnabled(false)))
+        XCTAssertFalse(store.header.hostExecutionEnabled)
+        XCTAssertFalse(store.statusMenu.hostExecutionEnabled)
+        XCTAssertTrue(store.canvas.keycapCells.isEmpty)
+        XCTAssertTrue(store.sidebar.sidebarRows.isEmpty)
+
+        // WorkbenchWindowHost lazily constructs NSWindow + NSHostingController, rehydrates frame 1,
+        // and tears down contentViewController + NSWindow cleanly on close.
+        let host = WorkbenchWindowHost(
+            store: store,
+            navigation: WorkbenchNavigationModel(),
+            updater: SoftwareUpdateController(),
+            launchAtLogin: LaunchAtLoginController()
+        )
+        weak var weakWindow: NSWindow?
+        weak var weakHosting: NSViewController?
+        autoreleasepool {
+            let win = host.openWindow(activateApp: false)
+            weakWindow = win
+            weakHosting = win.contentViewController
+            XCTAssertNotNil(weakHosting)
+            XCTAssertTrue(store.isWorkbenchWindowVisible)
+            XCTAssertEqual(store.canvas.keycapCells.count, 13)
+            XCTAssertEqual(store.sidebar.sidebarRows.count, 6)
+            XCTAssertEqual(store.inspector.editableInspector?.filteredKeycaps.count, 34)
+            XCTAssertFalse(store.header.hostExecutionEnabled)
+
+            host.closeAndReleaseWindow()
+            XCTAssertNil(host.window)
+            XCTAssertNil(win.contentViewController)
+            XCTAssertNotNil(host.lastWindowFrame)
+            XCTAssertFalse(store.isWorkbenchWindowVisible)
+            XCTAssertTrue(store.canvas.keycapCells.isEmpty)
+            XCTAssertTrue(store.sidebar.sidebarRows.isEmpty)
+            XCTAssertTrue(store.inspector.editableInspector?.filteredKeycaps.isEmpty ?? true)
+        }
+        XCTAssertNil(weakHosting, "Closing main window must release NSHostingController")
+        XCTAssertNil(weakWindow, "Closing main window must release NSWindow")
+
+        // Reopening restores full editor slices and remembers previous window frame.
+        autoreleasepool {
+            let reopened = host.openWindow(activateApp: false)
+            XCTAssertEqual(reopened.frame, host.lastWindowFrame)
+            XCTAssertTrue(store.isWorkbenchWindowVisible)
+            XCTAssertEqual(store.canvas.keycapCells.count, 13)
+            XCTAssertEqual(store.sidebar.sidebarRows.count, 6)
+            XCTAssertEqual(store.inspector.editableInspector?.filteredKeycaps.count, 34)
+            host.closeAndReleaseWindow()
+        }
     }
 
     func testUnifiedProfileDecodingAndLegacyFallbackDefaults() {

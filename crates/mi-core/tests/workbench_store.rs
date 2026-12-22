@@ -1987,6 +1987,7 @@ fn live_six_layer_hardware_and_karabiner_acceptance() {
     let make_config = || {
         let mut cfg = WorkbenchStoreConfig::production();
         cfg.auto_connect_usb = false;
+        cfg.workbench_window_visible = true;
         cfg
     };
 

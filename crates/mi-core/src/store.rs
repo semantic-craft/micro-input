@@ -262,6 +262,7 @@ pub struct WorkbenchStoreConfig {
     pub document_dir: PathBuf,
     pub auto_connect_usb: bool,
     pub isolated: bool,
+    pub workbench_window_visible: bool,
     pub system_locale: mi_model::ResolvedLocale,
     pub app_cache: Arc<AppBundleCache>,
     pub lighting_preview_starter: Arc<dyn LightingPreviewStarter>,
@@ -287,6 +288,7 @@ impl WorkbenchStoreConfig {
             document_dir,
             auto_connect_usb: true,
             isolated: false,
+            workbench_window_visible: false,
             system_locale: mi_model::ResolvedLocale::ZhHans,
             app_cache: Arc::new(AppBundleCache::new()),
             lighting_preview_starter: Arc::new(NativeLightingPreviewStarter),
@@ -310,6 +312,7 @@ impl WorkbenchStoreConfig {
             document_dir,
             auto_connect_usb: false,
             isolated: true,
+            workbench_window_visible: true,
             system_locale: mi_model::ResolvedLocale::ZhHans,
             app_cache,
             lighting_preview_starter: Arc::new(NativeLightingPreviewStarter),
@@ -371,6 +374,9 @@ pub enum WorkbenchCommand {
     },
     MainWindowActiveChanged {
         active: bool,
+    },
+    SetWorkbenchWindowVisible {
+        visible: bool,
     },
 }
 
@@ -627,6 +633,9 @@ pub struct WorkbenchStore {
     six_layer_view: Option<SixLayerView>,
     captured_app_cache_stamp: (usize, u64),
     last_committed_stamp: Option<RuntimeCommitStamp>,
+    last_committed_hot_hw_stamp: Option<u64>,
+    workbench_window_visible: bool,
+    force_full_projection: bool,
     update_now: Instant,
     input_lost_session: Option<u64>,
     projection_generation: u64,
@@ -678,6 +687,7 @@ impl WorkbenchStore {
         let merge_wide_key = Arc::new(AtomicBool::new(false));
 
         let isolated = config.isolated;
+        let initial_window_visible = config.workbench_window_visible;
         let mut store = Self {
             firmware_update: Default::default(),
             config,
@@ -796,6 +806,9 @@ impl WorkbenchStore {
             six_layer_view: None,
             captured_app_cache_stamp: (0, 0),
             last_committed_stamp: None,
+            last_committed_hot_hw_stamp: None,
+            workbench_window_visible: initial_window_visible,
+            force_full_projection: false,
             update_now: now,
             input_lost_session: None,
             projection_generation: 0,
@@ -1047,6 +1060,7 @@ impl WorkbenchStore {
     }
 
     pub fn next_poll_interval_ms_at(&self, now: Instant) -> u32 {
+        const NO_POLL_MS: u32 = 0;
         const FAST_POLL_MS: u32 = 120;
         const ACCESSIBILITY_RETRY_POLL_MS: u32 = 1_000;
         const IDLE_POLL_MS: u32 = 5_000;
@@ -1092,6 +1106,10 @@ impl WorkbenchStore {
             return ACCESSIBILITY_RETRY_POLL_MS;
         }
 
+        if !self.workbench_window_visible {
+            return NO_POLL_MS;
+        }
+
         IDLE_POLL_MS
     }
 
@@ -1128,11 +1146,32 @@ impl WorkbenchStore {
             self.host_caution = None;
             dirty = true;
         }
-        if dirty || self.external_runtime_dirty() {
+        if dirty || self.runtime_projection_dirty() {
             self.commit_runtime_update();
         }
         self.drain_pending_agent_rpcs();
         self.projection_generation != before_gen
+    }
+
+    fn with_hydrated_agent_projection<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        if self.should_build_editor_projection() {
+            return f(self);
+        }
+        let before_light = self.projection.clone();
+        let before_gen = self.projection_generation;
+        self.force_full_projection = true;
+        self.capture_runtime_view();
+        self.commit_local_update();
+        let result = f(self);
+        self.force_full_projection = false;
+        self.capture_runtime_view();
+        self.commit_local_update();
+        if self.projection == before_light {
+            self.projection_generation = before_gen;
+        } else {
+            self.projection_generation = before_gen.wrapping_add(1);
+        }
+        result
     }
 
     fn drain_pending_agent_rpcs(&mut self) {
@@ -1140,16 +1179,18 @@ impl WorkbenchStore {
         if rpcs.is_empty() {
             return;
         }
-        for rpc in rpcs {
-            if !rpc.try_claim() {
-                continue;
+        self.with_hydrated_agent_projection(|store| {
+            for rpc in rpcs {
+                if !rpc.try_claim() {
+                    continue;
+                }
+                let response = crate::agent_gateway::handle_request(store, rpc.request);
+                rpc.reply.send(response);
             }
-            let response = crate::agent_gateway::handle_request(self, rpc.request);
-            rpc.reply.send(response);
-        }
-        if self.external_runtime_dirty() {
-            self.commit_runtime_update();
-        }
+            if store.runtime_projection_dirty() {
+                store.commit_runtime_update();
+            }
+        });
     }
 
     pub fn agent_socket_path(&self) -> Option<PathBuf> {
@@ -1160,7 +1201,9 @@ impl WorkbenchStore {
         &mut self,
         request: mi_ipc::agent_protocol::AgentRpcRequest,
     ) -> mi_ipc::agent_protocol::AgentRpcResponse {
-        crate::agent_gateway::handle_request(self, request)
+        self.with_hydrated_agent_projection(|store| {
+            crate::agent_gateway::handle_request(store, request)
+        })
     }
 
     pub(crate) fn ensure_controls_available(&self) -> Result<(), WorkbenchError> {
@@ -1276,6 +1319,30 @@ impl WorkbenchStore {
         self.projection_generation
     }
 
+    pub fn workbench_window_visible(&self) -> bool {
+        self.workbench_window_visible
+    }
+
+    pub(crate) fn should_build_editor_projection(&self) -> bool {
+        self.workbench_window_visible || self.force_full_projection
+    }
+
+    pub fn set_workbench_window_visible(&mut self, visible: bool) {
+        if self.workbench_window_visible == visible {
+            return;
+        }
+        self.workbench_window_visible = visible;
+        if visible {
+            let before_gen = self.projection_generation;
+            self.commit_runtime_update();
+            if self.projection_generation == before_gen {
+                self.projection_generation = self.projection_generation.wrapping_add(1);
+            }
+        } else {
+            self.commit_local_update();
+        }
+    }
+
     pub fn dispatch_command(&mut self, command: WorkbenchCommand) -> Result<(), WorkbenchError> {
         let started = Instant::now();
         let previous_profile = self.document_store.host_active_profile_id();
@@ -1303,6 +1370,7 @@ impl WorkbenchStore {
                 | WorkbenchCommand::CompetingInputAppRunningChanged { .. }
                 | WorkbenchCommand::ForegroundAppChanged { .. }
                 | WorkbenchCommand::MainWindowActiveChanged { .. }
+                | WorkbenchCommand::SetWorkbenchWindowVisible { .. }
         ) {
             self.ensure_controls_available()?;
         }
@@ -1361,6 +1429,10 @@ impl WorkbenchStore {
             }
             WorkbenchCommand::MainWindowActiveChanged { active } => {
                 self.set_main_workbench_window_active(active);
+                Ok(())
+            }
+            WorkbenchCommand::SetWorkbenchWindowVisible { visible } => {
+                self.set_workbench_window_visible(visible);
                 Ok(())
             }
         }
@@ -1801,10 +1873,102 @@ impl WorkbenchStore {
             })
     }
 
+    fn hot_hardware_stamp(&self) -> u64 {
+        let mut h = runtime_stamp::Fnv1a::new();
+        let v = &self.v070_hardware.projection;
+        h.write_bool(v.supported);
+        h.write_bool(v.synced);
+        match v.battery_percent {
+            Some(pct) => {
+                h.write_u8(1);
+                h.write_u8(pct);
+            }
+            None => h.write_u8(0),
+        }
+        match v.is_charging {
+            Some(charging) => {
+                h.write_u8(1);
+                h.write_bool(charging);
+            }
+            None => h.write_u8(0),
+        }
+        match v.active_layer {
+            Some(layer) => {
+                h.write_u8(1);
+                h.write_u8(layer);
+            }
+            None => h.write_u8(0),
+        }
+        h.write_str(&v.host_sleep_status);
+        h.write_bool(v.pm_state.line_powered);
+        h.write_bool(v.pm_state.usb_host_hold);
+        h.write_str(&v.pm_state.state);
+        h.write_bool(v.pm_config.host_sleep);
+        h.write_bool(v.pm_config.auto_sleep);
+        h.write_opt_str(self.document_store.preferred_device_serial().as_deref());
+        h.write_bool(self.firmware_update.projection.busy);
+        h.write_bool(self.firmware_update.projection.device_reserved);
+        h.finish()
+    }
+
+    fn runtime_projection_dirty(&self) -> bool {
+        if self.should_build_editor_projection() {
+            return self.external_runtime_dirty();
+        }
+        if self.projection_generation == 0 {
+            return true;
+        }
+        let current_cache_stamp = (
+            Arc::as_ptr(&self.app_cache) as usize,
+            self.app_cache.generation(),
+        );
+        if self.captured_app_cache_stamp != current_cache_stamp {
+            return true;
+        }
+        if self.six_layer_running.is_some() {
+            let current_revs = (
+                self.document_store.draft.revision,
+                self.document_store.host_revision(),
+            );
+            if self.last_synced_six_layer_revs != current_revs {
+                return true;
+            }
+        }
+        let Some(last_stamp) = self.last_committed_stamp else {
+            return true;
+        };
+        if last_stamp != self.current_runtime_stamp() {
+            return true;
+        }
+        if self.selected_profile_id.as_deref() != self.projection.selected_profile_id.as_deref()
+            || self.selected_layer_id.as_deref() != self.projection.selected_layer_id.as_deref()
+        {
+            return true;
+        }
+        if self.last_committed_hot_hw_stamp != Some(self.hot_hardware_stamp()) {
+            return true;
+        }
+        match (&self.six_layer_running, &self.six_layer_view) {
+            (None, None) => false,
+            (Some(_), None) | (None, Some(_)) => true,
+            (Some(running), Some(prev)) => {
+                prev.configuration_observed != running.readiness.configuration_observed
+                    || prev.keyboard_grabbed != running.readiness.keyboard_grabbed
+                    || prev.first_event_verified
+                        != running.first_event_verified.load(Ordering::Acquire)
+                    || prev.observed_layer != running.observed_layer.load(Ordering::Acquire)
+                    || prev.armed != running.armed
+                    || !running.effective_profile_id_eq(prev.effective_profile_id.as_deref())
+                    || running.receiver.failure().as_deref() != prev.failure.as_deref()
+            }
+        }
+    }
+
     fn commit_local_update(&mut self) {
         self.ptt_controller.is_active = self.live_executor.dictation_active();
         self.refresh_accessibility_on_error();
         self.normalize_view_state();
+        let include_editor_slices = self.should_build_editor_projection();
         let current_locale = self.effective_locale();
         let mut reused_keycaps = false;
         let mut reused_categories = false;
@@ -1814,7 +1978,8 @@ impl WorkbenchStore {
             categories: None,
             actions: None,
         };
-        if self.projection_generation > 0
+        if include_editor_slices
+            && self.projection_generation > 0
             && self.projection.header.resolved_locale == current_locale
         {
             if let InspectorBodyProjection::Editable(prev) = &mut self.projection.inspector.body {
@@ -1846,36 +2011,44 @@ impl WorkbenchStore {
             }
         }
         let mut next = self.projection_inputs_with(reusable).project();
-        next.firmware = self.firmware_update.projection.clone();
-        next.firmware.current_version = self.observed_firmware_version();
-        next.firmware.version_status =
-            match (&next.firmware.current_version, &next.firmware.release) {
-                (Some(current), Some(release)) => {
-                    match crate::firmware_catalog::compare_versions(current, &release.version) {
-                        Ok(std::cmp::Ordering::Less) => {
-                            crate::i18n::tr("有较新的固件可用", current_locale).into()
-                        }
-                        Ok(std::cmp::Ordering::Equal) => crate::i18n::tr(
-                            "当前已是此通道最新版本；再次安装将重刷相同版本",
-                            current_locale,
-                        )
-                        .into(),
-                        Ok(std::cmp::Ordering::Greater) => crate::i18n::tr(
-                            "所选版本低于当前版本；安装将降级，配置兼容性未确认",
-                            current_locale,
-                        )
-                        .into(),
-                        Err(error) => {
-                            crate::i18n::localize_firmware_message(&error, current_locale)
+        if include_editor_slices {
+            next.firmware = self.firmware_update.projection.clone();
+            next.firmware.current_version = self.observed_firmware_version();
+            next.firmware.version_status =
+                match (&next.firmware.current_version, &next.firmware.release) {
+                    (Some(current), Some(release)) => {
+                        match crate::firmware_catalog::compare_versions(current, &release.version) {
+                            Ok(std::cmp::Ordering::Less) => {
+                                crate::i18n::tr("有较新的固件可用", current_locale).into()
+                            }
+                            Ok(std::cmp::Ordering::Equal) => crate::i18n::tr(
+                                "当前已是此通道最新版本；再次安装将重刷相同版本",
+                                current_locale,
+                            )
+                            .into(),
+                            Ok(std::cmp::Ordering::Greater) => crate::i18n::tr(
+                                "所选版本低于当前版本；安装将降级，配置兼容性未确认",
+                                current_locale,
+                            )
+                            .into(),
+                            Err(error) => {
+                                crate::i18n::localize_firmware_message(&error, current_locale)
+                            }
                         }
                     }
-                }
-                (None, _) => crate::i18n::tr("当前运行版本尚未读取", current_locale).into(),
-                _ => crate::i18n::tr("尚未检查官方固件", current_locale).into(),
+                    (None, _) => crate::i18n::tr("当前运行版本尚未读取", current_locale).into(),
+                    _ => crate::i18n::tr("尚未检查官方固件", current_locale).into(),
+                };
+            if current_locale == mi_model::ResolvedLocale::En {
+                next.firmware.message =
+                    crate::i18n::localize_firmware_message(&next.firmware.message, current_locale);
+            }
+        } else {
+            next.firmware = crate::firmware_update::FirmwareProjection {
+                busy: self.firmware_update.projection.busy,
+                device_reserved: self.firmware_update.projection.device_reserved,
+                ..Default::default()
             };
-        if current_locale == mi_model::ResolvedLocale::En {
-            next.firmware.message =
-                crate::i18n::localize_firmware_message(&next.firmware.message, current_locale);
         }
         let changed = if self.projection_generation == 0 {
             true
@@ -1911,6 +2084,7 @@ impl WorkbenchStore {
             self.projection_generation = self.projection_generation.wrapping_add(1);
         }
         self.last_committed_stamp = Some(self.current_runtime_stamp());
+        self.last_committed_hot_hw_stamp = Some(self.hot_hardware_stamp());
     }
 
     fn projection_inputs(&self) -> ProjectionInputs<'_> {
@@ -2024,6 +2198,7 @@ impl WorkbenchStore {
             v070_session_sa_rgb_sync_enabled: self
                 .document_store
                 .v070_session_sa_rgb_sync_enabled(),
+            include_editor_slices: self.should_build_editor_projection(),
         }
     }
 

@@ -103,6 +103,7 @@ pub(super) struct ProjectionInputs<'a> {
     pub v070_hardware_mouse_supported: bool,
     pub v070_projection: &'a crate::v070_hardware::V070HardwareProjection,
     pub v070_session_sa_rgb_sync_enabled: bool,
+    pub include_editor_slices: bool,
 }
 
 impl ProjectionInputs<'_> {
@@ -1931,7 +1932,7 @@ impl ProjectionInputs<'_> {
 
     pub(super) fn project(mut self) -> WorkbenchProjection {
         let locale = self.resolved_locale;
-        let rows = self.compute_sidebar_rows();
+        let include_editor_slices = self.include_editor_slices;
         let active_host_id = self.document_store.host_active_profile_id();
         let is_protected_active = active_host_id
             .as_deref()
@@ -2013,38 +2014,6 @@ impl ProjectionInputs<'_> {
             }
         };
 
-        let order = &self
-            .document_store
-            .draft
-            .document
-            .editable
-            .graph
-            .profile_order;
-        let selected_pos = self
-            .selected_profile_id
-            .as_ref()
-            .and_then(|pid| order.iter().position(|id| id == pid));
-        let can_move_up = selected_pos.is_some_and(|pos| pos > 0);
-        let can_move_down = selected_pos.is_some_and(|pos| pos + 1 < order.len());
-        let can_delete = order.len() > 1 && self.selected_profile_id.is_some();
-
-        let selected_display_name = rows
-            .iter()
-            .find(|row| row.is_selected)
-            .map(|row| row.display_name.clone())
-            .or_else(|| {
-                self.selected_profile_id.as_ref().and_then(|id| {
-                    self.document_store
-                        .draft
-                        .document
-                        .editable
-                        .graph
-                        .profiles
-                        .get(id)
-                        .map(|profile| mi_model::i18n::localize_profile_name(&profile.name, locale))
-                })
-            });
-
         let power_status = PowerStatusBadgeProjection::from_v070_localized(
             self.v070_projection,
             self.device_connected,
@@ -2073,37 +2042,115 @@ impl ProjectionInputs<'_> {
             silent_at_login: self.silent_at_login,
         };
 
-        let sidebar = SidebarProjection {
-            section_title: crate::i18n::tr("常用软件方案", locale).to_string(),
-            rows,
-            board_layers: self.build_board_layers_projection(),
-            selected_profile_id: self.selected_profile_id.clone(),
-            selected_display_name,
-            active_host_profile_id: active_host_id,
-            is_profile_locked,
-            locked_profile_id,
-            accessibility_trusted: self.accessibility_trusted,
-            show_other_profiles: self.show_other_profiles,
-            can_edit_draft,
-            editing_device,
-            can_move_up,
-            can_move_down,
-            can_delete,
-            busy: self.busy,
-            ownership_banner: ownership_banner.clone(),
-            footer_status_text: ownership_banner.text().to_string(),
-            footer_limit_text: crate::i18n::tr("长按说话上限 120 秒，响应超时 8 秒", locale)
-                .to_string(),
-            unified_profile_mode: self.unified_profile_mode,
-            side_button_behavior: self.side_button_behavior.to_string(),
-            quick_switch_profile_ids: self.quick_switch_profile_ids.clone(),
-            active_profile_display_name: self.active_profile_display_name(),
-            scroll_channel_available: self.scroll_channel_available,
+        let (sidebar, canvas, inspector, v070_hardware, active_modal) = if include_editor_slices {
+            let rows = self.compute_sidebar_rows();
+            let order = &self
+                .document_store
+                .draft
+                .document
+                .editable
+                .graph
+                .profile_order;
+            let selected_pos = self
+                .selected_profile_id
+                .as_ref()
+                .and_then(|pid| order.iter().position(|id| id == pid));
+            let can_move_up = selected_pos.is_some_and(|pos| pos > 0);
+            let can_move_down = selected_pos.is_some_and(|pos| pos + 1 < order.len());
+            let can_delete = order.len() > 1 && self.selected_profile_id.is_some();
+
+            let selected_display_name = rows
+                .iter()
+                .find(|row| row.is_selected)
+                .map(|row| row.display_name.clone())
+                .or_else(|| {
+                    self.selected_profile_id.as_ref().and_then(|id| {
+                        self.document_store
+                            .draft
+                            .document
+                            .editable
+                            .graph
+                            .profiles
+                            .get(id)
+                            .map(|profile| {
+                                mi_model::i18n::localize_profile_name(&profile.name, locale)
+                            })
+                    })
+                });
+
+            let sidebar = SidebarProjection {
+                section_title: crate::i18n::tr("常用软件方案", locale).to_string(),
+                rows,
+                board_layers: self.build_board_layers_projection(),
+                selected_profile_id: self.selected_profile_id.clone(),
+                selected_display_name,
+                active_host_profile_id: active_host_id,
+                is_profile_locked,
+                locked_profile_id,
+                accessibility_trusted: self.accessibility_trusted,
+                show_other_profiles: self.show_other_profiles,
+                can_edit_draft,
+                editing_device,
+                can_move_up,
+                can_move_down,
+                can_delete,
+                busy: self.busy,
+                ownership_banner: ownership_banner.clone(),
+                footer_status_text: ownership_banner.text().to_string(),
+                footer_limit_text: crate::i18n::tr("长按说话上限 120 秒，响应超时 8 秒", locale)
+                    .to_string(),
+                unified_profile_mode: self.unified_profile_mode,
+                side_button_behavior: self.side_button_behavior.to_string(),
+                quick_switch_profile_ids: self.quick_switch_profile_ids.clone(),
+                active_profile_display_name: self.active_profile_display_name(),
+                scroll_channel_available: self.scroll_channel_available,
+            };
+
+            let canvas = self.build_canvas_projection(can_edit_draft);
+            let inspector = self.build_inspector_projection(can_edit_draft, &canvas);
+
+            let mut v070_hardware = self.v070_projection.clone();
+            v070_hardware.auto_layer_sync_enabled = self.v070_auto_layer_sync_enabled;
+            v070_hardware.session_sa_rgb_sync_enabled = self.v070_session_sa_rgb_sync_enabled;
+            v070_hardware.preferred_device_serial = self.preferred_device_serial.clone();
+            v070_hardware.status_message =
+                crate::i18n::localize_v070_status_message(&v070_hardware.status_message, locale);
+            v070_hardware.last_error = v070_hardware
+                .last_error
+                .as_deref()
+                .map(|e| crate::i18n::localize_v070_status_message(e, locale));
+
+            let mut active_modal = self.active_modal.clone();
+            if locale == mi_model::ResolvedLocale::En {
+                if let Some(modal) = &mut active_modal {
+                    localize_editor_modal_in_place(modal, locale);
+                }
+            }
+
+            (sidebar, canvas, inspector, v070_hardware, active_modal)
+        } else {
+            // Preserve the two scalar fields read by poll_six_layer_runtime() while
+            // skipping heavy editor-only projection builders (rows, 6-layer plan,
+            // canvas 13/34 keycaps, inspector action library, modals, v070 details).
+            let mut sidebar = SidebarProjection::default();
+            if let Some(running) = &self.six_layer_view {
+                sidebar.board_layers.observed_layer = Some(running.observed_layer);
+                sidebar.board_layers.first_event_verified = running.first_event_verified;
+            } else if let BoardRouting::Managed { layer } = self.board_routing {
+                if self.device_connected && self.hardware_rpc_verified {
+                    sidebar.board_layers.observed_layer = Some(layer);
+                }
+            }
+            (
+                sidebar,
+                CanvasProjection::default(),
+                InspectorProjection::default(),
+                crate::v070_hardware::V070HardwareProjection::default(),
+                None,
+            )
         };
 
-        let canvas = self.build_canvas_projection(can_edit_draft);
         let session_strip = self.build_session_strip_projection(can_edit_draft);
-        let inspector = self.build_inspector_projection(can_edit_draft, &canvas);
 
         let mut overlay = self.overlay_controller.project_localized(
             self.screen_geometry,
@@ -2151,17 +2198,6 @@ impl ProjectionInputs<'_> {
             )
         };
 
-        let mut v070_hardware = self.v070_projection.clone();
-        v070_hardware.auto_layer_sync_enabled = self.v070_auto_layer_sync_enabled;
-        v070_hardware.session_sa_rgb_sync_enabled = self.v070_session_sa_rgb_sync_enabled;
-        v070_hardware.preferred_device_serial = self.preferred_device_serial.clone();
-        v070_hardware.status_message =
-            crate::i18n::localize_v070_status_message(&v070_hardware.status_message, locale);
-        v070_hardware.last_error = v070_hardware
-            .last_error
-            .as_deref()
-            .map(|e| crate::i18n::localize_v070_status_message(e, locale));
-
         let mut radial_slot_configs = self.radial_slot_configs.clone();
         if locale == mi_model::ResolvedLocale::En {
             for cfg in &mut radial_slot_configs {
@@ -2170,13 +2206,6 @@ impl ProjectionInputs<'_> {
         }
 
         let status_message = crate::i18n::relocalize_status_message(self.status_message, locale);
-
-        let mut active_modal = self.active_modal.clone();
-        if locale == mi_model::ResolvedLocale::En {
-            if let Some(modal) = &mut active_modal {
-                localize_editor_modal_in_place(modal, locale);
-            }
-        }
 
         WorkbenchProjection {
             firmware: Default::default(),

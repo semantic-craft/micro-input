@@ -85,12 +85,12 @@ private final class SparkleSoftwareUpdateDriver: SoftwareUpdateDriver {
 }
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDelegate, NSMenuItemValidation {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSMenuItemValidation {
     private var instanceLock: OpaquePointer?
     private var statusItem: NSStatusItem?
     private let popover = NSPopover()
     private let cautionHUD: HostCautionHUDController
-    private var mainWindow: NSWindow?
+    private var windowHost: WorkbenchWindowHost?
     private var notificationObservers: [NSObjectProtocol] = []
     private var lastRenderedLocale: ResolvedLocale = .zhHans
     private var lastRenderedHostCaution: String? = nil
@@ -157,7 +157,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         installHostObservers(isVerifyMode: isVerifyMode)
         observeStoreLocale()
         observeStoreStatusItemState()
-        if !silentBoot {
+        if silentBoot {
+            store.setWorkbenchWindowVisible(false)
+        } else {
             openMainWindow()
         }
     }
@@ -174,6 +176,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
 
     func applicationWillTerminate(_ notification: Notification) {
         cautionHUD.dismiss()
+        popover.performClose(nil)
+        popover.contentViewController = nil
+        windowHost?.closeAndReleaseWindow()
+        windowHost = nil
         for observer in notificationObservers {
             NotificationCenter.default.removeObserver(observer)
         }
@@ -187,10 +193,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if !flag || mainWindow?.isMiniaturized == true || mainWindow?.isVisible != true {
+        if !flag || windowHost?.window?.isMiniaturized == true || windowHost?.window?.isVisible != true {
             openMainWindow()
         } else {
-            mainWindow?.makeKeyAndOrderFront(nil)
+            windowHost?.window?.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
         }
         return true
@@ -325,8 +331,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     }
 
     private var isMainWindowActive: Bool {
-        guard let win = mainWindow else { return false }
-        return win.isVisible && !win.isMiniaturized && (win.isKeyWindow || (win.isMainWindow && NSApp.isActive))
+        windowHost?.isMainWindowActive == true
     }
 
     private func syncHostCautionHUD(notice: String?) {
@@ -502,6 +507,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         self.statusItem = item
         refreshStatusItemAppearance()
 
+        popover.behavior = .transient
+        popover.delegate = self
+    }
+
+    private func ensurePopoverHostingController() -> NSHostingController<StatusMenuPopoverView> {
+        if let existing = popover.contentViewController as? NSHostingController<StatusMenuPopoverView> {
+            return existing
+        }
         let hosting = NSHostingController(
             rootView: StatusMenuPopoverView(
                 store: store,
@@ -521,14 +534,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
             )
         )
         hosting.sizingOptions = [.preferredContentSize]
-        popover.behavior = .transient
-        popover.delegate = self
         popover.contentViewController = hosting
-        syncPopoverContentSize()
+        return hosting
     }
 
     func popoverWillShow(_ notification: Notification) {
         cautionHUD.dismiss()
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        popover.contentViewController = nil
     }
 
     private func syncPopoverContentSize() {
@@ -547,78 +562,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
             popover.performClose(sender)
         } else {
             cautionHUD.dismiss()
+            _ = ensurePopoverHostingController()
             syncPopoverContentSize()
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         }
     }
 
+    private func ensureWindowHost() -> WorkbenchWindowHost {
+        if let existing = windowHost {
+            return existing
+        }
+        let host = WorkbenchWindowHost(
+            store: store,
+            navigation: navigation,
+            updater: updater,
+            launchAtLogin: launchAtLogin,
+            onBeforeOpen: { [weak self] in
+                guard let self else { return }
+                self.cautionHUD.dismiss()
+                if NSApp.activationPolicy() != .regular {
+                    NSApp.setActivationPolicy(.regular)
+                    NSApp.applicationIconImage = NSWorkspace.shared.icon(forFile: Bundle.main.bundlePath)
+                    self.refreshLocalizedAppKitChrome()
+                }
+            },
+            onWindowBecameKey: { [weak self] in
+                self?.cautionHUD.dismiss()
+            },
+            onWindowDidDeminiaturize: { [weak self] in
+                self?.cautionHUD.dismiss()
+            }
+        )
+        windowHost = host
+        return host
+    }
+
     func openMainWindow() {
-        cautionHUD.dismiss()
-        if NSApp.activationPolicy() != .regular {
-            NSApp.setActivationPolicy(.regular)
-            NSApp.applicationIconImage = NSWorkspace.shared.icon(forFile: Bundle.main.bundlePath)
-            refreshLocalizedAppKitChrome()
-        }
-        if let win = mainWindow {
-            if win.isMiniaturized {
-                win.deminiaturize(nil)
-            }
-            win.makeKeyAndOrderFront(nil)
-            win.makeFirstResponder(nil)
-            NSApp.activate(ignoringOtherApps: true)
-            store.send(.mainWindowActiveChanged(active: true))
-            return
-        }
-
-        let win = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 1180, height: 740),
-            styleMask: [.titled, .closable, .miniaturizable, .resizable],
-            backing: .buffered,
-            defer: false
-        )
-        win.minSize = NSSize(width: 820, height: 640)
-        win.title = "Micro Input"
-        win.center()
-        win.isReleasedWhenClosed = false
-        win.delegate = self
-        win.contentView = NSHostingView(
-            rootView: WorkbenchRootView(
-                store: store,
-                navigation: navigation,
-                updater: updater,
-                launchAtLogin: launchAtLogin
-            )
-            .onAppear {
-                IsolatedStartupProbe.emitWorkbenchReadyOnce()
-            }
-        )
-        win.makeKeyAndOrderFront(nil)
-        win.makeFirstResponder(nil)
-        NSApp.activate(ignoringOtherApps: true)
-        self.mainWindow = win
-        store.send(.mainWindowActiveChanged(active: true))
-    }
-
-    func windowWillClose(_ notification: Notification) {
-        store.send(.mainWindowActiveChanged(active: false))
-    }
-
-    func windowDidBecomeKey(_ notification: Notification) {
-        cautionHUD.dismiss()
-        store.send(.mainWindowActiveChanged(active: true))
-    }
-
-    func windowDidResignKey(_ notification: Notification) {
-        store.send(.mainWindowActiveChanged(active: false))
-    }
-
-    func windowDidMiniaturize(_ notification: Notification) {
-        store.send(.mainWindowActiveChanged(active: false))
-    }
-
-    func windowDidDeminiaturize(_ notification: Notification) {
-        cautionHUD.dismiss()
-        store.send(.mainWindowActiveChanged(active: true))
+        _ = ensureWindowHost().openWindow(activateApp: true)
     }
 }
 
