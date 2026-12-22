@@ -172,10 +172,12 @@ impl LiveSessionSource {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 struct LiveSessionSourceState {
     source: LiveSessionSource,
     generation: u64,
+    codex_generation: u64,
+    codex_waker: Option<mi_macos::CodexWalWaker>,
 }
 
 #[derive(Debug)]
@@ -708,6 +710,8 @@ impl WorkbenchStore {
                 Mutex::new(LiveSessionSourceState {
                     source: LiveSessionSource::Antigravity,
                     generation: 0,
+                    codex_generation: 0,
+                    codex_waker: None,
                 }),
                 Condvar::new(),
             )),

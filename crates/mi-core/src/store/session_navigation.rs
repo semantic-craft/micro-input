@@ -3,7 +3,7 @@ use super::*;
 use mi_macos::HostOsDriver;
 use std::sync::{mpsc, Mutex};
 
-const CATALOG_TTL: Duration = Duration::from_secs(10);
+pub(super) const CODEX_CATALOG_TTL: Duration = Duration::from_secs(45);
 pub(super) const ANTIGRAVITY_CATALOG_TTL: Duration = Duration::from_secs(45);
 
 #[derive(Default)]
@@ -61,7 +61,7 @@ impl LiveHeartbeats {
     fn ttl_for_source(source: LiveSessionSource) -> Duration {
         match source {
             LiveSessionSource::Antigravity => ANTIGRAVITY_CATALOG_TTL,
-            LiveSessionSource::Codex => CATALOG_TTL,
+            LiveSessionSource::Codex => CODEX_CATALOG_TTL,
         }
     }
 
@@ -1339,7 +1339,7 @@ mod tests {
         codex.instance = CatalogInstance::Codex {
             codex_home: "/tmp/codex".into(),
         };
-        codex.observed_at = Instant::now() - CATALOG_TTL - Duration::from_secs(2);
+        codex.observed_at = Instant::now() - CODEX_CATALOG_TTL - Duration::from_secs(2);
         store.update_navigation_catalog_for_source(LiveSessionSource::Codex, Some(codex));
         assert!(!store.navigation_available(&row.place));
         for _ in 0..3 {

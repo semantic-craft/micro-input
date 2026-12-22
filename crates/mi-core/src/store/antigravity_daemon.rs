@@ -125,18 +125,21 @@ impl WorkbenchStore {
 
     pub(crate) fn sync_live_session_source(&mut self) -> bool {
         let desired = self.desired_live_session_source();
-        let changed = {
+        let (changed, codex_waker) = {
             let (lock, cvar) = &*self.live_session_source;
             let mut guard = lock.lock().unwrap();
             if guard.source == desired {
-                false
+                (false, None)
             } else {
                 guard.source = desired;
                 guard.generation = guard.generation.wrapping_add(1);
                 cvar.notify_all();
-                true
+                (true, guard.codex_waker.clone())
             }
         };
+        if let Some(waker) = codex_waker {
+            let _ = waker.wake();
+        }
         if !changed {
             return false;
         }
@@ -148,10 +151,29 @@ impl WorkbenchStore {
     }
 
     pub(crate) fn wake_live_session_poller(&self) {
-        let (lock, cvar) = &*self.live_session_source;
-        let mut guard = lock.lock().unwrap();
-        guard.generation = guard.generation.wrapping_add(1);
-        cvar.notify_all();
+        let codex_waker = {
+            let (lock, cvar) = &*self.live_session_source;
+            let mut guard = lock.lock().unwrap();
+            guard.generation = guard.generation.wrapping_add(1);
+            cvar.notify_all();
+            guard.codex_waker.clone()
+        };
+        if let Some(waker) = codex_waker {
+            let _ = waker.wake();
+        }
+    }
+
+    pub(crate) fn wake_codex_poller(&self) {
+        let codex_waker = {
+            let (lock, cvar) = &*self.live_session_source;
+            let mut guard = lock.lock().unwrap();
+            guard.codex_generation = guard.codex_generation.wrapping_add(1);
+            cvar.notify_all();
+            guard.codex_waker.clone()
+        };
+        if let Some(waker) = codex_waker {
+            let _ = waker.wake();
+        }
     }
 
     pub fn start_antigravity_live_poller(&self) {
@@ -222,9 +244,18 @@ impl WorkbenchStore {
                         poll_elapsed,
                     );
                     let (lock, cvar) = &*ag_live_source;
-                    let guard = lock.lock().unwrap();
-                    if guard.generation == source_gen && !ag_tx.is_closed() {
-                        let _ = cvar.wait_timeout(guard, wait_duration);
+                    let mut guard = lock.lock().unwrap();
+                    let deadline = Instant::now() + wait_duration;
+                    while guard.generation == source_gen && !ag_tx.is_closed() {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            break;
+                        }
+                        let (next_guard, result) = cvar.wait_timeout(guard, remaining).unwrap();
+                        guard = next_guard;
+                        if result.timed_out() {
+                            break;
+                        }
                     }
                 }
             });
@@ -239,13 +270,18 @@ impl WorkbenchStore {
             .spawn(move || {
                 let mut codex_cache = mi_macos::CodexObservationCache::new();
                 let mut codex_emitter = LiveCatalogEmitter::default();
+                let mut wal_waiter = CodexWalWaiter::new(
+                    Arc::clone(&codex_live_source),
+                    mi_macos::default_codex_home(),
+                );
                 loop {
                     if codex_tx.is_closed() {
                         break;
                     }
-                    let source_gen = {
+                    let (source_gen, codex_gen) = {
                         let (lock, _) = &*codex_live_source;
-                        lock.lock().unwrap().generation
+                        let guard = lock.lock().unwrap();
+                        (guard.generation, guard.codex_generation)
                     };
                     let epoch = codex_epoch_source.load(Ordering::Acquire);
                     let bundle = codex_foreground
@@ -276,12 +312,13 @@ impl WorkbenchStore {
                     if codex_tx.is_closed() {
                         break;
                     }
-                    let wait_duration = live_poller_wait_interval(false, codex_active);
-                    let (lock, cvar) = &*codex_live_source;
-                    let guard = lock.lock().unwrap();
-                    if guard.generation == source_gen && !codex_tx.is_closed() {
-                        let _ = cvar.wait_timeout(guard, wait_duration);
-                    }
+                    wal_waiter.wait_for_next_poll(
+                        &codex_tx,
+                        source_gen,
+                        codex_gen,
+                        codex_active,
+                        Instant::now(),
+                    );
                 }
             });
     }
@@ -289,8 +326,182 @@ impl WorkbenchStore {
 
 const LIVE_POLLER_ACTIVE_INTERVAL: Duration = Duration::from_millis(1500);
 const LIVE_POLLER_IDLE_INTERVAL: Duration = Duration::from_millis(4000);
+const CODEX_WAL_IDLE_INTERVAL: Duration = Duration::from_secs(30);
+const CODEX_WAL_ACTIVE_COALESCE_INTERVAL: Duration = Duration::from_millis(250);
 const ANTIGRAVITY_SLOW_POLL_THRESHOLD: Duration = Duration::from_secs(2);
 const ANTIGRAVITY_SLOW_POLL_MAX_INTERVAL: Duration = Duration::from_secs(15);
+
+pub(super) fn codex_poller_wait_interval(codex_active: bool, has_wal_watcher: bool) -> Duration {
+    if codex_active {
+        LIVE_POLLER_ACTIVE_INTERVAL
+    } else if has_wal_watcher {
+        CODEX_WAL_IDLE_INTERVAL
+    } else {
+        LIVE_POLLER_IDLE_INTERVAL
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CodexWaitOutcome {
+    AlreadyWoken,
+    WalChanged,
+    ExternalWake,
+    Timeout,
+    Fallback,
+}
+
+struct CodexWalWaiter {
+    live_source: Arc<(Mutex<LiveSessionSourceState>, Condvar)>,
+    codex_home: Option<PathBuf>,
+    watcher: Option<mi_macos::CodexWalWatcher>,
+}
+
+impl CodexWalWaiter {
+    fn new(
+        live_source: Arc<(Mutex<LiveSessionSourceState>, Condvar)>,
+        codex_home: Option<PathBuf>,
+    ) -> Self {
+        let mut waiter = Self {
+            live_source,
+            codex_home,
+            watcher: None,
+        };
+        waiter.ensure_attached();
+        waiter
+    }
+
+    fn ensure_attached(&mut self) {
+        if let Some(watcher) = self.watcher.as_ref() {
+            if watcher.watched_fd_count() > 0 {
+                return;
+            }
+            self.detach();
+        }
+        let Some(codex_home) = self.codex_home.as_deref() else {
+            return;
+        };
+        if !fs::symlink_metadata(codex_home)
+            .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.file_type().is_dir())
+        {
+            return;
+        }
+        if let Ok(watcher) = mi_macos::CodexWalWatcher::new(codex_home) {
+            let waker = watcher.waker();
+            self.watcher = Some(watcher);
+            let (lock, _) = &*self.live_source;
+            lock.lock().unwrap().codex_waker = Some(waker);
+        }
+    }
+
+    fn detach(&mut self) {
+        {
+            let (lock, _) = &*self.live_source;
+            lock.lock().unwrap().codex_waker = None;
+        }
+        self.watcher = None;
+    }
+
+    #[cfg(test)]
+    fn has_watcher(&self) -> bool {
+        self.watcher.is_some()
+    }
+
+    fn wait_for_next_poll(
+        &mut self,
+        tx: &RuntimeInbox,
+        source_gen: u64,
+        codex_gen: u64,
+        codex_active: bool,
+        poll_done: Instant,
+    ) -> CodexWaitOutcome {
+        self.ensure_attached();
+        let wait_duration = codex_poller_wait_interval(codex_active, self.watcher.is_some());
+        if self.watcher.is_some() {
+            let should_wait = {
+                let (lock, _) = &*self.live_source;
+                let guard = lock.lock().unwrap();
+                guard.generation == source_gen
+                    && guard.codex_generation == codex_gen
+                    && !tx.is_closed()
+            };
+            if !should_wait {
+                return CodexWaitOutcome::AlreadyWoken;
+            }
+            let wait_result = self.watcher.as_mut().unwrap().wait(wait_duration);
+            match wait_result {
+                Ok(mi_macos::CodexWalEvent::Changed) => {
+                    if self
+                        .watcher
+                        .as_ref()
+                        .is_some_and(|w| w.watched_fd_count() == 0)
+                    {
+                        self.detach();
+                    }
+                    if codex_active {
+                        let coalesce =
+                            CODEX_WAL_ACTIVE_COALESCE_INTERVAL.saturating_sub(poll_done.elapsed());
+                        if !coalesce.is_zero() {
+                            self.wait_cvar(tx, source_gen, codex_gen, coalesce);
+                        }
+                    }
+                    return CodexWaitOutcome::WalChanged;
+                }
+                Ok(mi_macos::CodexWalEvent::Woken) => {
+                    if self
+                        .watcher
+                        .as_ref()
+                        .is_some_and(|w| w.watched_fd_count() == 0)
+                    {
+                        self.detach();
+                    }
+                    return CodexWaitOutcome::ExternalWake;
+                }
+                Ok(mi_macos::CodexWalEvent::Timeout) => {
+                    if self
+                        .watcher
+                        .as_ref()
+                        .is_some_and(|w| w.watched_fd_count() == 0)
+                    {
+                        self.detach();
+                    }
+                    return CodexWaitOutcome::Timeout;
+                }
+                Err(_) => {
+                    self.detach();
+                }
+            }
+        }
+        let fallback_duration = codex_poller_wait_interval(codex_active, false);
+        self.wait_cvar(tx, source_gen, codex_gen, fallback_duration);
+        CodexWaitOutcome::Fallback
+    }
+
+    fn wait_cvar(&self, tx: &RuntimeInbox, source_gen: u64, codex_gen: u64, duration: Duration) {
+        let (lock, cvar) = &*self.live_source;
+        let mut guard = lock.lock().unwrap();
+        let deadline = Instant::now() + duration;
+        while guard.generation == source_gen
+            && guard.codex_generation == codex_gen
+            && !tx.is_closed()
+        {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let (next_guard, result) = cvar.wait_timeout(guard, remaining).unwrap();
+            guard = next_guard;
+            if result.timed_out() {
+                break;
+            }
+        }
+    }
+}
+
+impl Drop for CodexWalWaiter {
+    fn drop(&mut self) {
+        self.detach();
+    }
+}
 
 pub(super) fn live_poller_wait_interval(ag_active: bool, codex_active: bool) -> Duration {
     if ag_active || codex_active {
@@ -485,6 +696,7 @@ pub(super) struct AntigravityPollCache {
     confirmed: BTreeMap<String, String>,
     last_ack: Option<(NavigationPlace, String)>,
     last_classified: Option<ClassifiedAntigravityTrajectories>,
+    pending_checked_for_focus: bool,
 }
 
 fn body_fingerprint(bytes: &[u8]) -> (usize, u64) {
@@ -613,22 +825,34 @@ impl AntigravityPollCache {
         crawl: impl FnOnce() -> Option<String>,
     ) -> Option<ClassifiedAntigravityTrajectories> {
         let new_instance = self.last_instance.as_ref() != Some(instance);
+        let fingerprint = body_fingerprint(body);
+        let body_changed = self.last_body_fingerprint != Some(fingerprint);
         let mut classified = self.classify_or_reuse(instance, body, seen, transitions)?;
         if new_instance {
             self.confirmed.clear();
             self.last_ack = None;
+            self.pending_checked_for_focus = false;
         }
         let Some(window_changed) = check_focus(&mut self.focus) else {
             self.last_ack = None;
+            self.pending_checked_for_focus = false;
             return Some(classified);
         };
+        if window_changed || body_changed {
+            self.pending_checked_for_focus = false;
+        }
         let rows = &mut classified.0;
         let pending = rows.iter().any(|row| {
             !row.watermark.ends_with(":unread") && row.is_unacknowledged(&self.confirmed)
         });
         // A cached acknowledgement is valid only for that exact place and watermark.
         // Never infer which conversation is selected from a window identity.
-        let selected = if new_instance || window_changed || pending {
+        // Gate pending-driven crawls on instance/window/body/focus transitions so idle
+        // unacknowledged background completions do not re-crawl AX on every poll.
+        let should_crawl =
+            new_instance || window_changed || (pending && !self.pending_checked_for_focus);
+        let selected = if should_crawl {
+            self.pending_checked_for_focus = true;
             crawl().and_then(|cid| rows.iter_mut().find(|row| {
                 matches!(&row.place, NavigationPlace::Antigravity { conversation_id, .. } if conversation_id == &cid)
             }))
@@ -3132,8 +3356,15 @@ mod liveness_tests {
             poll(&instance, idle, false, Some(false), None),
             (true, FourAppSessionKind::BlueDotCompleted, false)
         );
+        // Unchanged window + unchanged body with unacknowledged background BlueDotCompleted
+        // must not re-crawl AX on repeat polls.
         assert_eq!(
             poll(&instance, idle, false, Some(false), Some("c1")),
+            (false, FourAppSessionKind::BlueDotCompleted, false)
+        );
+        // Window change immediately triggers re-crawl and acknowledges the selected session.
+        assert_eq!(
+            poll(&instance, idle, false, Some(true), Some("c1")),
             (true, FourAppSessionKind::Idle, true)
         );
         assert!(!poll(&instance, idle, false, Some(false), None).0);
@@ -3153,6 +3384,469 @@ mod liveness_tests {
             poll(&instance, idle, true, Some(true), Some("c1")),
             (true, FourAppSessionKind::BlueDotCompleted, false)
         );
+    }
+
+    #[test]
+    fn pending_blue_dot_crawls_at_most_once_until_window_body_or_focus_changes() {
+        let mut cache = AntigravityPollCache::default();
+        let mut seen = BTreeSet::new();
+        let mut transitions = BTreeMap::new();
+        let instance = test_instance();
+
+        let make_body = |c2_mod: &str, include_c3: bool| {
+            let mut map = serde_json::Map::new();
+            map.insert(
+                "c1".into(),
+                serde_json::json!({
+                    "summary": "Viewed Conv",
+                    "status": "CASCADE_RUN_STATUS_IDLE",
+                    "lastModifiedTime": "2026-11-21T14:00:00Z",
+                    "annotations": {"lastUserViewTime": "2026-11-21T14:05:00Z"},
+                    "workspaces": [{"workspaceFolderAbsoluteUri": "file:///ws/a"}]
+                }),
+            );
+            map.insert(
+                "c2".into(),
+                serde_json::json!({
+                    "summary": "Background Done",
+                    "status": "CASCADE_RUN_STATUS_IDLE",
+                    "lastModifiedTime": c2_mod,
+                    "annotations": {"lastUserViewTime": "2026-11-21T13:00:00Z"},
+                    "workspaces": [{"workspaceFolderAbsoluteUri": "file:///ws/a"}]
+                }),
+            );
+            if include_c3 {
+                map.insert(
+                    "c3".into(),
+                    serde_json::json!({
+                        "summary": "Second Background Done",
+                        "status": "CASCADE_RUN_STATUS_IDLE",
+                        "lastModifiedTime": "2026-11-21T14:20:00Z",
+                        "annotations": {"lastUserViewTime": "2026-11-21T13:00:00Z"},
+                        "workspaces": [{"workspaceFolderAbsoluteUri": "file:///ws/a"}]
+                    }),
+                );
+            }
+            serde_json::to_vec(&serde_json::json!({"trajectorySummaries": map})).unwrap()
+        };
+
+        let body_v1 = make_body("2026-11-21T14:10:00Z", false);
+        let mut crawl_count = 0usize;
+        for i in 0..10 {
+            let focus = if i == 0 { Some(true) } else { Some(false) };
+            let classified = cache
+                .classify_and_confirm(
+                    &instance,
+                    &body_v1,
+                    &mut seen,
+                    &mut transitions,
+                    |_| focus,
+                    || {
+                        crawl_count += 1;
+                        Some("c1".to_string())
+                    },
+                )
+                .unwrap();
+            let c2 = classified
+                .0
+                .iter()
+                .find(|c| c.title == "Background Done")
+                .unwrap();
+            assert_eq!(c2.phase, FourAppSessionKind::BlueDotCompleted);
+        }
+        assert_eq!(
+            crawl_count, 1,
+            "10 identical polls with unacknowledged background BlueDotCompleted must crawl at most once"
+        );
+
+        // Window change immediately re-crawls and acknowledges c2 when opened.
+        let opened_c2 = cache
+            .classify_and_confirm(
+                &instance,
+                &body_v1,
+                &mut seen,
+                &mut transitions,
+                |_| Some(true),
+                || {
+                    crawl_count += 1;
+                    Some("c2".to_string())
+                },
+            )
+            .unwrap();
+        assert_eq!(crawl_count, 2);
+        let c2 = opened_c2
+            .0
+            .iter()
+            .find(|c| c.title == "Background Done")
+            .unwrap();
+        assert_eq!(c2.phase, FourAppSessionKind::Idle);
+        assert_eq!(
+            opened_c2.2.as_ref().map(|(p, _)| p.target_id()),
+            Some(c2.place.target_id())
+        );
+
+        // Body change with unchanged window immediately re-crawls once, then suppresses repeats.
+        let body_v2 = make_body("2026-11-21T14:10:00Z", true);
+        for _ in 0..10 {
+            let classified = cache
+                .classify_and_confirm(
+                    &instance,
+                    &body_v2,
+                    &mut seen,
+                    &mut transitions,
+                    |_| Some(false),
+                    || {
+                        crawl_count += 1;
+                        Some("c1".to_string())
+                    },
+                )
+                .unwrap();
+            let c3 = classified
+                .0
+                .iter()
+                .find(|c| c.title == "Second Background Done")
+                .unwrap();
+            assert_eq!(c3.phase, FourAppSessionKind::BlueDotCompleted);
+        }
+        assert_eq!(
+            crawl_count, 3,
+            "body change must trigger exactly one re-crawl across 10 identical follow-up polls"
+        );
+
+        // Leaving Antigravity resets the pending gate so returning re-crawls and acknowledges c3.
+        let bg = cache
+            .classify_and_confirm(
+                &instance,
+                &body_v2,
+                &mut seen,
+                &mut transitions,
+                |_| None,
+                || {
+                    crawl_count += 1;
+                    Some("c3".to_string())
+                },
+            )
+            .unwrap();
+        assert_eq!(crawl_count, 3);
+        assert!(bg.2.is_none());
+
+        let returned = cache
+            .classify_and_confirm(
+                &instance,
+                &body_v2,
+                &mut seen,
+                &mut transitions,
+                |_| Some(false),
+                || {
+                    crawl_count += 1;
+                    Some("c3".to_string())
+                },
+            )
+            .unwrap();
+        assert_eq!(crawl_count, 4);
+        let c3 = returned
+            .0
+            .iter()
+            .find(|c| c.title == "Second Background Done")
+            .unwrap();
+        assert_eq!(c3.phase, FourAppSessionKind::Idle);
+        assert_eq!(
+            returned.2.as_ref().map(|(p, _)| p.target_id()),
+            Some(c3.place.target_id())
+        );
+
+        // Another body change on c2 immediately re-crawls without a window change.
+        let body_v3 = make_body("2026-11-21T14:30:00Z", true);
+        let ack_body = cache
+            .classify_and_confirm(
+                &instance,
+                &body_v3,
+                &mut seen,
+                &mut transitions,
+                |_| Some(false),
+                || {
+                    crawl_count += 1;
+                    Some("c2".to_string())
+                },
+            )
+            .unwrap();
+        assert_eq!(crawl_count, 5);
+        let c2_after = ack_body
+            .0
+            .iter()
+            .find(|c| c.title == "Background Done")
+            .unwrap();
+        assert_eq!(c2_after.phase, FourAppSessionKind::Idle);
+        assert_eq!(
+            ack_body.2.as_ref().map(|(p, _)| p.target_id()),
+            Some(c2_after.place.target_id())
+        );
+    }
+
+    #[test]
+    fn codex_poller_wait_interval_prefers_wal_idle_window_and_falls_back_cleanly() {
+        assert_eq!(
+            codex_poller_wait_interval(true, true),
+            LIVE_POLLER_ACTIVE_INTERVAL
+        );
+        assert_eq!(
+            codex_poller_wait_interval(true, false),
+            LIVE_POLLER_ACTIVE_INTERVAL
+        );
+        assert_eq!(
+            codex_poller_wait_interval(false, true),
+            CODEX_WAL_IDLE_INTERVAL
+        );
+        assert_eq!(
+            codex_poller_wait_interval(false, false),
+            LIVE_POLLER_IDLE_INTERVAL
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn codex_wal_waiter_wakes_on_wal_write_and_external_wake_without_fd_leaks() {
+        use std::io::Write;
+        use std::sync::mpsc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("state_5.sqlite");
+        let wal_path = dir.path().join("state_5.sqlite-wal");
+        fs::write(&db_path, b"db").unwrap();
+        fs::write(&wal_path, b"wal-0").unwrap();
+
+        let open_fd_count = || fs::read_dir("/dev/fd").unwrap().count();
+        let baseline_fds = open_fd_count();
+
+        let live_source = Arc::new((
+            Mutex::new(LiveSessionSourceState {
+                source: LiveSessionSource::Codex,
+                generation: 0,
+                codex_generation: 0,
+                codex_waker: None,
+            }),
+            Condvar::new(),
+        ));
+        let tx = RuntimeInbox::default();
+        let (done_tx, done_rx) = mpsc::channel();
+        let (ready_tx, ready_rx) = mpsc::channel();
+
+        let worker_source = Arc::clone(&live_source);
+        let worker_tx = tx.clone();
+        let codex_home = dir.path().to_path_buf();
+        let handle = std::thread::spawn(move || {
+            let mut waiter = CodexWalWaiter::new(Arc::clone(&worker_source), Some(codex_home));
+            assert!(waiter.has_watcher());
+            for _ in 0..3 {
+                let (source_gen, codex_gen) = {
+                    let guard = worker_source.0.lock().unwrap();
+                    (guard.generation, guard.codex_generation)
+                };
+                ready_tx.send(()).unwrap();
+                let outcome = waiter.wait_for_next_poll(
+                    &worker_tx,
+                    source_gen,
+                    codex_gen,
+                    false,
+                    Instant::now(),
+                );
+                done_tx.send((Instant::now(), outcome)).unwrap();
+                if worker_tx.is_closed() {
+                    break;
+                }
+            }
+        });
+
+        // 1. Idle 30s wait wakes promptly on a real -wal write.
+        ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        let write_at = Instant::now();
+        {
+            let mut f = fs::OpenOptions::new().append(true).open(&wal_path).unwrap();
+            f.write_all(b"-frame1").unwrap();
+            f.flush().unwrap();
+        }
+        let (woke_wal, wal_outcome) = done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("idle CodexWalWaiter must wake promptly on -wal write");
+        assert_eq!(wal_outcome, CodexWaitOutcome::WalChanged);
+        assert!(
+            woke_wal.saturating_duration_since(write_at) < Duration::from_secs(1),
+            "WAL write wake exceeded 1s"
+        );
+
+        // 2. Idle 30s wait wakes promptly on external waker (source/foreground change).
+        ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        let wake_at = Instant::now();
+        let waker = {
+            let mut guard = live_source.0.lock().unwrap();
+            guard.codex_generation = guard.codex_generation.wrapping_add(1);
+            live_source.1.notify_all();
+            guard.codex_waker.clone().expect("codex_waker registered")
+        };
+        waker.wake().unwrap();
+        drop(waker);
+        let (woke_ext, ext_outcome) = done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("idle CodexWalWaiter must wake promptly on CodexWalWaker");
+        assert_eq!(ext_outcome, CodexWaitOutcome::ExternalWake);
+        assert!(
+            woke_ext.saturating_duration_since(wake_at) < Duration::from_secs(1),
+            "external wake exceeded 1s"
+        );
+
+        // 3. Shutdown closes inbox + wakes watcher cleanly and drops all fds.
+        ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        tx.close();
+        let waker = {
+            let mut guard = live_source.0.lock().unwrap();
+            guard.generation = guard.generation.wrapping_add(1);
+            live_source.1.notify_all();
+            guard.codex_waker.clone()
+        };
+        if let Some(waker) = waker {
+            let _ = waker.wake();
+        }
+        let (_, shutdown_outcome) = done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("shutdown wake must interrupt idle wait");
+        assert_eq!(shutdown_outcome, CodexWaitOutcome::ExternalWake);
+        handle.join().unwrap();
+        assert!(
+            live_source.0.lock().unwrap().codex_waker.is_none(),
+            "codex_waker must be cleared on poller exit"
+        );
+
+        // Repeat 64 attach/drop cycles (each opens kqueue + dir + file fds) to confirm zero fd leaks.
+        for _ in 0..64 {
+            let waiter = CodexWalWaiter::new(Arc::clone(&live_source), Some(dir.path().into()));
+            assert!(waiter.has_watcher());
+            drop(waiter);
+        }
+        assert!(live_source.0.lock().unwrap().codex_waker.is_none());
+        let after_fds = open_fd_count();
+        assert!(
+            after_fds < baseline_fds + 32,
+            "possible fd leak across 64 cycles: baseline={baseline_fds}, after={after_fds}"
+        );
+    }
+
+    #[test]
+    fn codex_wal_waiter_falls_back_when_missing_and_attaches_when_codex_home_appears() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("no-codex-yet");
+        let live_source = Arc::new((
+            Mutex::new(LiveSessionSourceState {
+                source: LiveSessionSource::Codex,
+                generation: 0,
+                codex_generation: 0,
+                codex_waker: None,
+            }),
+            Condvar::new(),
+        ));
+        let tx = RuntimeInbox::default();
+
+        let mut waiter = CodexWalWaiter::new(Arc::clone(&live_source), Some(missing.clone()));
+        assert!(!waiter.has_watcher());
+        assert!(live_source.0.lock().unwrap().codex_waker.is_none());
+
+        // Fallback wait wakes promptly when inbox closes + condvar notifies.
+        let wake_source = Arc::clone(&live_source);
+        let wake_tx = tx.clone();
+        let notifier = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(25));
+            wake_tx.close();
+            let mut guard = wake_source.0.lock().unwrap();
+            guard.generation = guard.generation.wrapping_add(1);
+            wake_source.1.notify_all();
+        });
+        let started = Instant::now();
+        let outcome = waiter.wait_for_next_poll(&tx, 0, 0, false, Instant::now());
+        notifier.join().unwrap();
+        assert_eq!(outcome, CodexWaitOutcome::Fallback);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "fallback wait must wake immediately on shutdown"
+        );
+
+        // Once ~/.codex appears on macOS, ensure_attached attaches seamlessly.
+        fs::create_dir_all(&missing).unwrap();
+        waiter.ensure_attached();
+        #[cfg(target_os = "macos")]
+        {
+            assert!(waiter.has_watcher());
+            assert!(live_source.0.lock().unwrap().codex_waker.is_some());
+        }
+        drop(waiter);
+        assert!(live_source.0.lock().unwrap().codex_waker.is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn workbench_store_wakes_codex_wal_waiter_on_wake_and_codex_foreground() {
+        use std::sync::mpsc;
+
+        let doc_dir = tempfile::tempdir().unwrap();
+        let codex_dir = tempfile::tempdir().unwrap();
+        let mut store = WorkbenchStore::open_isolated(doc_dir.path()).unwrap();
+        let live_source = Arc::clone(&store.live_session_source);
+        let tx = store.hardware_event_tx.clone();
+        let codex_home = codex_dir.path().to_path_buf();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+
+        let handle = std::thread::spawn(move || {
+            let mut waiter = CodexWalWaiter::new(Arc::clone(&live_source), Some(codex_home));
+            assert!(waiter.has_watcher());
+            for _ in 0..2 {
+                let (source_gen, codex_gen) = {
+                    let guard = live_source.0.lock().unwrap();
+                    (guard.generation, guard.codex_generation)
+                };
+                ready_tx.send(()).unwrap();
+                let outcome =
+                    waiter.wait_for_next_poll(&tx, source_gen, codex_gen, false, Instant::now());
+                done_tx.send(outcome).unwrap();
+            }
+        });
+
+        // 1. Switching foreground to Codex wakes the idle kqueue waiter without bumping AG generation.
+        ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        let ag_gen_before = store.live_session_source.0.lock().unwrap().generation;
+        store.foreground_changed(Some("com.openai.codex"));
+        assert_eq!(
+            done_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            CodexWaitOutcome::ExternalWake
+        );
+        assert_eq!(
+            store.live_session_source.0.lock().unwrap().generation,
+            ag_gen_before,
+            "Codex foreground wake must not spuriously bump Antigravity generation"
+        );
+
+        // 2. wake_live_session_poller wakes the idle kqueue waiter and bumps shared generation.
+        ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        store.wake_live_session_poller();
+        assert_eq!(
+            done_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            CodexWaitOutcome::ExternalWake
+        );
+        assert_eq!(
+            store.live_session_source.0.lock().unwrap().generation,
+            ag_gen_before.wrapping_add(1)
+        );
+        handle.join().unwrap();
+        assert!(store
+            .live_session_source
+            .0
+            .lock()
+            .unwrap()
+            .codex_waker
+            .is_none());
     }
 
     #[test]
