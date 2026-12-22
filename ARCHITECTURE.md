@@ -30,7 +30,6 @@ crates/                # 有向无环依赖（自底向上）
   mi-core              # 顶层编排：WorkbenchStore、Antigravity/Codex 状态收集、六层运行态、Karabiner 兼容层、灯效仲裁、agent.sock 服务
   mi-ffi               # 极薄 C-ABI 边界：固定 11 个 extern "C" 导出函数，全部由 ffi_guard 拦截 panic（禁 UniFFI）
   mi-cli               # `mi` CLI 与 4 工具 stdio MCP（mi_snapshot / mi_query / mi_act / mi_doctor）
-  mi-bridge            # [QA-only / 待退役] 历史合成 sidecar 协议层，仅 qa-runner 特性启用，生产零调用
 ```
 
 **核心分层规则**：
