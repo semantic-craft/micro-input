@@ -380,7 +380,7 @@ impl DeviceSession {
             && self.link.is_exclusive_vendor();
         if !synthetic && !native_exclusive {
             return Err(ProtoError::Unverified(
-                "native mutations require exclusive 267-byte vendor link",
+                "native mutations require exclusive 64-byte vendor link",
             )
             .into());
         }

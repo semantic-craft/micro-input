@@ -98,6 +98,7 @@ async fn send_thstatus_bounded(
 async fn run_v070_bridge_command(
     session: &DeviceSession,
     cmd: crate::store::v070_hardware_store::V070BridgeCommand,
+    receiver: &UserCommandReceiver,
     observed_layer: &AtomicU8,
     v070_observed_profile_layer: &Mutex<Option<(u8, u8)>>,
     v070_inbox: &Mutex<Option<crate::store::runtime_inbox::RuntimeInbox>>,
@@ -107,7 +108,13 @@ async fn run_v070_bridge_command(
     let result =
         crate::store::v070_hardware_store::execute_v070_command_on_session(session, &cmd).await;
     if let Ok(ref bridge_outcome) = result {
-        record_v070_bridge_observation(bridge_outcome, observed_layer, v070_observed_profile_layer);
+        if record_v070_bridge_observation(
+            bridge_outcome,
+            observed_layer,
+            v070_observed_profile_layer,
+        ) {
+            receiver.wake_waiters();
+        }
     }
     if session.is_disconnected() {
         *session_ok = false;
@@ -252,6 +259,7 @@ fn forward_vendor_cheat_sheet_notification(
 fn forward_v070_profile_layer_notification(
     received: &mi_session::ReceivedNotification,
     session_id: u64,
+    receiver: &UserCommandReceiver,
     observed_layer: &AtomicU8,
     v070_observed_profile_layer: &Mutex<Option<(u8, u8)>>,
     v070_inbox: &Mutex<Option<crate::store::runtime_inbox::RuntimeInbox>>,
@@ -260,8 +268,10 @@ fn forward_v070_profile_layer_notification(
         if let Some((profile_index, layer_index)) =
             mi_proto::v070_capabilities::parse_profile_layer_notification(raw)
         {
-            if (1..=6).contains(&layer_index) {
-                observed_layer.store(layer_index, Ordering::Release);
+            if (1..=6).contains(&layer_index)
+                && observed_layer.swap(layer_index, Ordering::AcqRel) != layer_index
+            {
+                receiver.wake_waiters();
             }
             *v070_observed_profile_layer.lock().unwrap() = Some((profile_index, layer_index));
             if let Some(inbox) = v070_inbox.lock().unwrap().as_ref().cloned() {
@@ -279,11 +289,12 @@ pub(super) fn record_v070_bridge_observation(
     outcome: &crate::v070_hardware::V070BridgeOutcome,
     observed_layer: &AtomicU8,
     v070_observed_profile_layer: &Mutex<Option<(u8, u8)>>,
-) {
+) -> bool {
+    let mut layer_changed = false;
     match outcome {
         crate::v070_hardware::V070BridgeOutcome::Snapshot(snap) => {
             if let Some(layer) = snap.active_layer.filter(|l| (1..=6).contains(l)) {
-                observed_layer.store(layer, Ordering::Release);
+                layer_changed = observed_layer.swap(layer, Ordering::AcqRel) != layer;
             }
             if let Some((p, l)) = snap.active_profile.zip(snap.active_layer) {
                 *v070_observed_profile_layer.lock().unwrap() = Some((p, l));
@@ -294,7 +305,7 @@ pub(super) fn record_v070_bridge_observation(
             layer_index,
         } => {
             if (1..=6).contains(layer_index) {
-                observed_layer.store(*layer_index, Ordering::Release);
+                layer_changed = observed_layer.swap(*layer_index, Ordering::AcqRel) != *layer_index;
             }
             let mut guard = v070_observed_profile_layer.lock().unwrap();
             if let Some(p) = profile_index.or_else(|| guard.map(|(p, _)| p)) {
@@ -303,6 +314,7 @@ pub(super) fn record_v070_bridge_observation(
         }
         _ => {}
     }
+    layer_changed
 }
 
 #[derive(Debug)]
@@ -655,6 +667,7 @@ impl VendorBridge {
                 {
                     last_v070_snapshot_session = Some(session.id);
                     let snap_session = Arc::clone(&session);
+                    let snap_receiver = Arc::clone(&receiver);
                     let snap_observed_layer = Arc::clone(&observed_layer);
                     let snap_v070_pl = Arc::clone(&v070_observed_profile_layer);
                     let snap_inbox = Arc::clone(&v070_inbox);
@@ -668,11 +681,13 @@ impl VendorBridge {
                             .map(Box::new)
                             .map(crate::v070_hardware::V070BridgeOutcome::Snapshot);
                         if let Ok(ref bridge_outcome) = outcome {
-                            record_v070_bridge_observation(
+                            if record_v070_bridge_observation(
                                 bridge_outcome,
                                 &snap_observed_layer,
                                 &snap_v070_pl,
-                            );
+                            ) {
+                                snap_receiver.wake_waiters();
+                            }
                         }
                         if let Some(inbox) = snap_inbox.lock().unwrap().as_ref().cloned() {
                             let _ = inbox.send(
@@ -703,6 +718,7 @@ impl VendorBridge {
                             forward_v070_profile_layer_notification(
                                 &received,
                                 session.id,
+                                &receiver,
                                 &observed_layer,
                                 &v070_observed_profile_layer,
                                 &v070_inbox,
@@ -759,6 +775,7 @@ impl VendorBridge {
                             run_v070_bridge_command(
                                 &session,
                                 cmd,
+                                &receiver,
                                 &observed_layer,
                                 &v070_observed_profile_layer,
                                 &v070_inbox,
@@ -793,6 +810,7 @@ impl VendorBridge {
                                     forward_v070_profile_layer_notification(
                                         &received,
                                         session.id,
+                                        &receiver,
                                         &observed_layer,
                                         &v070_observed_profile_layer,
                                         &v070_inbox,
@@ -820,6 +838,7 @@ impl VendorBridge {
                                 run_v070_bridge_command(
                                     &session,
                                     cmd,
+                                    &receiver,
                                     &observed_layer,
                                     &v070_observed_profile_layer,
                                     &v070_inbox,

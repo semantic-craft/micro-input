@@ -410,11 +410,16 @@ impl RoutingContext {
 
 impl RunningSixLayer {
     pub fn foreground_changed(&self, bundle_id: Option<&str>) -> bool {
-        let changed = self.routing.lock().unwrap().update(bundle_id);
-        if changed {
+        let (routing_changed, bundle_changed) = {
+            let mut ctx = self.routing.lock().unwrap();
+            let bundle_changed = ctx.bundle_id.as_deref() != bundle_id;
+            let routing_changed = ctx.update(bundle_id);
+            (routing_changed, bundle_changed)
+        };
+        if routing_changed || bundle_changed {
             self.receiver.wake_waiters();
         }
-        changed
+        routing_changed
     }
 
     pub fn set_routing_context(&self, mode: SixLayerRoutingMode, bundle_id: Option<&str>) -> bool {
@@ -517,8 +522,7 @@ impl RunningSixLayer {
     }
 
     pub fn set_execution_policy(&self, enabled: bool, commands: bool, now: Instant) {
-        self.execution_policy.set(enabled, commands, now);
-        if !enabled {
+        if self.execution_policy.set(enabled, commands, now) {
             self.receiver.wake_waiters();
         }
     }
@@ -728,6 +732,27 @@ impl RunningSixLayer {
         let (tx, rx) = std::sync::mpsc::sync_channel(32);
         self.receipts = Some(rx);
         self.executor = Some(thread::spawn(move || {
+            struct ExecutorHotplugWakerGuard {
+                transport: Option<Arc<MacTransport>>,
+                id: Option<u64>,
+            }
+            impl Drop for ExecutorHotplugWakerGuard {
+                fn drop(&mut self) {
+                    if let (Some(transport), Some(id)) = (&self.transport, self.id.take()) {
+                        transport.unregister_hotplug_waker(id);
+                    }
+                }
+            }
+            let receiver_for_waker = Arc::clone(&receiver);
+            let waker_id = transport.as_ref().map(|t| {
+                t.register_hotplug_waker(Arc::new(move || {
+                    receiver_for_waker.wake_waiters();
+                }))
+            });
+            let _waker_guard = ExecutorHotplugWakerGuard {
+                transport: transport.clone(),
+                id: waker_id,
+            };
             let notify_wake = || {
                 if let Some(inbox) = v070_inbox.lock().unwrap().as_ref().cloned() {
                     inbox.notify_wake();
@@ -859,8 +884,10 @@ impl RunningSixLayer {
                 }
             }
             let waker_signal = Arc::clone(&stop_signal);
+            let waker_receiver = Arc::clone(&receiver);
             let waker_id = transport.as_ref().map(|t| {
                 t.register_hotplug_waker(Arc::new(move || {
+                    waker_receiver.wake_waiters();
                     let (lock, cvar) = &*waker_signal;
                     let _guard = lock.lock().unwrap();
                     cvar.notify_all();

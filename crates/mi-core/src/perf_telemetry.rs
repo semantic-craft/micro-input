@@ -82,6 +82,14 @@ pub struct RuntimePerfRates {
     pub poller_ticks_per_sec: f64,
 }
 
+fn finite_or_zero(value: f64) -> f64 {
+    if value.is_finite() {
+        value
+    } else {
+        0.0
+    }
+}
+
 pub fn compute_runtime_perf_report(
     pid: u32,
     uptime_secs: f64,
@@ -91,9 +99,11 @@ pub fn compute_runtime_perf_report(
     start_counters: PerfCounterSnapshot,
     end_counters: PerfCounterSnapshot,
 ) -> RuntimePerfReport {
+    let uptime_secs = finite_or_zero(uptime_secs).max(0.0);
+    let window_secs = finite_or_zero(window_secs).max(0.0);
     let rate = |n: u64| {
         if window_secs > 0.0 {
-            n as f64 / window_secs
+            finite_or_zero(n as f64 / window_secs)
         } else {
             0.0
         }
@@ -117,13 +127,15 @@ pub fn compute_runtime_perf_report(
         ..Default::default()
     };
     if let Some(end) = end_task {
-        rates.rss_mb = end.resident_bytes as f64 / 1_048_576.0;
+        rates.rss_mb = finite_or_zero(end.resident_bytes as f64 / 1_048_576.0);
         rates.threads = end.thread_num;
         if let Some(start) = start_task {
             let diff = |a: u64, b: u64| rate(a.saturating_sub(b));
-            rates.cpu_percent = (diff(end.user_time_ns, start.user_time_ns)
-                + diff(end.system_time_ns, start.system_time_ns))
-                / 10_000_000.0;
+            rates.cpu_percent = finite_or_zero(
+                (diff(end.user_time_ns, start.user_time_ns)
+                    + diff(end.system_time_ns, start.system_time_ns))
+                    / 10_000_000.0,
+            );
             rates.mach_syscalls_per_sec = diff(end.syscalls_mach, start.syscalls_mach);
             rates.unix_syscalls_per_sec = diff(end.syscalls_unix, start.syscalls_unix);
             rates.faults_per_sec = diff(end.faults, start.faults);
@@ -195,7 +207,7 @@ fn classify(r: &RuntimePerfRates) -> (PerfHealth, Option<String>, Vec<String>) {
         budget!(store_commits_per_sec, 30.0, Some("store_commit")),
         budget!(poller_ticks_per_sec, 30.0, Some("poller")),
     ] {
-        if ratio <= 1.0 {
+        if !ratio.is_finite() || ratio <= 1.0 {
             continue;
         }
         anomalies.push(metric.to_owned());
@@ -294,5 +306,46 @@ mod tests {
         assert_eq!(busy.perf_health, PerfHealth::Critical);
         assert_eq!(busy.top_culprit.as_deref(), Some("unknown"));
         assert_eq!(report(0.).rates.mach_syscalls_per_sec, 0.);
+    }
+
+    #[test]
+    fn non_finite_inputs_sanitize_to_zero_and_roundtrip_json() {
+        let end_task = ProcessTaskInfoSnapshot {
+            user_time_ns: u64::MAX,
+            syscalls_mach: u64::MAX,
+            ..Default::default()
+        };
+        let end_counters = PerfCounterSnapshot {
+            ag_http_requests: u64::MAX,
+            ..Default::default()
+        };
+        for (uptime, window) in [
+            (f64::NAN, f64::NAN),
+            (f64::INFINITY, f64::INFINITY),
+            (f64::NEG_INFINITY, f64::NEG_INFINITY),
+            (10.0, 1e-320),
+        ] {
+            let report = compute_runtime_perf_report(
+                1,
+                uptime,
+                window,
+                Some(Default::default()),
+                Some(end_task),
+                Default::default(),
+                end_counters,
+            );
+            assert!(report.uptime_secs.is_finite());
+            assert!(report.window_secs.is_finite());
+            assert!(report.rates.cpu_percent.is_finite());
+            assert!(report.rates.ag_http_requests_per_sec.is_finite());
+            let json = serde_json::to_string(&report).unwrap();
+            let decoded: RuntimePerfReport = serde_json::from_str(&json).unwrap();
+            assert_eq!(decoded.uptime_secs, report.uptime_secs);
+            assert_eq!(decoded.window_secs, report.window_secs);
+            assert_eq!(
+                decoded.rates.ag_http_requests_per_sec,
+                report.rates.ag_http_requests_per_sec
+            );
+        }
     }
 }

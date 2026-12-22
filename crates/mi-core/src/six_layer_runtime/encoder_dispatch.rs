@@ -194,8 +194,10 @@ struct PressAdmission {
     input_generation: String,
 }
 
+const HOLD_TO_TALK_TIMEOUT: Duration = Duration::from_secs(120);
+
 fn hold_expired(start: Instant, now: Instant) -> bool {
-    now.saturating_duration_since(start) >= Duration::from_secs(120)
+    now.saturating_duration_since(start) >= HOLD_TO_TALK_TIMEOUT
 }
 
 #[test]
@@ -432,14 +434,22 @@ pub(super) fn execute_clicks_with_encoder_picker_wait(
             wake();
         }
 
-        let has_active_timers = switches.is_some()
-            || picker.hold_state().is_some()
-            || picker.active_session().is_some();
-        let wait_timeout = has_active_timers.then_some(Duration::from_millis(5));
+        let switch_deadline = switches
+            .as_ref()
+            .map(|hold| hold.admission.received_at + HOLD_TO_TALK_TIMEOUT);
+        let next_deadline = match (switch_deadline, picker.next_deadline()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let wait_timeout =
+            next_deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
         let event = match next_timeout(wait_timeout) {
             Ok(Some(event)) => event,
             Ok(None) => continue,
             Err(_) => {
+                if switches.take().is_some() {
+                    let _ = release_switches();
+                }
                 wake();
                 return;
             }

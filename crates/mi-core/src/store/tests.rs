@@ -607,4 +607,88 @@ mod store_unit_tests {
         assert_eq!(direct_search.target, search_step.target);
         assert_eq!(search_open.target, search_step.target);
     }
+
+    #[test]
+    fn enc_clk_release_still_releases_apple_fn_when_picker_cancels_on_disable_or_profile_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = WorkbenchStore::open_isolated(dir.path()).unwrap();
+        let ag_id = store
+            .find_canonical_profile_id(crate::CanonicalAgent::Antigravity)
+            .unwrap();
+        let dsh_id = store
+            .find_canonical_profile_id(crate::CanonicalAgent::DeepseekHarness)
+            .unwrap();
+        let mk_ev = |seq: u64, binding: &str, kind: InputEventKind| InputEvent {
+            session_id: 7,
+            board_layer: None,
+            sequence: seq,
+            ingress_sequence: seq,
+            radial_center: None,
+            radial_position: None,
+            timestamp_ms: 0,
+            kind,
+            logical_switch: None,
+            binding_id: Some(binding.into()),
+            physical_control: None,
+            keycap_group: None,
+            action_role: None,
+            lost_count: 0,
+            action_eligible: true,
+        };
+
+        for switch_profile in [false, true] {
+            store.select_and_activate_profile(&ag_id).unwrap();
+            store
+                .dispatch_header_action(HeaderAction::SetExecutionEnabled(true))
+                .unwrap();
+
+            let t0 = Instant::now();
+            assert!(store
+                .consume_physical_input_event(mk_ev(1, "ENC_CLK", InputEventKind::Pressed), t0)
+                .is_none());
+            assert!(store.encoder_model_picker.hold_state().is_some());
+
+            let held_input = HeldInputId {
+                session_id: 7,
+                binding_id: "ENC_CLK".into(),
+            };
+            let fn_press = store
+                .live_executor
+                .handle_apple_fn_press(&held_input, &ag_id, "ENC_CLK")
+                .expect("apple fn press recorded");
+            assert!(fn_press.succeeded());
+
+            if switch_profile {
+                store
+                    .document_store
+                    .set_host_active_profile(Some(dsh_id.clone()))
+                    .unwrap();
+            } else {
+                store
+                    .apply_routing_operation(RoutingOperation::Execution { enabled: false })
+                    .unwrap();
+            }
+            assert!(
+                store.encoder_model_picker.hold_state().is_some(),
+                "picker hold must still be active entering ENC_CLK release"
+            );
+
+            let release = store
+                .consume_physical_input_event(
+                    mk_ev(2, "ENC_CLK", InputEventKind::Released),
+                    t0 + Duration::from_millis(80),
+                )
+                .expect("Apple Fn release must still run when picker cancels mid-hold");
+            assert_eq!(release.binding_id, "ENC_CLK");
+            assert!(release.succeeded());
+            assert!(store.encoder_model_picker.hold_state().is_none());
+            assert!(
+                store
+                    .live_executor
+                    .handle_apple_fn_release(&held_input)
+                    .is_none(),
+                "Apple Fn hold must already be cleared on release"
+            );
+        }
+    }
 }

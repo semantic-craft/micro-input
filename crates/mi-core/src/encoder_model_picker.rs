@@ -499,6 +499,23 @@ impl<T> EncoderModelPicker<T> {
         self.active.as_ref().map(|active| &active.session)
     }
 
+    pub(crate) fn next_deadline(&self) -> Option<Instant> {
+        let hold_deadline = self.hold.as_ref().and_then(|press| {
+            let ctx = press.context.as_ref()?;
+            (ctx.hold_action.is_some()
+                && !press.state.hold_fired
+                && !press.state.turned_while_pressed)
+                .then(|| press.state.pressed_at + ENCODER_HOLD_THRESHOLD)
+        });
+        let idle_deadline = self.active.as_ref().map(|active| {
+            active.session.last_activity_at + MODEL_PICKER_IDLE_TIMEOUT + Duration::from_millis(1)
+        });
+        match (hold_deadline, idle_deadline) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
     pub fn is_active(&self, now: Instant) -> bool {
         self.active_session().is_some_and(|session| {
             now.saturating_duration_since(session.last_activity_at) <= MODEL_PICKER_IDLE_TIMEOUT

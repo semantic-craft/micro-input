@@ -692,15 +692,49 @@ impl WorkbenchStore {
             ProfileCommand::Delete { profile_id } => {
                 let deleted_selected =
                     self.selected_profile_id.as_deref() == Some(profile_id.as_str());
+                let deleted_active = self.document_store.host_active_profile_id().as_deref()
+                    == Some(profile_id.as_str());
+                let deleted_locked =
+                    self.document_store.locked_profile_id().as_deref() == Some(profile_id.as_str());
                 self.document_store
                     .update(|draft| draft.delete_profile(&profile_id))
                     .map_err(WorkbenchError::Storage)?;
                 self.slot_role_overrides
                     .retain(|(p, _, _), _| p != &profile_id);
                 self.stop_removed_preview();
+                let removed_from_host = !self
+                    .document_store
+                    .host_store()
+                    .draft
+                    .document
+                    .editable
+                    .graph
+                    .profiles
+                    .contains_key(&profile_id);
                 if deleted_selected {
                     self.selected_profile_id = None;
                     self.selected_layer_id = None;
+                }
+                if removed_from_host && deleted_locked {
+                    let _ = self.apply_routing_operation(RoutingOperation::LockProfile {
+                        profile_id: None,
+                    });
+                }
+                if removed_from_host && deleted_active {
+                    let fallback = self
+                        .find_canonical_profile_id(CanonicalAgent::Antigravity)
+                        .or_else(|| {
+                            self.document_store
+                                .host_store()
+                                .draft
+                                .document
+                                .editable
+                                .graph
+                                .profile_order
+                                .first()
+                                .cloned()
+                        });
+                    let _ = self.document_store.set_host_active_profile(fallback);
                 }
                 self.sync_routing_snapshot();
                 if deleted_selected {

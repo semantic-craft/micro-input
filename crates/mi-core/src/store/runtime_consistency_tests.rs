@@ -1940,3 +1940,120 @@ fn hardware_event_triggers_coalesced_wake_callback_and_adaptive_poll_interval_tr
         5_000
     );
 }
+
+#[test]
+fn canvas_and_inspector_slot_role_stay_aligned_on_cross_slot_session_action_after_undo() {
+    let (_dir, mut store, _) = active_store();
+    let pid = store.selected_profile_id().unwrap().to_owned();
+    let lid = store.selected_layer_id().unwrap().to_owned();
+
+    // Select slot 0 (AG00) and bind cross-slot `slot-open-1` onto slot 0.
+    store
+        .dispatch_canvas_action(CanvasAction::SelectSurface(ControlSurfaceId::Key0))
+        .unwrap();
+    store
+        .set_slot_action(&pid, &lid, Some(0), None, Some("slot-open-1"))
+        .unwrap();
+
+    let assert_aligned = |store: &WorkbenchStore, expected_role: KeycapRole, label: &str| {
+        let proj = store.projection();
+        let expected_canvas = match expected_role {
+            KeycapRole::TaskKey => "TaskKey",
+            KeycapRole::ActionKey => "ActionKey",
+        };
+        assert_eq!(
+            proj.canvas.keycap_cells[0].slot_role, expected_canvas,
+            "canvas slot_role mismatch ({label})"
+        );
+        let binding = proj
+            .inspector
+            .editable()
+            .unwrap_or_else(|| panic!("expected editable inspector ({label})"));
+        assert_eq!(
+            binding.slot_role, expected_role,
+            "inspector slot_role mismatch ({label})"
+        );
+    };
+
+    assert_aligned(&store, KeycapRole::ActionKey, "initial cross-slot bind");
+
+    // Mutate another slot and undo so `slot_role_overrides` is cleared.
+    store
+        .set_slot_action(&pid, &lid, Some(6), None, Some("save"))
+        .unwrap();
+    store.dispatch_header_action(HeaderAction::Undo).unwrap();
+    assert!(store.slot_role_overrides.is_empty());
+    assert_aligned(
+        &store,
+        KeycapRole::ActionKey,
+        "after undo clears slot_role_overrides",
+    );
+
+    // Binding exact-slot `slot-open-0` onto slot 0 stays TaskKey on both canvas and inspector after undo.
+    store
+        .set_slot_action(&pid, &lid, Some(0), None, Some("slot-open-0"))
+        .unwrap();
+    assert_aligned(&store, KeycapRole::TaskKey, "matching slot-open-0 bind");
+    store
+        .set_slot_action(&pid, &lid, Some(6), None, Some("save"))
+        .unwrap();
+    store.dispatch_header_action(HeaderAction::Undo).unwrap();
+    assert!(store.slot_role_overrides.is_empty());
+    assert_aligned(
+        &store,
+        KeycapRole::TaskKey,
+        "matching slot-open-0 after undo",
+    );
+}
+
+#[test]
+fn deleting_active_or_locked_profile_falls_back_cleanly_to_antigravity() {
+    let (_dir, mut store, _) = active_store();
+    let ag_id = store
+        .find_canonical_profile_id(CanonicalAgent::Antigravity)
+        .unwrap();
+
+    store
+        .apply_profile_command(ProfileCommand::Create {
+            name: "Active Custom".into(),
+        })
+        .unwrap();
+    let custom_active = store.selected_profile_id().unwrap().to_owned();
+    store.select_and_activate_profile(&custom_active).unwrap();
+    assert_eq!(
+        store.resolved_active_profile_id().as_deref(),
+        Some(custom_active.as_str())
+    );
+    store
+        .apply_profile_command(ProfileCommand::Delete {
+            profile_id: custom_active,
+        })
+        .unwrap();
+    assert_eq!(
+        store.resolved_active_profile_id().as_deref(),
+        Some(ag_id.as_str())
+    );
+
+    store
+        .apply_profile_command(ProfileCommand::Create {
+            name: "Locked Custom".into(),
+        })
+        .unwrap();
+    let custom_locked = store.selected_profile_id().unwrap().to_owned();
+    store.select_and_activate_profile(&custom_locked).unwrap();
+    store.set_profile_locked(true, true).unwrap();
+    assert_eq!(
+        store.document_store.locked_profile_id().as_deref(),
+        Some(custom_locked.as_str())
+    );
+    store
+        .apply_profile_command(ProfileCommand::Delete {
+            profile_id: custom_locked,
+        })
+        .unwrap();
+    assert!(store.document_store.locked_profile_id().is_none());
+    assert_eq!(
+        store.resolved_active_profile_id().as_deref(),
+        Some(ag_id.as_str())
+    );
+}

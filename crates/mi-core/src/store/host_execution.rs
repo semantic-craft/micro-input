@@ -654,6 +654,7 @@ impl WorkbenchStore {
 
         match event.kind {
             InputEventKind::Released => {
+                let mut cancelled_picker = false;
                 if binding_id == "ENC_CLK" {
                     let deferred = self.encoder_model_picker.hold_state().is_some();
                     if deferred
@@ -661,19 +662,21 @@ impl WorkbenchStore {
                             || self.encoder_profile_changed(Some(&profile_id)))
                     {
                         self.cancel_encoder_model_picker();
-                        self.commit_runtime_update();
-                        return None;
-                    }
-                    let step = self.encoder_model_picker.release(event.session_id, now);
-                    if deferred {
-                        return self.run_encoder_step(
-                            step,
-                            &profile_id,
-                            &binding_id,
-                            event.session_id,
-                            now,
-                            true,
-                        );
+                        cancelled_picker = true;
+                    } else {
+                        let step = self.encoder_model_picker.release(event.session_id, now);
+                        if deferred {
+                            if let Some(receipt) = self.run_encoder_step(
+                                step,
+                                &profile_id,
+                                &binding_id,
+                                event.session_id,
+                                now,
+                                true,
+                            ) {
+                                return Some(receipt);
+                            }
+                        }
                     }
                 }
                 let input = HeldInputId {
@@ -699,11 +702,16 @@ impl WorkbenchStore {
                     self.commit_runtime_update();
                     return Some(receipt);
                 }
-                let (origin, result) = self.live_executor.release_dictation(
+                if let Some((origin, result)) = self.live_executor.release_dictation(
                     &mi_macos::DictationSource::Board(input.session_id),
                     Some(&input.binding_id),
-                )?;
-                Some(self.finish_dictation(origin, result))
+                ) {
+                    return Some(self.finish_dictation(origin, result));
+                }
+                if cancelled_picker {
+                    self.commit_runtime_update();
+                }
+                None
             }
             InputEventKind::Pressed => {
                 if self.radial_state.enabled() {

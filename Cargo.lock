@@ -720,7 +720,7 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
 name = "mi-bridge"
-version = "0.2.0"
+version = "0.15.0"
 dependencies = [
  "libc",
  "mi-ipc",
@@ -733,7 +733,7 @@ dependencies = [
 
 [[package]]
 name = "mi-cli"
-version = "0.2.0"
+version = "0.15.0"
 dependencies = [
  "libc",
  "mi-ipc",
@@ -746,7 +746,7 @@ dependencies = [
 
 [[package]]
 name = "mi-core"
-version = "0.2.0"
+version = "0.15.0"
 dependencies = [
  "mi-bridge",
  "mi-ipc",
@@ -765,7 +765,7 @@ dependencies = [
 
 [[package]]
 name = "mi-ffi"
-version = "0.2.0"
+version = "0.15.0"
 dependencies = [
  "mi-core",
  "mi-macos",
@@ -775,7 +775,7 @@ dependencies = [
 
 [[package]]
 name = "mi-ipc"
-version = "0.2.0"
+version = "0.15.0"
 dependencies = [
  "libc",
  "serde",
@@ -786,7 +786,7 @@ dependencies = [
 
 [[package]]
 name = "mi-macos"
-version = "0.2.0"
+version = "0.15.0"
 dependencies = [
  "libc",
  "mi-ipc",
@@ -802,7 +802,7 @@ dependencies = [
 
 [[package]]
 name = "mi-model"
-version = "0.2.0"
+version = "0.15.0"
 dependencies = [
  "libc",
  "serde",
@@ -817,7 +817,7 @@ dependencies = [
 
 [[package]]
 name = "mi-proto"
-version = "0.2.0"
+version = "0.15.0"
 dependencies = [
  "base64 0.22.1",
  "serde",
@@ -827,7 +827,7 @@ dependencies = [
 
 [[package]]
 name = "mi-session"
-version = "0.2.0"
+version = "0.15.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -847,7 +847,7 @@ dependencies = [
 
 [[package]]
 name = "mi-transport"
-version = "0.2.0"
+version = "0.15.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",

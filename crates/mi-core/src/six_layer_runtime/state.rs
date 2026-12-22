@@ -145,13 +145,16 @@ pub(crate) struct ExecutionAdmission {
 }
 
 impl ExecutionPolicy {
-    pub(super) fn set(&self, enabled: bool, commands: bool, now: Instant) {
+    pub(super) fn set(&self, enabled: bool, commands: bool, now: Instant) -> bool {
         let mut state = self.state.lock().unwrap();
         if state.enabled != enabled || state.commands != commands {
             state.enabled = enabled;
             state.commands = commands;
             state.epoch += 1;
             state.admit_after = Some(now);
+            true
+        } else {
+            false
         }
     }
 

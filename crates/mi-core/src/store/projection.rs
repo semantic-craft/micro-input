@@ -586,7 +586,7 @@ impl ProjectionInputs<'_> {
                 .contains(&primary_slot)
                 .then_some(primary_slot as usize)
                 .filter(|&slot_idx| {
-                    action_obj.is_some_and(|a| is_session_slot_action(a, slot_idx))
+                    action_obj.is_some_and(|a| is_slot_open_action_for_slot(a, slot_idx))
                 });
             let keycap_enum = override_keycap.unwrap_or_else(|| {
                 if is_protected && action_obj.is_none() {
@@ -1015,14 +1015,8 @@ impl ProjectionInputs<'_> {
             action_library::capability_localized(a, self.command_execution_enabled, locale)
         });
 
-        let is_session_action = action_obj.is_some_and(|a| {
-            a.id.starts_with("slot-open-")
-                || a.id.starts_with("cockpit-slot-")
-                || a.payload
-                    .get("command")
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|c| c.starts_with("slot-open:"))
-        });
+        let is_session_action = supports_task_role
+            && action_obj.is_some_and(|a| is_slot_open_action_for_slot(a, slot as usize));
 
         let slot_role = if !supports_task_role {
             KeycapRole::ActionKey
@@ -1501,7 +1495,7 @@ impl ProjectionInputs<'_> {
         let top_six_bound_as_session_keys = (0..6u32).all(|slot| {
             resolve_indexed_slot(doc, &indexed_controls, slot)
                 .1
-                .is_some_and(|a| is_session_slot_action(a, slot as usize))
+                .is_some_and(|a| is_slot_open_action_for_slot(a, slot as usize))
         });
 
         let binding_ids = ["AG00", "AG01", "AG02", "AG03", "AG04", "AG05"];
@@ -1523,7 +1517,7 @@ impl ProjectionInputs<'_> {
             let is_working_animated = kind == FourAppSessionKind::Working;
             let is_bound_to_top_key = resolve_indexed_slot(doc, &indexed_controls, idx as u32)
                 .1
-                .is_some_and(|a| is_session_slot_action(a, idx));
+                .is_some_and(|a| is_slot_open_action_for_slot(a, idx));
             let led_color_hex = if is_lighting_protected || !self.lighting_settings.lighting_enabled
             {
                 "#000000".to_string()
@@ -2833,7 +2827,7 @@ fn localize_editor_modal_in_place(
     }
 }
 
-fn is_session_slot_action(action: &Action, slot_idx: usize) -> bool {
+pub(super) fn is_slot_open_action_for_slot(action: &Action, slot_idx: usize) -> bool {
     const SLOT_OPEN_IDS: [&str; 6] = [
         "slot-open-0",
         "slot-open-1",
