@@ -158,102 +158,167 @@ impl WorkbenchStore {
         if self.config.isolated {
             return;
         }
-        let tx = self.hardware_event_tx.clone();
-        let beats = self.live_heartbeats.clone();
-        let foreground = self.shared_foreground_bundle_id();
-        let epoch_source = Arc::clone(&self.lifecycle_epoch);
-        let live_source = Arc::clone(&self.live_session_source);
-        std::thread::spawn(move || {
-            let mut seen_running_ids = BTreeSet::new();
-            let mut completed_transition_watermarks = BTreeMap::new();
-            let mut liveness = AntigravityLivenessTracker::new();
-            let mut ag_cache = AntigravityPollCache::default();
-            let mut codex_cache = mi_macos::CodexObservationCache::new();
-            let mut ag_emitter = LiveCatalogEmitter::default();
-            let mut codex_emitter = LiveCatalogEmitter::default();
-            loop {
-                if tx.is_closed() {
-                    break;
-                }
-                mi_macos::perf::inc_poller_ticks();
-                let source_gen = {
-                    let (lock, _) = &*live_source;
-                    lock.lock().unwrap().generation
-                };
-                let epoch = epoch_source.load(Ordering::Acquire);
-                let bundle = foreground.read().unwrap_or_else(|e| e.into_inner()).clone();
-                let check_ag_focus = bundle
-                    .as_deref()
-                    .is_none_or(|id| id.eq_ignore_ascii_case("com.google.antigravity"));
-                let ag_update = poll_antigravity_daemon_candidates_with_liveness_cached(
-                    &mut seen_running_ids,
-                    &mut completed_transition_watermarks,
-                    &mut liveness,
-                    &mut ag_cache,
-                    check_ag_focus,
-                );
-                let ag_active = match ag_update {
-                    AntigravityPollUpdate::Replace(ag_catalog) => {
-                        let Ok(emission) = ag_emitter.publish(
-                            &tx,
-                            &beats,
-                            LiveSessionSource::Antigravity,
-                            epoch,
-                            ag_catalog,
-                            liveness.disconnect.is_none(),
-                        ) else {
-                            break;
-                        };
-                        emission.ag_needs_fast_poll(ag_emitter.last_catalog.as_ref())
+        let ag_tx = self.hardware_event_tx.clone();
+        let ag_beats = self.live_heartbeats.clone();
+        let ag_foreground = self.shared_foreground_bundle_id();
+        let ag_epoch_source = Arc::clone(&self.lifecycle_epoch);
+        let ag_live_source = Arc::clone(&self.live_session_source);
+        let _ = std::thread::Builder::new()
+            .name("mi-ag-poller".to_string())
+            .spawn(move || {
+                let mut seen_running_ids = BTreeSet::new();
+                let mut completed_transition_watermarks = BTreeMap::new();
+                let mut liveness = AntigravityLivenessTracker::new();
+                let mut ag_cache = AntigravityPollCache::default();
+                let mut ag_emitter = LiveCatalogEmitter::default();
+                loop {
+                    if ag_tx.is_closed() {
+                        break;
                     }
-                    AntigravityPollUpdate::KeepExisting => true,
-                };
-                let codex_frontmost = bundle.as_deref().map_or_else(
-                    || mi_macos::is_bundle_frontmost("com.openai.codex"),
-                    |id| id.eq_ignore_ascii_case("com.openai.codex"),
-                );
-                let codex_catalog =
-                    poll_codex_session_candidates_cached(&mut codex_cache, codex_frontmost);
-                let codex_active =
-                    catalog_has_active_candidates(codex_catalog.as_ref(), codex_frontmost);
-                if codex_emitter
-                    .publish(
-                        &tx,
-                        &beats,
-                        LiveSessionSource::Codex,
-                        epoch,
-                        codex_catalog,
-                        true,
-                    )
-                    .is_err()
-                {
-                    break;
+                    mi_macos::perf::inc_poller_ticks();
+                    let source_gen = {
+                        let (lock, _) = &*ag_live_source;
+                        lock.lock().unwrap().generation
+                    };
+                    let epoch = ag_epoch_source.load(Ordering::Acquire);
+                    let bundle = ag_foreground
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    let check_ag_focus = bundle
+                        .as_deref()
+                        .is_none_or(|id| id.eq_ignore_ascii_case("com.google.antigravity"));
+                    let poll_started = Instant::now();
+                    let ag_update = poll_antigravity_daemon_candidates_with_liveness_cached(
+                        &mut seen_running_ids,
+                        &mut completed_transition_watermarks,
+                        &mut liveness,
+                        &mut ag_cache,
+                        check_ag_focus,
+                    );
+                    let poll_elapsed = poll_started.elapsed();
+                    let ag_active = match ag_update {
+                        AntigravityPollUpdate::Replace(ag_catalog) => {
+                            let Ok(emission) = ag_emitter.publish(
+                                &ag_tx,
+                                &ag_beats,
+                                LiveSessionSource::Antigravity,
+                                epoch,
+                                ag_catalog,
+                                liveness.disconnect.is_none(),
+                            ) else {
+                                break;
+                            };
+                            emission.ag_needs_fast_poll(ag_emitter.last_catalog.as_ref())
+                        }
+                        AntigravityPollUpdate::KeepExisting => true,
+                    };
+                    if ag_tx.is_closed() {
+                        break;
+                    }
+                    let wait_duration = antigravity_poller_wait_interval(
+                        ag_active,
+                        liveness.consecutive_failures(),
+                        poll_elapsed,
+                    );
+                    let (lock, cvar) = &*ag_live_source;
+                    let guard = lock.lock().unwrap();
+                    if guard.generation == source_gen && !ag_tx.is_closed() {
+                        let _ = cvar.wait_timeout(guard, wait_duration);
+                    }
                 }
-                if tx.is_closed() {
-                    break;
+            });
+
+        let codex_tx = self.hardware_event_tx.clone();
+        let codex_beats = self.live_heartbeats.clone();
+        let codex_foreground = self.shared_foreground_bundle_id();
+        let codex_epoch_source = Arc::clone(&self.lifecycle_epoch);
+        let codex_live_source = Arc::clone(&self.live_session_source);
+        let _ = std::thread::Builder::new()
+            .name("mi-codex-poller".to_string())
+            .spawn(move || {
+                let mut codex_cache = mi_macos::CodexObservationCache::new();
+                let mut codex_emitter = LiveCatalogEmitter::default();
+                loop {
+                    if codex_tx.is_closed() {
+                        break;
+                    }
+                    let source_gen = {
+                        let (lock, _) = &*codex_live_source;
+                        lock.lock().unwrap().generation
+                    };
+                    let epoch = codex_epoch_source.load(Ordering::Acquire);
+                    let bundle = codex_foreground
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    let codex_frontmost = bundle.as_deref().map_or_else(
+                        || mi_macos::is_bundle_frontmost("com.openai.codex"),
+                        |id| id.eq_ignore_ascii_case("com.openai.codex"),
+                    );
+                    let codex_catalog =
+                        poll_codex_session_candidates_cached(&mut codex_cache, codex_frontmost);
+                    let codex_active =
+                        catalog_has_active_candidates(codex_catalog.as_ref(), codex_frontmost);
+                    if codex_emitter
+                        .publish(
+                            &codex_tx,
+                            &codex_beats,
+                            LiveSessionSource::Codex,
+                            epoch,
+                            codex_catalog,
+                            true,
+                        )
+                        .is_err()
+                    {
+                        break;
+                    }
+                    if codex_tx.is_closed() {
+                        break;
+                    }
+                    let wait_duration = live_poller_wait_interval(false, codex_active);
+                    let (lock, cvar) = &*codex_live_source;
+                    let guard = lock.lock().unwrap();
+                    if guard.generation == source_gen && !codex_tx.is_closed() {
+                        let _ = cvar.wait_timeout(guard, wait_duration);
+                    }
                 }
-                let wait_duration = live_poller_wait_interval(
-                    ag_active || liveness.disconnect.is_some(),
-                    codex_active,
-                );
-                let (lock, cvar) = &*live_source;
-                let guard = lock.lock().unwrap();
-                if guard.generation == source_gen && !tx.is_closed() {
-                    let _ = cvar.wait_timeout(guard, wait_duration);
-                }
-            }
-        });
+            });
     }
 }
 
 const LIVE_POLLER_ACTIVE_INTERVAL: Duration = Duration::from_millis(1500);
 const LIVE_POLLER_IDLE_INTERVAL: Duration = Duration::from_millis(4000);
+const ANTIGRAVITY_SLOW_POLL_THRESHOLD: Duration = Duration::from_secs(2);
+const ANTIGRAVITY_SLOW_POLL_MAX_INTERVAL: Duration = Duration::from_secs(15);
 
 pub(super) fn live_poller_wait_interval(ag_active: bool, codex_active: bool) -> Duration {
     if ag_active || codex_active {
         LIVE_POLLER_ACTIVE_INTERVAL
     } else {
         LIVE_POLLER_IDLE_INTERVAL
+    }
+}
+
+pub(super) fn antigravity_poller_wait_interval(
+    ag_active: bool,
+    disconnect_failures: u32,
+    last_poll_elapsed: Duration,
+) -> Duration {
+    if disconnect_failures > 0 {
+        return match disconnect_failures {
+            1 => Duration::from_secs(3),
+            2 => Duration::from_secs(5),
+            3 => Duration::from_secs(15),
+            _ => Duration::from_secs(30),
+        };
+    }
+    let base = live_poller_wait_interval(ag_active, false);
+    if last_poll_elapsed > ANTIGRAVITY_SLOW_POLL_THRESHOLD {
+        base.max(last_poll_elapsed.saturating_mul(2))
+            .min(ANTIGRAVITY_SLOW_POLL_MAX_INTERVAL)
+    } else {
+        base
     }
 }
 
@@ -353,7 +418,9 @@ impl LiveCatalogEmitter {
 pub(super) const ANTIGRAVITY_HUB_MAX_BYTES: usize = 65_536;
 #[cfg(not(test))]
 const ANTIGRAVITY_HUB_MAX_BYTES: usize = 65_536;
-const MAX_ANTIGRAVITY_HTTP_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_ANTIGRAVITY_HTTP_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+const ANTIGRAVITY_HTTP_READ_TIMEOUT: Duration = Duration::from_secs(2);
+const ANTIGRAVITY_HTTP_DEADLINE: Duration = Duration::from_secs(15);
 
 #[cfg(unix)]
 fn current_uid() -> u32 {
@@ -413,11 +480,18 @@ pub(super) struct AntigravityPollCache {
     cached_hub_identity: Option<HubFileIdentity>,
     cached_hub: Option<ParsedAntigravityHub>,
     last_instance: Option<AntigravityInstance>,
-    last_raw_body: Vec<u8>,
+    last_body_fingerprint: Option<(usize, u64)>,
     focus: mi_macos::native_ax::AntigravityFocus,
     confirmed: BTreeMap<String, String>,
     last_ack: Option<(NavigationPlace, String)>,
     last_classified: Option<ClassifiedAntigravityTrajectories>,
+}
+
+fn body_fingerprint(bytes: &[u8]) -> (usize, u64) {
+    use std::hash::Hasher;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    hasher.write(bytes);
+    (bytes.len(), hasher.finish())
 }
 
 impl AntigravityPollCache {
@@ -580,24 +654,22 @@ impl AntigravityPollCache {
         seen_running_ids: &mut BTreeSet<String>,
         completed_transition_watermarks: &mut BTreeMap<String, String>,
     ) -> Option<ClassifiedAntigravityTrajectories> {
+        let fingerprint = body_fingerprint(body_bytes);
         if self.last_instance.as_ref() == Some(instance)
-            && self.last_raw_body.as_slice() == body_bytes
+            && self.last_body_fingerprint == Some(fingerprint)
         {
             if let Some(cached) = self.last_classified.as_ref() {
                 return Some(cached.clone());
             }
         }
-        let parsed: Value = serde_json::from_slice(body_bytes).ok()?;
-        let summaries = parsed.get("trajectorySummaries")?.as_object()?;
-        let classified = classify_antigravity_trajectory_summaries(
-            summaries,
+        let classified = parse_and_classify_antigravity_trajectories(
+            body_bytes,
             None,
             seen_running_ids,
             completed_transition_watermarks,
-        );
+        )?;
         self.last_instance = Some(instance.clone());
-        self.last_raw_body.clear();
-        self.last_raw_body.extend_from_slice(body_bytes);
+        self.last_body_fingerprint = Some(fingerprint);
         self.confirmed = classified
             .0
             .iter()
@@ -785,151 +857,849 @@ fn sort_ag_candidates(candidates: &mut [FourAppLiveCandidate]) {
     });
 }
 
-pub(crate) fn classify_antigravity_trajectory_summaries(
-    summaries: &serde_json::Map<String, Value>,
+mod typed_trajectories {
+    use serde::de::{
+        self, DeserializeOwned, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor,
+    };
+    use serde::{Deserialize, Deserializer};
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::fmt;
+    use std::marker::PhantomData;
+
+    fn drain_seq<'de, A: SeqAccess<'de>>(mut seq: A) -> Result<(), A::Error> {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(())
+    }
+
+    fn drain_map<'de, A: MapAccess<'de>>(mut map: A) -> Result<(), A::Error> {
+        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+        Ok(())
+    }
+
+    fn de_opt_bool<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<bool>, D::Error> {
+        struct OptBoolVisitor;
+        impl<'de> Visitor<'de> for OptBoolVisitor {
+            type Value = Option<bool>;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("optional bool")
+            }
+            fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(Some(v))
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_some<D2: Deserializer<'de>>(self, d: D2) -> Result<Self::Value, D2::Error> {
+                d.deserialize_any(self)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+                drain_seq(seq)?;
+                Ok(None)
+            }
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                drain_map(map)?;
+                Ok(None)
+            }
+        }
+        deserializer.deserialize_any(OptBoolVisitor)
+    }
+
+    fn de_opt_string<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<String>, D::Error> {
+        struct OptStrVisitor;
+        impl<'de> Visitor<'de> for OptStrVisitor {
+            type Value = Option<String>;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("optional string")
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(Some(v.to_owned()))
+            }
+            fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(Some(v))
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_some<D2: Deserializer<'de>>(self, d: D2) -> Result<Self::Value, D2::Error> {
+                d.deserialize_any(self)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+                drain_seq(seq)?;
+                Ok(None)
+            }
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                drain_map(map)?;
+                Ok(None)
+            }
+        }
+        deserializer.deserialize_any(OptStrVisitor)
+    }
+
+    fn de_opt_i64<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<i64>, D::Error> {
+        struct OptI64Visitor;
+        impl<'de> Visitor<'de> for OptI64Visitor {
+            type Value = Option<i64>;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("optional i64")
+            }
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(Some(v))
+            }
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(i64::try_from(v).ok())
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_some<D2: Deserializer<'de>>(self, d: D2) -> Result<Self::Value, D2::Error> {
+                d.deserialize_any(self)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+                drain_seq(seq)?;
+                Ok(None)
+            }
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                drain_map(map)?;
+                Ok(None)
+            }
+        }
+        deserializer.deserialize_any(OptI64Visitor)
+    }
+
+    fn de_is_subagent<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+        struct IsSubagentVisitor;
+        impl<'de> Visitor<'de> for IsSubagentVisitor {
+            type Value = bool;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("bool or string subagent marker")
+            }
+            fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(v)
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(v.eq_ignore_ascii_case("true"))
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(false)
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(false)
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(false)
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(false)
+            }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(false)
+            }
+            fn visit_some<D2: Deserializer<'de>>(self, d: D2) -> Result<Self::Value, D2::Error> {
+                d.deserialize_any(self)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+                drain_seq(seq)?;
+                Ok(false)
+            }
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                drain_map(map)?;
+                Ok(false)
+            }
+        }
+        deserializer.deserialize_any(IsSubagentVisitor)
+    }
+
+    fn de_non_empty_array<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+        struct NonEmptyArrayVisitor;
+        impl<'de> Visitor<'de> for NonEmptyArrayVisitor {
+            type Value = bool;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("optional array")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut non_empty = false;
+                while seq.next_element::<IgnoredAny>()?.is_some() {
+                    non_empty = true;
+                }
+                Ok(non_empty)
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(false)
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(false)
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(false)
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(false)
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(false)
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(false)
+            }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(false)
+            }
+            fn visit_some<D2: Deserializer<'de>>(self, d: D2) -> Result<Self::Value, D2::Error> {
+                d.deserialize_any(self)
+            }
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                drain_map(map)?;
+                Ok(false)
+            }
+        }
+        deserializer.deserialize_any(NonEmptyArrayVisitor)
+    }
+
+    fn de_present_non_null<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+        Ok(Option::<IgnoredAny>::deserialize(deserializer)?.is_some())
+    }
+
+    fn de_opt_object<'de, D: Deserializer<'de>, T: DeserializeOwned>(
+        deserializer: D,
+    ) -> Result<Option<T>, D::Error> {
+        struct OptObjVisitor<T>(PhantomData<T>);
+        impl<'de, T: DeserializeOwned> Visitor<'de> for OptObjVisitor<T> {
+            type Value = Option<T>;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("optional object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                T::deserialize(de::value::MapAccessDeserializer::new(map)).map(Some)
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_some<D2: Deserializer<'de>>(self, d: D2) -> Result<Self::Value, D2::Error> {
+                d.deserialize_any(self)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+                drain_seq(seq)?;
+                Ok(None)
+            }
+        }
+        deserializer.deserialize_any(OptObjVisitor(PhantomData))
+    }
+
+    #[derive(Debug, Default)]
+    pub(super) enum FieldList<T> {
+        #[default]
+        Missing,
+        Valid(Vec<T>),
+        Invalid,
+    }
+
+    impl<'de, T: DeserializeOwned> Deserialize<'de> for FieldList<T> {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct ListVisitor<T>(PhantomData<T>);
+            impl<'de, T: DeserializeOwned> Visitor<'de> for ListVisitor<T> {
+                type Value = FieldList<T>;
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("array or invalid non-array field")
+                }
+                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                    let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+                    while let Some(item) = seq.next_element::<T>()? {
+                        out.push(item);
+                    }
+                    Ok(FieldList::Valid(out))
+                }
+                fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                    Ok(FieldList::Invalid)
+                }
+                fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                    Ok(FieldList::Invalid)
+                }
+                fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                    Ok(FieldList::Invalid)
+                }
+                fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                    Ok(FieldList::Invalid)
+                }
+                fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                    Ok(FieldList::Invalid)
+                }
+                fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                    Ok(FieldList::Invalid)
+                }
+                fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                    Ok(FieldList::Invalid)
+                }
+                fn visit_some<D2: Deserializer<'de>>(
+                    self,
+                    d: D2,
+                ) -> Result<Self::Value, D2::Error> {
+                    d.deserialize_any(self)
+                }
+                fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                    drain_map(map)?;
+                    Ok(FieldList::Invalid)
+                }
+            }
+            deserializer.deserialize_any(ListVisitor(PhantomData))
+        }
+    }
+
+    #[derive(Debug, Default)]
+    pub(super) struct LenientOptString(pub(super) Option<String>);
+
+    impl<'de> Deserialize<'de> for LenientOptString {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            de_opt_string(deserializer).map(Self)
+        }
+    }
+
+    #[derive(Debug, Default, Deserialize)]
+    struct RawWorkspaceEntry {
+        #[serde(
+            default,
+            rename = "workspaceFolderAbsolutePath",
+            deserialize_with = "de_opt_string"
+        )]
+        workspace_folder_absolute_path: Option<String>,
+        #[serde(
+            default,
+            rename = "workspaceFolderAbsoluteUri",
+            deserialize_with = "de_opt_string"
+        )]
+        workspace_folder_absolute_uri: Option<String>,
+    }
+
+    #[derive(Debug, Default)]
+    pub(super) struct AgWorkspaceEntry {
+        pub(super) workspace_folder_absolute_path: Option<String>,
+        pub(super) workspace_folder_absolute_uri: Option<String>,
+    }
+
+    impl<'de> Deserialize<'de> for AgWorkspaceEntry {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            let raw: Option<RawWorkspaceEntry> = de_opt_object(deserializer)?;
+            Ok(match raw {
+                Some(entry) => Self {
+                    workspace_folder_absolute_path: entry.workspace_folder_absolute_path,
+                    workspace_folder_absolute_uri: entry.workspace_folder_absolute_uri,
+                },
+                None => Self::default(),
+            })
+        }
+    }
+
+    #[derive(Debug, Default, Deserialize)]
+    pub(super) struct AgAnnotations {
+        #[serde(default, deserialize_with = "de_opt_bool")]
+        pub(super) archived: Option<bool>,
+        #[serde(
+            default,
+            rename = "antigravity.isSubagent",
+            deserialize_with = "de_is_subagent"
+        )]
+        pub(super) is_subagent: bool,
+        #[serde(default, deserialize_with = "de_opt_string")]
+        pub(super) title: Option<String>,
+        #[serde(
+            default,
+            rename = "lastUserViewTime",
+            deserialize_with = "de_opt_string"
+        )]
+        pub(super) last_user_view_time: Option<String>,
+        #[serde(default, rename = "markedAsUnread", deserialize_with = "de_opt_bool")]
+        pub(super) marked_as_unread: Option<bool>,
+    }
+
+    #[derive(Debug, Default, Deserialize)]
+    pub(super) struct AgSourceMetadata {
+        #[serde(
+            default,
+            rename = "hideFromConversationList",
+            deserialize_with = "de_opt_bool"
+        )]
+        pub(super) hide_from_conversation_list: Option<bool>,
+    }
+
+    #[derive(Debug, Default, Deserialize)]
+    pub(super) struct AgTrajectoryMetadata {
+        #[serde(
+            default,
+            rename = "parentConversationId",
+            deserialize_with = "de_opt_string"
+        )]
+        pub(super) parent_conversation_id: Option<String>,
+        #[serde(
+            default,
+            rename = "subagentSpec",
+            deserialize_with = "de_present_non_null"
+        )]
+        pub(super) has_subagent_spec: bool,
+        #[serde(default, rename = "isBattleModeFork", deserialize_with = "de_opt_bool")]
+        pub(super) is_battle_mode_fork: Option<bool>,
+        #[serde(default, rename = "nestingDepth", deserialize_with = "de_opt_i64")]
+        pub(super) nesting_depth: Option<i64>,
+        #[serde(default, rename = "sourceMetadata", deserialize_with = "de_opt_object")]
+        pub(super) source_metadata: Option<AgSourceMetadata>,
+        #[serde(default, rename = "trajectoryType", deserialize_with = "de_opt_string")]
+        pub(super) trajectory_type: Option<String>,
+        #[serde(default, rename = "projectId", deserialize_with = "de_opt_string")]
+        pub(super) project_id: Option<String>,
+        #[serde(default)]
+        pub(super) workspaces: FieldList<AgWorkspaceEntry>,
+        #[serde(default, rename = "workspaceUris")]
+        pub(super) workspace_uris: FieldList<LenientOptString>,
+    }
+
+    #[derive(Debug, Default, Deserialize)]
+    pub(super) struct AgTrajectorySummary {
+        #[serde(default, deserialize_with = "de_opt_object")]
+        pub(super) annotations: Option<AgAnnotations>,
+        #[serde(
+            default,
+            rename = "trajectoryMetadata",
+            deserialize_with = "de_opt_object"
+        )]
+        pub(super) trajectory_metadata: Option<AgTrajectoryMetadata>,
+        #[serde(default, deserialize_with = "de_opt_bool")]
+        pub(super) killed: Option<bool>,
+        #[serde(
+            default,
+            rename = "waitingSteps",
+            deserialize_with = "de_non_empty_array"
+        )]
+        pub(super) waiting_steps: bool,
+        #[serde(default, deserialize_with = "de_opt_string")]
+        pub(super) status: Option<String>,
+        #[serde(default, rename = "trajectoryType", deserialize_with = "de_opt_string")]
+        pub(super) trajectory_type: Option<String>,
+        #[serde(default, deserialize_with = "de_opt_string")]
+        pub(super) summary: Option<String>,
+        #[serde(
+            default,
+            rename = "lastUserInputTime",
+            deserialize_with = "de_opt_string"
+        )]
+        pub(super) last_user_input_time: Option<String>,
+        #[serde(
+            default,
+            rename = "lastModifiedTime",
+            deserialize_with = "de_opt_string"
+        )]
+        pub(super) last_modified_time: Option<String>,
+        #[serde(default, rename = "createdTime", deserialize_with = "de_opt_string")]
+        pub(super) created_time: Option<String>,
+        #[serde(
+            default,
+            rename = "latestExecutorTerminationReason",
+            deserialize_with = "de_opt_string"
+        )]
+        pub(super) latest_executor_termination_reason: Option<String>,
+        #[serde(
+            default,
+            rename = "terminationReason",
+            deserialize_with = "de_opt_string"
+        )]
+        pub(super) termination_reason: Option<String>,
+        #[serde(
+            default,
+            rename = "hasRunningSubagents",
+            deserialize_with = "de_opt_bool"
+        )]
+        pub(super) has_running_subagents: Option<bool>,
+        #[serde(default, rename = "notFullyIdle", deserialize_with = "de_opt_bool")]
+        pub(super) not_fully_idle: Option<bool>,
+        #[serde(default, deserialize_with = "de_opt_bool")]
+        pub(super) errored: Option<bool>,
+        #[serde(default)]
+        pub(super) workspaces: FieldList<AgWorkspaceEntry>,
+    }
+
+    impl AgTrajectorySummary {
+        pub(super) fn workspace_path(&self) -> Option<String> {
+            let mut workspaces = BTreeSet::new();
+            for source in [
+                &self.workspaces,
+                self.trajectory_metadata
+                    .as_ref()
+                    .map_or(&FieldList::Missing, |m| &m.workspaces),
+            ] {
+                match source {
+                    FieldList::Missing => {}
+                    FieldList::Invalid => return None,
+                    FieldList::Valid(items) => {
+                        for entry in items {
+                            let mut had_field = false;
+                            for raw in [
+                                entry.workspace_folder_absolute_path.as_deref(),
+                                entry.workspace_folder_absolute_uri.as_deref(),
+                            ]
+                            .into_iter()
+                            .flatten()
+                            {
+                                had_field = true;
+                                workspaces.insert(
+                                    super::session_navigation::normalize_workspace_path(raw)?,
+                                );
+                            }
+                            if !had_field {
+                                return None;
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(meta) = &self.trajectory_metadata {
+                match &meta.workspace_uris {
+                    FieldList::Missing => {}
+                    FieldList::Invalid => return None,
+                    FieldList::Valid(uris) => {
+                        for uri in uris {
+                            let raw = uri.0.as_deref()?;
+                            workspaces
+                                .insert(super::session_navigation::normalize_workspace_path(raw)?);
+                        }
+                    }
+                }
+            }
+            if workspaces.len() == 1 {
+                workspaces.into_iter().next()
+            } else {
+                None
+            }
+        }
+    }
+
+    struct LenientSummaryObject(Option<AgTrajectorySummary>);
+
+    impl<'de> Deserialize<'de> for LenientSummaryObject {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            de_opt_object(deserializer).map(Self)
+        }
+    }
+
+    #[derive(Debug, Default)]
+    pub(super) struct StreamedTrajectories {
+        pub(super) parent_map: BTreeMap<String, String>,
+        pub(super) waiting_sources: Vec<String>,
+        pub(super) top_level: Vec<(String, AgTrajectorySummary)>,
+    }
+
+    struct SummariesMapSeed<'a> {
+        seen_running_ids: &'a mut BTreeSet<String>,
+        completed_transition_watermarks: &'a mut BTreeMap<String, String>,
+    }
+
+    impl<'de> DeserializeSeed<'de> for SummariesMapSeed<'_> {
+        type Value = Option<StreamedTrajectories>;
+
+        fn deserialize<D: Deserializer<'de>>(
+            self,
+            deserializer: D,
+        ) -> Result<Self::Value, D::Error> {
+            deserializer.deserialize_any(self)
+        }
+    }
+
+    impl<'de> Visitor<'de> for SummariesMapSeed<'_> {
+        type Value = Option<StreamedTrajectories>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("trajectorySummaries map")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut out = StreamedTrajectories::default();
+            while let Some((cid, LenientSummaryObject(entry))) =
+                map.next_entry::<String, LenientSummaryObject>()?
+            {
+                let Some(item) = entry else {
+                    continue;
+                };
+                let archived = item.annotations.as_ref().and_then(|a| a.archived) == Some(true);
+                let killed = item.killed.unwrap_or(false);
+                let parent_id = item
+                    .trajectory_metadata
+                    .as_ref()
+                    .and_then(|m| m.parent_conversation_id.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if !archived && !killed {
+                    if let Some(pid) = parent_id {
+                        out.parent_map.insert(cid.clone(), pid.to_owned());
+                    }
+                    let status_str = item.status.as_deref().unwrap_or("CASCADE_RUN_STATUS_IDLE");
+                    if item.waiting_steps
+                        || matches!(
+                            status_str,
+                            "CASCADE_RUN_STATUS_WAITING_FOR_USER_INPUT"
+                                | "CASCADE_RUN_STATUS_WAITING_FOR_PERMISSION"
+                        )
+                    {
+                        out.waiting_sources.push(cid.clone());
+                    }
+                }
+                let is_subagent_ann = item.annotations.as_ref().is_some_and(|a| a.is_subagent);
+                let hidden_meta = item.trajectory_metadata.as_ref().is_some_and(|m| {
+                    parent_id.is_some()
+                        || m.has_subagent_spec
+                        || m.is_battle_mode_fork == Some(true)
+                        || m.nesting_depth.is_some_and(|d| d > 0)
+                        || m.source_metadata
+                            .as_ref()
+                            .and_then(|sm| sm.hide_from_conversation_list)
+                            == Some(true)
+                });
+                let trajectory_type = item
+                    .trajectory_type
+                    .as_deref()
+                    .or_else(|| {
+                        item.trajectory_metadata
+                            .as_ref()
+                            .and_then(|m| m.trajectory_type.as_deref())
+                    })
+                    .unwrap_or_default();
+                let side_or_commit = trajectory_type.ends_with("SIDE_QUESTION")
+                    || trajectory_type.ends_with("COMMIT_MESSAGE_GENERATION");
+                if archived || is_subagent_ann || hidden_meta || side_or_commit {
+                    self.seen_running_ids.remove(&cid);
+                    self.completed_transition_watermarks.remove(&cid);
+                    continue;
+                }
+                out.top_level.push((cid, item));
+            }
+            Ok(Some(out))
+        }
+
+        fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_some<D2: Deserializer<'de>>(self, d: D2) -> Result<Self::Value, D2::Error> {
+            d.deserialize_any(self)
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+            drain_seq(seq)?;
+            Ok(None)
+        }
+    }
+
+    pub(super) struct ResponseSeed<'a> {
+        pub(super) seen_running_ids: &'a mut BTreeSet<String>,
+        pub(super) completed_transition_watermarks: &'a mut BTreeMap<String, String>,
+    }
+
+    impl<'de> DeserializeSeed<'de> for ResponseSeed<'_> {
+        type Value = Option<StreamedTrajectories>;
+
+        fn deserialize<D: Deserializer<'de>>(
+            self,
+            deserializer: D,
+        ) -> Result<Self::Value, D::Error> {
+            deserializer.deserialize_any(self)
+        }
+    }
+
+    impl<'de> Visitor<'de> for ResponseSeed<'_> {
+        type Value = Option<StreamedTrajectories>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("Antigravity trajectories response object")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut result = None;
+            while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                if key == "trajectorySummaries" {
+                    result = map.next_value_seed(SummariesMapSeed {
+                        seen_running_ids: self.seen_running_ids,
+                        completed_transition_watermarks: self.completed_transition_watermarks,
+                    })?;
+                } else {
+                    let _: IgnoredAny = map.next_value()?;
+                }
+            }
+            Ok(result)
+        }
+
+        fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_some<D2: Deserializer<'de>>(self, d: D2) -> Result<Self::Value, D2::Error> {
+            d.deserialize_any(self)
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+            drain_seq(seq)?;
+            Ok(None)
+        }
+    }
+}
+
+pub(super) fn parse_and_classify_antigravity_trajectories(
+    body_bytes: &[u8],
+    active_frontmost_cid: Option<&str>,
+    seen_running_ids: &mut BTreeSet<String>,
+    completed_transition_watermarks: &mut BTreeMap<String, String>,
+) -> Option<ClassifiedAntigravityTrajectories> {
+    use serde::de::DeserializeSeed;
+    let mut de = serde_json::Deserializer::from_slice(body_bytes);
+    let streamed = typed_trajectories::ResponseSeed {
+        seen_running_ids,
+        completed_transition_watermarks,
+    }
+    .deserialize(&mut de)
+    .ok()??;
+    de.end().ok()?;
+    Some(classify_streamed_antigravity_trajectories(
+        streamed,
+        active_frontmost_cid,
+        seen_running_ids,
+        completed_transition_watermarks,
+    ))
+}
+
+fn classify_streamed_antigravity_trajectories(
+    streamed: typed_trajectories::StreamedTrajectories,
     active_frontmost_cid: Option<&str>,
     seen_running_ids: &mut BTreeSet<String>,
     completed_transition_watermarks: &mut BTreeMap<String, String>,
 ) -> ClassifiedAntigravityTrajectories {
-    let mut parent_map: BTreeMap<&str, &str> = BTreeMap::new();
-    let mut waiting_sources: Vec<&str> = Vec::new();
-    for (cid, item) in summaries {
-        let Some(obj) = item.as_object() else {
-            continue;
-        };
-        let ann = obj.get("annotations").and_then(Value::as_object);
-        if ann.and_then(|a| a.get("archived")).and_then(Value::as_bool) == Some(true) {
-            continue;
-        }
-        let killed = obj.get("killed").and_then(Value::as_bool).unwrap_or(false);
-        if killed {
-            continue;
-        }
-        if let Some(parent_id) = obj
-            .get("trajectoryMetadata")
-            .and_then(Value::as_object)
-            .and_then(|m| m.get("parentConversationId"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            parent_map.insert(cid.as_str(), parent_id);
-        }
-        let waiting_steps = obj
-            .get("waitingSteps")
-            .and_then(Value::as_array)
-            .is_some_and(|a| !a.is_empty());
-        let status_str = obj
-            .get("status")
-            .and_then(Value::as_str)
-            .unwrap_or("CASCADE_RUN_STATUS_IDLE");
-        if waiting_steps
-            || matches!(
-                status_str,
-                "CASCADE_RUN_STATUS_WAITING_FOR_USER_INPUT"
-                    | "CASCADE_RUN_STATUS_WAITING_FOR_PERMISSION"
-            )
-        {
-            waiting_sources.push(cid.as_str());
-        }
-    }
-
     let mut descendant_waiting_cids: BTreeSet<String> = BTreeSet::new();
-    for start_cid in waiting_sources {
+    for start_cid in &streamed.waiting_sources {
         let mut visited = BTreeSet::new();
-        visited.insert(start_cid);
-        let mut current = start_cid;
+        visited.insert(start_cid.as_str());
+        let mut current = start_cid.as_str();
         for _ in 0..8 {
-            let Some(&parent) = parent_map.get(current) else {
+            let Some(parent) = streamed.parent_map.get(current) else {
                 break;
             };
-            if !visited.insert(parent) {
+            if !visited.insert(parent.as_str()) {
                 break;
             }
-            descendant_waiting_cids.insert(parent.to_string());
-            current = parent;
+            descendant_waiting_cids.insert(parent.clone());
+            current = parent.as_str();
         }
     }
 
     let mut candidates = Vec::new();
     let mut project_ids = BTreeMap::new();
     let mut frontmost_acknowledged = None;
-    for (cid, item) in summaries {
-        let Some(obj) = item.as_object() else {
-            continue;
-        };
-        let ann = obj.get("annotations").and_then(Value::as_object);
-        let meta = obj.get("trajectoryMetadata").and_then(Value::as_object);
-        if ann.and_then(|a| a.get("archived")).and_then(Value::as_bool) == Some(true)
-            || ann
-                .and_then(|a| a.get("antigravity.isSubagent"))
-                .is_some_and(|v| {
-                    v.as_bool() == Some(true)
-                        || v.as_str().is_some_and(|s| s.eq_ignore_ascii_case("true"))
-                })
-        {
-            seen_running_ids.remove(cid);
-            completed_transition_watermarks.remove(cid);
-            continue;
-        }
-        if let Some(m) = meta {
-            if m.get("parentConversationId")
-                .and_then(Value::as_str)
-                .is_some_and(|s| !s.trim().is_empty())
-                || m.get("subagentSpec").is_some_and(|v| !v.is_null())
-                || m.get("isBattleModeFork").and_then(Value::as_bool) == Some(true)
-                || m.get("nestingDepth")
-                    .and_then(Value::as_i64)
-                    .is_some_and(|d| d > 0)
-                || m.get("sourceMetadata")
-                    .and_then(Value::as_object)
-                    .and_then(|sm| sm.get("hideFromConversationList"))
-                    .and_then(Value::as_bool)
-                    == Some(true)
-            {
-                seen_running_ids.remove(cid);
-                completed_transition_watermarks.remove(cid);
-                continue;
-            }
-        }
-        let trajectory_type = obj
-            .get("trajectoryType")
-            .and_then(Value::as_str)
-            .or_else(|| {
-                meta.and_then(|m| m.get("trajectoryType"))
-                    .and_then(Value::as_str)
-            })
-            .unwrap_or_default();
-        if trajectory_type.ends_with("SIDE_QUESTION")
-            || trajectory_type.ends_with("COMMIT_MESSAGE_GENERATION")
-        {
-            seen_running_ids.remove(cid);
-            completed_transition_watermarks.remove(cid);
-            continue;
-        }
-        let summary_str = obj
-            .get("summary")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .trim();
+    for (cid, item) in streamed.top_level {
+        let ann = item.annotations.as_ref();
+        let meta = item.trajectory_metadata.as_ref();
+        let summary_str = item.summary.as_deref().unwrap_or_default().trim();
         let title_str = ann
-            .and_then(|a| a.get("title"))
-            .and_then(Value::as_str)
+            .and_then(|a| a.title.as_deref())
             .unwrap_or_default()
             .trim();
-        let has_user_input = obj
-            .get("lastUserInputTime")
-            .and_then(Value::as_str)
+        let has_user_input = item
+            .last_user_input_time
+            .as_deref()
             .is_some_and(|s| !s.is_empty());
         if summary_str.is_empty() && title_str.is_empty() && !has_user_input {
             continue;
         }
-        let Some(workspace_path) = session_navigation::workspace_from_summary(item) else {
+        let Some(workspace_path) = item.workspace_path() else {
             continue;
         };
         if let Some(pid_str) = meta
-            .and_then(|m| m.get("projectId"))
-            .and_then(Value::as_str)
+            .and_then(|m| m.project_id.as_deref())
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
@@ -943,42 +1713,26 @@ pub(crate) fn classify_antigravity_trajectory_summaries(
             cid.chars().take(8).collect()
         };
 
-        let status_str = obj
-            .get("status")
-            .and_then(Value::as_str)
-            .unwrap_or("CASCADE_RUN_STATUS_IDLE");
-        let last_mod_str = obj
-            .get("lastModifiedTime")
-            .and_then(Value::as_str)
-            .or_else(|| obj.get("createdTime").and_then(Value::as_str))
+        let status_str = item.status.as_deref().unwrap_or("CASCADE_RUN_STATUS_IDLE");
+        let last_mod_str = item
+            .last_modified_time
+            .as_deref()
+            .or(item.created_time.as_deref())
             .unwrap_or_default();
         let view_str = ann
-            .and_then(|a| a.get("lastUserViewTime"))
-            .and_then(Value::as_str)
+            .and_then(|a| a.last_user_view_time.as_deref())
             .unwrap_or_default();
-        let term_str = obj
-            .get("latestExecutorTerminationReason")
-            .and_then(Value::as_str)
-            .or_else(|| obj.get("terminationReason").and_then(Value::as_str))
+        let term_str = item
+            .latest_executor_termination_reason
+            .as_deref()
+            .or(item.termination_reason.as_deref())
             .unwrap_or_default();
-        let killed = obj.get("killed").and_then(Value::as_bool).unwrap_or(false);
-        let waiting_steps = obj
-            .get("waitingSteps")
-            .and_then(Value::as_array)
-            .is_some_and(|a| !a.is_empty());
-        let has_running_subagents = obj
-            .get("hasRunningSubagents")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let not_fully_idle = obj
-            .get("notFullyIdle")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let errored = obj.get("errored").and_then(Value::as_bool).unwrap_or(false);
-        let marked_unread = ann
-            .and_then(|a| a.get("markedAsUnread"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+        let killed = item.killed.unwrap_or(false);
+        let waiting_steps = item.waiting_steps;
+        let has_running_subagents = item.has_running_subagents.unwrap_or(false);
+        let not_fully_idle = item.not_fully_idle.unwrap_or(false);
+        let errored = item.errored.unwrap_or(false);
+        let marked_unread = ann.and_then(|a| a.marked_as_unread).unwrap_or(false);
 
         let last_modified_ms = parse_iso8601_utc_ms(last_mod_str);
         let raw_view_ms = parse_iso8601_utc_ms(view_str);
@@ -1033,10 +1787,10 @@ pub(crate) fn classify_antigravity_trajectory_summaries(
                 )
                 || term_str == "ERROR"
                 || term_str.ends_with("_ERROR");
-            if seen_running_ids.remove(cid) {
+            if seen_running_ids.remove(&cid) {
                 completed_transition_watermarks.insert(cid.clone(), watermark.clone());
             }
-            let just_transitioned = completed_transition_watermarks.get(cid) == Some(&watermark);
+            let just_transitioned = completed_transition_watermarks.get(&cid) == Some(&watermark);
             let has_unviewed = marked_unread || last_modified_ms > raw_view_ms.saturating_add(500);
             if has_unviewed || just_transitioned {
                 if is_errored {
@@ -1078,11 +1832,31 @@ pub(crate) fn classify_antigravity_trajectory_summaries(
     (candidates, project_ids, frontmost_acknowledged)
 }
 
+#[cfg(test)]
+pub(crate) fn classify_antigravity_trajectory_summaries(
+    summaries: &serde_json::Map<String, Value>,
+    active_frontmost_cid: Option<&str>,
+    seen_running_ids: &mut BTreeSet<String>,
+    completed_transition_watermarks: &mut BTreeMap<String, String>,
+) -> ClassifiedAntigravityTrajectories {
+    let wrapped = serde_json::json!({ "trajectorySummaries": summaries });
+    let bytes = serde_json::to_vec(&wrapped).expect("serialize trajectory summaries");
+    parse_and_classify_antigravity_trajectories(
+        &bytes,
+        active_frontmost_cid,
+        seen_running_ids,
+        completed_transition_watermarks,
+    )
+    .expect("parse wrapped trajectory summaries")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct DisconnectEpisode {
     pid: i32,
     since: Instant,
+    since_ms: u64,
     episode: u64,
+    failures: u32,
 }
 
 #[derive(Debug)]
@@ -1107,6 +1881,10 @@ impl AntigravityLivenessTracker {
             next_disconnect_episode: 0,
             log_reader: antigravity_log::AntigravityLogTailReader::new(),
         }
+    }
+
+    pub(super) fn consecutive_failures(&self) -> u32 {
+        self.disconnect.map_or(0, |ep| ep.failures)
     }
 
     pub(crate) fn reconcile_poll_result(
@@ -1141,14 +1919,19 @@ impl AntigravityLivenessTracker {
             self.progress_by_cid.clear();
             return AntigravityPollUpdate::Replace(None);
         };
-        let active = match self.disconnect {
-            Some(ep) if ep.pid == pid => ep,
+        let active = match self.disconnect.as_mut() {
+            Some(ep) if ep.pid == pid => {
+                ep.failures = ep.failures.saturating_add(1);
+                *ep
+            }
             _ => {
                 self.next_disconnect_episode = self.next_disconnect_episode.wrapping_add(1);
                 let ep = DisconnectEpisode {
                     pid,
                     since: now_instant,
+                    since_ms: now_ms,
                     episode: self.next_disconnect_episode,
+                    failures: 1,
                 };
                 self.disconnect = Some(ep);
                 ep
@@ -1165,14 +1948,14 @@ impl AntigravityLivenessTracker {
             (
                 FourAppSessionKind::NeedsAttention,
                 "Antigravity 后台重连中".to_string(),
-                format!("正在重连 Antigravity 后台服务（{elapsed}s）"),
+                "正在重连 Antigravity 后台服务".to_string(),
                 format!("disconnect:warn:{pid}:{episode}"),
             )
         } else {
             (
                 FourAppSessionKind::Error,
                 "Antigravity 后台断连".to_string(),
-                format!("Antigravity 后台守护进程无响应已 {elapsed}s"),
+                "Antigravity 后台守护进程无响应".to_string(),
                 format!("disconnect:error:{pid}:{episode}"),
             )
         };
@@ -1189,9 +1972,9 @@ impl AntigravityLivenessTracker {
                 title,
                 phase,
                 watermark,
-                last_modified_ms: now_ms,
+                last_modified_ms: active.since_ms,
                 last_user_view_ms: 0,
-                updated_at_ms: now_ms,
+                updated_at_ms: active.since_ms,
                 status_detail: Some(status_detail),
             }],
             project_ids: BTreeMap::new(),
@@ -1363,17 +2146,17 @@ fn poll_antigravity_daemon_candidates_with_frontmost_cached(
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(2000)).ok()?;
     let _ = stream.set_write_timeout(Some(Duration::from_millis(2000)));
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+    let _ = stream.set_read_timeout(Some(ANTIGRAVITY_HTTP_READ_TIMEOUT));
     mi_macos::perf::inc_ag_http_requests();
     stream.write_all(request.as_bytes()).ok()?;
     stream.write_all(body).ok()?;
     let mut raw_resp = Vec::with_capacity(65536);
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + ANTIGRAVITY_HTTP_DEADLINE;
     loop {
         if Instant::now() >= deadline {
             return None;
         }
-        let mut chunk = [0u8; 16384];
+        let mut chunk = [0u8; 65536];
         match stream.read(&mut chunk) {
             Ok(0) => break,
             Ok(count) => {
@@ -1785,8 +2568,10 @@ mod liveness_tests {
         assert_eq!(warn_cat.candidates[0].watermark, "disconnect:warn:4242:1");
         assert_eq!(
             warn_cat.candidates[0].status_detail.as_deref(),
-            Some("正在重连 Antigravity 后台服务（5s）")
+            Some("正在重连 Antigravity 后台服务")
         );
+        assert_eq!(warn_cat.candidates[0].last_modified_ms, now_ms);
+        assert_eq!(warn_cat.candidates[0].updated_at_ms, now_ms);
 
         let AntigravityPollUpdate::Replace(Some(err_cat_1)) = tracker.reconcile_poll_result(
             None,
@@ -1801,8 +2586,10 @@ mod liveness_tests {
         assert_eq!(err_cat_1.candidates[0].watermark, "disconnect:error:4242:1");
         assert_eq!(
             err_cat_1.candidates[0].status_detail.as_deref(),
-            Some("Antigravity 后台守护进程无响应已 14s")
+            Some("Antigravity 后台守护进程无响应")
         );
+        assert_eq!(err_cat_1.candidates[0].last_modified_ms, now_ms);
+        assert_eq!(err_cat_1.candidates[0].updated_at_ms, now_ms);
 
         let healthy_cat = NavigationCatalog {
             instance: CatalogInstance::Antigravity(AntigravityInstance {
@@ -2384,5 +3171,199 @@ mod liveness_tests {
             .unwrap();
         assert_eq!(third.0.len(), 1);
         assert_eq!(third.0[0].phase, FourAppSessionKind::Working);
+    }
+
+    #[test]
+    fn typed_parser_handles_over_4mib_payload_with_subagents_and_hash_cache_reuse() {
+        let mut raw = String::with_capacity(5 * 1024 * 1024);
+        raw.push_str(r#"{"trajectorySummaries":{"#);
+        raw.push_str(
+            r#""parent-1":{"summary":"Main Task","status":"CASCADE_RUN_STATUS_RUNNING","lastModifiedTime":"2026-11-21T14:00:00Z","workspaces":[{"workspaceFolderAbsoluteUri":"file:///ws/main"}],"trajectoryMetadata":{"projectId":"proj-1"},"extraBlob":{"deep":[1,2,3]}},"#,
+        );
+        raw.push_str(
+            r#""sub-wait":{"summary":"Waiting Sub","status":"CASCADE_RUN_STATUS_IDLE","waitingSteps":[{"id":"step-1","payload":"ignored"}],"trajectoryMetadata":{"parentConversationId":"parent-1","subagentSpec":{"large":"ignored"}},"workspaces":[{"workspaceFolderAbsoluteUri":"file:///ws/main"}]},"#,
+        );
+        raw.push_str(
+            r#""unread-1":{"summary":"Unread Task","status":"CASCADE_RUN_STATUS_IDLE","lastModifiedTime":"2026-11-21T14:05:00Z","annotations":{"lastUserViewTime":"2026-11-21T14:00:00Z","markedAsUnread":true},"workspaces":[{"workspaceFolderAbsoluteUri":"file:///ws/main"}]}"#,
+        );
+        let padding = "z".repeat(2_000);
+        for i in 0..2_200usize {
+            use std::fmt::Write;
+            let _ = write!(
+                raw,
+                r#","sub-{i}":{{"summary":"Sub {i}","status":"CASCADE_RUN_STATUS_IDLE","annotations":{{"antigravity.isSubagent":"true"}},"trajectoryMetadata":{{"parentConversationId":"parent-1","nestingDepth":1,"subagentSpec":{{"blob":"{padding}"}}}},"workspaces":[{{"workspaceFolderAbsoluteUri":"file:///ws/main"}}]}}"#
+            );
+        }
+        raw.push_str("}}");
+        let bytes = raw.as_bytes();
+        assert!(
+            bytes.len() > 4 * 1024 * 1024,
+            "synthetic payload must exceed legacy 4 MiB cap, got {}",
+            bytes.len()
+        );
+        assert!(bytes.len() < MAX_ANTIGRAVITY_HTTP_RESPONSE_BYTES);
+
+        let mut cache = AntigravityPollCache::default();
+        let instance = test_instance();
+        let mut seen = BTreeSet::new();
+        let mut wms = BTreeMap::new();
+
+        let first = cache
+            .classify_or_reuse(&instance, bytes, &mut seen, &mut wms)
+            .unwrap();
+        assert_eq!(first.0.len(), 2);
+        assert_eq!(first.1.get("parent-1").map(String::as_str), Some("proj-1"));
+        let by_title: BTreeMap<&str, &FourAppLiveCandidate> =
+            first.0.iter().map(|c| (c.title.as_str(), c)).collect();
+        assert_eq!(
+            by_title["Main Task"].phase,
+            FourAppSessionKind::NeedsAttention
+        );
+        assert_eq!(
+            by_title["Main Task"].status_detail.as_deref(),
+            Some("子代理等待审批或用户输入")
+        );
+        assert_eq!(
+            by_title["Unread Task"].phase,
+            FourAppSessionKind::BlueDotCompleted
+        );
+        assert!(by_title["Unread Task"].watermark.ends_with(":unread"));
+        assert_eq!(cache.last_body_fingerprint, Some(body_fingerprint(bytes)));
+
+        let reused = cache
+            .classify_or_reuse(&instance, bytes, &mut seen, &mut wms)
+            .unwrap();
+        assert_eq!(reused.0, first.0);
+        assert_eq!(reused.1, first.1);
+    }
+
+    #[test]
+    fn disconnect_rows_freeze_semantics_to_at_most_two_emissions_and_backoff_exponentially() {
+        let mut tracker = AntigravityLivenessTracker::new();
+        let mut emitter = LiveCatalogEmitter::default();
+        let tx = RuntimeInbox::default();
+        let beats = session_navigation::LiveHeartbeats::new(Instant::now());
+        let t0 = Instant::now();
+        let now_ms = 1_700_000_000_000u64;
+        let mut total_emitted = 0usize;
+        let mut total_inbox_events = 0usize;
+        let mut observed_backoffs = Vec::new();
+
+        for (secs, expected_phase) in [
+            (0u64, None),
+            (3, Some(FourAppSessionKind::NeedsAttention)),
+            (8, Some(FourAppSessionKind::NeedsAttention)),
+            (23, Some(FourAppSessionKind::Error)),
+            (53, Some(FourAppSessionKind::Error)),
+            (83, Some(FourAppSessionKind::Error)),
+        ] {
+            let update = tracker.reconcile_poll_result(
+                None,
+                || Some(4242),
+                t0 + Duration::from_secs(secs),
+                now_ms + secs * 1_000,
+            );
+            observed_backoffs.push(antigravity_poller_wait_interval(
+                false,
+                tracker.consecutive_failures(),
+                Duration::from_millis(50),
+            ));
+            if let AntigravityPollUpdate::Replace(cat) = update {
+                if let Some(phase) = expected_phase {
+                    let row = &cat.as_ref().unwrap().candidates[0];
+                    assert_eq!(row.phase, phase);
+                    assert_eq!(row.last_modified_ms, now_ms);
+                    assert_eq!(row.updated_at_ms, now_ms);
+                }
+                let emission = emitter
+                    .publish(
+                        &tx,
+                        &beats,
+                        LiveSessionSource::Antigravity,
+                        0,
+                        cat,
+                        tracker.disconnect.is_none(),
+                    )
+                    .unwrap();
+                let delivered = tx.take_batch().len();
+                total_inbox_events += delivered;
+                if emission != CatalogEmission::Skip {
+                    assert_eq!(delivered, 1);
+                    total_emitted += 1;
+                } else {
+                    assert_eq!(delivered, 0);
+                }
+            } else {
+                assert!(expected_phase.is_none());
+            }
+        }
+
+        assert_eq!(total_emitted, 2, "must emit only warn once and error once");
+        assert_eq!(total_inbox_events, 2);
+        assert_eq!(
+            observed_backoffs,
+            vec![
+                Duration::from_secs(3),
+                Duration::from_secs(5),
+                Duration::from_secs(15),
+                Duration::from_secs(30),
+                Duration::from_secs(30),
+                Duration::from_secs(30),
+            ]
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = WorkbenchStore::open_isolated(dir.path()).unwrap();
+        let mut stale_disconnect = emitter.last_catalog.clone().unwrap();
+        stale_disconnect.observed_at =
+            Instant::now() - session_navigation::ANTIGRAVITY_CATALOG_TTL - Duration::from_secs(30);
+        store.update_navigation_catalog_for_source(
+            LiveSessionSource::Antigravity,
+            Some(stale_disconnect),
+        );
+        store.poll_session_navigation();
+        assert_eq!(
+            store.projection().session_strip.slots[0].kind,
+            FourAppSessionKind::Error,
+            "disconnect placeholder must not be TTL-evicted while daemon remains disconnected"
+        );
+        assert_eq!(
+            crate::i18n::localize_session_status_detail(
+                "正在重连 Antigravity 后台服务",
+                mi_model::ResolvedLocale::En,
+            ),
+            "Reconnecting Antigravity daemon"
+        );
+        assert_eq!(
+            crate::i18n::localize_session_status_detail(
+                "Antigravity 后台守护进程无响应",
+                mi_model::ResolvedLocale::En,
+            ),
+            "Antigravity daemon unresponsive"
+        );
+    }
+
+    #[test]
+    fn antigravity_poller_applies_adaptive_slow_poll_backoff() {
+        assert_eq!(
+            antigravity_poller_wait_interval(true, 0, Duration::from_millis(500)),
+            LIVE_POLLER_ACTIVE_INTERVAL
+        );
+        assert_eq!(
+            antigravity_poller_wait_interval(false, 0, Duration::from_secs(2)),
+            LIVE_POLLER_IDLE_INTERVAL
+        );
+        assert_eq!(
+            antigravity_poller_wait_interval(true, 0, Duration::from_secs(3)),
+            Duration::from_secs(6)
+        );
+        assert_eq!(
+            antigravity_poller_wait_interval(true, 0, Duration::from_millis(8_990)),
+            Duration::from_secs(15)
+        );
+        assert_eq!(
+            antigravity_poller_wait_interval(false, 0, Duration::from_secs(12)),
+            Duration::from_secs(15)
+        );
     }
 }

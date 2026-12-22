@@ -134,6 +134,8 @@ pub const CORE_EN_TABLE: &[(&str, &str)] = &[
     ("空闲已读", "Idle · Read"),
     ("Antigravity 后台重连中", "Reconnecting Antigravity Daemon"),
     ("Antigravity 后台断连", "Antigravity Daemon Disconnected"),
+    ("正在重连 Antigravity 后台服务", "Reconnecting Antigravity daemon"),
+    ("Antigravity 后台守护进程无响应", "Antigravity daemon unresponsive"),
     ("等待审批或用户输入", "Waiting for approval or user input"),
     ("子代理等待审批或用户输入", "Subagent waiting for approval or user input"),
     ("已完成未读 · 按键直达", "Completed unread · Press key to jump"),

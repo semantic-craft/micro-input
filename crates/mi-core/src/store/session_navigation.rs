@@ -4,6 +4,7 @@ use mi_macos::HostOsDriver;
 use std::sync::{mpsc, Mutex};
 
 const CATALOG_TTL: Duration = Duration::from_secs(10);
+pub(super) const ANTIGRAVITY_CATALOG_TTL: Duration = Duration::from_secs(45);
 
 #[derive(Default)]
 struct SourceHeartbeat {
@@ -57,8 +58,19 @@ impl LiveHeartbeats {
         unchanged
     }
 
+    fn ttl_for_source(source: LiveSessionSource) -> Duration {
+        match source {
+            LiveSessionSource::Antigravity => ANTIGRAVITY_CATALOG_TTL,
+            LiveSessionSource::Codex => CATALOG_TTL,
+        }
+    }
+
     fn expired(&self, catalog: &NavigationCatalog, evict: bool) -> bool {
-        if catalog.observed_at.elapsed() <= CATALOG_TTL {
+        if catalog.instance.is_disconnected_placeholder() {
+            return false;
+        }
+        let ttl = Self::ttl_for_source(catalog.instance.source());
+        if catalog.observed_at.elapsed() <= ttl {
             return false;
         }
         let beat = self.heartbeat(catalog.instance.source());
@@ -67,7 +79,7 @@ impl LiveHeartbeats {
         if beat.published.load(Ordering::Acquire) != self.stamp(catalog.observed_at) {
             return true;
         }
-        if stamp != 0 && (self.origin + Duration::from_nanos(stamp - 1)).elapsed() <= CATALOG_TTL {
+        if stamp != 0 && (self.origin + Duration::from_nanos(stamp - 1)).elapsed() <= ttl {
             return false;
         }
         // Don't evict a catalog refreshed concurrently by the poller.
@@ -105,6 +117,14 @@ impl CatalogInstance {
             Self::Antigravity(_) => LiveSessionSource::Antigravity,
             Self::Codex { .. } => LiveSessionSource::Codex,
         }
+    }
+
+    pub(crate) fn is_disconnected_placeholder(&self) -> bool {
+        matches!(
+            self,
+            Self::Antigravity(ag)
+                if ag.hub == "disconnected" && ag.http_port == 0 && ag.ui_port == 0
+        )
     }
 }
 
@@ -1122,29 +1142,31 @@ fn execute_navigation(
     }
 }
 
+pub(super) fn normalize_workspace_path(raw: &str) -> Option<String> {
+    let Some(raw) = raw.strip_prefix("file://") else {
+        return (raw.starts_with('/') && !raw.contains('\0')).then(|| raw.to_string());
+    };
+    let mut decoded = Vec::new();
+    let bytes = raw.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let hex = std::str::from_utf8(bytes.get(index + 1..index + 3)?).ok()?;
+            decoded.push(u8::from_str_radix(hex, 16).ok()?);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    let path = String::from_utf8(decoded).ok()?;
+    (path.starts_with('/') && !path.contains('\0')).then_some(path)
+}
+
+#[cfg(test)]
 pub(super) fn workspace_from_summary(summary: &Value) -> Option<String> {
     let metadata = summary.get("trajectoryMetadata");
     let mut workspaces = BTreeSet::new();
-    let normalize = |raw: &str| -> Option<String> {
-        let Some(raw) = raw.strip_prefix("file://") else {
-            return (raw.starts_with('/') && !raw.contains('\0')).then(|| raw.to_string());
-        };
-        let mut decoded = Vec::new();
-        let bytes = raw.as_bytes();
-        let mut index = 0;
-        while index < bytes.len() {
-            if bytes[index] == b'%' {
-                let hex = std::str::from_utf8(bytes.get(index + 1..index + 3)?).ok()?;
-                decoded.push(u8::from_str_radix(hex, 16).ok()?);
-                index += 3;
-            } else {
-                decoded.push(bytes[index]);
-                index += 1;
-            }
-        }
-        let path = String::from_utf8(decoded).ok()?;
-        (path.starts_with('/') && !path.contains('\0')).then_some(path)
-    };
     for source in [
         summary.get("workspaces"),
         metadata.and_then(|m| m.get("workspaces")),
@@ -1161,13 +1183,13 @@ pub(super) fn workspace_from_summary(summary: &Value) -> Option<String> {
                 return None;
             }
             for raw in fields {
-                workspaces.insert(normalize(raw)?);
+                workspaces.insert(normalize_workspace_path(raw)?);
             }
         }
     }
     if let Some(uris) = metadata.and_then(|m| m.get("workspaceUris")) {
         for uri in uris.as_array()? {
-            workspaces.insert(normalize(uri.as_str()?)?);
+            workspaces.insert(normalize_workspace_path(uri.as_str()?)?);
         }
     }
     if workspaces.len() == 1 {
@@ -1235,7 +1257,7 @@ mod tests {
         let tx = store.hardware_event_tx.clone();
         let row = candidate("old", "wm");
         let mut ag = catalog(vec![row.clone()], "hub");
-        ag.observed_at -= Duration::from_secs(12);
+        ag.observed_at -= ANTIGRAVITY_CATALOG_TTL + Duration::from_secs(2);
         store.live_heartbeats = Arc::new(LiveHeartbeats::new(ag.observed_at));
         let beats = store.live_heartbeats.clone();
         emitter
@@ -1275,7 +1297,7 @@ mod tests {
         let beats = store.live_heartbeats.clone();
         let row = candidate("old", "wm");
         let mut old = catalog(vec![row.clone()], "hub");
-        old.observed_at -= Duration::from_secs(12);
+        old.observed_at -= ANTIGRAVITY_CATALOG_TTL + Duration::from_secs(2);
         store.update_navigation_catalog_for_source(source, Some(old));
         let mut new = catalog(vec![], "hub");
         for _ in 0..2 {
@@ -1298,14 +1320,14 @@ mod tests {
         })));
         let tx = store.hardware_event_tx.clone();
         store.live_heartbeats = Arc::new(LiveHeartbeats::new(
-            Instant::now() - Duration::from_secs(15),
+            Instant::now() - ANTIGRAVITY_CATALOG_TTL - Duration::from_secs(5),
         ));
         let beats = store.live_heartbeats.clone();
         let mut emitter = LiveCatalogEmitter::default();
         let source = LiveSessionSource::Antigravity;
         let row = candidate("live", "wm");
         let mut ag = catalog(vec![row.clone()], "hub");
-        ag.observed_at -= Duration::from_secs(12);
+        ag.observed_at -= ANTIGRAVITY_CATALOG_TTL + Duration::from_secs(2);
         emitter
             .publish(&tx, &beats, source, 0, Some(ag.clone()), true)
             .unwrap();
@@ -1317,11 +1339,11 @@ mod tests {
         codex.instance = CatalogInstance::Codex {
             codex_home: "/tmp/codex".into(),
         };
-        codex.observed_at = ag.observed_at;
+        codex.observed_at = Instant::now() - CATALOG_TTL - Duration::from_secs(2);
         store.update_navigation_catalog_for_source(LiveSessionSource::Codex, Some(codex));
         assert!(!store.navigation_available(&row.place));
         for _ in 0..3 {
-            ag.observed_at += Duration::from_secs(4);
+            ag.observed_at += Duration::from_secs(16);
             emitter
                 .publish(&tx, &beats, source, 0, Some(ag.clone()), true)
                 .unwrap();
@@ -1381,7 +1403,7 @@ mod tests {
             .catalog
             .as_mut()
             .unwrap()
-            .observed_at = Instant::now() - CATALOG_TTL - Duration::from_secs(1);
+            .observed_at = Instant::now() - ANTIGRAVITY_CATALOG_TTL - Duration::from_secs(1);
         store
             .dispatch_session_strip_action(SessionStripAction::ActivateSlot(0))
             .unwrap();
