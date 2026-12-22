@@ -26,7 +26,7 @@ Micro Input 采用纯 Rust 内核、极简 C-ABI 边界与原生 SwiftUI 和 App
 
 - **本机 Daemon 发现与 `Connect` 接口摘要读取，适合驱动外设屏幕与状态灯。** [antigravity_daemon.rs](crates/mi-core/src/store/antigravity_daemon.rs) 中的 `find_freshest_antigravity_hub` 扫描 `~/.gemini/antigravity/daemon` 下最新修改的 `hub_*.json`，读取 `httpPort`、`httpsPort` 与 `csrfToken`，随后在 `poll_antigravity_daemon_candidates_with_frontmost` 向本地 `127.0.0.1` 端点 `POST /exa.language_server_pb.LanguageServerService/GetAllCascadeTrajectories` 携带 `Connect-Protocol-Version: 1` 与 `x-codeium-csrf-token` 拉取 `trajectorySummaries`，全程零读取 `transcriptPath` 对话正文或用户凭据，外部设备软件可直接借此点亮键盘 RGB 或更新 LCD 键帽标题。
 - **精确剔除噪音条目的主会话分类与子代理待审批冒泡，避免外设灯光误报。** `classify_antigravity_trajectory_summaries` 对齐前端会话列表口径，自动排除 `archived`、`antigravity.isSubagent`、`parentConversationId`、`subagentSpec`、`isBattleModeFork`、`nestingDepth` 大于 0、`hideFromConversationList` 以及 `SIDE_QUESTION` 和 `COMMIT_MESSAGE_GENERATION` 任务，同时将活跃子代理的 `waitingSteps` 向上归集到顶层主会话，使待审批提示稳定落在可直达的主会话槽位。
-- **基于 `AXDocument` 与侧栏 `AXLink` 的零弹窗直达，适合映射外设单键切换会话。** [session_navigation.rs](crates/mi-macos/src/session_navigation.rs) 解析窗口文档地址 `https://127.0.0.1` 下 `/c/<id>` 与 `project` 查询参数以确认前台当前打开的会话并消除未读提示；[native_ax.rs](crates/mi-macos/src/native_ax.rs) 通过 `ObservationPurpose::Sessions` 匹配侧栏 `AXLink` 并原地展开折叠项目组完成跳转，避免脚本常见「先弹搜索框再关闭」造成的画面闪烁，接入规范同时写在 `crates/mi-bridge/src/antigravity.rs` 与 [antigravity.rs](crates/mi-bridge/src/antigravity.rs)。
+- **基于 `AXDocument` 与侧栏 `AXLink` 的零弹窗直达，适合映射外设单键切换会话。** [session_navigation.rs](crates/mi-macos/src/session_navigation.rs) 解析窗口文档地址 `https://127.0.0.1` 下 `/c/<id>` 与 `project` 查询参数以确认前台当前打开的会话并消除未读提示；[native_ax.rs](crates/mi-macos/src/native_ax.rs) 通过 `ObservationPurpose::Sessions` 匹配侧栏 `AXLink` 并原地展开折叠项目组完成跳转，避免脚本常见「先弹搜索框再关闭」造成的画面闪烁。
 - **有界辅助功能树校验与语音控件直触，降低自定义快捷键和脚踏板延迟。** `validate_control_membership` 以 `MAX_NODES = 16384` 与 `MAX_DEPTH = 48` 限制遍历边界并用定向 `AXChildren` 路径复验取代多轮全树扫描，配合 [native_ax.rs](crates/mi-macos/src/native_ax.rs) 中的属性批读与路径校验优化把聚焦耗时降低 39.7%；Gemini Live 语音则直接对 Start 与 End Voice 按钮发送 `AXPress`，方便外部宏键或语音脚踏稳定开关语音。
 
 ### 对 Creator Micro 2 使用者的意义
@@ -124,7 +124,7 @@ Work Louder Creator Micro 2 (USB 303A:8298, HID Report 0x06)
         │
         ├──► mi-transport / mi-proto / mi-session  HID 独占读写、分帧、队列与固件刷写
         ├──► mi-model                              v2 本地文档、六层编译、备份与提案校验
-        ├──► mi-bridge / mi-macos                  Agent 桥接、AX 定点核验与宿主执行
+        ├──► mi-macos                              AX 定点核验、会话观察与宿主执行
         ├──► mi-ipc / mi-cli (Contents/Helpers/mi) 私有 agent.sock、统一 CLI 与 4 工具 stdio MCP
         └──► mi-core                               WorkbenchStore 状态机、Agent Gateway、轮盘与域投影
                    │
@@ -178,7 +178,7 @@ Micro Input bundles USB HID device transport strictly for Creator Micro 2, while
 
 - **Local daemon discovery and `Connect` summary polling for peripheral screens and LEDs.** `find_freshest_antigravity_hub` in [antigravity_daemon.rs](crates/mi-core/src/store/antigravity_daemon.rs) scans `~/.gemini/antigravity/daemon` for the latest `hub_*.json` file, reads `httpPort`, `httpsPort`, and `csrfToken`, and queries local `127.0.0.1` via `POST /exa.language_server_pb.LanguageServerService/GetAllCascadeTrajectories` with `Connect-Protocol-Version: 1` and `x-codeium-csrf-token` in `poll_antigravity_daemon_candidates_with_frontmost`. It reads `trajectorySummaries` with zero reads of `transcriptPath` files or credentials.
 - **Accurate main-session filtering and subagent attention rollup to prevent false key lighting.** `classify_antigravity_trajectory_summaries` excludes `archived`, `antigravity.isSubagent`, `parentConversationId`, `subagentSpec`, `isBattleModeFork`, `nestingDepth` above zero, `hideFromConversationList`, `SIDE_QUESTION`, and `COMMIT_MESSAGE_GENERATION`, while rolling active subagent `waitingSteps` up to their parent conversation so approval prompts stay pinned to jumpable main sessions.
-- **Zero-flicker `/c/<id>` session jumping via `AXDocument` and sidebar `AXLink`.** [session_navigation.rs](crates/mi-macos/src/session_navigation.rs) inspects window `AXDocument` URLs under `https://127.0.0.1` for `/c/<id>` and `project` parameters to acknowledge when a conversation is opened frontmost. [native_ax.rs](crates/mi-macos/src/native_ax.rs) matches sidebar `AXLink` nodes through `ObservationPurpose::Sessions` and expands collapsed project groups in place instead of flashing search popups, with protocol contracts documented in `crates/mi-bridge/src/antigravity.rs` and [antigravity.rs](crates/mi-bridge/src/antigravity.rs).
+- **Zero-flicker `/c/<id>` session jumping via `AXDocument` and sidebar `AXLink`.** [session_navigation.rs](crates/mi-macos/src/session_navigation.rs) inspects window `AXDocument` URLs under `https://127.0.0.1` for `/c/<id>` and `project` parameters to acknowledge when a conversation is opened frontmost. [native_ax.rs](crates/mi-macos/src/native_ax.rs) matches sidebar `AXLink` nodes through `ObservationPurpose::Sessions` and expands collapsed project groups in place instead of flashing search popups.
 - **Bounded AX verification and direct Gemini Live controls for macro keys and pedals.** `validate_control_membership` in [native_ax.rs](crates/mi-macos/src/native_ax.rs) bounds tree walks with `MAX_NODES = 16384` and `MAX_DEPTH = 48` and replaces repeated full-tree scans with batched attributes and directional `AXChildren` path re-verification, cutting median `focus_agent_input` latency by 39.7%. Gemini Live presses Start Voice and End Voice buttons directly via `AXPress` rather than fragile keystrokes.
 
 ### What This Means for Creator Micro 2 Owners
@@ -276,7 +276,7 @@ Work Louder Creator Micro 2 (USB 303A:8298, HID Report 0x06)
         │
         ├──► mi-transport / mi-proto / mi-session  Exclusive HID I/O, framing, queues, firmware flashing
         ├──► mi-model                              v2 documents, six-layer compiler, backups, proposals
-        ├──► mi-bridge / mi-macos                  Agent bridges, targeted AX validation, host execution
+        ├──► mi-macos                              Targeted AX validation, session observation, host execution
         ├──► mi-ipc / mi-cli (Contents/Helpers/mi) Private agent.sock, unified CLI, 4-tool stdio MCP
         └──► mi-core                               WorkbenchStore state machine, Agent Gateway, domain slices
                    │

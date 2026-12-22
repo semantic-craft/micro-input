@@ -93,7 +93,19 @@ fn qa_runner_executes_all_seven_synthetic_scenarios_with_isolated_evidence() {
                 )
                 .unwrap();
                 assert_eq!(doc["status"], "PASS");
-                assert!(audit_path.is_file());
+                assert_eq!(doc["body_reads"], 0);
+                assert_eq!(doc["native_app"], "NOT_RUN");
+                assert_eq!(doc["physical_key"], "NOT_RUN");
+                let checks = doc["checks"].as_object().expect("dsh checks map");
+                assert_eq!(checks.len(), 24);
+                assert!(checks.values().all(|v| v == &Value::Bool(true)));
+                let audit_lines = fs::read_to_string(&audit_path).expect("dsh audit.jsonl");
+                assert!(audit_lines.lines().count() >= 13);
+                for line in audit_lines.lines() {
+                    let row: Value = serde_json::from_str(line).expect("valid audit json");
+                    assert_eq!(row["target"], "dsh");
+                    assert!(row["text_byte_len"].is_null());
+                }
             }
             SyntheticScenario9::AntigravityStatus => {
                 let doc: Value = serde_json::from_slice(
@@ -101,7 +113,20 @@ fn qa_runner_executes_all_seven_synthetic_scenarios_with_isolated_evidence() {
                 )
                 .unwrap();
                 assert_eq!(doc["status"], "PASS");
-                assert!(audit_path.is_file());
+                assert_eq!(doc["transcript_reads"], 0);
+                assert_eq!(doc["token_reads"], 0);
+                assert_eq!(doc["native_app"], "NOT_RUN");
+                assert_eq!(doc["physical_key"], "NOT_RUN");
+                let checks = doc["checks"].as_object().expect("antigravity checks map");
+                assert_eq!(checks.len(), 26);
+                assert!(checks.values().all(|v| v == &Value::Bool(true)));
+                let audit_lines = fs::read_to_string(&audit_path).expect("ag audit.jsonl");
+                assert!(audit_lines.lines().count() >= 22);
+                for line in audit_lines.lines() {
+                    let row: Value = serde_json::from_str(line).expect("valid audit json");
+                    assert_eq!(row["target"], "antigravity");
+                    assert!(row["text_byte_len"].is_null());
+                }
             }
             SyntheticScenario9::ConfigWrite => {
                 let doc: Value = serde_json::from_slice(

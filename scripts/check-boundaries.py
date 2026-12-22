@@ -774,6 +774,7 @@ def find_raw_accessibility_identifier(rel_path: str, swift_src: str) -> list[str
 
 def run_boundary_checks(root: Path = ROOT) -> None:
     assert not (root / 'crates/mi-gpui').exists(), 'Retired crates/mi-gpui directory still exists'
+    assert not (root / 'crates/mi-bridge').exists(), 'Retired crates/mi-bridge directory still exists'
     assert not (root / 'crates/mi-ffi/src/bin/uniffi-bindgen.rs').exists(), 'UniFFI bindgen is forbidden in mi-ffi'
 
     for ui_file in sorted((root / 'app/MicroInput/Sources/MicroInputUI').glob('*.swift')):
@@ -784,7 +785,7 @@ def run_boundary_checks(root: Path = ROOT) -> None:
 
     ui_and_bridge = '\n'.join(
         p.read_text(encoding='utf-8')
-        for crate in ('crates/mi-bridge/src', 'crates/mi-macos/src', 'crates/mi-core/src', 'crates/mi-ffi/src')
+        for crate in ('crates/mi-macos/src', 'crates/mi-core/src', 'crates/mi-ffi/src')
         for p in (root / crate).rglob('*.rs')
     )
     assert not re.search(r'pub async fn (?:request|rpc|send_report)\b', ui_and_bridge), (
