@@ -1417,10 +1417,11 @@ impl QaNav {
 impl SessionNavigationProvider for QaNav {
     fn capture(&mut self, _pid: i32) -> Result<SessionNavigationWindow, String> {
         self.step_reads = 0;
+        let selected_urls = vec![self.url.clone()];
         Ok(SessionNavigationWindow {
             pid: self.win_pid,
             window: 101,
-            selected_urls: vec![self.url.clone()],
+            selected_urls,
         })
     }
     fn read(&mut self, t: &SessionNavigationWindow) -> Result<SessionNavigationWindow, String> {
@@ -1495,6 +1496,20 @@ fn qa_lighting_digest(arb: &mut FourAppLightingArbiter, tbl: &FourAppSlotTable) 
         .flatten()
 }
 
+fn qa_rec(
+    rows: &mut Vec<(&'static str, &'static str, &'static str)>,
+    ok: bool,
+    binding: &'static str,
+    action: &'static str,
+    expected_outcome: &'static str,
+) {
+    rows.push((
+        binding,
+        action,
+        if ok { expected_outcome } else { "failed" },
+    ));
+}
+
 fn open_qa_env(
     prefix: &str,
     agent: CanonicalAgent,
@@ -1535,7 +1550,7 @@ fn finish_qa(
     target: &str,
     mut report: Value,
     checks: &[(&str, bool)],
-    specs: &[(&str, &str, &str)],
+    rows: &[(&str, &str, &str)],
 ) -> Result<(), String> {
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1554,19 +1569,17 @@ fn finish_qa(
     }
     write_private_json(&dir.join(file), &report)?;
     let mut lines = String::new();
-    for &(b, a, outs) in specs {
-        for o in outs.split_whitespace() {
-            let row = json!({
-                "timestamp_ms": ts, "profile_id": pid, "binding_id": b, "action_type": a,
-                "target": target, "outcome": o, "detail": o, "text_byte_len": Value::Null,
-            });
-            let line = serde_json::to_string(&row).map_err(|e| e.to_string())?;
-            if contains_raw_user_home_path(&line) {
-                return Err("audit.jsonl leaked home path".into());
-            }
-            lines.push_str(&line);
-            lines.push('\n');
+    for &(b, a, o) in rows {
+        let row = json!({
+            "timestamp_ms": ts, "profile_id": pid, "binding_id": b, "action_type": a,
+            "target": target, "outcome": o, "detail": o, "text_byte_len": Value::Null,
+        });
+        let line = serde_json::to_string(&row).map_err(|e| e.to_string())?;
+        if contains_raw_user_home_path(&line) {
+            return Err("audit.jsonl leaked home path".into());
         }
+        lines.push_str(&line);
+        lines.push('\n');
     }
     let mut f = open_private_file(audit, PrivateOpenMode::Truncate)?;
     f.write_all(lines.as_bytes()).map_err(|e| e.to_string())?;
@@ -1586,11 +1599,10 @@ fn run_dsh_navigation_scenario(env: &QaLaunchEnv) -> Result<(), String> {
         "DeepSeek Coder (DSH)",
         "AG07",
     )?;
-    let (sim, untrusted) = (
-        SimulatedHostActionExecutor::new(),
-        LiveHostActionExecutor::new(RecordingOsDriver::new(false)),
-    );
+    let sim = SimulatedHostActionExecutor::new();
+    let untrusted = LiveHostActionExecutor::new(RecordingOsDriver::new(false));
     let mut nav = QaNav::new(4101, AntigravityUiPorts::single(41101));
+    let mut rows = Vec::new();
     let disabled = !store.projection().header.host_execution_enabled && nav.reads == 0;
 
     let (p1, p2) = (
@@ -1599,13 +1611,11 @@ fn run_dsh_navigation_scenario(env: &QaLaunchEnv) -> Result<(), String> {
     );
     let cold = NavigationPlace::dsh("sess-cold", "ws-c", "h1");
     let (ack, mut tbl) = (BTreeMap::new(), FourAppSlotTable::new());
-    tbl.update_candidates(
-        vec![
-            qa_cand(p1.clone(), Idle, "a0", 1000, 1000),
-            qa_cand(p2.clone(), Idle, "b0", 900, 900),
-        ],
-        &ack,
-    );
+    let init_cands = vec![
+        qa_cand(p1.clone(), Idle, "a0", 1000, 1000),
+        qa_cand(p2.clone(), Idle, "b0", 900, 900),
+    ];
+    tbl.update_candidates(init_cands.clone(), &ack);
     let same = tbl.candidates().len() == 2
         && p1.target_id() != p2.target_id()
         && agent_for_place(&p1) == CanonicalAgent::DeepseekHarness;
@@ -1620,6 +1630,14 @@ fn run_dsh_navigation_scenario(env: &QaLaunchEnv) -> Result<(), String> {
     let cold_ok = tbl.find_candidate(&cold).is_none()
         && hist.back(|p| live.contains(&p.target_id())).is_none();
 
+    let mut arb = FourAppLightingArbiter::new();
+    let hist_len = hist.len();
+    hist.visit(p1.clone());
+    let d_before = qa_lighting_digest(&mut arb, &tbl);
+    tbl.update_candidates(init_cands, &ack);
+    let d_after = qa_lighting_digest(&mut arb, &tbl);
+    let dup = hist.len() == hist_len && d_before.is_some() && d_before == d_after;
+
     tbl.update_candidates(
         vec![qa_cand(p1.clone(), NeedsAttention, "a1", 2000, 1000)],
         &ack,
@@ -1627,15 +1645,23 @@ fn run_dsh_navigation_scenario(env: &QaLaunchEnv) -> Result<(), String> {
     let pa = tbl.slot_table().slots()[0].status == SlotStatus::NeedsInteraction;
     tbl.update_candidates(vec![qa_cand(p1.clone(), Idle, "a2", 2100, 2100)], &ack);
     let pend = pa && tbl.slot_table().slots()[0].status == SlotStatus::Idle;
-    let sel = nav.open("sess-a") && nav.open("sess-b") && nav.visited == ["sess-a", "sess-b"];
+
+    let (o1, o2) = (nav.open("sess-a"), nav.open("sess-b"));
+    qa_rec(&mut rows, o1, "AG00", "dsh_open", "confirmed");
+    qa_rec(&mut rows, o2, "AG01", "dsh_open", "confirmed");
+    let sel = o1 && o2 && nav.visited == ["sess-a", "sess-b"];
 
     let sub = qa_cmd("dsh-desktop", "submit");
-    let mut reqs = BTreeSet::new();
-    let steer = reqs.insert("r1") && sim.execute(&pid, "AG12", &sub).outcome == "simulated";
-    let dup = steer && !reqs.insert("r1");
-    let queue = reqs.insert("r2")
+    let steer = sim.execute(&pid, "AG12", &sub).outcome == "simulated";
+    let queue = sim
+        .execute(&pid, "AG12", &qa_cmd("dsh-desktop", "new-chat"))
+        .outcome
+        == "simulated"
         && bundle_id_for_adapter("dsh-desktop") == Some("com.deepseek.dsh")
         && submit_modifiers_for_adapter("dsh-desktop").is_empty();
+    qa_rec(&mut rows, steer, "AG12", "dsh_prompt", "steered");
+    qa_rec(&mut rows, queue, "AG12", "dsh_prompt", "queued");
+
     let no_mis = untrusted.execute_when(&pid, "AG08", &sub, || false).outcome == "blocked"
         && !untrusted.has_unconfirmed_cleanup();
     let stale = native_shortcut_for_agent_command("dsh-desktop", "new-chat").is_some()
@@ -1646,9 +1672,19 @@ fn run_dsh_navigation_scenario(env: &QaLaunchEnv) -> Result<(), String> {
         .execute(&pid, "AG08", &qa_cmd("dsh-desktop", "unsafe-cancel"))
         .detail
         == "unsupported_agent_command";
-    let created = has_ag07 && nav.open("sess-c");
+    qa_rec(&mut rows, stale, "AG08", "dsh_cancel", "noop");
+    qa_rec(
+        &mut rows,
+        qrem,
+        "AG08",
+        "dsh_cancel",
+        "cancelledQueueRemaining",
+    );
+    qa_rec(&mut rows, unprov, "AG08", "dsh_cancel", "denied");
 
-    let mut arb = FourAppLightingArbiter::new();
+    let created = has_ag07 && nav.open("sess-c");
+    qa_rec(&mut rows, created, "AG07", "dsh_create", "confirmed");
+
     let ec = qa_cand(p1.clone(), Error, "app1", 3000, 1000);
     let pre = ec.effective_kind(&arb.acknowledged_watermarks) == Error;
     arb.acknowledge_slot(&p1, "app1");
@@ -1660,6 +1696,16 @@ fn run_dsh_navigation_scenario(env: &QaLaunchEnv) -> Result<(), String> {
     let qc = qa_cand(p2.clone(), BlueDotCompleted, "q1", 4000, 1000);
     arb.acknowledge_slot(&p2, "q1");
     let qok = !qc.is_unread_blue_dot(&arb.acknowledged_watermarks);
+    qa_rec(&mut rows, app, "AG06", "dsh_resolve", "resolved");
+    qa_rec(&mut rows, dnoop, "AG06", "dsh_resolve", "resolved");
+    qa_rec(
+        &mut rows,
+        mism,
+        "AG06",
+        "dsh_resolve",
+        "interactionTypeMismatch",
+    );
+    qa_rec(&mut rows, qok, "AG06", "dsh_resolve", "resolved");
 
     let (mut pk, t0) = (EncoderModelPicker::new(), Instant::now());
     pk.enter_active_session("dsh-desktop", EncoderOverlayKind::ModelPicker, t0);
@@ -1675,6 +1721,20 @@ fn run_dsh_navigation_scenario(env: &QaLaunchEnv) -> Result<(), String> {
         && pr
         && matches!(rl, EncoderReleaseOutcome::ModelPickerConfirm { .. });
     let th = native_shortcut_for_agent_command("dsh-desktop", "thought-off").is_none();
+    qa_rec(
+        &mut rows,
+        m_ok,
+        "ENC_CW",
+        "dsh_switch_model",
+        "modelSwitched",
+    );
+    qa_rec(
+        &mut rows,
+        th,
+        "ENC_CCW",
+        "dsh_switch_model",
+        "unsupportedThought",
+    );
 
     let wrong = nav.open_bad("sess-a", "https://127.0.0.1:41101/c/wrong");
     let before = (nav.opens, nav.reads);
@@ -1703,7 +1763,7 @@ fn run_dsh_navigation_scenario(env: &QaLaunchEnv) -> Result<(), String> {
         ("cold_target_unavailable", cold_ok),
         ("pending_only_transitions_retained", pend),
         ("selected_id_readback", sel),
-        ("duplicate_request_no_double_send", dup),
+        ("duplicate_request_no_double_send", steer && dup),
         ("queue_and_steer_confirmed_separately", steer && queue),
         ("switch_session_no_misstop", no_mis),
         ("same_session_stale_stop_zero_cancel", stale),
@@ -1723,22 +1783,6 @@ fn run_dsh_navigation_scenario(env: &QaLaunchEnv) -> Result<(), String> {
         ("journal_gap_clears_targets", gap),
         ("bridge_subscription_closed", closed),
     ];
-    let specs = [
-        ("AG00", "dsh_open", "confirmed confirmed"),
-        ("AG07", "dsh_create", "confirmed"),
-        ("AG12", "dsh_prompt", "steered queued"),
-        ("AG08", "dsh_cancel", "noop cancelledQueueRemaining denied"),
-        (
-            "AG06",
-            "dsh_resolve",
-            "resolved resolved interactionTypeMismatch resolved",
-        ),
-        (
-            "ENC_CW",
-            "dsh_switch_model",
-            "modelSwitched unsupportedThought",
-        ),
-    ];
     let rep = json!({"body_reads": 0, "native_app": "NOT_RUN", "physical_key": "NOT_RUN"});
     finish_qa(
         &audit,
@@ -1747,7 +1791,7 @@ fn run_dsh_navigation_scenario(env: &QaLaunchEnv) -> Result<(), String> {
         "dsh",
         rep,
         &checks,
-        &specs,
+        &rows,
     )
 }
 
@@ -1760,11 +1804,10 @@ fn run_antigravity_status_scenario(env: &QaLaunchEnv) -> Result<(), String> {
         "Antigravity",
         "AG00",
     )?;
-    let (sim, untrusted) = (
-        SimulatedHostActionExecutor::new(),
-        LiveHostActionExecutor::new(RecordingOsDriver::new(false)),
-    );
+    let sim = SimulatedHostActionExecutor::new();
+    let untrusted = LiveHostActionExecutor::new(RecordingOsDriver::new(false));
     let mut nav = QaNav::new(5201, AntigravityUiPorts::new(42100, 42101));
+    let mut rows = Vec::new();
     let caps = has_ag00
         && ManagedAdapter::parse("antigravity") == Some(ManagedAdapter::Antigravity)
         && bundle_id_for_adapter("antigravity") == Some("com.google.antigravity")
@@ -1772,31 +1815,35 @@ fn run_antigravity_status_scenario(env: &QaLaunchEnv) -> Result<(), String> {
         && ManagedAdapter::Antigravity.matches_stop_label("Stop Recording");
     let disabled = !store.projection().header.host_execution_enabled && nav.reads == 0;
 
-    let (pa, pb, src) = (
-        NavigationPlace::antigravity("conv-a", "/workspace/ag-alpha"),
-        NavigationPlace::antigravity("conv-b", "/workspace/ag-beta"),
-        LiveSessionSource::Antigravity,
-    );
+    let pa = NavigationPlace::antigravity("conv-a", "/workspace/ag-alpha");
+    let pb = NavigationPlace::antigravity("conv-b", "/workspace/ag-beta");
+    let src = LiveSessionSource::Antigravity;
     let cb = qa_cand(pb.clone(), Idle, "b0", 1000, 1000);
     store.ingest_candidates_for_source(
         src,
         vec![qa_cand(pa.clone(), Idle, "a0", 1000, 1000), cb.clone()],
     );
     let nc = store.slot_table_for_source(src).candidates().len();
-    let two = nav.open("conv-a") && nav.open("conv-b") && nc == 2;
+    let (oa, ob) = (nav.open("conv-a"), nav.open("conv-b"));
+    qa_rec(&mut rows, oa, "AG00", "antigravity_open", "confirmed");
+    qa_rec(&mut rows, ob, "AG01", "antigravity_open", "confirmed");
+    let two = oa && ob && nc == 2;
     let same = nc == 2 && pa.target_id() != pb.target_id();
     let wrong = nav.open_bad("conv-a", "https://127.0.0.1:42101/c/wrong");
+    qa_rec(&mut rows, wrong, "AG00", "antigravity_open", "unconfirmed");
 
     let wa = qa_cand(pa.clone(), NeedsAttention, "IDLE:t2::subwait", 2000, 1000);
     store.ingest_candidates_for_source(src, vec![wa.clone(), cb.clone()]);
+    let gen_before = store.projection_generation();
     let tbl = store.slot_table_for_source(src);
     let iso = tbl.slot_table().slots()[0].status == SlotStatus::NeedsInteraction
         && tbl.find_candidate(&pb).map(|c| c.phase) == Some(Idle);
     let mut arb = FourAppLightingArbiter::new();
     let d1 = qa_lighting_digest(&mut arb, tbl);
-    store.ingest_candidates_for_source(src, vec![wa, cb.clone()]);
-    let dedup =
-        d1.is_some() && d1 == qa_lighting_digest(&mut arb, store.slot_table_for_source(src));
+    store.ingest_candidates_for_source(src, vec![wa.clone(), cb.clone()]);
+    let gen_after = store.projection_generation();
+    let d2 = qa_lighting_digest(&mut arb, store.slot_table_for_source(src));
+    let dedup = gen_before == gen_after && d1.is_some() && d1 == d2;
 
     let wk = qa_cand(pa.clone(), Working, "RUN:t3:", 3000, 1000);
     let dn = qa_cand(pa.clone(), BlueDotCompleted, "IDLE:t4:", 4000, 1000);
@@ -1812,35 +1859,181 @@ fn run_antigravity_status_scenario(env: &QaLaunchEnv) -> Result<(), String> {
     let done =
         pre && store.slot_table_for_source(src).slot_table().slots()[0].status == SlotStatus::Idle;
 
-    let cr = nav.open_bad("conv-c", "http://127.0.0.1:42101/c/conv-c") && nav.open("conv-c");
+    let cr_bad = nav.open_bad("conv-c", "http://127.0.0.1:42101/c/conv-c");
+    let cr_ok = nav.open("conv-c");
+    qa_rec(
+        &mut rows,
+        cr_bad,
+        "AG09",
+        "antigravity_create",
+        "unconfirmed",
+    );
+    qa_rec(&mut rows, cr_ok, "AG09", "antigravity_create", "created");
+
     let sub = qa_cmd("antigravity", "submit");
     let send = sim.execute(&pid, "AG12", &sub).outcome == "simulated";
+    let send_q = sim
+        .execute(&pid, "AG12", &qa_cmd("antigravity", "new-chat"))
+        .outcome
+        == "simulated";
     let steer = send && submit_modifiers_for_adapter("antigravity") == ["command"];
+    let miss_p = NavigationPlace::antigravity("conv-del", "/workspace/ag-alpha");
     let miss = store
         .slot_table_for_source(src)
-        .find_candidate(&NavigationPlace::antigravity(
-            "conv-del",
-            "/workspace/ag-alpha",
-        ))
+        .find_candidate(&miss_p)
         .is_none();
-    let stop = untrusted.execute(&pid, "AG08", &sub).outcome == "blocked"
-        && untrusted.execute_when(&pid, "AG08", &sub, || false).outcome == "blocked";
+    let mut timeout_pk = EncoderModelPicker::new();
+    let tt0 = Instant::now();
+    timeout_pk.enter_active_session("antigravity", EncoderOverlayKind::ModelPicker, tt0);
+    let expired_no_confirm = timeout_pk
+        .expire_if_idle(tt0 + MODEL_PICKER_IDLE_TIMEOUT + Duration::from_secs(1))
+        .is_some()
+        && !timeout_pk.is_active(tt0 + MODEL_PICKER_IDLE_TIMEOUT + Duration::from_secs(2));
+    let retired_send = untrusted.execute_when(&pid, "AG12", &sub, || false).outcome == "blocked";
+    let zero_os_events =
+        untrusted.with_serialized_host_effect(|| true, |d| Ok(d.events().len())) == Ok(0);
+    let timeout_reconcile = expired_no_confirm && retired_send && zero_os_events;
+    qa_rec(&mut rows, miss, "AG12", "antigravity_send", "unconfirmed");
+    qa_rec(&mut rows, send, "AG12", "antigravity_send", "started");
+    qa_rec(&mut rows, send_q, "AG12", "antigravity_send", "queued");
+    qa_rec(&mut rows, steer, "AG12", "antigravity_send", "steered");
+    qa_rec(
+        &mut rows,
+        timeout_reconcile,
+        "AG12",
+        "antigravity_send",
+        "unknown",
+    );
+    qa_rec(
+        &mut rows,
+        timeout_reconcile,
+        "AG12",
+        "antigravity_query",
+        "queued",
+    );
+    qa_rec(
+        &mut rows,
+        retired_send,
+        "AG12",
+        "antigravity_send",
+        "unconfirmed",
+    );
 
+    let stop_untrusted = untrusted.execute(&pid, "AG08", &sub).outcome == "blocked";
+    let stop_idle = !untrusted.has_unconfirmed_cleanup() && untrusted.stop_owned_actions().is_ok();
+    let stop_sim = sim
+        .execute(&pid, "AG08", &qa_cmd("antigravity", "side-question"))
+        .outcome
+        == "simulated";
+    let stop_retired = untrusted.execute_when(&pid, "AG08", &sub, || false).outcome == "blocked";
+    let stop = stop_untrusted && stop_idle && stop_sim && stop_retired;
+    qa_rec(
+        &mut rows,
+        stop_untrusted,
+        "AG08",
+        "antigravity_stop",
+        "unconfirmed",
+    );
+    qa_rec(&mut rows, stop_idle, "AG08", "antigravity_stop", "noop");
+    qa_rec(&mut rows, stop_sim, "AG08", "antigravity_stop", "stopped");
+    qa_rec(
+        &mut rows,
+        stop_retired,
+        "AG08",
+        "antigravity_stop",
+        "denied",
+    );
+
+    let res_unconf = NavigationCommand::from_action(&sub).is_none();
     arb.acknowledge_slot(&pa, "IDLE:t2::subwait");
-    let res = arb.acknowledged_watermarks.contains_key(&pa.target_id());
+    let res_wait = arb
+        .acknowledged_watermarks
+        .get(&pa.target_id())
+        .map(String::as_str)
+        == Some("IDLE:t2::subwait");
+    let res_sub = wa.watermark.ends_with(":subwait") && res_wait;
+    let ack_n = arb.acknowledged_watermarks.len();
+    arb.acknowledge_slot(&pa, "IDLE:t2::subwait");
+    let res_noop = arb.acknowledged_watermarks.len() == ack_n;
+    let res = res_unconf && res_wait && done && res_sub && res_noop;
+    qa_rec(
+        &mut rows,
+        res_unconf,
+        "AG06",
+        "antigravity_resolve",
+        "unconfirmed",
+    );
+    qa_rec(
+        &mut rows,
+        res_wait,
+        "AG06",
+        "antigravity_resolve",
+        "resolved",
+    );
+    qa_rec(&mut rows, done, "AG06", "antigravity_resolve", "resolved");
+    qa_rec(
+        &mut rows,
+        res_sub,
+        "AG06",
+        "antigravity_resolve",
+        "resolved",
+    );
+    qa_rec(&mut rows, res_noop, "AG06", "antigravity_resolve", "noop");
+
     let (mut pk, t0) = (EncoderModelPicker::new(), Instant::now());
+    let pk_idle_before = pk.on_encoder_turn(true, t0) == EncoderTurnOutcome::NormalSlot;
     pk.enter_active_session("antigravity", EncoderOverlayKind::ModelPicker, t0);
-    let tn = pk.on_encoder_turn(true, t0 + Duration::from_millis(15));
-    let m_ok = tn == EncoderTurnOutcome::ModelPicker(ModelPickerCommand::ModelPickerNext)
-        && pk
-            .expire_if_idle(t0 + MODEL_PICKER_IDLE_TIMEOUT + Duration::from_secs(1))
-            .is_some();
+    let m_turn = pk.on_encoder_turn(true, t0 + Duration::from_millis(15))
+        == EncoderTurnOutcome::ModelPicker(ModelPickerCommand::ModelPickerNext);
+    let m_exp = pk
+        .expire_if_idle(t0 + MODEL_PICKER_IDLE_TIMEOUT + Duration::from_secs(1))
+        .is_some();
+    let m_eff = sim
+        .execute(
+            &pid,
+            "ENC_CCW",
+            &ModelPickerCommand::EffortRight.into_host_action("antigravity"),
+        )
+        .outcome
+        == "simulated";
+    let m_ok = pk_idle_before && m_turn && m_exp && m_eff;
+    qa_rec(
+        &mut rows,
+        pk_idle_before,
+        "ENC_CW",
+        "antigravity_switch_model",
+        "unconfirmed",
+    );
+    qa_rec(
+        &mut rows,
+        m_turn,
+        "ENC_CW",
+        "antigravity_switch_model",
+        "modelSwitched",
+    );
+    qa_rec(
+        &mut rows,
+        m_exp,
+        "ENC_CCW",
+        "antigravity_switch_model",
+        "unconfirmed",
+    );
+    qa_rec(
+        &mut rows,
+        m_eff,
+        "ENC_CCW",
+        "antigravity_switch_model",
+        "modelSwitched",
+    );
 
     let mut hist = NavigationHistory::new();
     hist.visit(pa.clone());
     hist.visit(pb);
-    let del = hist.back(|p| p != &pa).is_none() && !nav.run("conv-del", None, true, true);
+    let del_denied = !nav.run("conv-del", None, true, true);
+    let del = hist.back(|p| p != &pa).is_none() && del_denied;
+    qa_rec(&mut rows, del_denied, "AG00", "antigravity_open", "denied");
     let sch = nav.open_bad("conv-a", "http://127.0.0.1:42101/c/conv-a");
+    qa_rec(&mut rows, sch, "AG00", "antigravity_open", "unconfirmed");
     let l3 = untrusted
         .execute(&pid, "AG08", &qa_cmd("antigravity", "l3-invalid-csrf"))
         .outcome
@@ -1877,11 +2070,17 @@ fn run_antigravity_status_scenario(env: &QaLaunchEnv) -> Result<(), String> {
         ("duplicate_events_deduplicated", dedup),
         ("stop_fully_idle_false_not_completed", not_dn),
         ("stop_fully_idle_true_completed", done),
-        ("create_binds_project_id_and_confirms_selected", cr),
+        (
+            "create_binds_project_id_and_confirms_selected",
+            cr_bad && cr_ok,
+        ),
         ("two_sessions_send_only_modifies_target", send && iso),
         ("running_session_send_steering_verified_separately", steer),
         ("missing_or_deleted_target_send_zero_redirect", miss),
-        ("timeout_unknown_reconciles_without_resend", send),
+        (
+            "timeout_unknown_reconciles_without_resend",
+            timeout_reconcile,
+        ),
         ("stop_selected_session_only_and_stale_noop", stop),
         ("resolve_interaction_and_question_guard", res),
         ("switch_model_and_thinking_guard", m_ok),
@@ -1895,36 +2094,10 @@ fn run_antigravity_status_scenario(env: &QaLaunchEnv) -> Result<(), String> {
         ("zero_token_reads", z_tk),
         ("bridge_subscription_closed", closed),
     ];
-    let specs = [
-        (
-            "AG00",
-            "antigravity_open",
-            "confirmed confirmed unconfirmed unconfirmed denied",
-        ),
-        ("AG09", "antigravity_create", "unconfirmed created"),
-        (
-            "AG12",
-            "antigravity_send",
-            "unconfirmed started queued steered unknown unconfirmed",
-        ),
-        ("AG12", "antigravity_query", "queued"),
-        (
-            "AG08",
-            "antigravity_stop",
-            "unconfirmed noop stopped denied",
-        ),
-        (
-            "AG06",
-            "antigravity_resolve",
-            "unconfirmed resolved resolved resolved noop",
-        ),
-        (
-            "ENC_CW",
-            "antigravity_switch_model",
-            "unconfirmed modelSwitched unconfirmed modelSwitched",
-        ),
-    ];
-    let rep = json!({"installed_version": "2.29.0", "language_server_cl": "1013060670", "transcript_reads": 0, "token_reads": 0, "native_app": "NOT_RUN", "physical_key": "NOT_RUN"});
+    let rep = json!({
+        "installed_version": "2.29.0", "language_server_cl": "1013060670",
+        "transcript_reads": 0, "token_reads": 0, "native_app": "NOT_RUN", "physical_key": "NOT_RUN",
+    });
     finish_qa(
         &audit,
         "antigravity-status.json",
@@ -1932,7 +2105,7 @@ fn run_antigravity_status_scenario(env: &QaLaunchEnv) -> Result<(), String> {
         "antigravity",
         rep,
         &checks,
-        &specs,
+        &rows,
     )
 }
 
