@@ -466,13 +466,17 @@ mod store_unit_tests {
         assert_eq!(store.dispatched_receipts().len(), before_hold_len + 1);
         store.cancel_encoder_model_picker();
 
-        let turn_receipt = store
-            .consume_physical_input_event(
-                mk_ev(5, "AG13", InputEventKind::Pressed),
-                t0 + Duration::from_millis(600),
-            )
-            .expect("idle CCW turn enters model picker");
-        assert_eq!(turn_receipt.detail, "antigravity/model-picker-prev");
+        assert!(
+            store
+                .consume_physical_input_event(
+                    mk_ev(5, "AG13", InputEventKind::Pressed),
+                    t0 + Duration::from_millis(600),
+                )
+                .is_none(),
+            "idle CCW turn opens local model HUD with 0 remote dispatches"
+        );
+        assert!(store.encoder_model_picker.local_hud_state().is_some());
+        store.cancel_encoder_model_picker();
 
         for marker in [
             "model-picker-already-closed",

@@ -489,7 +489,12 @@ impl WorkbenchStore {
             }
             return (None, !commit);
         }
-        let step = self.encoder_model_picker.timer(now);
+        let catalog = self
+            .model_catalog
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let step = self.encoder_model_picker.timer_with_catalog(now, &catalog);
         if matches!(step, EncoderStep::Consumed) {
             return (None, false);
         }
@@ -531,6 +536,10 @@ impl WorkbenchStore {
         now: Instant,
         commit: bool,
     ) -> Option<HostActionReceipt> {
+        let had_local_before = self.encoder_model_picker.local_hud_state().is_some();
+        if matches!(step, EncoderStep::CommitLocalModel { .. }) {
+            self.overlay_controller.hide_model_effort_hud();
+        }
         // The executor borrows the store. Restore the picker before publishing the update.
         let mut picker = std::mem::take(&mut self.encoder_model_picker);
         let result = picker.run(step, now, |profile, action| {
@@ -543,11 +552,21 @@ impl WorkbenchStore {
             )
         });
         let (receipt, transition) = match result {
+            EncoderResult::LocalHud(proj) => {
+                self.overlay_controller.show_model_effort_hud(
+                    proj,
+                    &self.screen_geometry,
+                    self.last_cursor_position,
+                    now,
+                );
+                (None, OverlayTransition::None)
+            }
             EncoderResult::Slot => {
                 let layout = self.current_bottom_row_layout();
                 if let Some(action) = self.resolve_physical_action(profile, binding, layout) {
                     if picker.is_active(now) {
                         picker.cancel();
+                        self.overlay_controller.hide_model_effort_hud();
                     }
                     let adapter = self
                         .resolve_model_picker_target_adapter(profile, Some(&action))
@@ -577,7 +596,12 @@ impl WorkbenchStore {
                     (None, OverlayTransition::None)
                 }
             }
-            EncoderResult::Handled(receipt, transition) => (receipt, transition),
+            EncoderResult::Handled(receipt, transition) => {
+                if had_local_before && picker.local_hud_state().is_none() {
+                    self.overlay_controller.hide_model_effort_hud();
+                }
+                (receipt, transition)
+            }
         };
         self.encoder_model_picker = picker;
         if let (OverlayTransition::Entered(kind), Some(r)) = (transition, &receipt) {
@@ -664,7 +688,16 @@ impl WorkbenchStore {
                         self.cancel_encoder_model_picker();
                         cancelled_picker = true;
                     } else {
-                        let step = self.encoder_model_picker.release(event.session_id, now);
+                        let catalog = self
+                            .model_catalog
+                            .read()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .clone();
+                        let step = self.encoder_model_picker.release_with_catalog(
+                            event.session_id,
+                            now,
+                            &catalog,
+                        );
                         if deferred {
                             if let Some(receipt) = self.run_encoder_step(
                                 step,
@@ -753,6 +786,13 @@ impl WorkbenchStore {
                     return None;
                 }
 
+                if self
+                    .encoder_model_picker
+                    .expire_local_hud_if_idle(now)
+                    .is_some()
+                {
+                    self.overlay_controller.hide_model_effort_hud();
+                }
                 self.encoder_model_picker.expire_if_idle(now);
 
                 let step = if binding_id == "ENC_CLK" {
@@ -797,12 +837,48 @@ impl WorkbenchStore {
                     let adapter = self
                         .resolve_model_picker_target_adapter(&profile_id, None)
                         .or_else(|| self.active_desktop_agent_adapter());
-                    self.encoder_model_picker.turn(
+                    let layout = self.current_bottom_row_layout();
+                    let slot_action =
+                        self.resolve_physical_action(&profile_id, &binding_id, layout);
+                    let catalog = self
+                        .model_catalog
+                        .read()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .clone();
+                    self.encoder_model_picker.turn_with_catalog(
                         matches!(binding_id.as_str(), "AG14" | "ENC_CW"),
                         now,
-                        &profile_id,
+                        EncoderRoute {
+                            profile_id: profile_id.clone(),
+                            layer: 0,
+                            bundle_id: None,
+                        },
                         adapter.as_deref().unwrap_or("antigravity"),
+                        slot_action.as_ref(),
+                        &catalog,
                     )
+                } else if matches!(binding_id.as_str(), "AG16" | "AG18")
+                    && self.encoder_model_picker.is_local_hud_active(now)
+                {
+                    self.encoder_model_picker
+                        .step_local_effort(binding_id == "AG18", now)
+                        .map_or(EncoderStep::Consumed, EncoderStep::LocalHudUpdated)
+                } else if matches!(binding_id.as_str(), "AG15" | "AG17")
+                    && self.encoder_model_picker.is_local_hud_active(now)
+                {
+                    let layout = self.current_bottom_row_layout();
+                    let slot_action =
+                        self.resolve_physical_action(&profile_id, &binding_id, layout);
+                    if slot_action
+                        .as_ref()
+                        .is_some_and(crate::encoder_model_picker::is_local_model_hud_turn_action)
+                    {
+                        self.encoder_model_picker
+                            .step_local_model(binding_id == "AG17", now)
+                            .map_or(EncoderStep::Consumed, EncoderStep::LocalHudUpdated)
+                    } else {
+                        EncoderStep::Slot
+                    }
                 } else {
                     if !matches!(binding_id.as_str(), "AG15" | "AG16" | "AG17" | "AG18")
                         && self.encoder_model_picker.is_active(now)

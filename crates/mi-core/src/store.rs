@@ -595,6 +595,7 @@ pub struct WorkbenchStore {
     pub(crate) host_caution: Option<HostActionCaution>,
     pub live_executor: Arc<LiveHostActionExecutor<MacOsSystemDriver>>,
     pub encoder_model_picker: crate::encoder_model_picker::EncoderModelPicker,
+    pub model_catalog: Arc<std::sync::RwLock<crate::encoder_model_picker::ModelCatalogCache>>,
     selected_profile_id: Option<String>,
     selected_layer_id: Option<String>,
     selected_binding_slot: Option<u32>,
@@ -688,6 +689,18 @@ impl WorkbenchStore {
 
         let isolated = config.isolated;
         let initial_window_visible = config.workbench_window_visible;
+        let model_catalog = Arc::new(std::sync::RwLock::new(
+            crate::encoder_model_picker::ModelCatalogCache::with_defaults(),
+        ));
+        if !isolated {
+            let catalog_for_startup = Arc::clone(&model_catalog);
+            tokio_runtime.spawn_blocking(move || {
+                let loaded = crate::encoder_model_picker::ModelCatalogCache::load_startup();
+                if let Ok(mut guard) = catalog_for_startup.write() {
+                    *guard = loaded;
+                }
+            });
+        }
         let mut store = Self {
             firmware_update: Default::default(),
             config,
@@ -745,6 +758,7 @@ impl WorkbenchStore {
                 MacOsSystemDriver::default()
             })),
             encoder_model_picker: crate::encoder_model_picker::EncoderModelPicker::new(),
+            model_catalog,
             board_routing: BoardRouting::Legacy,
             board_decoder: Arc::new(AtomicBool::new(false)),
             board_admit_after: 0,
@@ -1073,16 +1087,16 @@ impl WorkbenchStore {
             || self.session_navigation.is_pending()
             || self.encoder_model_picker.hold_state().is_some()
             || self.encoder_model_picker.active_session().is_some()
+            || self.encoder_model_picker.local_hud_state().is_some()
             || !matches!(self.lighting_preview_state, LightingPreviewState::Idle)
             || self.overlay_controller.has_expiring_notice()
             || self
                 .host_caution
                 .as_ref()
                 .is_some_and(|c| !c.is_sticky_cleanup && c.expires_at.is_some())
-            || self
-                .six_layer_running
-                .as_ref()
-                .is_some_and(|running| running.vendor_bridge_needs_lighting_sync())
+            || self.six_layer_running.as_ref().is_some_and(|running| {
+                running.vendor_bridge_needs_lighting_sync() || running.has_pending_hud_update()
+            })
         {
             return FAST_POLL_MS;
         }
@@ -1290,22 +1304,58 @@ impl WorkbenchStore {
 
     pub(crate) fn cancel_encoder_model_picker(&mut self) {
         self.encoder_model_picker.cancel();
+        self.overlay_controller.hide_model_effort_hud();
+        if let Some(running) = &self.six_layer_running {
+            running.request_local_hud_cancel();
+        }
     }
 
     fn poll_encoder_model_picker(&mut self, now: Instant) -> bool {
+        let mut dirty = false;
+        if let Some(hud_update) = self
+            .six_layer_running
+            .as_ref()
+            .and_then(|running| running.take_hud_update())
+        {
+            match hud_update {
+                Some(proj) => {
+                    self.overlay_controller.show_model_effort_hud(
+                        proj,
+                        &self.screen_geometry,
+                        self.last_cursor_position,
+                        now,
+                    );
+                    dirty = true;
+                }
+                None => {
+                    dirty |= self.overlay_controller.hide_model_effort_hud();
+                }
+            }
+        }
+
         if self.system_lifecycle != SystemLifecycle::Awake
             || !self.document_store.host_execution_enabled()
         {
             if self.encoder_model_picker.is_encoder_pressed()
                 || self.encoder_model_picker.active_session().is_some()
+                || self.encoder_model_picker.local_hud_state().is_some()
+                || self.overlay_controller.is_model_effort_hud_visible()
             {
                 self.cancel_encoder_model_picker();
                 return true;
             }
-            return false;
+            return dirty;
         }
 
-        let mut dirty = self.encoder_model_picker.expire_if_idle(now).is_some();
+        if self
+            .encoder_model_picker
+            .expire_local_hud_if_idle(now)
+            .is_some()
+        {
+            self.overlay_controller.hide_model_effort_hud();
+            dirty = true;
+        }
+        dirty |= self.encoder_model_picker.expire_if_idle(now).is_some();
         if let Some((session, generation, _)) = self.encoder_model_picker.due_hold(now) {
             let (_, hold_dirty) =
                 self.fire_due_encoder_hold_with_commit(session, generation, now, false);

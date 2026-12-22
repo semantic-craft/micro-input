@@ -25,7 +25,9 @@ pub(crate) use vendor_bridge::{VendorBridge, VendorBridgePreviewLease, WireSyncS
 use crate::karabiner::ConfigPatch;
 use crate::karabiner::Readiness;
 use crate::store::session_navigation::NavigationDispatch;
+#[cfg(test)]
 use encoder_dispatch::execute_clicks_with_encoder_picker_wait;
+use encoder_dispatch::execute_clicks_with_encoder_picker_wait_hud;
 #[cfg(test)]
 use lifecycle::new_running;
 use mi_model::apply::AppliedSixLayerPlan;
@@ -37,8 +39,8 @@ use std::{
     fs,
     path::Path,
     sync::{
-        atomic::{AtomicBool, AtomicU8, Ordering},
-        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
+        Arc, Condvar, Mutex, RwLock,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant, SystemTime},
@@ -55,6 +57,9 @@ pub struct RunningSixLayer {
     pub armed: bool,
     execution_policy: Arc<ExecutionPolicy>,
     pub receipts: Option<std::sync::mpsc::Receiver<mi_macos::HostActionReceipt>>,
+    pub hud_slot: Arc<Mutex<Option<Option<crate::overlay::ModelEffortHudProjection>>>>,
+    local_hud_cancel_gen: Arc<AtomicU64>,
+    model_catalog: Arc<RwLock<crate::encoder_model_picker::ModelCatalogCache>>,
     routing: Arc<Mutex<RoutingContext>>,
     pub(crate) navigation: Option<NavigationDispatch>,
     vendor_bridge: VendorBridge,
@@ -434,6 +439,27 @@ impl RunningSixLayer {
         self.routing.lock().unwrap().mode.clone()
     }
 
+    pub fn take_hud_update(&self) -> Option<Option<crate::overlay::ModelEffortHudProjection>> {
+        self.hud_slot.lock().unwrap().take()
+    }
+
+    pub fn has_pending_hud_update(&self) -> bool {
+        self.hud_slot.lock().unwrap().is_some()
+    }
+
+    pub fn request_local_hud_cancel(&self) {
+        self.local_hud_cancel_gen.fetch_add(1, Ordering::AcqRel);
+        *self.hud_slot.lock().unwrap() = Some(None);
+        self.receiver.wake_waiters();
+    }
+
+    pub fn set_model_catalog(
+        &mut self,
+        catalog: Arc<RwLock<crate::encoder_model_picker::ModelCatalogCache>>,
+    ) {
+        self.model_catalog = catalog;
+    }
+
     pub fn effective_profile_id(&self) -> Option<String> {
         let layer = self.observed_layer.load(Ordering::Acquire);
         self.routing
@@ -726,6 +752,9 @@ impl RunningSixLayer {
         let observed = Arc::clone(&self.observed_layer);
         let first = Arc::clone(&self.first_event_verified);
         let routing = Arc::clone(&self.routing);
+        let hud_slot = Arc::clone(&self.hud_slot);
+        let local_hud_cancel_gen = Arc::clone(&self.local_hud_cancel_gen);
+        let model_catalog = Arc::clone(&self.model_catalog);
         let navigation = self.navigation.clone();
         let transport = self.transport.clone();
         let v070_inbox = Arc::clone(&self.vendor_bridge.v070_inbox);
@@ -758,7 +787,14 @@ impl RunningSixLayer {
                     inbox.notify_wake();
                 }
             };
-            execute_clicks_with_encoder_picker_wait(
+            #[cfg(not(test))]
+            if std::env::var_os("MI_VERIFY_ISOLATED").is_none() {
+                let loaded = crate::encoder_model_picker::ModelCatalogCache::load_startup();
+                if let Ok(mut guard) = model_catalog.write() {
+                    *guard = loaded;
+                }
+            }
+            execute_clicks_with_encoder_picker_wait_hud(
                 &receiver,
                 &plan,
                 &stop,
@@ -768,6 +804,9 @@ impl RunningSixLayer {
                 &routing,
                 &tx,
                 navigation.as_ref(),
+                Some(&hud_slot),
+                Some(&local_hud_cancel_gen),
+                &model_catalog,
                 |wake_epoch, timeout| receiver.next_wait_since(wake_epoch, timeout),
                 || {
                     if transport

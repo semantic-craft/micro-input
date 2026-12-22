@@ -1041,25 +1041,55 @@ fn encoder_hold_model_picker_effort_presets_and_inspector_roundtrip() {
     };
 
     let t0 = Instant::now();
-    let open_receipt = store
-        .consume_physical_input_event(mk_ev(1, "AG14", InputEventKind::Pressed), t0)
-        .expect("idle turn opens model picker");
-    assert_eq!(open_receipt.detail, "antigravity/model-picker-next");
+    assert!(
+        store
+            .consume_physical_input_event(mk_ev(1, "AG14", InputEventKind::Pressed), t0)
+            .is_none(),
+        "idle turn opens local model HUD with 0 remote dispatches"
+    );
+    assert_eq!(
+        store
+            .encoder_model_picker
+            .local_hud_state()
+            .expect("local HUD open")
+            .selected_model_index,
+        1
+    );
 
-    let next_receipt = store
-        .consume_physical_input_event(
-            mk_ev(3, "AG14", InputEventKind::Pressed),
-            t0 + Duration::from_millis(120),
-        )
-        .expect("CW in active picker");
-    assert_eq!(next_receipt.detail, "antigravity/model-picker-next");
-    let prev_receipt = store
-        .consume_physical_input_event(
-            mk_ev(4, "AG13", InputEventKind::Pressed),
-            t0 + Duration::from_millis(150),
-        )
-        .expect("CCW in active picker");
-    assert_eq!(prev_receipt.detail, "antigravity/model-picker-prev");
+    assert!(
+        store
+            .consume_physical_input_event(
+                mk_ev(3, "AG14", InputEventKind::Pressed),
+                t0 + Duration::from_millis(120),
+            )
+            .is_none(),
+        "CW in local HUD updates locally with 0 remote dispatches"
+    );
+    assert_eq!(
+        store
+            .encoder_model_picker
+            .local_hud_state()
+            .expect("local HUD open")
+            .selected_model_index,
+        2
+    );
+    assert!(
+        store
+            .consume_physical_input_event(
+                mk_ev(4, "AG13", InputEventKind::Pressed),
+                t0 + Duration::from_millis(150),
+            )
+            .is_none(),
+        "CCW in local HUD updates locally with 0 remote dispatches"
+    );
+    assert_eq!(
+        store
+            .encoder_model_picker
+            .local_hud_state()
+            .expect("local HUD open")
+            .selected_model_index,
+        1
+    );
 
     assert!(store
         .consume_physical_input_event(
@@ -1067,6 +1097,14 @@ fn encoder_hold_model_picker_effort_presets_and_inspector_roundtrip() {
             t0 + Duration::from_millis(500),
         )
         .is_none());
+    assert_eq!(
+        store
+            .encoder_model_picker
+            .local_hud_state()
+            .expect("AG18 cycles effort locally")
+            .selected_effort_index,
+        1
+    );
 
     assert!(store
         .consume_physical_input_event(
@@ -1079,8 +1117,12 @@ fn encoder_hold_model_picker_effort_presets_and_inspector_roundtrip() {
             mk_ev(7, "ENC_CLK", InputEventKind::Released),
             t0 + Duration::from_millis(610),
         )
-        .expect("short tap confirms model picker");
-    assert_eq!(confirm_receipt.detail, "antigravity/model-picker-confirm");
+        .expect("short tap emits single atomic local model commit");
+    assert_eq!(
+        confirm_receipt.detail,
+        "antigravity/model-apply-ax:gemini-2.5-flash:medium"
+    );
+    assert!(store.encoder_model_picker.local_hud_state().is_none());
 
     let before_count = store.dispatched_receipts().len();
     assert!(store
@@ -1110,8 +1152,10 @@ fn encoder_hold_model_picker_effort_presets_and_inspector_roundtrip() {
             mk_ev(11, "AG14", InputEventKind::Pressed),
             t0 + Duration::from_millis(1300),
         )
-        .is_some());
+        .is_none());
+    assert!(store.encoder_model_picker.local_hud_state().is_some());
     store.system_will_sleep();
+    assert!(store.encoder_model_picker.local_hud_state().is_none());
     store.system_did_wake();
     for _ in 0..50 {
         store.poll_at(t0 + Duration::from_millis(1400));
@@ -1164,13 +1208,18 @@ fn encoder_hold_model_picker_effort_presets_and_inspector_roundtrip() {
         .expect("short tap confirms search overlay");
     assert_eq!(search_confirm.detail, "antigravity/search-confirm");
 
-    let picker_open = store
-        .consume_physical_input_event(
-            mk_ev(18, "AG14", InputEventKind::Pressed),
-            t0 + Duration::from_millis(2100),
-        )
-        .expect("idle turn opens model picker");
-    assert_eq!(picker_open.detail, "antigravity/model-picker-next");
+    let before_open = store.dispatched_receipts().len();
+    assert!(
+        store
+            .consume_physical_input_event(
+                mk_ev(18, "AG14", InputEventKind::Pressed),
+                t0 + Duration::from_millis(2100),
+            )
+            .is_none(),
+        "idle turn opens local HUD with 0 remote dispatches"
+    );
+    assert!(store.encoder_model_picker.local_hud_state().is_some());
+    assert_eq!(store.dispatched_receipts().len(), before_open);
 
     assert!(store
         .consume_physical_input_event(
@@ -1180,16 +1229,12 @@ fn encoder_hold_model_picker_effort_presets_and_inspector_roundtrip() {
         .is_none());
     store.poll_at(t0 + Duration::from_millis(2700));
     let receipts = store.dispatched_receipts();
-    let last_two: Vec<_> = receipts
-        .iter()
-        .rev()
-        .take(2)
-        .map(|r| r.detail.as_str())
-        .collect();
+    assert_eq!(receipts.len(), before_open + 1);
     assert_eq!(
-        last_two,
-        vec!["antigravity/search", "antigravity/model-picker-cancel"]
+        receipts.last().map(|r| r.detail.as_str()),
+        Some("antigravity/search")
     );
+    assert!(store.encoder_model_picker.local_hud_state().is_none());
     assert!(store
         .consume_physical_input_event(
             mk_ev(21, "ENC_CLK", InputEventKind::Released),
@@ -1221,13 +1266,16 @@ fn encoder_hold_model_picker_effort_presets_and_inspector_roundtrip() {
         .expect("AG18 press during search overlay");
     assert!(sector_press.succeeded());
 
-    let normal_turn = store
-        .consume_physical_input_event(
-            mk_ev(23, "AG14", InputEventKind::Pressed),
-            t0 + Duration::from_millis(2850),
-        )
-        .expect("CW after search cancelled");
-    assert_eq!(normal_turn.detail, "antigravity/model-picker-next");
+    assert!(
+        store
+            .consume_physical_input_event(
+                mk_ev(23, "AG14", InputEventKind::Pressed),
+                t0 + Duration::from_millis(2850),
+            )
+            .is_none(),
+        "CW after search cancelled opens local HUD with 0 remote dispatches"
+    );
+    assert!(store.encoder_model_picker.local_hud_state().is_some());
 
     assert!(store
         .consume_physical_input_event(
@@ -1240,10 +1288,10 @@ fn encoder_hold_model_picker_effort_presets_and_inspector_roundtrip() {
             mk_ev(25, "ENC_CLK", InputEventKind::Released),
             t0 + Duration::from_millis(2960),
         )
-        .expect("short tap confirms model picker opened by idle turn");
+        .expect("short tap commits local model HUD");
     assert_eq!(
         direct_turn_confirm.detail,
-        "antigravity/model-picker-confirm"
+        "antigravity/model-apply-ax:gemini-2.5-flash:low"
     );
 
     assert!(store
@@ -1261,15 +1309,19 @@ fn encoder_hold_model_picker_effort_presets_and_inspector_roundtrip() {
     assert_eq!(idle_short_search.detail, "antigravity/search");
     store.foreground_changed(Some("com.google.antigravity"));
 
-    let reopen_by_turn = store
-        .consume_physical_input_event(
-            mk_ev(28, "AG13", InputEventKind::Pressed),
-            t0 + Duration::from_millis(3050),
-        )
-        .expect("CCW from idle activates model picker");
-    assert_eq!(reopen_by_turn.detail, "antigravity/model-picker-prev");
+    assert!(
+        store
+            .consume_physical_input_event(
+                mk_ev(28, "AG13", InputEventKind::Pressed),
+                t0 + Duration::from_millis(3050),
+            )
+            .is_none(),
+        "CCW from idle activates local model HUD with 0 remote dispatches"
+    );
+    assert!(store.encoder_model_picker.local_hud_state().is_some());
 
     store.foreground_changed(Some("com.apple.Safari"));
+    assert!(store.encoder_model_picker.local_hud_state().is_none());
 
     store
         .dispatch_canvas_action(CanvasAction::ApplyKnobJoystickPreset(

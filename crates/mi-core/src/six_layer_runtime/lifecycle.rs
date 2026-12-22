@@ -14,8 +14,8 @@ use std::{
     os::unix::fs::OpenOptionsExt,
     path::Path,
     sync::{
-        atomic::{AtomicBool, AtomicU8},
-        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, AtomicU8},
+        Arc, Mutex, RwLock,
     },
     thread,
     time::{Duration, Instant},
@@ -341,6 +341,11 @@ pub(super) fn new_running(
         armed: false,
         execution_policy: Arc::new(ExecutionPolicy::default()),
         receipts: None,
+        hud_slot: Arc::new(Mutex::new(None)),
+        local_hud_cancel_gen: Arc::new(AtomicU64::new(0)),
+        model_catalog: Arc::new(RwLock::new(
+            crate::encoder_model_picker::ModelCatalogCache::with_defaults(),
+        )),
         routing: Arc::new(Mutex::new(RoutingContext::default())),
         navigation: None,
         vendor_bridge,
