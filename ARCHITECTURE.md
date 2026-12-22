@@ -45,7 +45,7 @@ flowchart LR
   HW["Creator Micro 2 (303A:8298)"] -->|"Vendor HID 0xFF00 (独占)"| SESS["mi-transport / mi-session"]
   HW -->|"Layers 2-4 按键 (瘦身 Karabiner 兼容)"| CORE["mi-core (WorkbenchStore)"]
   SESS <-->|"50ms 节拍 RPC / 灯效 / RAM 切层"| CORE
-  AG["Antigravity Local Daemon (127.0.0.1)"] -->|"HTTP/1.0 强类型流式零 DOM"| CORE
+  AG["Antigravity Local Daemon (127.0.0.1)"] -->|"HTTP/1.0 gzip + 强类型流式零 DOM"| CORE
   CX["Codex Read-Only SQLite"] -->|"kqueue WAL + rowid 水位"| MAC["mi-macos"]
   MAC <-->|"AX 校验/聚焦 · HostOsDriver"| CORE
   CORE -->|"FfiWakeCallback + JSON 切片"| FFI["mi-ffi (11 符号 C-ABI)"]
@@ -54,7 +54,7 @@ flowchart LR
 ```
 
 1. **硬件输入与灯效反馈**：Creator Micro 2 暴露 4 组 HID 接口（Keyboard、Mouse、Consumer、Vendor `0xFF00`）。本应用仅独占 Vendor `0xFF00` 完成双向状态/灯效/RAM 切层，Layers 2–4 借瘦身后的 Karabiner 兼容层转发事件，**绝不抢占标准 Keyboard HID**，确保 Layers 5–6 标准打字与 Secure Input 原生可用。
-2. **多 Agent 状态观测**：Antigravity 状态通过本机 `127.0.0.1` 摘要接口（强类型流式零 DOM 解析）与子代理待审批上卷收集；Codex 通过长连接只读 SQLite、`kqueue` WAL 监听与 `rowid` 增量水位收集。各数据源独立线程隔离，互不饿死。
+2. **多 Agent 状态观测**：Antigravity 状态通过本机 `127.0.0.1` 摘要接口（启用 gzip 与强类型流式零 DOM 解析）与子代理待审批上卷收集；Codex 通过长连接只读 SQLite、`kqueue` WAL 监听与 `rowid` 增量水位收集。各数据源独立线程隔离，互不饿死。
 3. **受控桌面执行**：执行动作经 `mi-macos` 的有界 AX 观察与 `HostOsDriver` 原语完成；`SessionDocuments` 剪除 `AXWebArea` 内部 DOM 子树，输入框聚焦经容器身份复核与歧义拒绝后触发。
 4. **C-ABI 与外部自动化**：后台状态变化经 `FfiWakeCallback` 异步唤醒主线程拉取投影（演进为常驻 `HotSlice` + 开窗按需 `EditorSlice`）；本地 `agent.sock`（`0600` 权限 + `getpeereid` 校验）向 `mi` CLI 与 MCP 客户端暴露只读快照与受三档策略门禁保护的动作接口。
 

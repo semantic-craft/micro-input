@@ -38,6 +38,24 @@ mod imp {
         ino: u64,
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct FileFingerprint {
+        dev: u64,
+        ino: u64,
+        len: u64,
+        mtime_sec: i64,
+        mtime_nsec: i64,
+    }
+
+    impl FileFingerprint {
+        fn inode(self) -> InodeKey {
+            InodeKey {
+                dev: self.dev,
+                ino: self.ino,
+            }
+        }
+    }
+
     #[derive(Debug)]
     struct WatchedNode {
         fd: OwnedFd,
@@ -81,6 +99,7 @@ mod imp {
         dir_paths: Vec<PathBuf>,
         file_paths: Vec<PathBuf>,
         watches: BTreeMap<PathBuf, WatchedNode>,
+        file_fingerprints: BTreeMap<PathBuf, FileFingerprint>,
     }
 
     impl CodexWalWatcher {
@@ -132,8 +151,9 @@ mod imp {
                 dir_paths,
                 file_paths,
                 watches: BTreeMap::new(),
+                file_fingerprints: BTreeMap::new(),
             };
-            watcher.reattach_watches()?;
+            let _ = watcher.reattach_watches()?;
             if !watcher.watches.values().any(|node| node.is_dir) {
                 return Err("blocked:codex_wal_watch_missing_dir".into());
             }
@@ -190,7 +210,7 @@ mod imp {
                     return Ok(CodexWalEvent::Timeout);
                 }
 
-                let mut saw_vnode = false;
+                let mut saw_file_vnode = false;
                 let mut saw_wake = false;
                 let mut need_reattach = false;
 
@@ -200,52 +220,92 @@ mod imp {
                         continue;
                     }
                     if ev.filter == libc::EVFILT_VNODE {
-                        saw_vnode = true;
                         let fd = ev.ident as i32;
-                        let is_dir_event = self
-                            .watches
-                            .values()
-                            .any(|node| node.is_dir && node.fd.as_raw_fd() == fd);
+                        let matched_node =
+                            self.watches.values().find(|node| node.fd.as_raw_fd() == fd);
+                        let is_dir_event = matched_node.is_some_and(|node| node.is_dir);
+                        let is_file_event = matched_node.is_some_and(|node| !node.is_dir);
                         let lifecycle_change = (ev.fflags
                             & (libc::NOTE_DELETE | libc::NOTE_RENAME | libc::NOTE_REVOKE))
                             != 0;
-                        if is_dir_event || lifecycle_change {
+                        if is_dir_event {
+                            need_reattach = true;
+                        } else if is_file_event {
+                            saw_file_vnode = true;
+                            if lifecycle_change {
+                                need_reattach = true;
+                            }
+                        } else {
                             need_reattach = true;
                         }
                     }
                 }
 
+                let mut target_changed = saw_file_vnode;
                 if need_reattach {
-                    let _ = self.reattach_watches();
+                    if self.reattach_watches().unwrap_or(true) || self.watches.is_empty() {
+                        target_changed = true;
+                    }
+                } else if saw_file_vnode {
+                    self.refresh_file_fingerprints();
                 }
 
-                if saw_vnode {
+                if target_changed {
                     return Ok(CodexWalEvent::Changed);
                 }
                 if saw_wake {
                     return Ok(CodexWalEvent::Woken);
                 }
-                if timeout.is_zero() || deadline.is_some_and(|end| Instant::now() >= end) {
+                if (timeout.is_zero() && (n as usize) < events.len())
+                    || (!timeout.is_zero() && deadline.is_some_and(|end| Instant::now() >= end))
+                {
                     return Ok(CodexWalEvent::Timeout);
                 }
             }
         }
 
-        fn reattach_watches(&mut self) -> Result<(), String> {
+        fn reattach_watches(&mut self) -> Result<bool, String> {
             // Attach parent directories first so file creations racing with file
             // attachment still trigger a directory NOTE_WRITE event.
             let dir_paths = self.dir_paths.clone();
             for dir_path in &dir_paths {
-                self.sync_watch(dir_path, true)?;
+                self.sync_dir_watch(dir_path)?;
             }
             let file_paths = self.file_paths.clone();
+            let mut target_changed = false;
             for file_path in &file_paths {
-                self.sync_watch(file_path, false)?;
+                let new_fp = self.sync_file_watch(file_path)?;
+                let prev_fp = self.file_fingerprints.get(file_path).copied();
+                if new_fp != prev_fp {
+                    target_changed = true;
+                    match new_fp {
+                        Some(fp) => {
+                            self.file_fingerprints.insert(file_path.clone(), fp);
+                        }
+                        None => {
+                            self.file_fingerprints.remove(file_path);
+                        }
+                    }
+                }
             }
-            Ok(())
+            Ok(target_changed)
         }
 
-        fn sync_watch(&mut self, path: &Path, expect_dir: bool) -> Result<(), String> {
+        fn refresh_file_fingerprints(&mut self) {
+            let file_paths = self.file_paths.clone();
+            for file_path in &file_paths {
+                match stat_target_file(file_path) {
+                    Some(fp) => {
+                        self.file_fingerprints.insert(file_path.clone(), fp);
+                    }
+                    None => {
+                        self.file_fingerprints.remove(file_path);
+                    }
+                }
+            }
+        }
+
+        fn sync_dir_watch(&mut self, path: &Path) -> Result<(), String> {
             let meta = match std::fs::symlink_metadata(path) {
                 Ok(meta) => meta,
                 Err(_) => {
@@ -253,16 +313,10 @@ mod imp {
                     return Ok(());
                 }
             };
-            if meta.file_type().is_symlink() {
-                self.watches.remove(path);
-                return Ok(());
-            }
-            let type_ok = if expect_dir {
-                meta.file_type().is_dir()
-            } else {
-                meta.file_type().is_file()
-            };
-            if !type_ok || meta.uid() != unsafe { libc::getuid() } {
+            if meta.file_type().is_symlink()
+                || !meta.file_type().is_dir()
+                || meta.uid() != unsafe { libc::getuid() }
+            {
                 self.watches.remove(path);
                 return Ok(());
             }
@@ -273,32 +327,75 @@ mod imp {
             if self
                 .watches
                 .get(path)
-                .is_some_and(|existing| existing.inode == inode && existing.is_dir == expect_dir)
+                .is_some_and(|existing| existing.inode == inode && existing.is_dir)
             {
                 return Ok(());
             }
-            let Some((fd, opened_inode)) = open_evtonly_verified(path, expect_dir) else {
+            let Some((fd, opened_fp)) = open_evtonly_verified(path, true) else {
                 self.watches.remove(path);
                 return Ok(());
             };
-            let fflags = if expect_dir {
-                DIR_VNODE_FFLAGS
-            } else {
-                FILE_VNODE_FFLAGS
-            };
-            register_vnode_watch(&self.kq, &fd, fflags)?;
+            register_vnode_watch(&self.kq, &fd, DIR_VNODE_FFLAGS)?;
             // Replacing any old WatchedNode drops its OwnedFd, closing it and
             // removing its stale EVFILT_VNODE registration from kqueue automatically.
             self.watches.insert(
                 path.to_path_buf(),
                 WatchedNode {
                     fd,
-                    inode: opened_inode,
-                    is_dir: expect_dir,
+                    inode: opened_fp.inode(),
+                    is_dir: true,
                 },
             );
             Ok(())
         }
+
+        fn sync_file_watch(&mut self, path: &Path) -> Result<Option<FileFingerprint>, String> {
+            let Some(fp) = stat_target_file(path) else {
+                self.watches.remove(path);
+                return Ok(None);
+            };
+            let inode = fp.inode();
+            if self
+                .watches
+                .get(path)
+                .is_some_and(|existing| existing.inode == inode && !existing.is_dir)
+            {
+                return Ok(Some(fp));
+            }
+            let Some((fd, opened_fp)) = open_evtonly_verified(path, false) else {
+                self.watches.remove(path);
+                return Ok(None);
+            };
+            register_vnode_watch(&self.kq, &fd, FILE_VNODE_FFLAGS)?;
+            // Replacing any old WatchedNode drops its OwnedFd, closing it and
+            // removing its stale EVFILT_VNODE registration from kqueue automatically.
+            self.watches.insert(
+                path.to_path_buf(),
+                WatchedNode {
+                    fd,
+                    inode: opened_fp.inode(),
+                    is_dir: false,
+                },
+            );
+            Ok(Some(opened_fp))
+        }
+    }
+
+    fn stat_target_file(path: &Path) -> Option<FileFingerprint> {
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return None;
+        }
+        if meta.uid() != unsafe { libc::getuid() } {
+            return None;
+        }
+        Some(FileFingerprint {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
+            mtime_sec: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+        })
     }
 
     fn wal_path_for(db_path: &Path) -> PathBuf {
@@ -359,7 +456,7 @@ mod imp {
         Ok(())
     }
 
-    fn open_evtonly_verified(path: &Path, expect_dir: bool) -> Option<(OwnedFd, InodeKey)> {
+    fn open_evtonly_verified(path: &Path, expect_dir: bool) -> Option<(OwnedFd, FileFingerprint)> {
         let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
         let mut flags = libc::O_EVTONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW;
         if expect_dir {
@@ -388,9 +485,12 @@ mod imp {
         }
         Some((
             fd,
-            InodeKey {
+            FileFingerprint {
                 dev: st.st_dev as u64,
                 ino: st.st_ino,
+                len: u64::try_from(st.st_size).unwrap_or(0),
+                mtime_sec: st.st_mtime as i64,
+                mtime_nsec: st.st_mtime_nsec as i64,
             },
         ))
     }
@@ -687,5 +787,169 @@ mod tests {
             "expected zero fd leak across 64 watcher cycles (baseline={baseline}, after={after})"
         );
         drop((w1, w2, w3));
+    }
+
+    #[test]
+    fn kqueue_wal_watcher_filters_unrelated_parent_dir_writes_and_wakes_fast_on_target_wal() {
+        let dir = TempDir::new().unwrap();
+        let sqlite_dir = dir.path().join("sqlite");
+        std::fs::create_dir_all(&sqlite_dir).unwrap();
+        let db_path = dir.path().join("state_5.sqlite");
+        let wal_path = dir.path().join("state_5.sqlite-wal");
+
+        let writer = RawSqlite::open(&db_path);
+        writer.exec(
+            "PRAGMA journal_mode=WAL;
+             PRAGMA synchronous=OFF;
+             PRAGMA wal_autocheckpoint=0;
+             CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
+             INSERT INTO t VALUES (1, 'init');",
+        );
+        assert!(wal_path.exists());
+
+        let mut watcher = CodexWalWatcher::new(dir.path()).unwrap();
+        let _ = watcher.poll_changed().unwrap();
+
+        // 1. Pre-queued sibling noise (create, write, rename, delete) inside both
+        //    codex_home and codex_home/sqlite must produce 0 wakeups.
+        let logs_wal = dir.path().join("logs_2.sqlite-wal");
+        let models_tmp = dir.path().join("models_cache.json.tmp");
+        let models_cache = dir.path().join("models_cache.json");
+        let sqlite_noise = sqlite_dir.join("unrelated.sqlite-wal");
+        for i in 0..8usize {
+            std::fs::write(&logs_wal, format!("log-frame-{i}")).unwrap();
+            std::fs::write(&models_tmp, format!("{{\"rev\":{i}}}")).unwrap();
+            std::fs::rename(&models_tmp, &models_cache).unwrap();
+            std::fs::write(&sqlite_noise, format!("noise-{i}")).unwrap();
+            std::fs::remove_file(&logs_wal).unwrap();
+            std::fs::remove_file(&models_cache).unwrap();
+            std::fs::remove_file(&sqlite_noise).unwrap();
+        }
+        assert!(
+            !watcher.poll_changed().unwrap(),
+            "non-blocking poll must filter unrelated sibling dir events"
+        );
+        assert_eq!(
+            watcher.wait(Duration::from_millis(20)).unwrap(),
+            CodexWalEvent::Timeout,
+            "wait must not wake on unrelated sibling files"
+        );
+
+        // 2. Concurrent sibling file churn while blocked inside wait() must produce 0 wakeups
+        //    and preserve remaining timeout accounting.
+        let noise_dir = dir.path().to_path_buf();
+        let noise_sqlite_dir = sqlite_dir.clone();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let bg_barrier = std::sync::Arc::clone(&barrier);
+        let churn_thread = std::thread::spawn(move || {
+            bg_barrier.wait();
+            let logs_wal = noise_dir.join("logs_2.sqlite-wal");
+            let models_tmp = noise_dir.join("models_cache.json.tmp");
+            let models_cache = noise_dir.join("models_cache.json");
+            let sqlite_noise = noise_sqlite_dir.join("temp.wal");
+            for i in 0..20usize {
+                std::fs::write(&logs_wal, format!("burst-{i}")).unwrap();
+                std::fs::write(&models_tmp, format!("{{\"i\":{i}}}")).unwrap();
+                std::fs::rename(&models_tmp, &models_cache).unwrap();
+                std::fs::write(&sqlite_noise, b"noise").unwrap();
+                let _ = std::fs::remove_file(&logs_wal);
+                let _ = std::fs::remove_file(&models_cache);
+                let _ = std::fs::remove_file(&sqlite_noise);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
+
+        let wait_started = Instant::now();
+        barrier.wait();
+        let mut false_wakeups = 0usize;
+        match watcher.wait(Duration::from_millis(90)).unwrap() {
+            CodexWalEvent::Changed => false_wakeups += 1,
+            CodexWalEvent::Timeout => {}
+            CodexWalEvent::Woken => panic!("unexpected external waker"),
+        }
+        let waited = wait_started.elapsed();
+        churn_thread.join().unwrap();
+        assert_eq!(
+            false_wakeups, 0,
+            "sibling file churn (logs_2.sqlite-wal, models_cache.json) must cause 0 wakeups"
+        );
+        assert!(
+            waited >= Duration::from_millis(80),
+            "watcher must account for remaining timeout across filtered dir events, waited {waited:?}"
+        );
+        // Drain check after thread finished: still 0 wakeups.
+        assert_eq!(
+            watcher.wait(Duration::from_millis(10)).unwrap(),
+            CodexWalEvent::Timeout
+        );
+
+        // 3. Real target -wal write must wake in < 5 ms.
+        let started = Instant::now();
+        writer.exec("INSERT INTO t VALUES (2, 'target-write');");
+        assert_eq!(
+            watcher.wait(Duration::from_millis(250)).unwrap(),
+            CodexWalEvent::Changed
+        );
+        let write_latency = started.elapsed();
+        assert!(
+            write_latency < Duration::from_millis(5),
+            "target -wal write wakeup must be < 5 ms, took {write_latency:?}"
+        );
+        let _ = watcher.poll_changed().unwrap();
+
+        // 4. Subsequent unrelated sibling noise after a real target write must STILL produce 0 wakeups
+        //    (verifying fingerprints were refreshed on direct file vnode events).
+        std::fs::write(&logs_wal, b"post-target-noise").unwrap();
+        std::fs::write(&models_cache, b"{}").unwrap();
+        std::fs::remove_file(&logs_wal).unwrap();
+        std::fs::remove_file(&models_cache).unwrap();
+        assert_eq!(
+            watcher.wait(Duration::from_millis(20)).unwrap(),
+            CodexWalEvent::Timeout,
+            "stale target fingerprint after direct file event must not cause false wakeup on sibling write"
+        );
+
+        // 5. Real target -wal TRUNCATE checkpoint must wake in < 5 ms.
+        let started = Instant::now();
+        writer.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+        assert_eq!(
+            watcher.wait(Duration::from_millis(250)).unwrap(),
+            CodexWalEvent::Changed
+        );
+        let truncate_latency = started.elapsed();
+        assert!(
+            truncate_latency < Duration::from_millis(5),
+            "target -wal truncate wakeup must be < 5 ms, took {truncate_latency:?}"
+        );
+        let _ = watcher.poll_changed().unwrap();
+
+        // 6. Unlink + recreate target -wal must re-attach and wake in < 5 ms.
+        drop(writer);
+        if wal_path.exists() {
+            std::fs::remove_file(&wal_path).unwrap();
+        }
+        assert_eq!(
+            watcher.wait(Duration::from_millis(250)).unwrap(),
+            CodexWalEvent::Changed
+        );
+        let _ = watcher.poll_changed().unwrap();
+        assert!(!wal_path.exists());
+
+        let writer2 = RawSqlite::open(&db_path);
+        writer2.exec("PRAGMA synchronous=OFF; PRAGMA wal_autocheckpoint=0;");
+        let started = Instant::now();
+        writer2.exec("INSERT INTO t VALUES (3, 'recreated-target');");
+        assert_eq!(
+            watcher.wait(Duration::from_millis(250)).unwrap(),
+            CodexWalEvent::Changed
+        );
+        let recreate_latency = started.elapsed();
+        assert!(
+            recreate_latency < Duration::from_millis(5),
+            "target -wal recreate wakeup must be < 5 ms, took {recreate_latency:?}"
+        );
+        assert!(wal_path.exists());
+        drop(writer2);
+        drop(watcher);
     }
 }
