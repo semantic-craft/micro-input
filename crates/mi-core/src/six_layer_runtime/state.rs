@@ -64,7 +64,7 @@ impl Default for SavedSixLayerState {
     }
 }
 
-const MAX_RUNTIME_STATE_BYTES: u64 = 1024 * 1024;
+const MAX_RUNTIME_STATE_BYTES: u64 = 4 * 1024 * 1024;
 
 pub fn load(path: &Path) -> Result<SavedSixLayerState, String> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -101,7 +101,10 @@ pub fn load(path: &Path) -> Result<SavedSixLayerState, String> {
 }
 
 pub fn save(path: &Path, state: &SavedSixLayerState) -> Result<(), String> {
-    let bytes = serde_json::to_vec_pretty(state).map_err(|e| e.to_string())?;
+    let bytes = serde_json::to_vec(state).map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > MAX_RUNTIME_STATE_BYTES {
+        return Err("六层运行记录文件超过大小上限".into());
+    }
     if let Ok(expected) = fs::read(path) {
         return karabiner::replace_if_unchanged(path, &expected, &bytes);
     }
@@ -211,5 +214,123 @@ impl Default for SixLayerRoutingMode {
             layer_three: None,
             layer_four: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn sample_state(original: Vec<u8>, installed: Vec<u8>) -> SavedSixLayerState {
+        let mut draft = mi_model::draft::Draft::default();
+        mi_model::preset::install_agent_starter_profiles(&mut draft).unwrap();
+        let id = |name: &str| {
+            draft
+                .document
+                .editable
+                .graph
+                .profiles
+                .iter()
+                .find(|(_, profile)| profile.name == name)
+                .unwrap()
+                .0
+                .clone()
+        };
+        let desired = mi_model::board_layers::BoardLayerPlan::recommended(
+            id("Codex"),
+            id("Antigravity"),
+            id("DeepSeek Coder (DSH)"),
+        );
+        let plan = AppliedSixLayerPlan::compile(
+            &desired,
+            &draft.document,
+            mi_model::host_router::BottomRowLayout::Split,
+            true,
+        )
+        .unwrap();
+        SavedSixLayerState {
+            version: 1,
+            legacy_native_paused_confirmation: None,
+            installation: Some(Installation {
+                status: InstallationStatus::Applied,
+                plan,
+                target: TargetKeyboard {
+                    vendor_id: 0x303a,
+                    product_id: 0x8298,
+                    location_id: 42,
+                    usb_parent: 8,
+                    vendor_path: "synthetic-vendor".into(),
+                },
+                profile_index: 0,
+                backup: PathBuf::from("/tmp/backup"),
+                config: ConfigPatch {
+                    path: PathBuf::from("/tmp/karabiner.json"),
+                    original,
+                    installed,
+                    profile_name: "Default".into(),
+                    original_device: None,
+                    installed_device: serde_json::json!({"ignore": false}),
+                },
+            }),
+        }
+    }
+
+    #[test]
+    fn load_migrates_legacy_u8_array_runtime_state_and_compact_save_shrinks_dramatically() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.path().join("six-layer-runtime.json");
+
+        let original = format!(r#"{{"original":"{}"}}"#, "a".repeat(38_000)).into_bytes();
+        let installed = format!(r#"{{"installed":"{}"}}"#, "b".repeat(42_000)).into_bytes();
+        let state = sample_state(original.clone(), installed.clone());
+
+        let mut legacy_val = serde_json::to_value(&state).unwrap();
+        legacy_val["installation"]["config"]["original"] = serde_json::json!(original);
+        legacy_val["installation"]["config"]["installed"] = serde_json::json!(installed);
+        let legacy_bytes = serde_json::to_vec_pretty(&legacy_val).unwrap();
+        assert!(
+            legacy_bytes.len() > 700_000,
+            "legacy fixture should mirror real-world bloat, got {}",
+            legacy_bytes.len()
+        );
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .unwrap()
+            .write_all(&legacy_bytes)
+            .unwrap();
+
+        let loaded = load(&path).unwrap();
+        let loaded_cfg = &loaded.installation.as_ref().unwrap().config;
+        assert_eq!(loaded_cfg.original, original);
+        assert_eq!(loaded_cfg.installed, installed);
+
+        save(&path, &loaded).unwrap();
+        let compact_bytes = fs::read(&path).unwrap();
+        assert!(
+            compact_bytes.len() < 160_000,
+            "compact save should be <<200 KB, got {}",
+            compact_bytes.len()
+        );
+        let reloaded = load(&path).unwrap();
+        let reloaded_cfg = &reloaded.installation.as_ref().unwrap().config;
+        assert_eq!(reloaded_cfg.original, original);
+        assert_eq!(reloaded_cfg.installed, installed);
+    }
+
+    #[test]
+    fn save_rejects_oversized_runtime_state_before_touching_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("six-layer-runtime.json");
+        let huge = vec![b'x'; (MAX_RUNTIME_STATE_BYTES as usize) + 1];
+        let state = sample_state(huge, Vec::new());
+
+        let err = save(&path, &state).unwrap_err();
+        assert!(err.contains("超过大小上限"), "unexpected err: {err}");
+        assert!(!path.exists());
     }
 }

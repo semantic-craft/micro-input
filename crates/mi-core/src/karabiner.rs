@@ -87,11 +87,128 @@ pub fn rules(
     Ok(json!({"description":RULE_MARKER,"manipulators":manipulators}))
 }
 
+const MAX_KARABINER_BACKUPS: usize = 10;
+
+mod compact_bytes {
+    use serde::{de, Deserializer, Serializer};
+    use std::fmt;
+
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+    pub(super) fn encode_base64(bytes: &[u8]) -> String {
+        let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+        for chunk in bytes.chunks(3) {
+            let b0 = u32::from(chunk[0]);
+            let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
+            let b2 = u32::from(*chunk.get(2).unwrap_or(&0));
+            let triple = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+            if chunk.len() > 1 {
+                out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+            } else {
+                out.push('=');
+            }
+            if chunk.len() > 2 {
+                out.push(TABLE[(triple & 0x3f) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+        out
+    }
+
+    fn decode_char(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+
+    pub(super) fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+        let bytes = input.as_bytes();
+        if bytes.is_empty() {
+            return Ok(Vec::new());
+        }
+        if !bytes.len().is_multiple_of(4) {
+            return Err("invalid base64 length".into());
+        }
+        let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+        let chunks = bytes.chunks_exact(4);
+        let last_idx = chunks.len() - 1;
+        for (idx, chunk) in chunks.enumerate() {
+            let c0 = decode_char(chunk[0]).ok_or("invalid base64 character")?;
+            let c1 = decode_char(chunk[1]).ok_or("invalid base64 character")?;
+            match (chunk[2], chunk[3]) {
+                (b'=', b'=') => {
+                    if idx != last_idx || (c1 & 0x0f) != 0 {
+                        return Err("invalid base64 padding".into());
+                    }
+                    out.push((c0 << 2) | (c1 >> 4));
+                }
+                (c2_raw, b'=') => {
+                    let c2 = decode_char(c2_raw).ok_or("invalid base64 character")?;
+                    if idx != last_idx || (c2 & 0x03) != 0 {
+                        return Err("invalid base64 padding".into());
+                    }
+                    out.push((c0 << 2) | (c1 >> 4));
+                    out.push((c1 << 4) | (c2 >> 2));
+                }
+                (b'=', _) => return Err("invalid base64 padding".into()),
+                (c2_raw, c3_raw) => {
+                    let c2 = decode_char(c2_raw).ok_or("invalid base64 character")?;
+                    let c3 = decode_char(c3_raw).ok_or("invalid base64 character")?;
+                    out.push((c0 << 2) | (c1 >> 4));
+                    out.push((c1 << 4) | (c2 >> 2));
+                    out.push((c2 << 6) | c3);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&encode_base64(bytes))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+        struct CompactBytesVisitor;
+
+        impl<'de> de::Visitor<'de> for CompactBytesVisitor {
+            type Value = Vec<u8>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a base64 string or legacy array of u8 bytes")
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                decode_base64(v).map_err(E::custom)
+            }
+
+            fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut bytes = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+                while let Some(b) = seq.next_element::<u8>()? {
+                    bytes.push(b);
+                }
+                Ok(bytes)
+            }
+        }
+
+        deserializer.deserialize_any(CompactBytesVisitor)
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConfigPatch {
     pub path: PathBuf,
+    #[serde(with = "compact_bytes")]
     pub original: Vec<u8>,
+    #[serde(with = "compact_bytes")]
     pub installed: Vec<u8>,
     pub profile_name: String,
     pub original_device: Option<Value>,
@@ -216,6 +333,46 @@ pub fn replace_if_unchanged(
     result
 }
 
+fn prune_karabiner_backups(backup_dir: &Path, protected: &[&Path], max_keep: usize) {
+    let Ok(entries) = fs::read_dir(backup_dir) else {
+        return;
+    };
+    let mut kept_protected = 0usize;
+    let mut candidates: Vec<(std::time::SystemTime, String, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(OsStr::to_str) else {
+            continue;
+        };
+        if !name.starts_with("karabiner-") || !name.ends_with(".json") {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            continue;
+        }
+        if protected
+            .iter()
+            .any(|keep| *keep == path.as_path() || keep.file_name() == path.file_name())
+        {
+            kept_protected += 1;
+            continue;
+        }
+        let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        candidates.push((modified, name.to_owned(), path));
+    }
+    let remaining_budget = max_keep.saturating_sub(kept_protected);
+    if candidates.len() <= remaining_budget {
+        return;
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    for (_, _, old_path) in candidates.into_iter().skip(remaining_budget) {
+        let _ = fs::remove_file(old_path);
+    }
+}
+
 impl ConfigPatch {
     pub fn install(&self, backup_dir: &Path) -> Result<(), String> {
         fs::create_dir_all(backup_dir).map_err(|e| e.to_string())?;
@@ -229,6 +386,7 @@ impl ConfigPatch {
         file.write_all(&self.original)
             .and_then(|_| file.sync_all())
             .map_err(|e| e.to_string())?;
+        prune_karabiner_backups(backup_dir, &[backup.as_path()], MAX_KARABINER_BACKUPS);
         File::open(backup_dir)
             .and_then(|f| f.sync_all())
             .map_err(|e| e.to_string())?;
@@ -1010,5 +1168,224 @@ mod tests {
             .unwrap_err(),
             "尚未观测到 Karabiner 成功载入本次配置"
         );
+    }
+
+    #[test]
+    fn config_patch_serializes_compact_base64_and_deserializes_legacy_byte_arrays() {
+        for raw in [
+            Vec::new(),
+            vec![0x7b],
+            vec![0x7b, 0x7d],
+            vec![0x7b, 0x20, 0x7d],
+            (0u8..=255u8).collect::<Vec<u8>>(),
+        ] {
+            let encoded = compact_bytes::encode_base64(&raw);
+            assert_eq!(compact_bytes::decode_base64(&encoded).unwrap(), raw);
+        }
+        assert!(compact_bytes::decode_base64("abc").is_err());
+        assert!(compact_bytes::decode_base64("ab=c").is_err());
+        assert!(compact_bytes::decode_base64("!!!!").is_err());
+        assert!(compact_bytes::decode_base64("AB==").is_err());
+
+        let original_bytes = format!(
+            r#"{{"profiles":[{{"name":"Default","selected":true,"padding":"{}"}}]}}"#,
+            "x".repeat(40_000)
+        )
+        .into_bytes();
+        let installed_bytes = format!(
+            r#"{{"profiles":[{{"name":"Default","selected":true,"padding":"{}","installed":true}}]}}"#,
+            "y".repeat(40_000)
+        )
+        .into_bytes();
+        let patch = ConfigPatch {
+            path: PathBuf::from("/tmp/karabiner.json"),
+            original: original_bytes.clone(),
+            installed: installed_bytes.clone(),
+            profile_name: "Default".into(),
+            original_device: None,
+            installed_device: json!({"ignore": false}),
+        };
+
+        let compact_json = serde_json::to_vec(&patch).unwrap();
+        let compact_val: Value = serde_json::from_slice(&compact_json).unwrap();
+        assert!(compact_val["original"].is_string());
+        assert!(compact_val["installed"].is_string());
+        assert!(
+            compact_json.len() < 120_000,
+            "compact ConfigPatch should be ~107 KB, got {}",
+            compact_json.len()
+        );
+        let decoded: ConfigPatch = serde_json::from_slice(&compact_json).unwrap();
+        assert_eq!(decoded.original, original_bytes);
+        assert_eq!(decoded.installed, installed_bytes);
+
+        let legacy_json = json!({
+            "path": "/tmp/karabiner.json",
+            "original": original_bytes,
+            "installed": installed_bytes,
+            "profile_name": "Default",
+            "original_device": null,
+            "installed_device": {"ignore": false},
+        });
+        let legacy_bytes = serde_json::to_vec_pretty(&legacy_json).unwrap();
+        assert!(
+            legacy_bytes.len() > compact_json.len() * 4,
+            "legacy array JSON ({}) should be >4x larger than compact ({})",
+            legacy_bytes.len(),
+            compact_json.len()
+        );
+        let from_legacy: ConfigPatch = serde_json::from_slice(&legacy_bytes).unwrap();
+        assert_eq!(from_legacy.original, patch.original);
+        assert_eq!(from_legacy.installed, patch.installed);
+    }
+
+    #[test]
+    fn install_prunes_karabiner_backups_to_ten_most_recent_keeping_active_and_unrelated() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("karabiner.json");
+        let backup_dir = temp.path().join("karabiner-backups");
+        fs::create_dir_all(&backup_dir).unwrap();
+
+        let base_time = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        for i in 0..14u64 {
+            let p = backup_dir.join(format!("karabiner-old-{i:02}.json"));
+            let file = File::create(&p).unwrap();
+            file.set_modified(base_time + Duration::from_secs(i * 60))
+                .unwrap();
+        }
+        let unrelated = backup_dir.join("notes.txt");
+        fs::write(&unrelated, b"keep").unwrap();
+
+        let original = br#"{"profiles":[{"name":"User","selected":true,"devices":[],"complex_modifications":{"rules":[]}}]}"#.to_vec();
+        fs::write(&path, &original).unwrap();
+        let receiver = UserCommandReceiver::bind().unwrap();
+        let patch = prepare_config(
+            path.clone(),
+            original,
+            &target(),
+            rules(&target(), &receiver, BottomRowLayout::Split).unwrap(),
+        )
+        .unwrap();
+        patch.install(&backup_dir).unwrap();
+
+        let mut remaining_backups: Vec<String> = fs::read_dir(&backup_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| n.starts_with("karabiner-") && n.ends_with(".json"))
+            .collect();
+        remaining_backups.sort();
+        assert_eq!(remaining_backups.len(), MAX_KARABINER_BACKUPS);
+        for old in 0..5u64 {
+            assert!(
+                !remaining_backups.contains(&format!("karabiner-old-{old:02}.json")),
+                "expected old backup {old} to be pruned: {remaining_backups:?}"
+            );
+        }
+        for recent in 5..14u64 {
+            assert!(
+                remaining_backups.contains(&format!("karabiner-old-{recent:02}.json")),
+                "expected recent backup {recent} to be kept: {remaining_backups:?}"
+            );
+        }
+        assert!(unrelated.is_file());
+
+        let protected_old = backup_dir.join("karabiner-old-05.json");
+        let extra = backup_dir.join("karabiner-old-99.json");
+        let file = File::create(&extra).unwrap();
+        file.set_modified(base_time + Duration::from_secs(100 * 60))
+            .unwrap();
+        prune_karabiner_backups(
+            &backup_dir,
+            &[protected_old.as_path()],
+            MAX_KARABINER_BACKUPS,
+        );
+        assert!(
+            protected_old.is_file(),
+            "protected backup path must never be deleted"
+        );
+    }
+
+    #[test]
+    fn service_generation_from_ps_accepts_valid_three_services_and_ignores_unrelated() {
+        let ps = "\
+  0   101 Mon Dec 21 09:00:00 2026 /Library/Application Support/org.pqrs/Karabiner-Elements/bin/Karabiner-Core-Service
+501   202 Mon Dec 21 09:00:01 2026 /Library/Application Support/org.pqrs/Karabiner-Elements/bin/Karabiner-Core-Service
+501   303 Mon Dec 21 09:00:02 2026 /Library/Application Support/org.pqrs/Karabiner-Elements/bin/Karabiner-Console-User-Server
+502   404 Mon Dec 21 09:00:03 2026 /Library/Application Support/org.pqrs/Karabiner-Elements/bin/Karabiner-Console-User-Server
+501   505 Mon Dec 21 09:00:04 2026 /usr/libexec/unrelated-daemon
+";
+        let generation = service_generation_from_ps(ps, 501).unwrap();
+        assert_eq!(generation.lines().count(), 3);
+        assert!(generation.contains("101"));
+        assert!(generation.contains("202"));
+        assert!(generation.contains("303"));
+        assert!(!generation.contains("404"));
+        assert!(!generation.contains("505"));
+    }
+
+    #[test]
+    fn service_generation_from_ps_rejects_missing_service_and_root_uid() {
+        let root_core = "  0   101 Mon Dec 21 09:00:00 2026 /Library/Application Support/org.pqrs/Karabiner-Elements/bin/Karabiner-Core-Service";
+        let user_core = "501   202 Mon Dec 21 09:00:01 2026 /Library/Application Support/org.pqrs/Karabiner-Elements/bin/Karabiner-Core-Service";
+        let user_console = "501   303 Mon Dec 21 09:00:02 2026 /Library/Application Support/org.pqrs/Karabiner-Elements/bin/Karabiner-Console-User-Server";
+
+        assert!(service_generation_from_ps(
+            &format!("{root_core}\n{user_core}\n{user_console}\n"),
+            0
+        )
+        .is_err());
+        assert!(
+            service_generation_from_ps(&format!("{user_core}\n{user_console}\n"), 501).is_err()
+        );
+        assert!(
+            service_generation_from_ps(&format!("{root_core}\n{user_console}\n"), 501).is_err()
+        );
+        assert!(service_generation_from_ps(&format!("{root_core}\n{user_core}\n"), 501).is_err());
+    }
+
+    #[test]
+    fn service_generation_from_ps_rejects_duplicate_service_instance() {
+        let ps = "\
+  0   101 Mon Dec 21 09:00:00 2026 /Library/Application Support/org.pqrs/Karabiner-Elements/bin/Karabiner-Core-Service
+501   202 Mon Dec 21 09:00:01 2026 /Library/Application Support/org.pqrs/Karabiner-Elements/bin/Karabiner-Core-Service
+501   203 Mon Dec 21 09:00:05 2026 /Library/Application Support/org.pqrs/Karabiner-Elements/bin/Karabiner-Core-Service
+501   303 Mon Dec 21 09:00:02 2026 /Library/Application Support/org.pqrs/Karabiner-Elements/bin/Karabiner-Console-User-Server
+";
+        assert!(service_generation_from_ps(ps, 501).is_err());
+    }
+
+    #[test]
+    fn service_generation_from_ps_detects_generation_change_and_is_order_independent() {
+        let gen1_a = service_generation_from_ps(
+            "\
+  0   101 Mon Dec 21 09:00:00 2026 /Library/Application Support/org.pqrs/Karabiner-Elements/bin/Karabiner-Core-Service
+501   202 Mon Dec 21 09:00:01 2026 /Library/Application Support/org.pqrs/Karabiner-Elements/bin/Karabiner-Core-Service
+501   303 Mon Dec 21 09:00:02 2026 /Library/Application Support/org.pqrs/Karabiner-Elements/bin/Karabiner-Console-User-Server
+",
+            501,
+        )
+        .unwrap();
+        let gen1_b = service_generation_from_ps(
+            "\
+501   303 Mon Dec 21 09:00:02 2026 /Library/Application Support/org.pqrs/Karabiner-Elements/bin/Karabiner-Console-User-Server
+  0   101 Mon Dec 21 09:00:00 2026 /Library/Application Support/org.pqrs/Karabiner-Elements/bin/Karabiner-Core-Service
+501   202 Mon Dec 21 09:00:01 2026 /Library/Application Support/org.pqrs/Karabiner-Elements/bin/Karabiner-Core-Service
+",
+            501,
+        )
+        .unwrap();
+        assert_eq!(gen1_a, gen1_b);
+
+        let gen2 = service_generation_from_ps(
+            "\
+  0   101 Mon Dec 21 09:00:00 2026 /Library/Application Support/org.pqrs/Karabiner-Elements/bin/Karabiner-Core-Service
+501   202 Mon Dec 21 09:00:01 2026 /Library/Application Support/org.pqrs/Karabiner-Elements/bin/Karabiner-Core-Service
+501   999 Mon Dec 21 09:10:02 2026 /Library/Application Support/org.pqrs/Karabiner-Elements/bin/Karabiner-Console-User-Server
+",
+            501,
+        )
+        .unwrap();
+        assert_ne!(gen1_a, gen2);
     }
 }
