@@ -653,3 +653,127 @@ fn offline_profiles_preserve_raw_names_and_use_sidebar_display_names() {
         assert_eq!(row["display_name"], display);
     }
 }
+
+#[test]
+fn internal_firmware_subcommand_stays_hidden_and_enforces_safety_gates() {
+    let help = run_mi(&["--help"]);
+    assert!(help.status.success());
+    let help_text = String::from_utf8(help.stdout).unwrap();
+    assert!(!help_text.contains("_firmware"));
+
+    let internal_help = run_mi(&["_firmware", "--help"]);
+    assert!(internal_help.status.success());
+    assert!(!String::from_utf8(internal_help.stdout)
+        .unwrap()
+        .contains("_firmware"));
+
+    let manifest = run_mi(&["manifest", "--json"]);
+    assert!(manifest.status.success());
+    let manifest_text = String::from_utf8(manifest.stdout).unwrap();
+    assert!(!manifest_text.contains("_firmware"));
+
+    let scan = run_mi(&["_firmware", "scan"]);
+    assert_eq!(
+        scan.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&scan.stderr)
+    );
+    let ports: Vec<mi_session::firmware_flash::BootloaderPort> =
+        serde_json::from_slice(&scan.stdout).unwrap();
+    for port in &ports {
+        assert_eq!(port.vid, 0x303a);
+        assert_eq!(port.pid, 0x1001);
+        assert_eq!(port.manufacturer.as_deref(), Some("Espressif"));
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let fw_path = tmp.path().join("fw.bin");
+    let mut fw_bytes = vec![0u8; 24];
+    fw_bytes[0] = 0xe9;
+    fw_bytes[12] = 9;
+    std::fs::write(&fw_path, &fw_bytes).unwrap();
+    let backup_root = tmp.path().join("backups");
+
+    // 1. Unconfirmed authorization via stdin must be rejected before opening port or creating backup dir.
+    let unconfirmed_req = json!({
+        "schema_version": 1,
+        "port": {
+            "path": "/dev/cu.usbmodem-test-nonexistent",
+            "vid": 0x303a,
+            "pid": 0x1001,
+            "serial_number": "AABBCC112233",
+            "manufacturer": "Espressif",
+            "product": "USB JTAG"
+        },
+        "model_and_port_confirmed": false,
+        "hid_sessions_suspended": true,
+        "firmware": {
+            "path": fw_path,
+            "sha256": "deadbeef",
+            "digest_verified": true,
+            "size": 24
+        },
+        "backup_root": backup_root
+    });
+    let out = run_mi_with_stdin(
+        &["_firmware", "flash"],
+        serde_json::to_vec(&unconfirmed_req).unwrap().as_slice(),
+    );
+    assert_eq!(out.status.code(), Some(2));
+    let ev: Value = serde_json::from_str(String::from_utf8(out.stdout).unwrap().trim()).unwrap();
+    assert_eq!(ev["event"], "error");
+    assert!(ev["message"].as_str().unwrap().contains("确认"));
+    assert!(!backup_root.exists());
+
+    // 2. Unverified digest via --request-json file must be rejected before opening port.
+    let unverified_req_path = tmp.path().join("unverified.json");
+    let mut unverified_req = unconfirmed_req.clone();
+    unverified_req["model_and_port_confirmed"] = json!(true);
+    unverified_req["firmware"]["digest_verified"] = json!(false);
+    std::fs::write(
+        &unverified_req_path,
+        serde_json::to_vec(&unverified_req).unwrap(),
+    )
+    .unwrap();
+    let out = run_mi(&[
+        "_firmware",
+        "flash",
+        "--request-json",
+        unverified_req_path.to_str().unwrap(),
+    ]);
+    assert_eq!(out.status.code(), Some(6));
+    let ev: Value = serde_json::from_str(String::from_utf8(out.stdout).unwrap().trim()).unwrap();
+    assert_eq!(ev["event"], "error");
+    assert!(ev["message"].as_str().unwrap().contains("SHA-256"));
+    assert!(!backup_root.exists());
+
+    // 3. Symlink --request-json must be rejected.
+    let symlink_req = tmp.path().join("link.json");
+    std::os::unix::fs::symlink(&unverified_req_path, &symlink_req).unwrap();
+    let out = run_mi(&[
+        "_firmware",
+        "flash",
+        "--request-json",
+        symlink_req.to_str().unwrap(),
+    ]);
+    assert_eq!(out.status.code(), Some(2));
+    let ev: Value = serde_json::from_str(String::from_utf8(out.stdout).unwrap().trim()).unwrap();
+    assert_eq!(ev["event"], "error");
+    assert!(!backup_root.exists());
+
+    // 4. Tampered firmware digest must be rejected before opening port.
+    let mut tampered_req = unconfirmed_req;
+    tampered_req["model_and_port_confirmed"] = json!(true);
+    tampered_req["firmware"]["digest_verified"] = json!(true);
+    tampered_req["firmware"]["sha256"] = json!("0".repeat(64));
+    let out = run_mi_with_stdin(
+        &["_firmware", "flash"],
+        serde_json::to_vec(&tampered_req).unwrap().as_slice(),
+    );
+    assert_eq!(out.status.code(), Some(6));
+    let ev: Value = serde_json::from_str(String::from_utf8(out.stdout).unwrap().trim()).unwrap();
+    assert_eq!(ev["event"], "error");
+    assert!(ev["message"].as_str().unwrap().contains("已变化"));
+    assert!(!backup_root.exists());
+}

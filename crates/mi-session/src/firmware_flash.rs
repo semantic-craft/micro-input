@@ -1,22 +1,29 @@
+#[cfg(feature = "firmware-flash")]
 use espflash::{
     connection::{Connection, ResetAfterOperation, ResetBeforeOperation},
     flasher::Flasher,
     target::{Chip, ProgressCallbacks},
 };
-use mi_model::private_fs::{
-    ensure_private_dir, open_private_file, open_verified_readonly_file, PrivateOpenMode,
-};
+#[cfg(feature = "firmware-flash")]
+use mi_model::private_fs::ensure_private_dir;
+use mi_model::private_fs::{open_private_file, open_verified_readonly_file, PrivateOpenMode};
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "firmware-flash")]
 use serialport::{SerialPort, SerialPortInfo, SerialPortType, UsbPortInfo};
 use sha2::{Digest, Sha256};
-#[cfg(unix)]
+#[cfg(all(unix, feature = "firmware-flash"))]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+#[cfg(feature = "firmware-flash")]
 use std::{
-    fs::{self, File, OpenOptions},
-    io::{Read, Write},
-    path::{Path, PathBuf},
+    fs::OpenOptions,
+    path::Path,
     process::{Child, Command, Stdio},
     time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use std::{
+    fs::{self, File},
+    io::{Read, Write},
+    path::PathBuf,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,18 +45,35 @@ pub struct BootloaderPort {
 }
 
 impl BootloaderPort {
+    pub fn matches_usb_bootloader_identity(
+        port_name: &str,
+        vid: u16,
+        pid: u16,
+        manufacturer: Option<&str>,
+    ) -> bool {
+        if vid != 0x303a || pid != 0x1001 || manufacturer != Some("Espressif") {
+            return false;
+        }
+        #[cfg(target_os = "macos")]
+        if !port_name.starts_with("/dev/cu.") {
+            return false;
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = port_name;
+        true
+    }
+
+    #[cfg(feature = "firmware-flash")]
     fn from_info(info: SerialPortInfo) -> Option<Self> {
         let SerialPortType::UsbPort(usb) = info.port_type else {
             return None;
         };
-        if usb.vid != 0x303a
-            || usb.pid != 0x1001
-            || usb.manufacturer.as_deref() != Some("Espressif")
-        {
-            return None;
-        }
-        #[cfg(target_os = "macos")]
-        if !info.port_name.starts_with("/dev/cu.") {
+        if !Self::matches_usb_bootloader_identity(
+            &info.port_name,
+            usb.vid,
+            usb.pid,
+            usb.manufacturer.as_deref(),
+        ) {
             return None;
         }
         Some(Self {
@@ -76,6 +100,7 @@ impl BootloaderPort {
         expected == actual
     }
 
+    #[cfg(feature = "firmware-flash")]
     fn usb_info(&self) -> UsbPortInfo {
         UsbPortInfo {
             vid: self.vid,
@@ -107,6 +132,7 @@ pub fn filter_ports_for_expected_serial(
         .collect()
 }
 
+#[cfg(feature = "firmware-flash")]
 pub fn enumerate_bootloaders() -> Result<Vec<BootloaderPort>, String> {
     let mut ports: Vec<_> = serialport::available_ports()
         .map_err(|e| e.to_string())?
@@ -134,6 +160,58 @@ pub struct FlashReceipt {
     pub status: String,
 }
 
+pub const FIRMWARE_FLASH_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FirmwareFlashRequest {
+    pub schema_version: u32,
+    pub port: BootloaderPort,
+    pub model_and_port_confirmed: bool,
+    pub hid_sessions_suspended: bool,
+    pub firmware: DownloadedFirmware,
+    pub backup_root: PathBuf,
+}
+
+impl FirmwareFlashRequest {
+    pub fn from_authorization(
+        authorization: &ConfirmedFlashAuthorization,
+        firmware: DownloadedFirmware,
+        backup_root: PathBuf,
+    ) -> Self {
+        Self {
+            schema_version: FIRMWARE_FLASH_SCHEMA_VERSION,
+            port: authorization.port().clone(),
+            model_and_port_confirmed: true,
+            hid_sessions_suspended: true,
+            firmware,
+            backup_root,
+        }
+    }
+
+    pub fn validate_authorization(&self) -> Result<ConfirmedFlashAuthorization, String> {
+        if self.schema_version != FIRMWARE_FLASH_SCHEMA_VERSION {
+            return Err(format!(
+                "不支持的固件刷写请求协议版本：{}",
+                self.schema_version
+            ));
+        }
+        ConfirmedFlashAuthorization::new(
+            self.port.clone(),
+            self.model_and_port_confirmed,
+            self.hid_sessions_suspended,
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum FirmwareFlashEvent {
+    Progress(FlashProgress),
+    Receipt(FlashReceipt),
+    Error { message: String },
+}
+
+#[cfg_attr(not(feature = "firmware-flash"), allow(dead_code))]
 #[derive(Serialize)]
 struct Operation<'a> {
     schema_version: u32,
@@ -142,6 +220,7 @@ struct Operation<'a> {
     error: Option<&'a str>,
 }
 
+#[cfg_attr(not(feature = "firmware-flash"), allow(dead_code))]
 fn persist(
     port: &BootloaderPort,
     receipt: &FlashReceipt,
@@ -165,8 +244,10 @@ fn persist(
         .map_err(|e| e.to_string())
 }
 
+#[cfg_attr(not(feature = "firmware-flash"), allow(dead_code))]
 const MAX_FIRMWARE_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
 
+#[cfg_attr(not(feature = "firmware-flash"), allow(dead_code))]
 fn image_bytes(firmware: &DownloadedFirmware) -> Result<Vec<u8>, String> {
     if !firmware.digest_verified {
         return Err("此资产没有通过官方 SHA-256 校验，不能自动安装".into());
@@ -193,6 +274,7 @@ fn image_bytes(firmware: &DownloadedFirmware) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+#[cfg_attr(not(feature = "firmware-flash"), allow(dead_code))]
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct DataPartition {
     subtype: u8,
@@ -202,6 +284,7 @@ struct DataPartition {
     flags: u32,
 }
 
+#[cfg_attr(not(feature = "firmware-flash"), allow(dead_code))]
 fn data_partitions(bytes: &[u8]) -> Result<Vec<DataPartition>, String> {
     let table = bytes.get(0x8000..0x9000).ok_or("固件缺少完整分区表")?;
     let mut partitions = Vec::new();
@@ -239,6 +322,7 @@ fn data_partitions(bytes: &[u8]) -> Result<Vec<DataPartition>, String> {
     Ok(partitions)
 }
 
+#[cfg_attr(not(feature = "firmware-flash"), allow(dead_code))]
 fn verify_preserved_partitions(original: &[u8], image: &[u8]) -> Result<(), String> {
     let old = data_partitions(original)?;
     let new = data_partitions(image)?;
@@ -259,6 +343,7 @@ fn verify_preserved_partitions(original: &[u8], image: &[u8]) -> Result<(), Stri
     Ok(())
 }
 
+#[cfg_attr(not(feature = "firmware-flash"), allow(dead_code))]
 fn verify_flash_capacity(image: &[u8], detected: u32) -> Result<(), String> {
     let code = image.get(3).ok_or("镜像缺少 Flash 容量声明")? >> 4;
     let declared = (code <= 8)
@@ -270,7 +355,9 @@ fn verify_flash_capacity(image: &[u8], detected: u32) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(feature = "firmware-flash")]
 struct Awake(Child);
+#[cfg(feature = "firmware-flash")]
 impl Awake {
     fn acquire() -> Result<Self, String> {
         Command::new("/usr/bin/caffeinate")
@@ -283,6 +370,7 @@ impl Awake {
             .map_err(|e| format!("不能阻止更新期间休眠：{e}"))
     }
 }
+#[cfg(feature = "firmware-flash")]
 impl Drop for Awake {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -290,10 +378,12 @@ impl Drop for Awake {
     }
 }
 
+#[cfg(feature = "firmware-flash")]
 struct Progress<'a, F> {
     report: &'a mut F,
     total: usize,
 }
+#[cfg(feature = "firmware-flash")]
 impl<F: FnMut(FlashProgress)> ProgressCallbacks for Progress<'_, F> {
     fn init(&mut self, _addr: u32, total: usize) {
         self.total = total;
@@ -355,6 +445,7 @@ impl ConfirmedFlashAuthorization {
     }
 }
 
+#[cfg(feature = "firmware-flash")]
 pub fn flash(
     authorization: &ConfirmedFlashAuthorization,
     firmware: &DownloadedFirmware,
@@ -540,6 +631,7 @@ mod tests {
         assert!(verify_flash_capacity(&image, 0x1000000).is_err());
     }
 
+    #[cfg(feature = "firmware-flash")]
     #[test]
     fn loader_enumeration_never_promotes_generic_serial_ports() {
         assert!(BootloaderPort::from_info(SerialPortInfo {
@@ -775,5 +867,104 @@ mod tests {
         assert!(ConfirmedFlashAuthorization::new(port.clone(), false, false).is_err());
         let authorized = ConfirmedFlashAuthorization::new(port.clone(), true, true).unwrap();
         assert_eq!(authorized.port(), &port);
+    }
+
+    #[test]
+    fn usb_bootloader_identity_check_is_strict_without_serialport_crate() {
+        assert!(BootloaderPort::matches_usb_bootloader_identity(
+            "/dev/cu.usbmodem-test-1",
+            0x303a,
+            0x1001,
+            Some("Espressif"),
+        ));
+        assert!(!BootloaderPort::matches_usb_bootloader_identity(
+            "/dev/cu.usbmodem-test-1",
+            0x303a,
+            0x1002,
+            Some("Espressif"),
+        ));
+        assert!(!BootloaderPort::matches_usb_bootloader_identity(
+            "/dev/cu.usbmodem-test-1",
+            0x303a,
+            0x1001,
+            Some("Other"),
+        ));
+        #[cfg(target_os = "macos")]
+        assert!(!BootloaderPort::matches_usb_bootloader_identity(
+            "/dev/tty.usbmodem-test-1",
+            0x303a,
+            0x1001,
+            Some("Espressif"),
+        ));
+    }
+
+    #[test]
+    fn flash_request_and_event_wire_types_roundtrip_and_enforce_authorization() {
+        let port = BootloaderPort {
+            path: "/dev/cu.usbmodem-test-1".into(),
+            vid: 0x303a,
+            pid: 0x1001,
+            serial_number: Some("AABBCC112233".into()),
+            manufacturer: Some("Espressif".into()),
+            product: Some("USB JTAG".into()),
+        };
+        let auth = ConfirmedFlashAuthorization::new(port.clone(), true, true).unwrap();
+        let firmware = DownloadedFirmware {
+            path: PathBuf::from("/tmp/fw.bin"),
+            sha256: "deadbeef".into(),
+            digest_verified: true,
+            size: 24,
+        };
+        let req = FirmwareFlashRequest::from_authorization(
+            &auth,
+            firmware,
+            PathBuf::from("/tmp/backups"),
+        );
+        let raw = serde_json::to_string(&req).unwrap();
+        let decoded: FirmwareFlashRequest = serde_json::from_str(&raw).unwrap();
+        assert_eq!(decoded, req);
+        assert_eq!(decoded.validate_authorization().unwrap().port(), &port);
+
+        let bad_version = FirmwareFlashRequest {
+            schema_version: 99,
+            ..req.clone()
+        };
+        assert!(bad_version.validate_authorization().is_err());
+
+        let unconfirmed = FirmwareFlashRequest {
+            model_and_port_confirmed: false,
+            ..req.clone()
+        };
+        assert!(unconfirmed.validate_authorization().is_err());
+
+        let unsuspended = FirmwareFlashRequest {
+            hid_sessions_suspended: false,
+            ..req
+        };
+        assert!(unsuspended.validate_authorization().is_err());
+
+        for event in [
+            FirmwareFlashEvent::Progress(FlashProgress {
+                phase: "writing".into(),
+                completed: 4,
+                total: 16,
+                backup_dir: Some(PathBuf::from("/tmp/backup")),
+            }),
+            FirmwareFlashEvent::Receipt(FlashReceipt {
+                backup_dir: PathBuf::from("/tmp/backup"),
+                backup_sha256: "aaa".into(),
+                firmware_sha256: "bbb".into(),
+                flash_size: 0x1000000,
+                status: "flash_verified_runtime_unverified".into(),
+            }),
+            FirmwareFlashEvent::Error {
+                message: "line1\nline2".into(),
+            },
+        ] {
+            let encoded = serde_json::to_string(&event).unwrap();
+            assert!(!encoded.contains('\n'), "JSONL event must be single-line");
+            let parsed: FirmwareFlashEvent = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(parsed, event);
+        }
     }
 }

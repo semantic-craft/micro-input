@@ -1,5 +1,6 @@
 pub mod cli;
 pub mod doctor;
+mod firmware_helper;
 pub mod manifest;
 pub mod mcp;
 pub mod offline;

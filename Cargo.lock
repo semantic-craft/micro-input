@@ -726,6 +726,7 @@ dependencies = [
  "mi-ipc",
  "mi-macos",
  "mi-model",
+ "mi-session",
  "serde",
  "serde_json",
  "tempfile",

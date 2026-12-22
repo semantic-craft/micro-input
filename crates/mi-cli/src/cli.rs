@@ -7,6 +7,7 @@ use mi_ipc::agent_protocol::{
 use serde_json::{json, Map, Value};
 
 use crate::doctor::DoctorOptions;
+use crate::firmware_helper::{self, FirmwareHelperCommand};
 use crate::manifest::{build_manifest, CLI_VERSION};
 use crate::{
     default_doc_dir, execute_act, execute_doctor, execute_query, execute_snapshot, execute_status,
@@ -53,6 +54,7 @@ pub enum Command {
         options: DoctorOptions,
         json: bool,
     },
+    InternalFirmware(FirmwareHelperCommand),
 }
 
 fn next_flag_value(args: &[String], idx: &mut usize, flag: &str) -> Result<String, String> {
@@ -502,6 +504,62 @@ pub fn parse_args(args: &[String]) -> Result<Command, (String, bool)> {
                 doc_dir: doc_dir.unwrap_or_else(default_doc_dir),
             })
         }
+        "_firmware" => {
+            if json_flag || doc_dir.is_some() {
+                return Err((
+                    "unexpected global flag for internal _firmware command".to_string(),
+                    wants_json,
+                ));
+            }
+            let Some(action) = rest.first().map(String::as_str) else {
+                return Err((
+                    "internal _firmware requires scan|flash".to_string(),
+                    wants_json,
+                ));
+            };
+            match action {
+                "scan" => {
+                    if rest.len() > 1 {
+                        return Err((
+                            format!("unexpected argument '{}' for _firmware scan", rest[1]),
+                            wants_json,
+                        ));
+                    }
+                    Ok(Command::InternalFirmware(FirmwareHelperCommand::Scan))
+                }
+                "flash" => {
+                    let mut request_json: Option<PathBuf> = None;
+                    let mut idx = 1usize;
+                    while idx < rest.len() {
+                        match flag_name(&rest[idx]) {
+                            "--request-json" => {
+                                if request_json.is_some() {
+                                    return Err((
+                                        "duplicate --request-json flag for _firmware flash"
+                                            .to_string(),
+                                        wants_json,
+                                    ));
+                                }
+                                let path = next_non_empty_path(&rest, &mut idx, "--request-json")
+                                    .map_err(|e| (e, wants_json))?;
+                                request_json = Some(path);
+                            }
+                            other => {
+                                return Err((
+                                    format!("unexpected argument '{other}' for _firmware flash"),
+                                    wants_json,
+                                ));
+                            }
+                        }
+                        idx += 1;
+                    }
+                    Ok(Command::InternalFirmware(FirmwareHelperCommand::Flash {
+                        request_json,
+                    }))
+                }
+                other => Err((format!("unknown _firmware action '{other}'"), wants_json)),
+            }
+        }
         other => Err((
             format!("unknown subcommand '{other}'; run `mi --help` for usage"),
             wants_json,
@@ -659,6 +717,7 @@ pub fn run(args: &[String]) -> i32 {
         } => emit_v2_response(&execute_query(&doc_dir, query), json),
         Command::Act { doc_dir, act, json } => emit_v2_response(&execute_act(&doc_dir, act), json),
         Command::Doctor { options, json } => emit_v2_response(&execute_doctor(&options), json),
+        Command::InternalFirmware(cmd) => firmware_helper::run(&cmd),
     }
 }
 
@@ -806,5 +865,65 @@ mod tests {
                 "unexpected err for {bad:?}: {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn parses_hidden_internal_firmware_subcommands_strictly() {
+        assert!(matches!(
+            parse_args(&vec_s(&["_firmware", "scan"])).unwrap(),
+            Command::InternalFirmware(FirmwareHelperCommand::Scan)
+        ));
+        assert!(matches!(
+            parse_args(&vec_s(&["_firmware", "flash"])).unwrap(),
+            Command::InternalFirmware(FirmwareHelperCommand::Flash { request_json: None })
+        ));
+        match parse_args(&vec_s(&[
+            "_firmware",
+            "flash",
+            "--request-json",
+            "/tmp/req.json",
+        ]))
+        .unwrap()
+        {
+            Command::InternalFirmware(FirmwareHelperCommand::Flash { request_json }) => {
+                assert_eq!(request_json, Some(PathBuf::from("/tmp/req.json")));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        match parse_args(&vec_s(&[
+            "_firmware",
+            "flash",
+            "--request-json=/tmp/a.json",
+        ]))
+        .unwrap()
+        {
+            Command::InternalFirmware(FirmwareHelperCommand::Flash { request_json }) => {
+                assert_eq!(request_json, Some(PathBuf::from("/tmp/a.json")));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        assert!(matches!(
+            parse_args(&vec_s(&["_firmware", "--help"])).unwrap(),
+            Command::Help
+        ));
+        for bad in [
+            vec_s(&["_firmware"]),
+            vec_s(&["_firmware", "bogus"]),
+            vec_s(&["_firmware", "scan", "--extra"]),
+            vec_s(&["--json", "_firmware", "scan"]),
+            vec_s(&["--doc-dir", "/tmp/d", "_firmware", "scan"]),
+            vec_s(&["_firmware", "flash", "--request-json", ""]),
+            vec_s(&[
+                "_firmware",
+                "flash",
+                "--request-json",
+                "/tmp/a",
+                "--request-json",
+                "/tmp/b",
+            ]),
+        ] {
+            assert!(parse_args(&bad).is_err(), "expected error for {bad:?}");
+        }
+        assert!(!help_text().contains("_firmware"));
     }
 }

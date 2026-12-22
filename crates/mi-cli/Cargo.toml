@@ -15,6 +15,7 @@ libc = "0.2"
 mi-ipc = { path = "../mi-ipc" }
 mi-macos = { path = "../mi-macos" }
 mi-model = { path = "../mi-model" }
+mi-session = { path = "../mi-session", features = ["firmware-flash"] }
 serde.workspace = true
 serde_json.workspace = true
 

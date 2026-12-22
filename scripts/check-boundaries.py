@@ -680,8 +680,17 @@ def find_crate_isolation_violations(mi_core_cargo: str, ffi_cargo: str, ffi_tree
     for crate_name in ('espflash', 'serialport'):
         if re.search(rf'(?m)^\s*{crate_name}\s*=', mi_core_cargo):
             violations.append(f'crates/mi-core/Cargo.toml must not depend directly on {crate_name}')
-    for forbidden in ('mi-bridge', 'qa-runner', 'synthetic-backend', 'test-util'):
-        if forbidden in ffi_tree_output:
+    sanitized_tree = re.sub(r'\s+\((?:/|[A-Za-z]:\\)[^)]*\)', '', ffi_tree_output)
+    for forbidden in (
+        'mi-bridge',
+        'qa-runner',
+        'synthetic-backend',
+        'test-util',
+        'espflash',
+        'serialport',
+        'firmware-flash',
+    ):
+        if forbidden in sanitized_tree:
             violations.append(f'default mi-ffi dependency tree must not include {forbidden}')
     return violations
 

@@ -81,6 +81,7 @@ impl WorkbenchStore {
 
         match source {
             TargetSource::ExistingBootloader(ports) => {
+                self.firmware_update.cancel_active_job();
                 self.firmware_update.expected_serial = None;
                 if let Some(transport) = self.mac_watcher_transport.take() {
                     mi_transport::HidTransport::stop_discovery(transport.as_ref());
@@ -105,9 +106,9 @@ impl WorkbenchStore {
                     }
                     None => Arc::new(mi_transport::MacTransport::exclusive_vendor()),
                 };
-                let tx = self
+                let (tx, cancel) = self
                     .firmware_update
-                    .start("bootloading", "设备控制已暂停，正在请求进入引导模式…");
+                    .start_cancellable("bootloading", "设备控制已暂停，正在请求进入引导模式…");
                 let runtime = self.tokio_runtime.clone();
                 let budget_registry = Arc::clone(&self.budget_registry);
                 std::thread::spawn(move || {
@@ -146,8 +147,17 @@ impl WorkbenchStore {
                         Ok(()) => {
                             let mut detected = Ok(Vec::new());
                             for _ in 0..10 {
+                                if cancel.is_cancelled() {
+                                    return;
+                                }
                                 std::thread::sleep(std::time::Duration::from_millis(350));
-                                match firmware_flash::enumerate_bootloaders().map(|ports| {
+                                if cancel.is_cancelled() {
+                                    return;
+                                }
+                                match crate::firmware_update::enumerate_bootloaders_via_helper(
+                                    Some(&cancel),
+                                )
+                                .map(|ports| {
                                     firmware_flash::filter_ports_for_expected_serial(
                                         ports,
                                         expected_serial.as_deref(),
@@ -160,18 +170,25 @@ impl WorkbenchStore {
                                     Ok(_) => {
                                         detected = Ok(Vec::new());
                                     }
-                                    Err(err) => detected = Err(err.to_string()),
+                                    Err(err) => detected = Err(err),
                                 }
                             }
-                            if detected.as_ref().is_ok_and(|ports| ports.is_empty()) {
-                                detected = firmware_flash::enumerate_bootloaders()
+                            if !cancel.is_cancelled()
+                                && detected.as_ref().is_ok_and(|ports| ports.is_empty())
+                            {
+                                detected =
+                                    crate::firmware_update::enumerate_bootloaders_via_helper(Some(
+                                        &cancel,
+                                    ))
                                     .map(|ports| {
                                         firmware_flash::filter_ports_for_expected_serial(
                                             ports,
                                             expected_serial.as_deref(),
                                         )
-                                    })
-                                    .map_err(|e| e.to_string());
+                                    });
+                            }
+                            if cancel.is_cancelled() {
+                                return;
                             }
                             UpdateEvent::Bootloader(detected)
                         }
@@ -213,7 +230,7 @@ impl WorkbenchStore {
                             .enumerate()
                             .map_err(|e| e.to_string())
                     },
-                    || firmware_flash::enumerate_bootloaders().map_err(|e| e.to_string()),
+                    || crate::firmware_update::enumerate_bootloaders_via_helper(None),
                 )?;
             }
             FirmwareAction::ScanPorts => {
@@ -245,6 +262,7 @@ impl WorkbenchStore {
                 if !self.firmware_update.reserved() {
                     return Err("当前没有设备更新流程".into());
                 }
+                self.firmware_update.cancel_active_job();
                 self.firmware_update.expected_serial = None;
                 self.firmware_update.projection.device_reserved = false;
                 self.firmware_update.projection.phase = "idle".into();

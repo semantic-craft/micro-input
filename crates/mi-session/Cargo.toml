@@ -7,9 +7,10 @@ repository.workspace = true
 description.workspace = true
 [features]
 synthetic-backend = ["mi-transport/synthetic-backend"]
+firmware-flash = ["dep:espflash", "dep:serialport"]
 [dependencies]
-espflash = { version = "=4.7.0", default-features = false, features = ["serialport"] }
-serialport = { version = "=4.10.1", default-features = false }
+espflash = { version = "=4.7.0", default-features = false, features = ["serialport"], optional = true }
+serialport = { version = "=4.10.1", default-features = false, optional = true }
 mi-model = { path = "../mi-model" }
 mi-proto = { path = "../mi-proto" }
 mi-transport = { path = "../mi-transport" }
