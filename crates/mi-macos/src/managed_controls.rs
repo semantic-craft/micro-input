@@ -157,6 +157,19 @@ pub(crate) mod provider {
         ) -> Result<Option<(ManagedWindowIdentity, ManagedControl)>, String> {
             Ok(None)
         }
+        fn try_capture_focused_composer(
+            &mut self,
+            _bundle_id: &str,
+            _activation: WindowActivationPolicy,
+        ) -> Result<Option<(ManagedWindow, u64)>, String> {
+            Ok(None)
+        }
+        fn read_composer(
+            &mut self,
+            target: &ManagedWindowIdentity,
+        ) -> Result<ManagedWindow, String> {
+            self.read(target)
+        }
         fn press(&mut self, target: &ManagedWindowIdentity, control: u64) -> Result<(), String>;
         fn focus(&mut self, target: &ManagedWindowIdentity, control: u64) -> Result<(), String>;
         fn focus_control(
@@ -701,12 +714,22 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
             .provider
             .lock()
             .map_err(|_| blocked("ax_lock_poisoned"))?;
-        let window = capture(
-            &mut *provider,
-            adapter,
-            CaptureScope::FocusedPane,
-            InteractiveBringToFront,
-        )?;
+        let composer_window = provider
+            .try_capture_focused_composer(adapter.bundle_id(), InteractiveBringToFront)?
+            .and_then(|(w, _)| {
+                (w.identity.bundle_id == adapter.bundle_id()
+                    && dictation_control(&w, adapter).is_ok())
+                .then_some(w)
+            });
+        let window = match composer_window {
+            Some(window) => window,
+            None => capture(
+                &mut *provider,
+                adapter,
+                CaptureScope::FocusedPane,
+                InteractiveBringToFront,
+            )?,
+        };
         let mut leases = self
             .dictation_leases
             .lock()
@@ -752,27 +775,44 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
             .map_err(|_| blocked("ax_lock_poisoned"))?;
         match adapter {
             ManagedAdapter::Antigravity => {
-                let window = capture(
-                    &mut *provider,
-                    ManagedAdapter::Antigravity,
-                    CaptureScope::FocusedPane,
-                    InteractiveBringToFront,
-                )?;
+                let composer_window = provider
+                    .try_capture_focused_composer(
+                        ManagedAdapter::Antigravity.bundle_id(),
+                        InteractiveBringToFront,
+                    )?
+                    .and_then(|(w, _)| {
+                        (w.identity.bundle_id == ManagedAdapter::Antigravity.bundle_id()
+                            && live_voice_control(&w).is_ok())
+                        .then_some(w)
+                    });
+                let window = match composer_window {
+                    Some(window) => window,
+                    None => capture(
+                        &mut *provider,
+                        ManagedAdapter::Antigravity,
+                        CaptureScope::FocusedPane,
+                        InteractiveBringToFront,
+                    )?,
+                };
                 let (active, control) = live_voice_control(&window)?;
                 provider.press(&window.identity, control)?;
                 let deadline = Instant::now() + self.readback_timeout;
+                let mut backoff_ms = 2u64;
                 loop {
-                    let current = read(&mut *provider, &window.identity)
+                    let current = read_composer(&mut *provider, &window.identity)
                         .map_err(|error| format!("unconfirmed:{error}"))?;
                     if live_voice_control(&current)
                         .is_ok_and(|(now_active, _)| now_active != active)
                     {
                         return Ok(());
                     }
-                    if Instant::now() >= deadline {
+                    let now = Instant::now();
+                    if now >= deadline {
                         return Err("unconfirmed:live_voice_readback".into());
                     }
-                    std::thread::sleep(Duration::from_millis(25));
+                    let remaining = deadline.saturating_duration_since(now);
+                    std::thread::sleep(remaining.min(Duration::from_millis(backoff_ms)));
+                    backoff_ms = next_readback_backoff_ms(backoff_ms);
                 }
             }
             ManagedAdapter::GrokBot => {
@@ -785,6 +825,7 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
                 let (active, control) = grokbot_live_voice_control(&window)?;
                 provider.press(&window.identity, control)?;
                 let deadline = Instant::now() + self.readback_timeout;
+                let mut backoff_ms = 2u64;
                 loop {
                     let current = read(&mut *provider, &window.identity)
                         .map_err(|error| format!("unconfirmed:{error}"))?;
@@ -795,10 +836,13 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
                     if (!active && has_hangup) || (active && !has_hangup) {
                         return Ok(());
                     }
-                    if Instant::now() >= deadline {
+                    let now = Instant::now();
+                    if now >= deadline {
                         return Err("unconfirmed:live_voice_readback".into());
                     }
-                    std::thread::sleep(Duration::from_millis(25));
+                    let remaining = deadline.saturating_duration_since(now);
+                    std::thread::sleep(remaining.min(Duration::from_millis(backoff_ms)));
+                    backoff_ms = next_readback_backoff_ms(backoff_ms);
                 }
             }
             _ => unreachable!(),
@@ -811,12 +855,24 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
             .provider
             .lock()
             .map_err(|_| blocked("ax_lock_poisoned"))?;
-        let window = capture(
-            &mut *provider,
-            adapter,
-            CaptureScope::FocusedPane,
-            PreserveFocus,
-        )?;
+        let composer_window = provider
+            .try_capture_focused_composer(adapter.bundle_id(), PreserveFocus)?
+            .and_then(|(w, _)| {
+                (w.identity.bundle_id == adapter.bundle_id()
+                    && w.controls
+                        .iter()
+                        .any(|control| adapter.matches_dictation_label(&control.label)))
+                .then_some(w)
+            });
+        let window = match composer_window {
+            Some(window) => window,
+            None => capture(
+                &mut *provider,
+                adapter,
+                CaptureScope::FocusedPane,
+                PreserveFocus,
+            )?,
+        };
         self.stop_in_window(&mut *provider, &window, adapter)
     }
 
@@ -826,12 +882,22 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
             .provider
             .lock()
             .map_err(|_| blocked("ax_lock_poisoned"))?;
-        let window = capture(
-            &mut *provider,
-            adapter,
-            CaptureScope::FocusedPane,
-            InteractiveBringToFront,
-        )?;
+        let composer_window = provider
+            .try_capture_focused_composer(adapter.bundle_id(), InteractiveBringToFront)?
+            .and_then(|(w, _)| {
+                (w.identity.bundle_id == adapter.bundle_id()
+                    && dictation_control(&w, adapter).is_ok())
+                .then_some(w)
+            });
+        let window = match composer_window {
+            Some(window) => window,
+            None => capture(
+                &mut *provider,
+                adapter,
+                CaptureScope::FocusedPane,
+                InteractiveBringToFront,
+            )?,
+        };
         let mut leases = self
             .dictation_leases
             .lock()
@@ -885,18 +951,30 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
         window: &ManagedWindow,
         adapter: ManagedAdapter,
     ) -> Result<bool, String> {
+        self.stop_in_window_with_snapshot(provider, window, adapter, false)
+            .map(|(stopped, _)| stopped)
+    }
+
+    fn stop_in_window_with_snapshot(
+        &self,
+        provider: &mut P,
+        window: &ManagedWindow,
+        adapter: ManagedAdapter,
+        reuse_captured_snapshot: bool,
+    ) -> Result<(bool, ManagedWindow), String> {
         let mut leases = self
             .dictation_leases
             .lock()
             .map_err(|_| blocked("ax_lock_poisoned"))?;
         leases.reconcile_for_captured_window(provider, window, adapter)?;
         let allow_absent = !leases.has_claim(&window.identity.bundle_id);
-        let result = stop_in_window(
+        let result = stop_in_window_with_snapshot(
             provider,
             window,
             adapter,
             self.readback_timeout,
             allow_absent,
+            reuse_captured_snapshot && allow_absent,
         );
         if result.is_ok() {
             leases.release_claim(provider, &window.identity.bundle_id);
@@ -1735,21 +1813,35 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
             .provider
             .lock()
             .map_err(|_| blocked("ax_lock_poisoned"))?;
-        let window = capture(
-            &mut *provider,
-            adapter,
-            CaptureScope::FocusedPane,
-            InteractiveBringToFront,
-        )?;
+        let composer_hit = provider
+            .try_capture_focused_composer(adapter.bundle_id(), InteractiveBringToFront)?
+            .filter(|(w, _)| w.identity.bundle_id == adapter.bundle_id());
+        let (window, fast_focused_input) = match composer_hit {
+            Some((w, focused_id)) => (w, Some(focused_id)),
+            None => (
+                capture(
+                    &mut *provider,
+                    adapter,
+                    CaptureScope::FocusedPane,
+                    InteractiveBringToFront,
+                )?,
+                None,
+            ),
+        };
         if adapter == ManagedAdapter::GrokBot && prompt.is_none() {
-            {
+            let has_claim = {
                 let mut leases = self
                     .dictation_leases
                     .lock()
                     .map_err(|_| blocked("ax_lock_poisoned"))?;
                 leases.reconcile_for_captured_window(&mut *provider, &window, adapter)?;
-            }
-            let current = read(&mut *provider, &window.identity)?;
+                leases.has_claim(&window.identity.bundle_id)
+            };
+            let current = if fast_focused_input.is_some() && !has_claim {
+                window.clone()
+            } else {
+                read_composer(&mut *provider, &window.identity)?
+            };
             let is_recording = current
                 .controls
                 .iter()
@@ -1762,12 +1854,13 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
                 if let Some(send_id) = unique_grokbot_send_button(&current) {
                     provider.press(&window.identity, send_id)?;
                     let deadline = Instant::now() + self.readback_timeout;
+                    let mut backoff_ms = 2u64;
                     let mut leases = self
                         .dictation_leases
                         .lock()
                         .map_err(|_| blocked("ax_lock_poisoned"))?;
                     loop {
-                        let polled = match read(&mut *provider, &window.identity) {
+                        let polled = match read_composer(&mut *provider, &window.identity) {
                             Ok(snapshot) => snapshot,
                             Err(error) => {
                                 leases.retain_claim(&mut *provider, &window.identity)?;
@@ -1782,25 +1875,32 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
                             leases.release_claim(&mut *provider, &window.identity.bundle_id);
                             return Ok(());
                         }
-                        if Instant::now() >= deadline {
+                        let now = Instant::now();
+                        if now >= deadline {
                             leases.retain_claim(&mut *provider, &window.identity)?;
                             return Err("unconfirmed:dictation_submit_readback".into());
                         }
-                        std::thread::sleep(Duration::from_millis(25));
+                        let remaining = deadline.saturating_duration_since(now);
+                        std::thread::sleep(remaining.min(Duration::from_millis(backoff_ms)));
+                        backoff_ms = next_readback_backoff_ms(backoff_ms);
                     }
                 }
             } else if is_finishing {
                 self.stop_in_window(&mut *provider, &window, adapter)?;
                 let deadline = Instant::now() + self.readback_timeout;
+                let mut backoff_ms = 2u64;
                 loop {
-                    let polled = read(&mut *provider, &window.identity)?;
+                    let polled = read_composer(&mut *provider, &window.identity)?;
                     if let Some(send_id) = unique_grokbot_send_button(&polled) {
                         return provider.press(&window.identity, send_id);
                     }
-                    if Instant::now() >= deadline {
+                    let now = Instant::now();
+                    if now >= deadline {
                         break;
                     }
-                    std::thread::sleep(Duration::from_millis(25));
+                    let remaining = deadline.saturating_duration_since(now);
+                    std::thread::sleep(remaining.min(Duration::from_millis(backoff_ms)));
+                    backoff_ms = next_readback_backoff_ms(backoff_ms);
                 }
                 let control =
                     focus_in_window(&mut *provider, &window.identity, self.readback_timeout)?;
@@ -1817,12 +1917,110 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
                 return provider.press(&window.identity, send_id);
             }
         }
-        self.stop_in_window(&mut *provider, &window, adapter)?;
-        let control = focus_in_window(&mut *provider, &window.identity, self.readback_timeout)?;
+        if adapter == ManagedAdapter::Antigravity && prompt.is_none() {
+            let is_recording = window
+                .controls
+                .iter()
+                .any(|c| adapter.matches_stop_label(&c.label));
+            let is_finishing = window
+                .controls
+                .iter()
+                .any(|c| adapter.matches_finishing_label(&c.label));
+            if is_recording || is_finishing {
+                {
+                    let mut leases = self
+                        .dictation_leases
+                        .lock()
+                        .map_err(|_| blocked("ax_lock_poisoned"))?;
+                    leases.reconcile_for_captured_window(&mut *provider, &window, adapter)?;
+                }
+                if let Some(send_id) = unique_submit_button(&window) {
+                    provider.press(&window.identity, send_id)?;
+                    if !is_recording {
+                        let mut leases = self
+                            .dictation_leases
+                            .lock()
+                            .map_err(|_| blocked("ax_lock_poisoned"))?;
+                        leases.release_claim(&mut *provider, &window.identity.bundle_id);
+                        return Ok(());
+                    }
+                    let start = Instant::now();
+                    let mut deadline = start + self.readback_timeout;
+                    let finishing_deadline = if self.readback_timeout >= Duration::from_millis(100)
+                    {
+                        start + self.readback_timeout.max(Duration::from_millis(3500))
+                    } else {
+                        deadline
+                    };
+                    let mut backoff_ms = 2u64;
+                    let mut leases = self
+                        .dictation_leases
+                        .lock()
+                        .map_err(|_| blocked("ax_lock_poisoned"))?;
+                    loop {
+                        let polled = match read_composer(&mut *provider, &window.identity) {
+                            Ok(snapshot) => snapshot,
+                            Err(error) => {
+                                leases.retain_claim(&mut *provider, &window.identity)?;
+                                return Err(format!("unconfirmed:{error}"));
+                            }
+                        };
+                        let still_recording = polled
+                            .controls
+                            .iter()
+                            .any(|c| adapter.matches_stop_label(&c.label));
+                        let still_finishing = polled
+                            .controls
+                            .iter()
+                            .any(|c| adapter.matches_finishing_label(&c.label));
+                        if !still_recording && !still_finishing {
+                            leases.release_claim(&mut *provider, &window.identity.bundle_id);
+                            return Ok(());
+                        }
+                        if still_finishing {
+                            deadline = finishing_deadline;
+                        }
+                        let now = Instant::now();
+                        if now >= deadline {
+                            leases.retain_claim(&mut *provider, &window.identity)?;
+                            return Err("unconfirmed:dictation_submit_readback".into());
+                        }
+                        let remaining = deadline.saturating_duration_since(now);
+                        std::thread::sleep(remaining.min(Duration::from_millis(backoff_ms)));
+                        backoff_ms = next_readback_backoff_ms(backoff_ms);
+                    }
+                }
+            }
+        }
+        let (stopped, post_stop_window) = self.stop_in_window_with_snapshot(
+            &mut *provider,
+            &window,
+            adapter,
+            fast_focused_input.is_some(),
+        )?;
+        let control = match fast_focused_input {
+            Some(id)
+                if !stopped
+                    && post_stop_window.controls.iter().any(|c| {
+                        c.id == id && c.role == "AXTextArea" && c.enabled && c.editable && c.focused
+                    }) =>
+            {
+                id
+            }
+            Some(id)
+                if !stopped
+                    && post_stop_window.controls.iter().any(|c| {
+                        c.id == id && c.role == "AXTextArea" && c.enabled && c.editable
+                    }) =>
+            {
+                confirm_focused_input(&mut *provider, &window.identity, id, self.readback_timeout)?
+            }
+            _ => focus_in_window(&mut *provider, &window.identity, self.readback_timeout)?,
+        };
         if let Some(prompt) = prompt {
             provider.insert_text(&window.identity, control, prompt)?;
+            self.stop_in_window(&mut *provider, &window, adapter)?;
         }
-        self.stop_in_window(&mut *provider, &window, adapter)?;
         provider.submit(&window.identity, control)
     }
     pub fn shortcut(&self, adapter: &str, key: u16, modifiers: &[String]) -> Result<(), String> {
@@ -1831,6 +2029,18 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
             .provider
             .lock()
             .map_err(|_| blocked("ax_lock_poisoned"))?;
+        if let Some((identity, control)) =
+            provider.try_capture_focused_input(adapter.bundle_id(), InteractiveBringToFront)?
+        {
+            if identity.bundle_id == adapter.bundle_id()
+                && control.role == "AXTextArea"
+                && control.enabled
+                && control.editable
+                && control.focused
+            {
+                return provider.shortcut(&identity, control.id, key, modifiers);
+            }
+        }
         let window = capture(
             &mut *provider,
             adapter,
@@ -1847,6 +2057,18 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
             .provider
             .lock()
             .map_err(|_| blocked("ax_lock_poisoned"))?;
+        if let Some((identity, control)) =
+            provider.try_capture_focused_input(adapter.bundle_id(), InteractiveBringToFront)?
+        {
+            if identity.bundle_id == adapter.bundle_id()
+                && control.role == "AXTextArea"
+                && control.enabled
+                && control.editable
+                && control.focused
+            {
+                return provider.insert_text(&identity, control.id, prompt);
+            }
+        }
         let window = capture(
             &mut *provider,
             adapter,
@@ -2547,8 +2769,11 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
 
             let deadline = Instant::now() + Duration::from_millis(400);
             let mut popover_appeared = false;
+            let mut backoff_ms = 2u64;
             while Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(25));
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                std::thread::sleep(remaining.min(Duration::from_millis(backoff_ms)));
+                backoff_ms = next_readback_backoff_ms(backoff_ms);
                 window = read(&mut *provider, &window.identity)?;
                 if is_popover_visible(&window) {
                     popover_appeared = true;
@@ -2621,8 +2846,11 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
 
                 let deadline = Instant::now() + Duration::from_millis(350);
                 let mut flipped = false;
+                let mut backoff_ms = 2u64;
                 while Instant::now() < deadline {
-                    std::thread::sleep(Duration::from_millis(25));
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    std::thread::sleep(remaining.min(Duration::from_millis(backoff_ms)));
+                    backoff_ms = next_readback_backoff_ms(backoff_ms);
                     let Ok(cur_window) = read(&mut *provider, &window.identity) else {
                         break;
                     };
@@ -2737,6 +2965,25 @@ fn read<P: provider::ManagedAxProvider + ?Sized>(
     Ok(window)
 }
 
+fn read_composer<P: provider::ManagedAxProvider + ?Sized>(
+    provider: &mut P,
+    target: &ManagedWindowIdentity,
+) -> Result<ManagedWindow, String> {
+    let window = provider.read_composer(target)?;
+    if window.identity != *target {
+        return Err(blocked("target_identity_changed"));
+    }
+    Ok(window)
+}
+
+fn next_readback_backoff_ms(current: u64) -> u64 {
+    match current {
+        2 => 5,
+        5 => 10,
+        _ => 25,
+    }
+}
+
 pub(crate) fn select_input_scope(
     input_paths: &[Vec<u64>],
     focus_path: &[u64],
@@ -2840,6 +3087,20 @@ fn unique_grokbot_send_button(window: &ManagedWindow) -> Option<u64> {
     }
 }
 
+fn unique_submit_button(window: &ManagedWindow) -> Option<u64> {
+    let buttons: Vec<_> = window
+        .controls
+        .iter()
+        .filter(|control| {
+            control.enabled && control.pressable && ag::is_submit_message(&control.label)
+        })
+        .collect();
+    match buttons.as_slice() {
+        [button] => Some(button.id),
+        _ => None,
+    }
+}
+
 fn dictation_control(
     window: &ManagedWindow,
     adapter: ManagedAdapter,
@@ -2901,7 +3162,7 @@ fn press_and_confirm<P: provider::ManagedAxProvider>(
     desired: ObservedDictationState,
     timeout: Duration,
 ) -> Result<(), String> {
-    let before = read(provider, target)?;
+    let before = read_composer(provider, target)?;
     let (state, current_control) = dictation_control(&before, adapter)?;
     if current_control != control || state == desired {
         return Err(blocked("dictation_changed_before_press"));
@@ -2917,18 +3178,37 @@ fn confirm_dictation_state<P: provider::ManagedAxProvider>(
     desired: ObservedDictationState,
     timeout: Duration,
 ) -> Result<(), String> {
-    let deadline = Instant::now() + timeout;
+    let start = Instant::now();
+    let mut deadline = start + timeout;
+    let finishing_deadline = if timeout >= Duration::from_millis(100) {
+        start + timeout.max(Duration::from_millis(3500))
+    } else {
+        deadline
+    };
+    let mut backoff_ms = 2u64;
     loop {
-        let current = read(provider, target).map_err(|error| format!("unconfirmed:{error}"))?;
+        let current =
+            read_composer(provider, target).map_err(|error| format!("unconfirmed:{error}"))?;
         if let Ok((state, _)) = dictation_control(&current, adapter) {
             if state == desired {
                 return Ok(());
             }
+        } else if desired == ObservedDictationState::Idle
+            && current.controls.iter().any(|control| {
+                adapter.matches_finishing_label(&control.label)
+                    || (adapter.matches_start_label(&control.label)
+                        && (!control.enabled || !control.pressable))
+            })
+        {
+            deadline = finishing_deadline;
         }
-        if Instant::now() >= deadline {
+        let now = Instant::now();
+        if now >= deadline {
             return Err("unconfirmed:dictation_readback".into());
         }
-        std::thread::sleep(Duration::from_millis(25));
+        let remaining = deadline.saturating_duration_since(now);
+        std::thread::sleep(remaining.min(Duration::from_millis(backoff_ms)));
+        backoff_ms = next_readback_backoff_ms(backoff_ms);
     }
 }
 
@@ -2939,7 +3219,23 @@ fn stop_in_window<P: provider::ManagedAxProvider>(
     timeout: Duration,
     allow_absent: bool,
 ) -> Result<bool, String> {
-    let current = read(provider, &window.identity)?;
+    stop_in_window_with_snapshot(provider, window, adapter, timeout, allow_absent, false)
+        .map(|(stopped, _)| stopped)
+}
+
+fn stop_in_window_with_snapshot<P: provider::ManagedAxProvider>(
+    provider: &mut P,
+    window: &ManagedWindow,
+    adapter: ManagedAdapter,
+    timeout: Duration,
+    allow_absent: bool,
+    reuse_captured_snapshot: bool,
+) -> Result<(bool, ManagedWindow), String> {
+    let current = if reuse_captured_snapshot {
+        window.clone()
+    } else {
+        read_composer(provider, &window.identity)?
+    };
     let has_dictation = current.controls.iter().any(|control| {
         adapter.matches_start_label(&control.label)
             || adapter.matches_stop_label(&control.label)
@@ -2951,10 +3247,25 @@ fn stop_in_window<P: provider::ManagedAxProvider>(
     {
         return Err("unconfirmed:dictation_readback".into());
     }
-    if current
+    let has_stop = current
         .controls
         .iter()
-        .any(|control| adapter.matches_finishing_label(&control.label))
+        .any(|control| adapter.matches_stop_label(&control.label));
+    let has_finishing = current
+        .controls
+        .iter()
+        .any(|control| adapter.matches_finishing_label(&control.label));
+    let has_enabled_start = current.controls.iter().any(|control| {
+        adapter.matches_start_label(&control.label) && control.enabled && control.pressable
+    });
+    let has_disabled_start = current.controls.iter().any(|control| {
+        adapter.matches_start_label(&control.label) && (!control.enabled || !control.pressable)
+    });
+    if has_finishing
+        || (adapter == ManagedAdapter::Antigravity
+            && !allow_absent
+            && !has_stop
+            && has_disabled_start)
     {
         confirm_dictation_state(
             provider,
@@ -2963,14 +3274,21 @@ fn stop_in_window<P: provider::ManagedAxProvider>(
             ObservedDictationState::Idle,
             timeout,
         )?;
-        return Ok(true);
+        return Ok((true, current));
     }
-    if allow_absent && !has_dictation {
-        return Ok(false);
+    if allow_absent
+        && (!has_dictation
+            || (adapter == ManagedAdapter::Antigravity
+                && !has_stop
+                && !has_finishing
+                && has_disabled_start
+                && !has_enabled_start))
+    {
+        return Ok((false, current));
     }
     let (state, control) = dictation_control(&current, adapter)?;
     if state == ObservedDictationState::Idle {
-        return Ok(false);
+        return Ok((false, current));
     }
     press_and_confirm(
         provider,
@@ -2980,7 +3298,7 @@ fn stop_in_window<P: provider::ManagedAxProvider>(
         ObservedDictationState::Idle,
         timeout,
     )?;
-    Ok(true)
+    Ok((true, current))
 }
 
 pub(crate) fn is_side_question_input(control: &ManagedControl) -> bool {
@@ -3128,11 +3446,7 @@ fn confirm_focused_input<P: provider::ManagedAxProvider>(
         }
         let remaining = deadline.saturating_duration_since(now);
         std::thread::sleep(remaining.min(Duration::from_millis(backoff_ms)));
-        backoff_ms = match backoff_ms {
-            2 => 5,
-            5 => 10,
-            _ => 25,
-        };
+        backoff_ms = next_readback_backoff_ms(backoff_ms);
     }
 }
 
@@ -3145,10 +3459,10 @@ fn focus_in_window<P: provider::ManagedAxProvider>(
         if control.role == "AXTextArea" && control.enabled && control.editable && control.focused {
             control.id
         } else {
-            select_input_control(&read(provider, target)?)?
+            select_input_control(&read_composer(provider, target)?)?
         }
     } else {
-        select_input_control(&read(provider, target)?)?
+        select_input_control(&read_composer(provider, target)?)?
     };
     confirm_focused_input(provider, target, id, timeout)
 }

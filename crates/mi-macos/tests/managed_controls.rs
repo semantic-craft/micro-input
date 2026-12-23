@@ -8451,9 +8451,39 @@ fn focus_input_fast_path_skips_full_crawls_when_focused_textarea_is_already_vali
         assert_eq!(st.read_controls, 1);
     }
 
-    // 2. shortcut hits read_focused_input inside focus_in_window, avoiding 2nd full crawl.
+    // 2. shortcut and insert_prompt hit try_capture_focused_input, skipping full capture AND
+    // skipping redundant confirm_focused_input (provider.shortcut / insert_text verify live focus).
     controls
         .shortcut("antigravity", 0x28, &["command".into()])
+        .unwrap();
+    controls.insert_prompt("antigravity", "hello").unwrap();
+    {
+        let st = provider.0.lock().unwrap();
+        assert_eq!(st.fast_captures, 3);
+        assert_eq!(
+            st.captures, 0,
+            "focused shortcut and insert_prompt must bypass full capture crawl"
+        );
+        assert_eq!(st.reads, 0);
+        assert_eq!(
+            st.focus_calls,
+            vec![42],
+            "focused shortcut and insert_prompt must not run redundant focus()"
+        );
+        assert_eq!(
+            st.read_controls, 1,
+            "focused shortcut and insert_prompt must not run redundant read_control()"
+        );
+    }
+
+    // 2b. scroll(jump_to_bottom) hits read_focused_input inside focus_in_window, avoiding 2nd full crawl.
+    controls
+        .scroll(&DialScrollRequest {
+            target_bundle_id: "com.google.antigravity".into(),
+            delta_lines: 0,
+            jump_to_bottom: true,
+            sidebar: false,
+        })
         .unwrap();
     {
         let st = provider.0.lock().unwrap();
@@ -8510,4 +8540,1873 @@ fn focus_input_fast_path_skips_full_crawls_when_focused_textarea_is_already_vali
         "blocked:ambiguous_or_missing_input"
     );
     assert_eq!(provider.0.lock().unwrap().reads, 1);
+}
+
+#[test]
+fn antigravity_submit_while_recording_or_finalizing_presses_send_directly_and_releases_lease() {
+    #[derive(Clone)]
+    struct AgVoiceState {
+        identity: ManagedWindowIdentity,
+        controls: Vec<ManagedControl>,
+        events: Vec<String>,
+        retained: Vec<ManagedWindowIdentity>,
+        send_clears_recording: bool,
+    }
+    #[derive(Clone)]
+    struct AgVoiceProvider(Arc<Mutex<AgVoiceState>>);
+    impl ManagedAxProvider for AgVoiceProvider {
+        fn capture(
+            &mut self,
+            bundle_id: &str,
+            _: CaptureScope,
+            _: WindowActivationPolicy,
+        ) -> Result<ManagedWindow, String> {
+            let mut st = self.0.lock().unwrap();
+            st.events.push(format!("capture:{bundle_id}"));
+            Ok(ManagedWindow {
+                identity: st.identity.clone(),
+                controls: st.controls.clone(),
+            })
+        }
+        fn read(&mut self, _: &ManagedWindowIdentity) -> Result<ManagedWindow, String> {
+            let st = self.0.lock().unwrap();
+            Ok(ManagedWindow {
+                identity: st.identity.clone(),
+                controls: st.controls.clone(),
+            })
+        }
+        fn press(&mut self, _: &ManagedWindowIdentity, control: u64) -> Result<(), String> {
+            let mut st = self.0.lock().unwrap();
+            let label = st
+                .controls
+                .iter()
+                .find(|c| c.id == control)
+                .map(|c| c.label.clone())
+                .unwrap_or_default();
+            st.events.push(format!("press:{label}"));
+            if label == "Record voice memo" {
+                if let Some(c) = st.controls.iter_mut().find(|c| c.id == control) {
+                    c.label = "Stop recording".into();
+                }
+            } else if label == "Stop recording" {
+                if let Some(c) = st.controls.iter_mut().find(|c| c.id == control) {
+                    c.label = "Record voice memo".into();
+                }
+            } else if label == "Send" && st.send_clears_recording {
+                st.controls.retain(|c| c.label != "Stop recording");
+            }
+            Ok(())
+        }
+        fn focus(&mut self, _: &ManagedWindowIdentity, control: u64) -> Result<(), String> {
+            let mut st = self.0.lock().unwrap();
+            if let Some(c) = st.controls.iter_mut().find(|c| c.id == control) {
+                c.focused = true;
+            }
+            Ok(())
+        }
+        fn scroll(
+            &mut self,
+            _: &ManagedWindowIdentity,
+            _: &DialScrollRequest,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn shortcut(
+            &mut self,
+            _: &ManagedWindowIdentity,
+            _: u64,
+            _: u16,
+            _: &[String],
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn insert_text(
+            &mut self,
+            _: &ManagedWindowIdentity,
+            _: u64,
+            _: &str,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn submit(&mut self, _: &ManagedWindowIdentity, _: u64) -> Result<(), String> {
+            self.0.lock().unwrap().events.push("submit".into());
+            Ok(())
+        }
+        fn retain_target(&mut self, target: &ManagedWindowIdentity) -> Result<(), String> {
+            self.0.lock().unwrap().retained.push(target.clone());
+            Ok(())
+        }
+        fn release_target(&mut self, target: &ManagedWindowIdentity) {
+            self.0.lock().unwrap().retained.retain(|t| t != target);
+        }
+    }
+
+    let make_controls = |mic_label: &str, include_send: bool| {
+        let mut ctrls = vec![
+            ManagedControl {
+                id: 1,
+                role: "AXTextArea".into(),
+                label: String::new(),
+                enabled: true,
+                pressable: false,
+                editable: true,
+                focused: true,
+                expanded: None,
+            },
+            ManagedControl {
+                id: 2,
+                role: "AXButton".into(),
+                label: mic_label.into(),
+                enabled: true,
+                pressable: true,
+                editable: false,
+                focused: false,
+                expanded: None,
+            },
+        ];
+        if include_send {
+            ctrls.push(ManagedControl {
+                id: 3,
+                role: "AXButton".into(),
+                label: "Send".into(),
+                enabled: true,
+                pressable: true,
+                editable: false,
+                focused: false,
+                expanded: None,
+            });
+        }
+        ctrls
+    };
+
+    // 1. Recording + enabled Send: presses Send directly and releases dictation lease.
+    let provider = AgVoiceProvider(Arc::new(Mutex::new(AgVoiceState {
+        identity: ManagedWindowIdentity {
+            bundle_id: "com.google.antigravity".into(),
+            pid: 30483,
+            window_id: 1,
+            scope_id: 0,
+            title: "Antigravity".into(),
+        },
+        controls: make_controls("Record voice memo", true),
+        events: Vec::new(),
+        retained: Vec::new(),
+        send_clears_recording: true,
+    })));
+    let controls =
+        ManagedAxControls::with_readback_timeout(provider.clone(), Duration::from_millis(80));
+    controls.start_dictation("antigravity").unwrap();
+    assert_eq!(provider.0.lock().unwrap().retained.len(), 1);
+    controls.submit("antigravity", None).unwrap();
+    {
+        let st = provider.0.lock().unwrap();
+        assert!(
+            st.retained.is_empty(),
+            "direct voice-send must release dictation lease"
+        );
+        assert!(st.events.iter().any(|e| e == "press:Send"));
+        assert!(
+            !st.events.iter().any(|e| e == "press:Stop recording"),
+            "must press Send directly instead of stopping separately"
+        );
+    }
+
+    // 2. Finalizing + enabled Send: presses Send directly without timing out on dictation readback.
+    {
+        let mut st = provider.0.lock().unwrap();
+        st.events.clear();
+        st.controls = vec![
+            ManagedControl {
+                id: 1,
+                role: "AXTextArea".into(),
+                label: String::new(),
+                enabled: true,
+                pressable: false,
+                editable: true,
+                focused: true,
+                expanded: None,
+            },
+            ManagedControl {
+                id: 2,
+                role: "AXGroup".into(),
+                label: "Finalizing...".into(),
+                enabled: true,
+                pressable: false,
+                editable: false,
+                focused: false,
+                expanded: None,
+            },
+            ManagedControl {
+                id: 3,
+                role: "AXButton".into(),
+                label: "Send".into(),
+                enabled: true,
+                pressable: true,
+                editable: false,
+                focused: false,
+                expanded: None,
+            },
+        ];
+    }
+    controls.submit("antigravity", None).unwrap();
+    assert!(provider
+        .0
+        .lock()
+        .unwrap()
+        .events
+        .iter()
+        .any(|e| e == "press:Send"));
+
+    // 3. Recording + NO Send button: falls back to stopping dictation first, then submitting.
+    {
+        let mut st = provider.0.lock().unwrap();
+        st.events.clear();
+        st.controls = make_controls("Stop recording", false);
+    }
+    controls.submit("antigravity", None).unwrap();
+    {
+        let st = provider.0.lock().unwrap();
+        assert!(st.events.iter().any(|e| e == "press:Stop recording"));
+        assert!(st.events.iter().any(|e| e == "submit"));
+    }
+
+    // 4. Direct voice-send readback timeout retains dictation lease fail-closed.
+    {
+        let mut st = provider.0.lock().unwrap();
+        st.events.clear();
+        st.controls = make_controls("Stop recording", true);
+        st.send_clears_recording = false;
+    }
+    let err = controls.submit("antigravity", None).unwrap_err();
+    assert_eq!(err, "unconfirmed:dictation_submit_readback");
+    assert!(!provider.0.lock().unwrap().retained.is_empty());
+}
+
+#[test]
+fn focused_composer_fast_path_bypasses_full_capture_and_read_for_submit_dictation_and_live_voice() {
+    #[derive(Clone)]
+    struct ComposerFastState {
+        identity: ManagedWindowIdentity,
+        composer_controls: Vec<ManagedControl>,
+        composer_enabled: bool,
+        full_captures: usize,
+        full_reads: usize,
+        composer_captures: usize,
+        composer_reads: usize,
+        submits: usize,
+    }
+    #[derive(Clone)]
+    struct ComposerFastProvider(Arc<Mutex<ComposerFastState>>);
+    impl ManagedAxProvider for ComposerFastProvider {
+        fn capture(
+            &mut self,
+            _: &str,
+            _: CaptureScope,
+            _: WindowActivationPolicy,
+        ) -> Result<ManagedWindow, String> {
+            let mut st = self.0.lock().unwrap();
+            st.full_captures += 1;
+            Ok(ManagedWindow {
+                identity: st.identity.clone(),
+                controls: st.composer_controls.clone(),
+            })
+        }
+        fn read(&mut self, _: &ManagedWindowIdentity) -> Result<ManagedWindow, String> {
+            let mut st = self.0.lock().unwrap();
+            st.full_reads += 1;
+            Ok(ManagedWindow {
+                identity: st.identity.clone(),
+                controls: st.composer_controls.clone(),
+            })
+        }
+        fn read_control(
+            &mut self,
+            _: &ManagedWindowIdentity,
+            control: u64,
+        ) -> Result<ManagedControl, String> {
+            let st = self.0.lock().unwrap();
+            st.composer_controls
+                .iter()
+                .find(|c| c.id == control)
+                .cloned()
+                .ok_or_else(|| "blocked:ax_control_removed".into())
+        }
+        fn try_capture_focused_composer(
+            &mut self,
+            _: &str,
+            _: WindowActivationPolicy,
+        ) -> Result<Option<(ManagedWindow, u64)>, String> {
+            let mut st = self.0.lock().unwrap();
+            st.composer_captures += 1;
+            if !st.composer_enabled {
+                return Ok(None);
+            }
+            Ok(Some((
+                ManagedWindow {
+                    identity: st.identity.clone(),
+                    controls: st.composer_controls.clone(),
+                },
+                10,
+            )))
+        }
+        fn read_composer(&mut self, _: &ManagedWindowIdentity) -> Result<ManagedWindow, String> {
+            let mut st = self.0.lock().unwrap();
+            st.composer_reads += 1;
+            Ok(ManagedWindow {
+                identity: st.identity.clone(),
+                controls: st.composer_controls.clone(),
+            })
+        }
+        fn press(&mut self, _: &ManagedWindowIdentity, control: u64) -> Result<(), String> {
+            let mut st = self.0.lock().unwrap();
+            if let Some(c) = st.composer_controls.iter_mut().find(|c| c.id == control) {
+                match c.label.as_str() {
+                    "Record voice memo" => c.label = "Stop recording".into(),
+                    "Stop recording" => c.label = "Record voice memo".into(),
+                    "Start Voice mode" => c.label = "End Voice mode".into(),
+                    "End Voice mode" => c.label = "Start Voice mode".into(),
+                    _ => {}
+                }
+            }
+            Ok(())
+        }
+        fn focus(&mut self, _: &ManagedWindowIdentity, _: u64) -> Result<(), String> {
+            Ok(())
+        }
+        fn scroll(
+            &mut self,
+            _: &ManagedWindowIdentity,
+            _: &DialScrollRequest,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn shortcut(
+            &mut self,
+            _: &ManagedWindowIdentity,
+            _: u64,
+            _: u16,
+            _: &[String],
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn insert_text(
+            &mut self,
+            _: &ManagedWindowIdentity,
+            _: u64,
+            _: &str,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn submit(&mut self, _: &ManagedWindowIdentity, _: u64) -> Result<(), String> {
+            self.0.lock().unwrap().submits += 1;
+            Ok(())
+        }
+    }
+
+    let provider = ComposerFastProvider(Arc::new(Mutex::new(ComposerFastState {
+        identity: ManagedWindowIdentity {
+            bundle_id: "com.google.antigravity".into(),
+            pid: 30483,
+            window_id: 1,
+            scope_id: 0,
+            title: "Antigravity".into(),
+        },
+        composer_controls: vec![
+            ManagedControl {
+                id: 10,
+                role: "AXTextArea".into(),
+                label: String::new(),
+                enabled: true,
+                pressable: false,
+                editable: true,
+                focused: true,
+                expanded: None,
+            },
+            ManagedControl {
+                id: 11,
+                role: "AXButton".into(),
+                label: "Record voice memo".into(),
+                enabled: true,
+                pressable: true,
+                editable: false,
+                focused: false,
+                expanded: None,
+            },
+            ManagedControl {
+                id: 12,
+                role: "AXButton".into(),
+                label: "Start Voice mode".into(),
+                enabled: true,
+                pressable: true,
+                editable: false,
+                focused: false,
+                expanded: None,
+            },
+            ManagedControl {
+                id: 13,
+                role: "AXButton".into(),
+                label: "Send".into(),
+                enabled: true,
+                pressable: true,
+                editable: false,
+                focused: false,
+                expanded: None,
+            },
+        ],
+        composer_enabled: true,
+        full_captures: 0,
+        full_reads: 0,
+        composer_captures: 0,
+        composer_reads: 0,
+        submits: 0,
+    })));
+    let controls =
+        ManagedAxControls::with_readback_timeout(provider.clone(), Duration::from_millis(200));
+
+    // 1. submit(None) uses composer fast path with zero full captures, zero full reads, and zero duplicate composer reads.
+    controls.submit("antigravity", None).unwrap();
+    {
+        let st = provider.0.lock().unwrap();
+        assert_eq!(st.full_captures, 0);
+        assert_eq!(st.full_reads, 0);
+        assert_eq!(st.composer_captures, 1);
+        assert_eq!(
+            st.composer_reads, 0,
+            "clean idle focused submit must reuse fresh composer snapshot without duplicate read_composer"
+        );
+        assert_eq!(st.submits, 1);
+    }
+
+    // 2. toggle_dictation uses composer fast path with zero full captures and zero full reads.
+    assert_eq!(
+        controls.toggle_dictation("antigravity").unwrap(),
+        ObservedDictationState::Recording
+    );
+    assert_eq!(
+        controls.toggle_dictation("antigravity").unwrap(),
+        ObservedDictationState::Idle
+    );
+    {
+        let st = provider.0.lock().unwrap();
+        assert_eq!(st.full_captures, 0);
+        assert_eq!(st.full_reads, 0);
+        assert_eq!(st.composer_captures, 3);
+    }
+
+    // 3. toggle_live_voice uses composer fast path with zero full captures and zero full reads.
+    controls.toggle_live_voice("antigravity").unwrap();
+    {
+        let st = provider.0.lock().unwrap();
+        assert_eq!(st.full_captures, 0);
+        assert_eq!(st.full_reads, 0);
+        assert_eq!(st.composer_captures, 4);
+    }
+
+    // 4. When composer fast path returns None, submit falls back cleanly to full capture.
+    provider.0.lock().unwrap().composer_enabled = false;
+    controls.submit("antigravity", None).unwrap();
+    {
+        let st = provider.0.lock().unwrap();
+        assert_eq!(st.full_captures, 1);
+        assert_eq!(st.submits, 2);
+    }
+}
+
+#[test]
+fn submit_extends_readback_while_dictation_is_finishing_and_skips_redundant_focus_read() {
+    use std::time::Instant;
+
+    #[derive(Clone)]
+    struct FinishingState {
+        identity: ManagedWindowIdentity,
+        controls: Vec<ManagedControl>,
+        finishing_until: Option<Instant>,
+        read_controls: usize,
+        submits: usize,
+        presses: Vec<u64>,
+    }
+    #[derive(Clone)]
+    struct FinishingProvider(Arc<Mutex<FinishingState>>);
+    impl ManagedAxProvider for FinishingProvider {
+        fn capture(
+            &mut self,
+            _: &str,
+            _: CaptureScope,
+            _: WindowActivationPolicy,
+        ) -> Result<ManagedWindow, String> {
+            let st = self.0.lock().unwrap();
+            Ok(ManagedWindow {
+                identity: st.identity.clone(),
+                controls: st.controls.clone(),
+            })
+        }
+        fn read(&mut self, _: &ManagedWindowIdentity) -> Result<ManagedWindow, String> {
+            self.read_composer(&ManagedWindowIdentity {
+                bundle_id: String::new(),
+                pid: 0,
+                window_id: 0,
+                scope_id: 0,
+                title: String::new(),
+            })
+        }
+        fn read_composer(&mut self, _: &ManagedWindowIdentity) -> Result<ManagedWindow, String> {
+            let mut st = self.0.lock().unwrap();
+            if let Some(until) = st.finishing_until {
+                if Instant::now() >= until {
+                    st.finishing_until = None;
+                    if let Some(c) = st.controls.iter_mut().find(|c| c.id == 2) {
+                        c.label = "Record voice memo".into();
+                        c.pressable = true;
+                    }
+                }
+            }
+            Ok(ManagedWindow {
+                identity: st.identity.clone(),
+                controls: st.controls.clone(),
+            })
+        }
+        fn try_capture_focused_composer(
+            &mut self,
+            _: &str,
+            _: WindowActivationPolicy,
+        ) -> Result<Option<(ManagedWindow, u64)>, String> {
+            let st = self.0.lock().unwrap();
+            Ok(Some((
+                ManagedWindow {
+                    identity: st.identity.clone(),
+                    controls: st.controls.clone(),
+                },
+                1,
+            )))
+        }
+        fn read_control(
+            &mut self,
+            _: &ManagedWindowIdentity,
+            control: u64,
+        ) -> Result<ManagedControl, String> {
+            let mut st = self.0.lock().unwrap();
+            st.read_controls += 1;
+            st.controls
+                .iter()
+                .find(|c| c.id == control)
+                .cloned()
+                .ok_or_else(|| "blocked:ax_control_removed".into())
+        }
+        fn press(&mut self, _: &ManagedWindowIdentity, control: u64) -> Result<(), String> {
+            let mut st = self.0.lock().unwrap();
+            st.presses.push(control);
+            if control == 2 {
+                if let Some(c) = st.controls.iter_mut().find(|c| c.id == 2) {
+                    c.label = "Finalizing...".into();
+                    c.pressable = false;
+                }
+                st.finishing_until = Some(Instant::now() + Duration::from_millis(140));
+            }
+            Ok(())
+        }
+        fn focus(&mut self, _: &ManagedWindowIdentity, _: u64) -> Result<(), String> {
+            Ok(())
+        }
+        fn scroll(
+            &mut self,
+            _: &ManagedWindowIdentity,
+            _: &DialScrollRequest,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn shortcut(
+            &mut self,
+            _: &ManagedWindowIdentity,
+            _: u64,
+            _: u16,
+            _: &[String],
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn insert_text(
+            &mut self,
+            _: &ManagedWindowIdentity,
+            _: u64,
+            _: &str,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn submit(&mut self, _: &ManagedWindowIdentity, _: u64) -> Result<(), String> {
+            self.0.lock().unwrap().submits += 1;
+            Ok(())
+        }
+    }
+
+    let base_controls = |mic_label: &str, focused: bool| {
+        vec![
+            ManagedControl {
+                id: 1,
+                role: "AXTextArea".into(),
+                label: String::new(),
+                enabled: true,
+                pressable: false,
+                editable: true,
+                focused,
+                expanded: None,
+            },
+            ManagedControl {
+                id: 2,
+                role: "AXButton".into(),
+                label: mic_label.into(),
+                enabled: true,
+                pressable: true,
+                editable: false,
+                focused: false,
+                expanded: None,
+            },
+        ]
+    };
+
+    // 1. Idle focused composer skips redundant read_control before provider.submit.
+    let provider = FinishingProvider(Arc::new(Mutex::new(FinishingState {
+        identity: ManagedWindowIdentity {
+            bundle_id: "com.google.antigravity".into(),
+            pid: 30483,
+            window_id: 1,
+            scope_id: 0,
+            title: "Antigravity".into(),
+        },
+        controls: base_controls("Record voice memo", true),
+        finishing_until: None,
+        read_controls: 0,
+        submits: 0,
+        presses: Vec::new(),
+    })));
+    let controls =
+        ManagedAxControls::with_readback_timeout(provider.clone(), Duration::from_millis(100));
+    controls.submit("antigravity", None).unwrap();
+    {
+        let st = provider.0.lock().unwrap();
+        assert_eq!(st.submits, 1);
+        assert_eq!(
+            st.read_controls, 0,
+            "idle focused composer must skip redundant confirm_focused_input read_control"
+        );
+    }
+
+    // 2. When focus is lost before stop_in_window completes, submit still falls back to read_control.
+    {
+        let mut st = provider.0.lock().unwrap();
+        st.controls = base_controls("Record voice memo", false);
+    }
+    assert!(controls.submit("antigravity", None).is_err());
+    assert!(
+        provider.0.lock().unwrap().read_controls > 0,
+        "lost focus must still invoke confirm_focused_input validation"
+    );
+
+    // 3. When Stop Recording transitions to Finalizing... beyond the 100ms base timeout (140ms),
+    // confirm_dictation_state extends the finishing budget and submits cleanly once Idle returns.
+    {
+        let mut st = provider.0.lock().unwrap();
+        st.controls = base_controls("Stop recording voice memo", true);
+        st.submits = 0;
+        st.presses.clear();
+    }
+    controls.submit("antigravity", None).unwrap();
+    {
+        let st = provider.0.lock().unwrap();
+        assert_eq!(st.presses, vec![2]);
+        assert_eq!(st.submits, 1);
+    }
+}
+
+#[test]
+fn submit_rediscovers_remounted_input_after_stop_and_avoids_full_read_in_unfocused_focus_in_window()
+{
+    use std::time::Instant;
+
+    #[derive(Clone)]
+    struct State {
+        identity: ManagedWindowIdentity,
+        controls: Vec<ManagedControl>,
+        composer_capture_enabled: bool,
+        finishing_until: Option<Instant>,
+        remount_on_idle: bool,
+        full_captures: usize,
+        full_reads: usize,
+        composer_reads: usize,
+        submitted_controls: Vec<u64>,
+    }
+    #[derive(Clone)]
+    struct Provider(Arc<Mutex<State>>);
+    impl ManagedAxProvider for Provider {
+        fn capture(
+            &mut self,
+            _: &str,
+            _: CaptureScope,
+            _: WindowActivationPolicy,
+        ) -> Result<ManagedWindow, String> {
+            let mut st = self.0.lock().unwrap();
+            st.full_captures += 1;
+            Ok(ManagedWindow {
+                identity: st.identity.clone(),
+                controls: st.controls.clone(),
+            })
+        }
+        fn read(&mut self, _: &ManagedWindowIdentity) -> Result<ManagedWindow, String> {
+            let mut st = self.0.lock().unwrap();
+            st.full_reads += 1;
+            Ok(ManagedWindow {
+                identity: st.identity.clone(),
+                controls: st.controls.clone(),
+            })
+        }
+        fn read_composer(&mut self, _: &ManagedWindowIdentity) -> Result<ManagedWindow, String> {
+            let mut st = self.0.lock().unwrap();
+            st.composer_reads += 1;
+            if let Some(until) = st.finishing_until {
+                if Instant::now() >= until {
+                    st.finishing_until = None;
+                    if let Some(c) = st.controls.iter_mut().find(|c| c.id == 2) {
+                        c.label = "Record voice memo".into();
+                        c.enabled = true;
+                        c.pressable = true;
+                    }
+                    if st.remount_on_idle {
+                        st.remount_on_idle = false;
+                        // Simulate React remounting the textarea with a new element ID after stop.
+                        st.controls.retain(|c| c.id != 1);
+                        st.controls.push(ManagedControl {
+                            id: 99,
+                            role: "AXTextArea".into(),
+                            label: String::new(),
+                            enabled: true,
+                            pressable: false,
+                            editable: true,
+                            focused: false,
+                            expanded: None,
+                        });
+                    }
+                }
+            }
+            Ok(ManagedWindow {
+                identity: st.identity.clone(),
+                controls: st.controls.clone(),
+            })
+        }
+        fn try_capture_focused_composer(
+            &mut self,
+            _: &str,
+            _: WindowActivationPolicy,
+        ) -> Result<Option<(ManagedWindow, u64)>, String> {
+            let st = self.0.lock().unwrap();
+            if !st.composer_capture_enabled {
+                return Ok(None);
+            }
+            let focused_id = st
+                .controls
+                .iter()
+                .find(|c| c.role == "AXTextArea" && c.focused)
+                .map(|c| c.id);
+            Ok(focused_id.map(|id| {
+                (
+                    ManagedWindow {
+                        identity: st.identity.clone(),
+                        controls: st.controls.clone(),
+                    },
+                    id,
+                )
+            }))
+        }
+        fn read_control(
+            &mut self,
+            _: &ManagedWindowIdentity,
+            control: u64,
+        ) -> Result<ManagedControl, String> {
+            let st = self.0.lock().unwrap();
+            st.controls
+                .iter()
+                .find(|c| c.id == control)
+                .cloned()
+                .ok_or_else(|| "blocked:ax_control_removed".into())
+        }
+        fn press(&mut self, _: &ManagedWindowIdentity, control: u64) -> Result<(), String> {
+            let mut st = self.0.lock().unwrap();
+            if let Some(c) = st.controls.iter_mut().find(|c| c.id == control) {
+                match c.label.as_str() {
+                    "Stop recording" => {
+                        // Transition to disabled idle button while transcribing (> 100ms base timeout).
+                        c.label = "Record voice memo".into();
+                        c.enabled = false;
+                        c.pressable = false;
+                        st.finishing_until = Some(Instant::now() + Duration::from_millis(140));
+                    }
+                    "Record voice memo" => {
+                        c.label = "Stop recording".into();
+                    }
+                    _ => {}
+                }
+            }
+            Ok(())
+        }
+        fn focus(&mut self, _: &ManagedWindowIdentity, control: u64) -> Result<(), String> {
+            let mut st = self.0.lock().unwrap();
+            let Some(c) = st.controls.iter_mut().find(|c| c.id == control) else {
+                return Err("blocked:ax_control_removed".into());
+            };
+            c.focused = true;
+            Ok(())
+        }
+        fn scroll(
+            &mut self,
+            _: &ManagedWindowIdentity,
+            _: &DialScrollRequest,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn shortcut(
+            &mut self,
+            _: &ManagedWindowIdentity,
+            _: u64,
+            _: u16,
+            _: &[String],
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn insert_text(
+            &mut self,
+            _: &ManagedWindowIdentity,
+            _: u64,
+            _: &str,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn submit(&mut self, _: &ManagedWindowIdentity, control: u64) -> Result<(), String> {
+            self.0.lock().unwrap().submitted_controls.push(control);
+            Ok(())
+        }
+    }
+
+    let make_controls = |mic_label: &str, focused: bool| {
+        vec![
+            ManagedControl {
+                id: 1,
+                role: "AXTextArea".into(),
+                label: String::new(),
+                enabled: true,
+                pressable: false,
+                editable: true,
+                focused,
+                expanded: None,
+            },
+            ManagedControl {
+                id: 2,
+                role: "AXButton".into(),
+                label: mic_label.into(),
+                enabled: true,
+                pressable: true,
+                editable: false,
+                focused: false,
+                expanded: None,
+            },
+        ]
+    };
+
+    // 1. Stop recording transitions to disabled "Record voice memo" for 140ms (> 100ms timeout)
+    // and remounts AXTextArea from id=1 to id=99. Submit must extend finishing budget and
+    // rediscover id=99 via focus_in_window instead of failing with blocked:ax_control_removed.
+    let provider = Provider(Arc::new(Mutex::new(State {
+        identity: ManagedWindowIdentity {
+            bundle_id: "com.google.antigravity".into(),
+            pid: 30483,
+            window_id: 1,
+            scope_id: 0,
+            title: "Antigravity".into(),
+        },
+        controls: make_controls("Stop recording", true),
+        composer_capture_enabled: true,
+        finishing_until: None,
+        remount_on_idle: true,
+        full_captures: 0,
+        full_reads: 0,
+        composer_reads: 0,
+        submitted_controls: Vec::new(),
+    })));
+    let controls =
+        ManagedAxControls::with_readback_timeout(provider.clone(), Duration::from_millis(100));
+    controls.submit("antigravity", None).unwrap();
+    {
+        let st = provider.0.lock().unwrap();
+        assert_eq!(st.submitted_controls, vec![99]);
+        assert_eq!(st.full_captures, 0);
+        assert_eq!(st.full_reads, 0);
+    }
+
+    // 2. Unfocused fallback path: capture runs once, focus_in_window uses read_composer with 0 full reads.
+    {
+        let mut st = provider.0.lock().unwrap();
+        st.controls = make_controls("Record voice memo", false);
+        st.composer_capture_enabled = false;
+        st.full_captures = 0;
+        st.full_reads = 0;
+        st.composer_reads = 0;
+        st.submitted_controls.clear();
+    }
+    controls.submit("antigravity", None).unwrap();
+    {
+        let st = provider.0.lock().unwrap();
+        assert_eq!(st.full_captures, 1);
+        assert_eq!(
+            st.full_reads, 0,
+            "focus_in_window must use read_composer instead of a second full-window read"
+        );
+        assert!(st.composer_reads >= 2);
+        assert_eq!(st.submitted_controls, vec![1]);
+    }
+
+    // 3. start_dictation and stop_dictation use focused composer fast path with 0 full captures.
+    {
+        let mut st = provider.0.lock().unwrap();
+        st.controls = make_controls("Record voice memo", true);
+        st.composer_capture_enabled = true;
+        st.full_captures = 0;
+        st.full_reads = 0;
+    }
+    controls.start_dictation("antigravity").unwrap();
+    assert!(controls.stop_dictation("antigravity").unwrap());
+    {
+        let st = provider.0.lock().unwrap();
+        assert_eq!(st.full_captures, 0);
+        assert_eq!(st.full_reads, 0);
+    }
+}
+
+#[test]
+fn shortcut_and_insert_prompt_fast_path_bypass_full_capture_and_fall_back_on_invalid_or_unfocused_input(
+) {
+    #[derive(Clone)]
+    struct State {
+        identity: ManagedWindowIdentity,
+        fast_result: Option<(ManagedWindowIdentity, ManagedControl)>,
+        window_controls: Vec<ManagedControl>,
+        full_captures: usize,
+        full_reads: usize,
+        fast_captures: usize,
+        focus_calls: Vec<u64>,
+        read_controls: usize,
+        shortcuts: Vec<(u64, u16, Vec<String>)>,
+        inserts: Vec<(u64, String)>,
+    }
+
+    #[derive(Clone)]
+    struct Provider(Arc<Mutex<State>>);
+
+    impl ManagedAxProvider for Provider {
+        fn capture(
+            &mut self,
+            _: &str,
+            _: CaptureScope,
+            _: WindowActivationPolicy,
+        ) -> Result<ManagedWindow, String> {
+            let mut st = self.0.lock().unwrap();
+            st.full_captures += 1;
+            Ok(ManagedWindow {
+                identity: st.identity.clone(),
+                controls: st.window_controls.clone(),
+            })
+        }
+        fn read(&mut self, _: &ManagedWindowIdentity) -> Result<ManagedWindow, String> {
+            let mut st = self.0.lock().unwrap();
+            st.full_reads += 1;
+            Ok(ManagedWindow {
+                identity: st.identity.clone(),
+                controls: st.window_controls.clone(),
+            })
+        }
+        fn read_control(
+            &mut self,
+            _: &ManagedWindowIdentity,
+            control: u64,
+        ) -> Result<ManagedControl, String> {
+            let mut st = self.0.lock().unwrap();
+            st.read_controls += 1;
+            st.window_controls
+                .iter()
+                .find(|c| c.id == control)
+                .cloned()
+                .ok_or_else(|| "blocked:ax_control_removed".into())
+        }
+        fn try_capture_focused_input(
+            &mut self,
+            _: &str,
+            activation: WindowActivationPolicy,
+        ) -> Result<Option<(ManagedWindowIdentity, ManagedControl)>, String> {
+            assert_eq!(activation, WindowActivationPolicy::InteractiveBringToFront);
+            let mut st = self.0.lock().unwrap();
+            st.fast_captures += 1;
+            Ok(st.fast_result.clone())
+        }
+        fn press(&mut self, _: &ManagedWindowIdentity, _: u64) -> Result<(), String> {
+            Ok(())
+        }
+        fn focus(&mut self, _: &ManagedWindowIdentity, control: u64) -> Result<(), String> {
+            let mut st = self.0.lock().unwrap();
+            st.focus_calls.push(control);
+            if let Some(c) = st.window_controls.iter_mut().find(|c| c.id == control) {
+                c.focused = true;
+            }
+            Ok(())
+        }
+        fn scroll(
+            &mut self,
+            _: &ManagedWindowIdentity,
+            _: &DialScrollRequest,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn shortcut(
+            &mut self,
+            _: &ManagedWindowIdentity,
+            control: u64,
+            key: u16,
+            modifiers: &[String],
+        ) -> Result<(), String> {
+            self.0
+                .lock()
+                .unwrap()
+                .shortcuts
+                .push((control, key, modifiers.to_vec()));
+            Ok(())
+        }
+        fn insert_text(
+            &mut self,
+            _: &ManagedWindowIdentity,
+            control: u64,
+            text: &str,
+        ) -> Result<(), String> {
+            self.0
+                .lock()
+                .unwrap()
+                .inserts
+                .push((control, text.to_string()));
+            Ok(())
+        }
+        fn submit(&mut self, _: &ManagedWindowIdentity, _: u64) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    let identity = ManagedWindowIdentity {
+        bundle_id: "com.google.antigravity".into(),
+        pid: 4242,
+        window_id: 1,
+        scope_id: 0,
+        title: "Antigravity".into(),
+    };
+    let focused_textarea = ManagedControl {
+        id: 77,
+        role: "AXTextArea".into(),
+        label: String::new(),
+        enabled: true,
+        pressable: false,
+        editable: true,
+        focused: true,
+        expanded: None,
+    };
+    let provider = Provider(Arc::new(Mutex::new(State {
+        identity: identity.clone(),
+        fast_result: Some((identity.clone(), focused_textarea.clone())),
+        window_controls: vec![focused_textarea.clone()],
+        full_captures: 0,
+        full_reads: 0,
+        fast_captures: 0,
+        focus_calls: Vec::new(),
+        read_controls: 0,
+        shortcuts: Vec::new(),
+        inserts: Vec::new(),
+    })));
+    let controls =
+        ManagedAxControls::with_readback_timeout(provider.clone(), Duration::from_millis(200));
+
+    // 1. Live focused AXTextArea: 0 full captures, 0 full reads, 0 focus(), 0 read_control().
+    controls
+        .shortcut("antigravity", 0x2d, &["command".into()])
+        .unwrap();
+    controls.insert_prompt("antigravity", "ping").unwrap();
+    {
+        let st = provider.0.lock().unwrap();
+        assert_eq!(st.fast_captures, 2);
+        assert_eq!(st.full_captures, 0);
+        assert_eq!(st.full_reads, 0);
+        assert!(st.focus_calls.is_empty());
+        assert_eq!(st.read_controls, 0);
+        assert_eq!(st.shortcuts, vec![(77, 0x2d, vec!["command".to_string()])]);
+        assert_eq!(st.inserts, vec![(77, "ping".to_string())]);
+    }
+
+    // 2. Fallback when try_capture_focused_input returns None, wrong bundle, or unfocused control.
+    let bad_cases = [
+        None,
+        Some((
+            ManagedWindowIdentity {
+                bundle_id: "com.openai.codex".into(),
+                ..identity.clone()
+            },
+            focused_textarea.clone(),
+        )),
+        Some((
+            identity.clone(),
+            ManagedControl {
+                focused: false,
+                ..focused_textarea.clone()
+            },
+        )),
+        Some((
+            identity.clone(),
+            ManagedControl {
+                role: "AXTextField".into(),
+                ..focused_textarea.clone()
+            },
+        )),
+    ];
+    for (idx, bad) in bad_cases.into_iter().enumerate() {
+        {
+            let mut st = provider.0.lock().unwrap();
+            st.fast_result = bad;
+            st.window_controls = vec![ManagedControl {
+                focused: false,
+                ..focused_textarea.clone()
+            }];
+            st.full_captures = 0;
+            st.focus_calls.clear();
+            st.read_controls = 0;
+        }
+        controls
+            .shortcut("antigravity", 0x2d, &["command".into()])
+            .unwrap();
+        {
+            let st = provider.0.lock().unwrap();
+            assert_eq!(st.full_captures, 1, "case {idx} must fall back to capture");
+            assert_eq!(st.focus_calls, vec![77], "case {idx} must confirm focus");
+            assert!(st.read_controls >= 1, "case {idx} must read back focus");
+        }
+    }
+}
+
+#[test]
+fn submit_still_reads_composer_when_dictation_lease_is_active() {
+    #[derive(Clone)]
+    struct State {
+        identity: ManagedWindowIdentity,
+        controls: Vec<ManagedControl>,
+        composer_captures: usize,
+        composer_reads: usize,
+        submits: usize,
+    }
+    #[derive(Clone)]
+    struct Provider(Arc<Mutex<State>>);
+    impl ManagedAxProvider for Provider {
+        fn capture(
+            &mut self,
+            _: &str,
+            _: CaptureScope,
+            _: WindowActivationPolicy,
+        ) -> Result<ManagedWindow, String> {
+            let st = self.0.lock().unwrap();
+            Ok(ManagedWindow {
+                identity: st.identity.clone(),
+                controls: st.controls.clone(),
+            })
+        }
+        fn read(&mut self, target: &ManagedWindowIdentity) -> Result<ManagedWindow, String> {
+            self.read_composer(target)
+        }
+        fn read_composer(&mut self, _: &ManagedWindowIdentity) -> Result<ManagedWindow, String> {
+            let mut st = self.0.lock().unwrap();
+            st.composer_reads += 1;
+            Ok(ManagedWindow {
+                identity: st.identity.clone(),
+                controls: st.controls.clone(),
+            })
+        }
+        fn try_capture_focused_composer(
+            &mut self,
+            _: &str,
+            _: WindowActivationPolicy,
+        ) -> Result<Option<(ManagedWindow, u64)>, String> {
+            let mut st = self.0.lock().unwrap();
+            st.composer_captures += 1;
+            Ok(Some((
+                ManagedWindow {
+                    identity: st.identity.clone(),
+                    controls: st.controls.clone(),
+                },
+                10,
+            )))
+        }
+        fn read_control(
+            &mut self,
+            _: &ManagedWindowIdentity,
+            control: u64,
+        ) -> Result<ManagedControl, String> {
+            self.0
+                .lock()
+                .unwrap()
+                .controls
+                .iter()
+                .find(|c| c.id == control)
+                .cloned()
+                .ok_or_else(|| "blocked:ax_control_removed".into())
+        }
+        fn press(&mut self, _: &ManagedWindowIdentity, control: u64) -> Result<(), String> {
+            let mut st = self.0.lock().unwrap();
+            if let Some(c) = st.controls.iter_mut().find(|c| c.id == control) {
+                match c.label.as_str() {
+                    "Record voice memo" => c.label = "Stop recording".into(),
+                    "Stop recording" => c.label = "Record voice memo".into(),
+                    _ => {}
+                }
+            }
+            Ok(())
+        }
+        fn focus(&mut self, _: &ManagedWindowIdentity, _: u64) -> Result<(), String> {
+            Ok(())
+        }
+        fn scroll(
+            &mut self,
+            _: &ManagedWindowIdentity,
+            _: &DialScrollRequest,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn shortcut(
+            &mut self,
+            _: &ManagedWindowIdentity,
+            _: u64,
+            _: u16,
+            _: &[String],
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn insert_text(
+            &mut self,
+            _: &ManagedWindowIdentity,
+            _: u64,
+            _: &str,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn submit(&mut self, _: &ManagedWindowIdentity, _: u64) -> Result<(), String> {
+            self.0.lock().unwrap().submits += 1;
+            Ok(())
+        }
+    }
+
+    let provider = Provider(Arc::new(Mutex::new(State {
+        identity: ManagedWindowIdentity {
+            bundle_id: "com.google.antigravity".into(),
+            pid: 5151,
+            window_id: 1,
+            scope_id: 0,
+            title: "Antigravity".into(),
+        },
+        controls: vec![
+            ManagedControl {
+                id: 10,
+                role: "AXTextArea".into(),
+                label: String::new(),
+                enabled: true,
+                pressable: false,
+                editable: true,
+                focused: true,
+                expanded: None,
+            },
+            ManagedControl {
+                id: 11,
+                role: "AXButton".into(),
+                label: "Record voice memo".into(),
+                enabled: true,
+                pressable: true,
+                editable: false,
+                focused: false,
+                expanded: None,
+            },
+        ],
+        composer_captures: 0,
+        composer_reads: 0,
+        submits: 0,
+    })));
+    let controls =
+        ManagedAxControls::with_readback_timeout(provider.clone(), Duration::from_millis(200));
+
+    // Acquire an active dictation lease, then externally return button to Idle (e.g. user clicked stop).
+    controls.start_dictation("antigravity").unwrap();
+    {
+        let mut st = provider.0.lock().unwrap();
+        st.controls[1].label = "Record voice memo".into();
+        st.composer_captures = 0;
+        st.composer_reads = 0;
+    }
+
+    // With an active lease, submit must still re-read composer rather than skipping read_composer.
+    controls.submit("antigravity", None).unwrap();
+    {
+        let st = provider.0.lock().unwrap();
+        assert_eq!(st.composer_captures, 1);
+        assert_eq!(
+            st.composer_reads, 1,
+            "active dictation lease must still trigger live read_composer verification"
+        );
+        assert_eq!(st.submits, 1);
+    }
+
+    // Now that the lease is released, a clean idle submit skips duplicate read_composer.
+    {
+        let mut st = provider.0.lock().unwrap();
+        st.composer_captures = 0;
+        st.composer_reads = 0;
+    }
+    controls.submit("antigravity", None).unwrap();
+    {
+        let st = provider.0.lock().unwrap();
+        assert_eq!(st.composer_captures, 1);
+        assert_eq!(st.composer_reads, 0);
+        assert_eq!(st.submits, 2);
+    }
+}
+
+#[test]
+fn antigravity_disabled_idle_dictation_control_does_not_block_unowned_submit_and_waits_when_owned()
+{
+    use std::time::Instant;
+    #[derive(Clone)]
+    struct State {
+        identity: ManagedWindowIdentity,
+        controls: Vec<ManagedControl>,
+        finishing_until: Option<Instant>,
+        submits: usize,
+        composer_reads: usize,
+        retained: Vec<ManagedWindowIdentity>,
+    }
+    #[derive(Clone)]
+    struct Provider(Arc<Mutex<State>>);
+    impl ManagedAxProvider for Provider {
+        fn capture(
+            &mut self,
+            _: &str,
+            _: CaptureScope,
+            _: WindowActivationPolicy,
+        ) -> Result<ManagedWindow, String> {
+            let st = self.0.lock().unwrap();
+            Ok(ManagedWindow {
+                identity: st.identity.clone(),
+                controls: st.controls.clone(),
+            })
+        }
+        fn read(&mut self, target: &ManagedWindowIdentity) -> Result<ManagedWindow, String> {
+            self.read_composer(target)
+        }
+        fn read_composer(&mut self, _: &ManagedWindowIdentity) -> Result<ManagedWindow, String> {
+            let mut st = self.0.lock().unwrap();
+            st.composer_reads += 1;
+            if let Some(until) = st.finishing_until {
+                if Instant::now() >= until {
+                    st.finishing_until = None;
+                    if let Some(c) = st.controls.iter_mut().find(|c| c.id == 2) {
+                        c.label = "Record voice memo".into();
+                        c.enabled = true;
+                        c.pressable = true;
+                    }
+                }
+            }
+            Ok(ManagedWindow {
+                identity: st.identity.clone(),
+                controls: st.controls.clone(),
+            })
+        }
+        fn try_capture_focused_composer(
+            &mut self,
+            _: &str,
+            _: WindowActivationPolicy,
+        ) -> Result<Option<(ManagedWindow, u64)>, String> {
+            let st = self.0.lock().unwrap();
+            Ok(Some((
+                ManagedWindow {
+                    identity: st.identity.clone(),
+                    controls: st.controls.clone(),
+                },
+                1,
+            )))
+        }
+        fn read_control(
+            &mut self,
+            _: &ManagedWindowIdentity,
+            control: u64,
+        ) -> Result<ManagedControl, String> {
+            self.0
+                .lock()
+                .unwrap()
+                .controls
+                .iter()
+                .find(|c| c.id == control)
+                .cloned()
+                .ok_or_else(|| "blocked:ax_control_removed".into())
+        }
+        fn press(&mut self, _: &ManagedWindowIdentity, control: u64) -> Result<(), String> {
+            let mut st = self.0.lock().unwrap();
+            if let Some(c) = st.controls.iter_mut().find(|c| c.id == control) {
+                match c.label.as_str() {
+                    "Record voice memo" => c.label = "Stop recording".into(),
+                    "Stop recording" => c.label = "Record voice memo".into(),
+                    _ => {}
+                }
+            }
+            Ok(())
+        }
+        fn focus(&mut self, _: &ManagedWindowIdentity, _: u64) -> Result<(), String> {
+            Ok(())
+        }
+        fn scroll(
+            &mut self,
+            _: &ManagedWindowIdentity,
+            _: &DialScrollRequest,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn shortcut(
+            &mut self,
+            _: &ManagedWindowIdentity,
+            _: u64,
+            _: u16,
+            _: &[String],
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn insert_text(
+            &mut self,
+            _: &ManagedWindowIdentity,
+            _: u64,
+            _: &str,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn submit(&mut self, _: &ManagedWindowIdentity, _: u64) -> Result<(), String> {
+            self.0.lock().unwrap().submits += 1;
+            Ok(())
+        }
+        fn retain_target(&mut self, target: &ManagedWindowIdentity) -> Result<(), String> {
+            self.0.lock().unwrap().retained.push(target.clone());
+            Ok(())
+        }
+        fn release_target(&mut self, target: &ManagedWindowIdentity) {
+            self.0.lock().unwrap().retained.retain(|t| t != target);
+        }
+    }
+
+    let provider = Provider(Arc::new(Mutex::new(State {
+        identity: ManagedWindowIdentity {
+            bundle_id: "com.google.antigravity".into(),
+            pid: 30483,
+            window_id: 1,
+            scope_id: 0,
+            title: "Antigravity".into(),
+        },
+        controls: vec![
+            ManagedControl {
+                id: 1,
+                role: "AXTextArea".into(),
+                label: String::new(),
+                enabled: true,
+                pressable: false,
+                editable: true,
+                focused: true,
+                expanded: None,
+            },
+            ManagedControl {
+                id: 2,
+                role: "AXButton".into(),
+                label: "Record voice memo".into(),
+                enabled: false,
+                pressable: false,
+                editable: false,
+                focused: false,
+                expanded: None,
+            },
+        ],
+        finishing_until: None,
+        submits: 0,
+        composer_reads: 0,
+        retained: Vec::new(),
+    })));
+    let controls =
+        ManagedAxControls::with_readback_timeout(provider.clone(), Duration::from_millis(100));
+
+    // 1. Unowned permanently disabled idle mic button must NOT block sending typed text.
+    controls
+        .submit("antigravity", None)
+        .expect("unowned disabled Record voice memo must not block submit");
+    assert_eq!(provider.0.lock().unwrap().submits, 1);
+    assert_eq!(provider.0.lock().unwrap().composer_reads, 0);
+
+    // Starting dictation itself must still fail closed when mic button is disabled.
+    assert_eq!(
+        controls.start_dictation("antigravity"),
+        Err("blocked:dictation_control_unavailable".into())
+    );
+
+    // 2. Owned dictation lease where mic button transitioned to disabled "Record voice memo"
+    // while finalizing (> 100ms base timeout) must wait for Idle and then submit.
+    {
+        let mut st = provider.0.lock().unwrap();
+        st.controls[1].enabled = true;
+        st.controls[1].pressable = true;
+    }
+    controls.start_dictation("antigravity").unwrap();
+    {
+        let mut st = provider.0.lock().unwrap();
+        st.controls[1].label = "Record voice memo".into();
+        st.controls[1].enabled = false;
+        st.controls[1].pressable = false;
+        st.finishing_until = Some(Instant::now() + Duration::from_millis(140));
+    }
+    controls
+        .submit("antigravity", None)
+        .expect("owned disabled Record voice memo while finalizing must wait and submit");
+    {
+        let st = provider.0.lock().unwrap();
+        assert_eq!(st.submits, 2);
+        assert!(st.retained.is_empty(), "lease must be released after Idle");
+        assert!(
+            st.controls[1].enabled,
+            "must have waited until mic re-enabled"
+        );
+    }
+}
+
+#[test]
+fn antigravity_direct_voice_send_waits_through_finishing_before_releasing_lease() {
+    use std::time::Instant;
+    #[derive(Clone)]
+    struct State {
+        identity: ManagedWindowIdentity,
+        controls: Vec<ManagedControl>,
+        finishing_until: Option<Instant>,
+        retained: Vec<ManagedWindowIdentity>,
+    }
+    #[derive(Clone)]
+    struct Provider(Arc<Mutex<State>>);
+    impl ManagedAxProvider for Provider {
+        fn capture(
+            &mut self,
+            _: &str,
+            _: CaptureScope,
+            _: WindowActivationPolicy,
+        ) -> Result<ManagedWindow, String> {
+            let st = self.0.lock().unwrap();
+            Ok(ManagedWindow {
+                identity: st.identity.clone(),
+                controls: st.controls.clone(),
+            })
+        }
+        fn read(&mut self, target: &ManagedWindowIdentity) -> Result<ManagedWindow, String> {
+            self.read_composer(target)
+        }
+        fn read_composer(&mut self, _: &ManagedWindowIdentity) -> Result<ManagedWindow, String> {
+            let mut st = self.0.lock().unwrap();
+            if let Some(until) = st.finishing_until {
+                if Instant::now() >= until {
+                    st.finishing_until = None;
+                    if let Some(c) = st.controls.iter_mut().find(|c| c.id == 2) {
+                        c.label = "Record voice memo".into();
+                        c.enabled = true;
+                        c.pressable = true;
+                    }
+                }
+            }
+            Ok(ManagedWindow {
+                identity: st.identity.clone(),
+                controls: st.controls.clone(),
+            })
+        }
+        fn press(&mut self, _: &ManagedWindowIdentity, control: u64) -> Result<(), String> {
+            let mut st = self.0.lock().unwrap();
+            let label = st
+                .controls
+                .iter()
+                .find(|c| c.id == control)
+                .map(|c| c.label.clone())
+                .unwrap_or_default();
+            if label == "Record voice memo" {
+                if let Some(c) = st.controls.iter_mut().find(|c| c.id == control) {
+                    c.label = "Stop recording".into();
+                }
+            } else if label == "Send" {
+                if let Some(c) = st.controls.iter_mut().find(|c| c.id == 2) {
+                    c.label = "Finalizing...".into();
+                    c.enabled = false;
+                    c.pressable = false;
+                }
+                st.finishing_until = Some(Instant::now() + Duration::from_millis(140));
+            }
+            Ok(())
+        }
+        fn focus(&mut self, _: &ManagedWindowIdentity, _: u64) -> Result<(), String> {
+            Ok(())
+        }
+        fn scroll(
+            &mut self,
+            _: &ManagedWindowIdentity,
+            _: &DialScrollRequest,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn shortcut(
+            &mut self,
+            _: &ManagedWindowIdentity,
+            _: u64,
+            _: u16,
+            _: &[String],
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn insert_text(
+            &mut self,
+            _: &ManagedWindowIdentity,
+            _: u64,
+            _: &str,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn submit(&mut self, _: &ManagedWindowIdentity, _: u64) -> Result<(), String> {
+            Ok(())
+        }
+        fn retain_target(&mut self, target: &ManagedWindowIdentity) -> Result<(), String> {
+            self.0.lock().unwrap().retained.push(target.clone());
+            Ok(())
+        }
+        fn release_target(&mut self, target: &ManagedWindowIdentity) {
+            self.0.lock().unwrap().retained.retain(|t| t != target);
+        }
+    }
+
+    let provider = Provider(Arc::new(Mutex::new(State {
+        identity: ManagedWindowIdentity {
+            bundle_id: "com.google.antigravity".into(),
+            pid: 30483,
+            window_id: 1,
+            scope_id: 0,
+            title: "Antigravity".into(),
+        },
+        controls: vec![
+            ManagedControl {
+                id: 1,
+                role: "AXTextArea".into(),
+                label: String::new(),
+                enabled: true,
+                pressable: false,
+                editable: true,
+                focused: true,
+                expanded: None,
+            },
+            ManagedControl {
+                id: 2,
+                role: "AXButton".into(),
+                label: "Record voice memo".into(),
+                enabled: true,
+                pressable: true,
+                editable: false,
+                focused: false,
+                expanded: None,
+            },
+            ManagedControl {
+                id: 3,
+                role: "AXButton".into(),
+                label: "Send".into(),
+                enabled: true,
+                pressable: true,
+                editable: false,
+                focused: false,
+                expanded: None,
+            },
+        ],
+        finishing_until: None,
+        retained: Vec::new(),
+    })));
+    let controls =
+        ManagedAxControls::with_readback_timeout(provider.clone(), Duration::from_millis(100));
+    controls.start_dictation("antigravity").unwrap();
+    controls.submit("antigravity", None).unwrap();
+    let st = provider.0.lock().unwrap();
+    assert_eq!(
+        st.controls[1].label, "Record voice memo",
+        "direct voice-send must wait until Finalizing... clears before returning and releasing lease"
+    );
+    assert!(st.retained.is_empty());
+}
+
+#[test]
+fn submit_with_prompt_uses_focused_composer_fast_path_without_full_capture_or_redundant_focus() {
+    #[derive(Clone)]
+    struct State {
+        identity: ManagedWindowIdentity,
+        controls: Vec<ManagedControl>,
+        full_captures: usize,
+        composer_captures: usize,
+        composer_reads: usize,
+        focus_calls: usize,
+        read_controls: usize,
+        inserted: Vec<String>,
+        submits: usize,
+    }
+    #[derive(Clone)]
+    struct Provider(Arc<Mutex<State>>);
+    impl ManagedAxProvider for Provider {
+        fn capture(
+            &mut self,
+            _: &str,
+            _: CaptureScope,
+            _: WindowActivationPolicy,
+        ) -> Result<ManagedWindow, String> {
+            let mut st = self.0.lock().unwrap();
+            st.full_captures += 1;
+            Ok(ManagedWindow {
+                identity: st.identity.clone(),
+                controls: st.controls.clone(),
+            })
+        }
+        fn read(&mut self, _: &ManagedWindowIdentity) -> Result<ManagedWindow, String> {
+            let st = self.0.lock().unwrap();
+            Ok(ManagedWindow {
+                identity: st.identity.clone(),
+                controls: st.controls.clone(),
+            })
+        }
+        fn read_composer(&mut self, _: &ManagedWindowIdentity) -> Result<ManagedWindow, String> {
+            let mut st = self.0.lock().unwrap();
+            st.composer_reads += 1;
+            Ok(ManagedWindow {
+                identity: st.identity.clone(),
+                controls: st.controls.clone(),
+            })
+        }
+        fn try_capture_focused_composer(
+            &mut self,
+            _: &str,
+            _: WindowActivationPolicy,
+        ) -> Result<Option<(ManagedWindow, u64)>, String> {
+            let mut st = self.0.lock().unwrap();
+            st.composer_captures += 1;
+            Ok(Some((
+                ManagedWindow {
+                    identity: st.identity.clone(),
+                    controls: st.controls.clone(),
+                },
+                10,
+            )))
+        }
+        fn read_control(
+            &mut self,
+            _: &ManagedWindowIdentity,
+            control: u64,
+        ) -> Result<ManagedControl, String> {
+            let mut st = self.0.lock().unwrap();
+            st.read_controls += 1;
+            st.controls
+                .iter()
+                .find(|c| c.id == control)
+                .cloned()
+                .ok_or_else(|| "blocked:ax_control_removed".into())
+        }
+        fn press(&mut self, _: &ManagedWindowIdentity, _: u64) -> Result<(), String> {
+            Ok(())
+        }
+        fn focus(&mut self, _: &ManagedWindowIdentity, _: u64) -> Result<(), String> {
+            self.0.lock().unwrap().focus_calls += 1;
+            Ok(())
+        }
+        fn scroll(
+            &mut self,
+            _: &ManagedWindowIdentity,
+            _: &DialScrollRequest,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn shortcut(
+            &mut self,
+            _: &ManagedWindowIdentity,
+            _: u64,
+            _: u16,
+            _: &[String],
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn insert_text(
+            &mut self,
+            _: &ManagedWindowIdentity,
+            _: u64,
+            text: &str,
+        ) -> Result<(), String> {
+            self.0.lock().unwrap().inserted.push(text.to_string());
+            Ok(())
+        }
+        fn submit(&mut self, _: &ManagedWindowIdentity, _: u64) -> Result<(), String> {
+            self.0.lock().unwrap().submits += 1;
+            Ok(())
+        }
+    }
+
+    let provider = Provider(Arc::new(Mutex::new(State {
+        identity: ManagedWindowIdentity {
+            bundle_id: "com.google.antigravity".into(),
+            pid: 5151,
+            window_id: 1,
+            scope_id: 0,
+            title: "Antigravity".into(),
+        },
+        controls: vec![
+            ManagedControl {
+                id: 10,
+                role: "AXTextArea".into(),
+                label: String::new(),
+                enabled: true,
+                pressable: false,
+                editable: true,
+                focused: true,
+                expanded: None,
+            },
+            ManagedControl {
+                id: 11,
+                role: "AXButton".into(),
+                label: "Record voice memo".into(),
+                enabled: true,
+                pressable: true,
+                editable: false,
+                focused: false,
+                expanded: None,
+            },
+        ],
+        full_captures: 0,
+        composer_captures: 0,
+        composer_reads: 0,
+        focus_calls: 0,
+        read_controls: 0,
+        inserted: Vec::new(),
+        submits: 0,
+    })));
+    let controls =
+        ManagedAxControls::with_readback_timeout(provider.clone(), Duration::from_millis(100));
+    controls.submit("antigravity", Some("continue")).unwrap();
+    let st = provider.0.lock().unwrap();
+    assert_eq!(st.composer_captures, 1);
+    assert_eq!(
+        st.full_captures, 0,
+        "focused submit(Some(prompt)) must bypass full capture crawl"
+    );
+    assert_eq!(
+        st.focus_calls, 0,
+        "focused submit(Some(prompt)) must skip redundant confirm_focused_input"
+    );
+    assert_eq!(st.read_controls, 0);
+    assert_eq!(
+        st.composer_reads, 1,
+        "only the post-insert stop_in_window should read composer"
+    );
+    assert_eq!(st.inserted, vec!["continue"]);
+    assert_eq!(st.submits, 1);
 }

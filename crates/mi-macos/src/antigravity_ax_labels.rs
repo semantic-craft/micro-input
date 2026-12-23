@@ -70,14 +70,48 @@ pub const DICTATION_START: BilingualLabelSet = BilingualLabelSet {
 
 pub const DICTATION_STOP: BilingualLabelSet = BilingualLabelSet {
     key: "dictation_stop",
-    en: &["Stop Recording", "Recording", "Stop recording"],
+    en: &[
+        "Stop Recording",
+        "Recording",
+        "Stop recording",
+        "Stop recording voice memo",
+        "Stop voice memo",
+    ],
     zh: &[
         "停止录制",
         "停止语音录制",
+        "停止录制语音",
+        "停止语音输入",
         "停止录音",
         "停止听写",
         "正在录音",
         "正在录制",
+    ],
+};
+
+pub const DICTATION_FINISHING: BilingualLabelSet = BilingualLabelSet {
+    key: "dictation_finishing",
+    en: &[
+        "Finalizing",
+        "Finalizing...",
+        "Finalizing…",
+        "Finalizing recording",
+        "Finalizing recording...",
+        "Finalizing recording…",
+        "Transcribing",
+        "Transcribing...",
+        "Transcribing…",
+        "Transcribing voice memo",
+        "Transcribing voice memo...",
+        "Transcribing voice memo…",
+    ],
+    zh: &[
+        "正在转写",
+        "正在转写…",
+        "正在转写...",
+        "正在处理语音",
+        "正在处理语音…",
+        "正在完成听写",
     ],
 };
 
@@ -393,13 +427,30 @@ pub const SEND_MESSAGE: BilingualLabelSet = BilingualLabelSet {
 
 pub const SUBMIT_MESSAGE: BilingualLabelSet = BilingualLabelSet {
     key: "submit_message",
-    en: &["Send", "Send message", "Submit"],
-    zh: &["发送", "发送消息", "傳送訊息", "提交"],
+    en: &[
+        "Send",
+        "Send message",
+        "Send prompt",
+        "Submit",
+        "Queue",
+        "Queue message",
+    ],
+    zh: &[
+        "发送",
+        "发送消息",
+        "发送提示",
+        "傳送訊息",
+        "提交",
+        "加入队列",
+        "将消息加入队列",
+        "排队发送",
+    ],
 };
 
 pub const ALL_BILINGUAL_LABEL_SETS: &[&BilingualLabelSet] = &[
     &DICTATION_START,
     &DICTATION_STOP,
+    &DICTATION_FINISHING,
     &LIVE_VOICE_START,
     &LIVE_VOICE_END,
     &MODEL_PICKER_EXACT,
@@ -451,7 +502,11 @@ pub fn is_dictation_start(label: &str) -> bool {
 }
 
 pub fn is_dictation_stop(label: &str) -> bool {
-    DICTATION_STOP.matches_exact(label)
+    DICTATION_STOP.matches_ascii_case_insensitive(label)
+}
+
+pub fn is_dictation_finishing(label: &str) -> bool {
+    DICTATION_FINISHING.matches_ascii_case_insensitive(label)
 }
 
 pub fn is_live_voice_start(label: &str) -> bool {
@@ -729,8 +784,61 @@ pub fn is_send_message(label: &str) -> bool {
     SEND_MESSAGE.matches_exact(label)
 }
 
+fn is_submit_shortcut_hint(hint: &str) -> bool {
+    let mut has_return = false;
+    let mut chars = hint.chars().peekable();
+    while let Some(&ch) = chars.peek() {
+        if ch.is_whitespace() || ch == '+' {
+            chars.next();
+            continue;
+        }
+        if matches!(ch, '↩' | '⏎' | '↵' | '⌤') {
+            has_return = true;
+            chars.next();
+            continue;
+        }
+        if matches!(ch, '⌘' | '⌃' | '⌥' | '⇧') {
+            chars.next();
+            continue;
+        }
+        if ch.is_ascii_alphabetic() {
+            let mut word = String::new();
+            while let Some(&c) = chars.peek() {
+                if c.is_ascii_alphabetic() {
+                    word.push(c.to_ascii_lowercase());
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            match word.as_str() {
+                "enter" | "return" => has_return = true,
+                "cmd" | "command" | "ctrl" | "control" | "alt" | "option" | "shift" | "meta" => {}
+                _ => return false,
+            }
+            continue;
+        }
+        return false;
+    }
+    has_return
+}
+
 pub fn is_submit_message(label: &str) -> bool {
-    SUBMIT_MESSAGE.matches_ascii_case_insensitive(label)
+    let trimmed = label.trim();
+    if SUBMIT_MESSAGE.matches_ascii_case_insensitive(trimmed) {
+        return true;
+    }
+    let split = trimmed
+        .strip_suffix(')')
+        .and_then(|rest| rest.rsplit_once('('))
+        .or_else(|| {
+            trimmed
+                .strip_suffix('）')
+                .and_then(|rest| rest.rsplit_once('（'))
+        });
+    split.is_some_and(|(stem, hint)| {
+        SUBMIT_MESSAGE.matches_ascii_case_insensitive(stem) && is_submit_shortcut_hint(hint)
+    })
 }
 
 pub fn is_scroll_or_send_button(label: &str) -> bool {
@@ -902,17 +1010,45 @@ mod tests {
 
         for label in [
             "Send",
+            "Send (⏎)",
+            "Send (⌘↩)",
             "Send message",
             "send message",
+            "Send message (⌘Enter)",
+            "Send prompt",
+            "Send prompt (Ctrl+Enter)",
             "Submit",
+            "Submit (Return)",
+            "Queue",
+            "Queue message",
             "发送",
+            "发送 (⏎)",
+            "发送（⌘↩）",
             "发送消息",
+            "发送提示",
             "傳送訊息",
             "提交",
+            "加入队列",
+            "将消息加入队列",
+            "排队发送",
         ] {
             assert!(is_submit_message(label), "expected submit match: {label}");
             assert!(is_scroll_or_send_button(label));
             assert!(!is_scroll_to_bottom(label));
+        }
+        for label in [
+            "Send now: hello",
+            "Send (feedback)",
+            "Send (Cmd)",
+            "Send ()",
+            "Queue (3)",
+            "Queued messages",
+            "Collapse queued messages",
+        ] {
+            assert!(
+                !is_submit_message(label),
+                "queued transcript or non-shortcut controls must not match submit: {label}"
+            );
         }
     }
 
@@ -1055,5 +1191,43 @@ mod tests {
         assert!(!is_group_by_menu_item("Group ByStatus"));
         assert!(!is_group_by_menu_item("Grouped By Status"));
         assert!(!is_group_by_menu_item("Sort By Status"));
+    }
+
+    #[test]
+    fn matches_dictation_stop_and_finishing_labels_bilingually() {
+        for label in [
+            "Stop Recording",
+            "Stop recording",
+            "STOP RECORDING",
+            "Stop recording voice memo",
+            "Stop voice memo",
+            "Recording",
+            "停止录制",
+            "停止录制语音",
+            "停止语音输入",
+            "停止录音",
+        ] {
+            assert!(
+                is_dictation_stop(label),
+                "expected dictation stop match: {label}"
+            );
+        }
+        for label in [
+            "Finalizing",
+            "Finalizing...",
+            "Finalizing…",
+            "Transcribing",
+            "Transcribing voice memo…",
+            "正在转写",
+            "正在转写…",
+            "正在处理语音",
+        ] {
+            assert!(
+                is_dictation_finishing(label),
+                "expected dictation finishing match: {label}"
+            );
+        }
+        assert!(!is_dictation_stop("Record voice memo"));
+        assert!(!is_dictation_finishing("Send message"));
     }
 }

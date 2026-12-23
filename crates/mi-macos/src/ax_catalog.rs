@@ -58,6 +58,7 @@ impl ManagedAdapter {
     pub fn matches_finishing_label(&self, label: &str) -> bool {
         let trimmed = label.trim();
         match self {
+            Self::Antigravity => ag::is_dictation_finishing(trimmed),
             Self::Codex => matches!(trimmed, "Finishing dictation" | "正在完成听写"),
             Self::GrokBot => GROKBOT_DICTATION_FINISHING.contains(&trimmed),
             _ => false,
@@ -382,6 +383,7 @@ pub(crate) fn classify_ax_control(
     (browser_or_chat
         || (editable && role != "AXComboBox")
         || role == "AXScrollArea"
+        || Antigravity.matches_dictation_label(label)
         || Codex.matches_dictation_label(label)
         || GrokBot.matches_dictation_label(label))
     .then_some(Passive)

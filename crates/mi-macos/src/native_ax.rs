@@ -278,13 +278,27 @@ mod macos {
         deadline: Instant,
     }
 
+    #[cfg(test)]
     fn resolve_focused_input_path<E: Clone>(
         focused: E,
         ctx: &FocusedInputScope<'_, E>,
         same: impl Fn(&E, &E) -> bool,
-        mut read_node: impl FnMut(&E) -> Result<FocusedAncestorNode<E>, String>,
+        read_node: impl FnMut(&E) -> Result<FocusedAncestorNode<E>, String>,
     ) -> Result<Option<Vec<E>>, String> {
+        Ok(
+            resolve_focused_input_path_with_roles(focused, ctx, same, read_node)?
+                .map(|(path, _)| path),
+        )
+    }
+
+    fn resolve_focused_input_path_with_roles<E: Clone>(
+        focused: E,
+        ctx: &FocusedInputScope<'_, E>,
+        same: impl Fn(&E, &E) -> bool,
+        mut read_node: impl FnMut(&E) -> Result<FocusedAncestorNode<E>, String>,
+    ) -> Result<Option<(Vec<E>, Vec<Option<String>>)>, String> {
         let mut chain: Vec<E> = Vec::new();
+        let mut chain_roles: Vec<Option<String>> = Vec::new();
         let mut current = focused;
         let mut scope_pos = None;
         let mut reached_window = false;
@@ -322,6 +336,7 @@ mod macos {
             let is_scope = same(&current, ctx.scope);
             let is_window = same(&current, ctx.window);
             chain.push(current);
+            chain_roles.push(node.role);
             if is_scope && scope_pos.is_none() {
                 scope_pos = Some(pos);
             }
@@ -341,11 +356,105 @@ mod macos {
             return Ok(None);
         };
         let mut path: Vec<E> = chain.into_iter().take(scope_idx + 1).collect();
+        let mut roles: Vec<Option<String>> = chain_roles.into_iter().take(scope_idx + 1).collect();
         path.reverse();
+        roles.reverse();
         if path.len() > MAX_DEPTH + 1 {
             return Ok(None);
         }
-        Ok(Some(path))
+        Ok(Some((path, roles)))
+    }
+
+    /// Chromium/Electron exposes a parent-only `AXScrollArea` bridge when walking up via
+    /// `AXParent` from `AXWebArea`, while downward `AXChildren` skips it and goes directly
+    /// from the host `AXGroup` to `AXWebArea`. Collapse that parent-only bridge when the
+    /// parent's `AXChildren` directly contains `AXWebArea` so `validate_control_membership`
+    /// matches the live downward tree.
+    fn collapse_parent_only_ax_bridges<E: Clone>(
+        path: Vec<E>,
+        roles: Vec<Option<String>>,
+        same: impl Fn(&E, &E) -> bool,
+        mut children_of: impl FnMut(&E) -> Result<Vec<E>, String>,
+    ) -> Result<Option<(Vec<E>, Vec<Option<String>>)>, String> {
+        if path.len() != roles.len() {
+            return Ok(None);
+        }
+        let mut out_path = Vec::with_capacity(path.len());
+        let mut out_roles = Vec::with_capacity(roles.len());
+        let mut i = 0usize;
+        while i < path.len() {
+            if i + 2 < path.len()
+                && roles[i + 1].as_deref() == Some("AXScrollArea")
+                && roles[i + 2].as_deref() == Some("AXWebArea")
+            {
+                let children = children_of(&path[i])?;
+                let has_bridge = children.iter().any(|child| same(child, &path[i + 1]));
+                if !has_bridge {
+                    let has_web_area = children.iter().any(|child| same(child, &path[i + 2]));
+                    if has_web_area {
+                        out_path.push(path[i].clone());
+                        out_roles.push(roles[i].clone());
+                        i += 2;
+                        continue;
+                    }
+                    return Ok(None);
+                }
+            }
+            out_path.push(path[i].clone());
+            out_roles.push(roles[i].clone());
+            i += 1;
+        }
+        Ok(Some((out_path, out_roles)))
+    }
+
+    const MAX_COMPOSER_NODES: usize = 160;
+    const COMPOSER_ANCESTOR_STEPS: [usize; 3] = [5, 6, 4];
+    const GENERIC_COMPOSER_ANCESTOR_STEPS: [usize; 6] = [2, 3, 1, 4, 5, 6];
+
+    fn composer_ancestor_candidates_with_steps(
+        roles: &[Option<String>],
+        steps: &[usize],
+    ) -> Vec<usize> {
+        if roles.len() < 3 {
+            return Vec::new();
+        }
+        let last = roles.len() - 1;
+        let min_idx = roles
+            .iter()
+            .rposition(|r| r.as_deref() == Some("AXWebArea"))
+            .map_or(1, |wa| wa + 1);
+        let mut out = Vec::new();
+        for &step in steps {
+            if let Some(idx) = last.checked_sub(step) {
+                if idx >= min_idx && idx < last && !out.contains(&idx) {
+                    out.push(idx);
+                }
+            }
+        }
+        out
+    }
+
+    #[cfg(test)]
+    fn composer_ancestor_candidates(roles: &[Option<String>]) -> Vec<usize> {
+        composer_ancestor_candidates_with_steps(roles, &COMPOSER_ANCESTOR_STEPS)
+    }
+
+    fn composer_ancestor_steps_for_bundle(bundle_id: &str) -> &'static [usize] {
+        if bundle_id == ManagedAdapter::Antigravity.bundle_id() {
+            &COMPOSER_ANCESTOR_STEPS
+        } else {
+            &GENERIC_COMPOSER_ANCESTOR_STEPS
+        }
+    }
+
+    fn composer_ancestor_candidates_for_bundle(
+        bundle_id: &str,
+        roles: &[Option<String>],
+    ) -> Vec<usize> {
+        composer_ancestor_candidates_with_steps(
+            roles,
+            composer_ancestor_steps_for_bundle(bundle_id),
+        )
     }
 
     #[repr(C)]
@@ -843,6 +952,14 @@ mod macos {
         }
     }
 
+    fn next_poll_backoff_ms(backoff_ms: u64) -> u64 {
+        match backoff_ms {
+            2 => 5,
+            5 => 10,
+            _ => 25,
+        }
+    }
+
     fn write_with_readback(
         write: impl FnOnce() -> Result<(), String>,
         mut read: impl FnMut() -> Result<bool, String>,
@@ -850,14 +967,18 @@ mod macos {
     ) -> Result<(), String> {
         write()?;
         let deadline = Instant::now() + Duration::from_millis(400);
+        let mut backoff_ms = 2u64;
         loop {
             if read().map_err(unconfirmed)? {
                 return Ok(());
             }
-            if Instant::now() >= deadline {
+            let now = Instant::now();
+            if now >= deadline {
                 return Err(format!("unconfirmed:{timeout_reason}"));
             }
-            std::thread::sleep(Duration::from_millis(25));
+            let remaining = deadline.saturating_duration_since(now);
+            std::thread::sleep(remaining.min(Duration::from_millis(backoff_ms)));
+            backoff_ms = next_poll_backoff_ms(backoff_ms);
         }
     }
 
@@ -939,13 +1060,30 @@ mod macos {
         root: Owned,
         deadline: Instant,
         max_empty_web_area_depth: Option<usize>,
+        read_node: impl FnMut(&Owned) -> Result<Option<NodeData>, String>,
+    ) -> Result<WindowObservation, String> {
+        observe_tree_with_bounds(
+            root,
+            deadline,
+            max_empty_web_area_depth,
+            MAX_NODES,
+            read_node,
+        )
+    }
+
+    fn observe_tree_with_bounds(
+        root: Owned,
+        deadline: Instant,
+        max_empty_web_area_depth: Option<usize>,
+        max_nodes: usize,
         mut read_node: impl FnMut(&Owned) -> Result<Option<NodeData>, String>,
     ) -> Result<WindowObservation, String> {
         loop {
-            match observe_tree_once_with_limit(
+            match observe_tree_once_with_bounds(
                 root.clone(),
                 deadline,
                 max_empty_web_area_depth,
+                max_nodes,
                 &mut read_node,
             ) {
                 Err(error) if invalid_ax_observation(&error) => {
@@ -972,13 +1110,30 @@ mod macos {
         deadline: Instant,
         read_node: impl FnMut(&Owned) -> Result<Option<NodeData>, String>,
     ) -> Result<WindowObservation, String> {
-        observe_tree_once_with_limit(root, deadline, None, read_node)
+        observe_tree_once_with_bounds(root, deadline, None, MAX_NODES, read_node)
     }
 
+    #[cfg(test)]
     fn observe_tree_once_with_limit(
         root: Owned,
         deadline: Instant,
         max_empty_web_area_depth: Option<usize>,
+        read_node: impl FnMut(&Owned) -> Result<Option<NodeData>, String>,
+    ) -> Result<WindowObservation, String> {
+        observe_tree_once_with_bounds(
+            root,
+            deadline,
+            max_empty_web_area_depth,
+            MAX_NODES,
+            read_node,
+        )
+    }
+
+    fn observe_tree_once_with_bounds(
+        root: Owned,
+        deadline: Instant,
+        max_empty_web_area_depth: Option<usize>,
+        max_nodes: usize,
         mut read_node: impl FnMut(&Owned) -> Result<Option<NodeData>, String>,
     ) -> Result<WindowObservation, String> {
         let mut nodes = Vec::new();
@@ -986,7 +1141,7 @@ mod macos {
         let mut visited = 0;
         while let Some((element, parent, depth, empty_web_area_depth)) = pending.pop() {
             visited += 1;
-            if visited > MAX_NODES || depth > MAX_DEPTH {
+            if visited > max_nodes || depth > MAX_DEPTH {
                 return Err(blocked("ax_tree_limit"));
             }
             if Instant::now() >= deadline {
@@ -1024,7 +1179,7 @@ mod macos {
             } else {
                 0
             };
-            if visited + pending.len() + data.children.len() > MAX_NODES {
+            if visited + pending.len() + data.children.len() > max_nodes {
                 return Err(blocked("ax_tree_limit"));
             }
             let index = nodes.len();
@@ -1038,6 +1193,140 @@ mod macos {
             });
         }
         Ok(WindowObservation { nodes })
+    }
+
+    fn read_observed_composer_node(
+        purpose: ObservationPurpose,
+        mut attributes: impl FnMut(&[&str]) -> Result<Vec<Option<Owned>>, String>,
+        mut settable: impl FnMut(&str) -> Result<bool, String>,
+        mut actions: impl FnMut() -> Result<Vec<String>, String>,
+    ) -> Result<Option<NodeData>, String> {
+        let mut attrs = attributes(&[
+            "AXRole",
+            "AXSubrole",
+            "AXHidden",
+            "AXChildren",
+            "AXDescription",
+            "AXTitle",
+            "AXHelp",
+            "AXEnabled",
+            "AXFocused",
+            "AXExpanded",
+        ])?
+        .into_iter();
+        let role = text_attribute(attrs.next().flatten())?
+            .ok_or_else(|| blocked("ax_role_unavailable"))?;
+        let subrole = text_attribute(attrs.next().flatten())?;
+        let hidden = bool_attribute(attrs.next().flatten())?.unwrap_or(false);
+        let raw_children = attrs.next().flatten();
+        let raw_desc = attrs.next().flatten();
+        let raw_title = attrs.next().flatten();
+        let raw_help = attrs.next().flatten();
+        let raw_enabled = attrs.next().flatten();
+        let raw_focused = attrs.next().flatten();
+        let raw_expanded = attrs.next().flatten();
+        if hidden || role == "AXStaticText" {
+            return Ok(None);
+        }
+        let input = matches!(
+            role.as_str(),
+            "AXTextArea" | "AXTextField" | "AXSecureTextField"
+        );
+        let combobox = role == "AXComboBox";
+        let labeled_input = role == "AXTextField" || combobox;
+        let button = matches!(
+            role.as_str(),
+            "AXButton"
+                | "AXCheckBox"
+                | "AXRadioButton"
+                | "AXSwitch"
+                | "AXToggleButton"
+                | "AXLink"
+                | "AXPopUpButton"
+                | "AXMenuItem"
+        );
+        let children = if input {
+            Vec::new()
+        } else {
+            raw_children
+                .as_ref()
+                .map(|value| value.array())
+                .transpose()?
+                .unwrap_or_default()
+        };
+        let status_group = role == "AXGroup" && subrole.as_deref() == Some("AXApplicationStatus");
+        let mut data = NodeData {
+            role,
+            children,
+            enabled: true,
+            ..Default::default()
+        };
+        if labeled_input {
+            let desc = text_attribute(raw_desc)?;
+            let title = text_attribute(raw_title)?;
+            data.label = desc
+                .filter(|s| !s.trim().is_empty())
+                .or(title)
+                .unwrap_or_default();
+            data.enabled = bool_attribute(raw_enabled)?.unwrap_or(true);
+            data.focused = bool_attribute(raw_focused)?.unwrap_or(false);
+            data.editable = subrole.as_deref() != Some("AXSecureTextField") && settable("AXValue")?;
+        } else if input {
+            data.enabled = bool_attribute(raw_enabled)?.unwrap_or(true);
+            data.focused = bool_attribute(raw_focused)?.unwrap_or(false);
+            data.editable = data.role != "AXSecureTextField"
+                && subrole.as_deref() != Some("AXSecureTextField")
+                && settable("AXValue")?;
+        } else if button || data.role == "AXHeading" || status_group {
+            let desc = text_attribute(raw_desc)?;
+            let title = text_attribute(raw_title)?;
+            data.label = desc
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| title.filter(|s| !s.trim().is_empty()))
+                .or_else(|| {
+                    button
+                        .then(|| lenient_text_attribute(raw_help).ok().flatten())
+                        .flatten()
+                        .filter(|s| !s.trim().is_empty())
+                })
+                .unwrap_or_default();
+            data.enabled = bool_attribute(raw_enabled)?.unwrap_or(true);
+            if data.role == "AXPopUpButton" {
+                data.expanded = bool_attribute(raw_expanded)?;
+            }
+            data.pressable = button && actions()?.iter().any(|action| action == "AXPress");
+        } else if purpose == ObservationPurpose::AntigravityControls && data.role == "AXWebArea" {
+            let mut web_attrs = attributes(&["AXURL"])?.into_iter();
+            data.url = web_attrs
+                .next()
+                .flatten()
+                .map(lenient_url_attribute)
+                .transpose()?;
+            let title = lenient_text_attribute(raw_title)?;
+            if !is_antigravity_hub_web_area(data.url.as_deref(), title.as_deref()) {
+                data.children.clear();
+            }
+        }
+        Ok(Some(data))
+    }
+
+    fn observe_composer_subtree(
+        root: Owned,
+        purpose: ObservationPurpose,
+        deadline: Instant,
+    ) -> Result<Option<WindowObservation>, String> {
+        match observe_tree_with_bounds(root, deadline, None, MAX_COMPOSER_NODES, |element| {
+            read_observed_composer_node(
+                purpose,
+                |names| element.attributes(names, deadline),
+                |name| element.settable(name),
+                || element.actions(),
+            )
+        }) {
+            Ok(obs) => Ok(Some(obs)),
+            Err(err) if err == blocked("ax_tree_limit") => Ok(None),
+            Err(err) => Err(err),
+        }
     }
 
     fn observe_window(
@@ -1207,11 +1496,23 @@ mod macos {
                 let title = text_attribute(attrs.next().flatten())?;
                 data.label = desc
                     .filter(|s| !s.trim().is_empty())
-                    .or(title)
+                    .or_else(|| title.filter(|s| !s.trim().is_empty()))
                     .unwrap_or_default();
                 data.enabled = bool_attribute(attrs.next().flatten())?.unwrap_or(true);
                 if data.role == "AXPopUpButton" {
                     data.expanded = bool_attribute(attrs.next().flatten())?;
+                }
+                if button && data.label.trim().is_empty() {
+                    let help_attrs = attributes(&["AXHelp"])?;
+                    if let Some(help) = help_attrs
+                        .into_iter()
+                        .next()
+                        .flatten()
+                        .and_then(|value| lenient_text_attribute(Some(value)).ok().flatten())
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        data.label = help;
+                    }
                 }
                 data.pressable = button && actions()?.iter().any(|action| action == "AXPress");
             }
@@ -2167,16 +2468,20 @@ mod macos {
         let _ = link_node.element.action("AXScrollToVisible");
         link_node.element.action("AXPress")?;
         let deadline = Instant::now() + Duration::from_millis(500);
+        let mut backoff_ms = 2u64;
         loop {
             if let Ok(live_cid) = read_live_hub_cid(window, hub_web_area, deadline) {
                 if live_cid.as_deref() == Some(target_cid) {
                     return Ok(());
                 }
             }
-            if Instant::now() >= deadline {
+            let now = Instant::now();
+            if now >= deadline {
                 return Err("unconfirmed:sidebar_conversation_step_readback".into());
             }
-            std::thread::sleep(Duration::from_millis(25));
+            let remaining = deadline.saturating_duration_since(now);
+            std::thread::sleep(remaining.min(Duration::from_millis(backoff_ms)));
+            backoff_ms = next_poll_backoff_ms(backoff_ms);
         }
     }
 
@@ -3437,6 +3742,13 @@ mod macos {
         scope: Owned,
     }
 
+    #[derive(Debug, Clone)]
+    struct ComposerScope {
+        identity: ManagedWindowIdentity,
+        element: Owned,
+        prefix_path: Vec<u64>,
+    }
+
     #[derive(Debug, Default)]
     pub struct NativeAxProvider {
         project_sidebar: Option<ManagedWindowIdentity>,
@@ -3447,6 +3759,9 @@ mod macos {
         next_window_id: u64,
         control_paths: Vec<(u64, Vec<u64>)>,
         next_scope_id: u64,
+        composer_scope: Option<ComposerScope>,
+        last_web_area_ids: Vec<u64>,
+        last_composer_snapshot: Option<(Instant, ManagedWindow)>,
     }
 
     impl NativeAxProvider {
@@ -3561,17 +3876,62 @@ mod macos {
                 expanded: data.expanded,
             })
         }
+        fn element_in_window(
+            &self,
+            element: &Owned,
+            window: &Owned,
+            pid: i32,
+            deadline: Instant,
+        ) -> bool {
+            if element.pid() != Some(pid) {
+                return false;
+            }
+            if let Ok(attrs) = element.attributes(&["AXWindow", "AXHidden"], deadline) {
+                let mut iter = attrs.into_iter();
+                let owner_window = iter.next().flatten();
+                let hidden = bool_attribute(iter.next().flatten())
+                    .ok()
+                    .flatten()
+                    .unwrap_or(false);
+                if hidden {
+                    return false;
+                }
+                if let Some(owner) = owner_window {
+                    return unsafe { CFEqual(owner.0, window.0) } != 0;
+                }
+            }
+            self.is_descendant(element, window)
+        }
         fn read_single_control_node(
             element: &Owned,
             deadline: Instant,
         ) -> Result<Option<NodeData>, String> {
             let mut attrs = element
-                .attributes(&["AXRole", "AXSubrole", "AXHidden"], deadline)?
+                .attributes(
+                    &[
+                        "AXRole",
+                        "AXSubrole",
+                        "AXHidden",
+                        "AXDescription",
+                        "AXTitle",
+                        "AXHelp",
+                        "AXEnabled",
+                        "AXFocused",
+                        "AXExpanded",
+                    ],
+                    deadline,
+                )?
                 .into_iter();
             let role = text_attribute(attrs.next().flatten())?
                 .ok_or_else(|| blocked("ax_role_unavailable"))?;
             let subrole = text_attribute(attrs.next().flatten())?;
             let hidden = bool_attribute(attrs.next().flatten())?.unwrap_or(false);
+            let raw_desc = attrs.next().flatten();
+            let raw_title = attrs.next().flatten();
+            let raw_help = attrs.next().flatten();
+            let raw_enabled = attrs.next().flatten();
+            let raw_focused = attrs.next().flatten();
+            let raw_expanded = attrs.next().flatten();
             if hidden || role == "AXStaticText" {
                 return Ok(None);
             }
@@ -3597,64 +3957,50 @@ mod macos {
                 ..Default::default()
             };
             if labeled_input {
-                let mut attrs = element
-                    .attributes(
-                        &["AXDescription", "AXTitle", "AXEnabled", "AXFocused"],
-                        deadline,
-                    )?
-                    .into_iter();
-                data.label = text_attribute(attrs.next().flatten())?
+                data.label = text_attribute(raw_desc)?
                     .filter(|s| !s.trim().is_empty())
-                    .or(text_attribute(attrs.next().flatten())?)
+                    .or(text_attribute(raw_title)?)
                     .unwrap_or_default();
-                data.enabled = bool_attribute(attrs.next().flatten())?.unwrap_or(true);
-                data.focused = bool_attribute(attrs.next().flatten())?.unwrap_or(false);
+                data.enabled = bool_attribute(raw_enabled)?.unwrap_or(true);
+                data.focused = bool_attribute(raw_focused)?.unwrap_or(false);
                 data.editable = subrole.as_deref() != Some("AXSecureTextField")
                     && element.settable("AXValue")?;
             } else if input {
-                let mut attrs = element
-                    .attributes(&["AXEnabled", "AXFocused"], deadline)?
-                    .into_iter();
-                data.enabled = bool_attribute(attrs.next().flatten())?.unwrap_or(true);
-                data.focused = bool_attribute(attrs.next().flatten())?.unwrap_or(false);
+                data.enabled = bool_attribute(raw_enabled)?.unwrap_or(true);
+                data.focused = bool_attribute(raw_focused)?.unwrap_or(false);
                 data.editable = data.role != "AXSecureTextField"
                     && subrole.as_deref() != Some("AXSecureTextField")
                     && element.settable("AXValue")?;
             } else if button || data.role == "AXHeading" {
-                let names: &[&str] = if data.role == "AXPopUpButton" {
-                    &["AXDescription", "AXTitle", "AXEnabled", "AXExpanded"]
-                } else {
-                    &["AXDescription", "AXTitle", "AXEnabled"]
-                };
-                let mut attrs = element.attributes(names, deadline)?.into_iter();
-                data.label = text_attribute(attrs.next().flatten())?
+                let desc = text_attribute(raw_desc)?;
+                let title = text_attribute(raw_title)?;
+                data.label = desc
                     .filter(|s| !s.trim().is_empty())
-                    .or(text_attribute(attrs.next().flatten())?)
+                    .or_else(|| title.filter(|s| !s.trim().is_empty()))
+                    .or_else(|| {
+                        button
+                            .then(|| lenient_text_attribute(raw_help).ok().flatten())
+                            .flatten()
+                            .filter(|s| !s.trim().is_empty())
+                    })
                     .unwrap_or_default();
-                data.enabled = bool_attribute(attrs.next().flatten())?.unwrap_or(true);
+                data.enabled = bool_attribute(raw_enabled)?.unwrap_or(true);
                 if data.role == "AXPopUpButton" {
-                    data.expanded = bool_attribute(attrs.next().flatten())?;
+                    data.expanded = bool_attribute(raw_expanded)?;
                 } else if data.role == "AXButton"
                     && (crate::antigravity_ax_labels::is_toggle_side_panel(&data.label)
                         || crate::antigravity_ax_labels::is_toggle_sidebar(&data.label))
                 {
-                    if let Ok(vals) = element.attributes(&["AXExpanded"], deadline) {
-                        if let Some(val) = vals.into_iter().next().flatten() {
-                            data.expanded = bool_attribute(Some(val)).ok().flatten();
-                        }
-                    }
+                    data.expanded = bool_attribute(raw_expanded).ok().flatten();
                 }
                 data.pressable =
                     button && element.actions()?.iter().any(|action| action == "AXPress");
             } else if data.role == "AXGroup" && subrole.as_deref() == Some("AXApplicationStatus") {
-                let mut attrs = element
-                    .attributes(&["AXDescription", "AXTitle", "AXEnabled"], deadline)?
-                    .into_iter();
-                data.label = text_attribute(attrs.next().flatten())?
+                data.label = text_attribute(raw_desc)?
                     .filter(|s| !s.trim().is_empty())
-                    .or(text_attribute(attrs.next().flatten())?)
+                    .or(text_attribute(raw_title)?)
                     .unwrap_or_default();
-                data.enabled = bool_attribute(attrs.next().flatten())?.unwrap_or(true);
+                data.enabled = bool_attribute(raw_enabled)?.unwrap_or(true);
             }
             Ok(Some(data))
         }
@@ -4049,13 +4395,287 @@ mod macos {
                 .as_ref()
                 .map(|target| target.identity.bundle_id.clone());
             self.control_paths.clear();
+            self.last_web_area_ids.clear();
             let filtered = Self::filter_controls_from_observation(
                 &observation,
                 bundle_id.as_deref(),
                 |_, element| self.register(element),
             )?;
+            for node in &observation.nodes {
+                if node.data.role == "AXWebArea" {
+                    if let Some(index) = self
+                        .elements
+                        .iter()
+                        .position(|old| unsafe { CFEqual(old.0, node.element.0) } != 0)
+                    {
+                        let id = index as u64 + 1;
+                        if !self.last_web_area_ids.contains(&id) {
+                            self.last_web_area_ids.push(id);
+                        }
+                    }
+                }
+            }
             self.control_paths = filtered.control_paths;
             Ok(filtered.controls)
+        }
+        fn checked_control_fast(
+            &mut self,
+            target: &ManagedWindowIdentity,
+            id: u64,
+        ) -> Result<(ManagedControl, Owned), String> {
+            if self.project_sidebar.as_ref() != Some(target)
+                && self
+                    .control_paths
+                    .iter()
+                    .any(|(control, path)| *control == id && path.last() == Some(&id))
+            {
+                return self.checked_exact_control(target, id);
+            }
+            self.checked_control(target, id)
+        }
+        fn composer_has_recognized_action(bundle_id: &str, controls: &[ManagedControl]) -> bool {
+            let adapter = ManagedAdapter::from_bundle_id(bundle_id);
+            controls.iter().any(|c| {
+                crate::antigravity_ax_labels::is_submit_message(&c.label)
+                    || adapter.is_some_and(|a| a.matches_dictation_label(&c.label))
+                    || (adapter == Some(ManagedAdapter::Antigravity)
+                        && (crate::antigravity_ax_labels::is_live_voice_start(&c.label)
+                            || crate::antigravity_ax_labels::is_live_voice_end(&c.label)))
+            })
+        }
+        fn scan_composer_subtree(
+            &mut self,
+            target: &ManagedWindowIdentity,
+            composer_element: &Owned,
+            prefix_path: &[u64],
+            deadline: Instant,
+        ) -> Result<Option<ManagedWindow>, String> {
+            let purpose = if target.bundle_id == ManagedAdapter::Antigravity.bundle_id() {
+                ObservationPurpose::AntigravityControls
+            } else {
+                ObservationPurpose::Controls
+            };
+            let Some(observation) =
+                observe_composer_subtree(composer_element.clone(), purpose, deadline)?
+            else {
+                return Ok(None);
+            };
+            let filtered = Self::filter_controls_from_observation(
+                &observation,
+                Some(&target.bundle_id),
+                |_, element| self.register(element),
+            )?;
+            for (cid, rel_path) in filtered.control_paths {
+                let mut full_path = Vec::with_capacity(prefix_path.len() + rel_path.len());
+                full_path.extend_from_slice(prefix_path);
+                full_path.extend_from_slice(&rel_path);
+                self.control_paths.retain(|(existing, _)| *existing != cid);
+                self.control_paths.push((cid, full_path));
+            }
+            self.validate(target)?;
+            Ok(Some(ManagedWindow {
+                identity: target.clone(),
+                controls: filtered.controls,
+            }))
+        }
+        fn try_read_cached_composer(
+            &mut self,
+            target: &ManagedWindowIdentity,
+        ) -> Result<Option<ManagedWindow>, String> {
+            let Some(cached) = self
+                .composer_scope
+                .as_ref()
+                .filter(|scope| scope.identity == *target)
+                .cloned()
+            else {
+                return Ok(None);
+            };
+            let (_, window) = self.validate(target)?;
+            let scope = self
+                .target_for(target)
+                .ok_or_else(|| blocked("ax_target_missing"))?
+                .scope
+                .clone();
+            let deadline = Instant::now() + Duration::from_millis(300);
+            let scope_matches_window = unsafe { CFEqual(scope.0, window.0) } != 0;
+            let still_in_scope = if scope_matches_window {
+                self.element_in_window(&cached.element, &window, target.pid, deadline)
+            } else {
+                self.is_descendant(&cached.element, &scope)
+            };
+            if !still_in_scope {
+                self.composer_scope = None;
+                self.last_composer_snapshot = None;
+                return Ok(None);
+            }
+            match self.scan_composer_subtree(target, &cached.element, &cached.prefix_path, deadline)
+            {
+                Ok(Some(composer_window)) if !composer_window.controls.is_empty() => {
+                    self.last_composer_snapshot = Some((Instant::now(), composer_window.clone()));
+                    Ok(Some(composer_window))
+                }
+                Ok(Some(_)) | Ok(None) | Err(_) => {
+                    self.composer_scope = None;
+                    self.last_composer_snapshot = None;
+                    Ok(None)
+                }
+            }
+        }
+        fn seed_composer_scope_from_capture(
+            &mut self,
+            identity: &ManagedWindowIdentity,
+            input_path: &[u64],
+            controls: &[ManagedControl],
+        ) {
+            if self.composer_scope.is_some() || input_path.len() < 3 {
+                return;
+            }
+            let last = input_path.len() - 1;
+            let min_idx = input_path
+                .iter()
+                .rposition(|id| self.last_web_area_ids.contains(id))
+                .map_or(1, |wa| wa + 1);
+            for &step in composer_ancestor_steps_for_bundle(&identity.bundle_id) {
+                let Some(candidate_idx) = last.checked_sub(step) else {
+                    continue;
+                };
+                if candidate_idx < min_idx || candidate_idx >= last {
+                    continue;
+                }
+                let ancestor_id = input_path[candidate_idx];
+                let subtree_controls: Vec<_> = controls
+                    .iter()
+                    .filter(|control| {
+                        self.control_paths
+                            .iter()
+                            .any(|(id, path)| *id == control.id && path.contains(&ancestor_id))
+                    })
+                    .cloned()
+                    .collect();
+                if subtree_controls.len() <= 32
+                    && Self::composer_has_recognized_action(&identity.bundle_id, &subtree_controls)
+                {
+                    if let Ok(element) = self.element(ancestor_id) {
+                        self.composer_scope = Some(ComposerScope {
+                            identity: identity.clone(),
+                            element,
+                            prefix_path: input_path[..candidate_idx].to_vec(),
+                        });
+                        return;
+                    }
+                }
+            }
+        }
+        fn read_focused_input_with_roles(
+            &mut self,
+            target: &ManagedWindowIdentity,
+        ) -> Result<Option<(ManagedControl, Vec<Owned>, Vec<u64>, Vec<Option<String>>)>, String>
+        {
+            let (application, window) = self.validate(target)?;
+            if self
+                .target
+                .as_ref()
+                .is_none_or(|current| current.identity != *target)
+            {
+                self.target = self.target_for(target).cloned();
+                self.elements.clear();
+                self.control_paths.clear();
+                self.composer_scope = None;
+                self.last_web_area_ids.clear();
+                self.last_composer_snapshot = None;
+            }
+            let scope = self
+                .target_for(target)
+                .ok_or_else(|| blocked("ax_target_missing"))?
+                .scope
+                .clone();
+            let Ok(Some(focused)) = application.attr("AXFocusedUIElement") else {
+                return Ok(None);
+            };
+            if focused.pid() != Some(target.pid) {
+                return Ok(None);
+            }
+            let deadline = Instant::now() + Duration::from_millis(300);
+            let Ok(Some(node_data)) = Self::read_single_control_node(&focused, deadline) else {
+                return Ok(None);
+            };
+            if node_data.role != "AXTextArea"
+                || !node_data.enabled
+                || !node_data.editable
+                || !node_data.focused
+            {
+                return Ok(None);
+            }
+            let require_ag_hub = target.bundle_id == ManagedAdapter::Antigravity.bundle_id();
+            let same = |left: &Owned, right: &Owned| unsafe { CFEqual(left.0, right.0) } != 0;
+            let scope_ctx = FocusedInputScope {
+                scope: &scope,
+                window: &window,
+                pid: target.pid,
+                require_antigravity_hub_web_area: require_ag_hub,
+                deadline,
+            };
+            let (raw_path, raw_roles) =
+                match resolve_focused_input_path_with_roles(focused, &scope_ctx, same, |node| {
+                    let mut attrs = node
+                        .attributes(&["AXRole", "AXHidden", "AXWindow", "AXParent"], deadline)?
+                        .into_iter();
+                    let role = text_attribute(attrs.next().flatten())?;
+                    let hidden = bool_attribute(attrs.next().flatten())?.unwrap_or(false);
+                    let owner_window = attrs.next().flatten();
+                    let parent = attrs.next().flatten();
+                    let (web_area_url, web_area_title) =
+                        if require_ag_hub && role.as_deref() == Some("AXWebArea") {
+                            let mut web_attrs = node
+                                .attributes(&["AXURL", "AXTitle"], deadline)?
+                                .into_iter();
+                            let url = web_attrs
+                                .next()
+                                .flatten()
+                                .map(lenient_url_attribute)
+                                .transpose()?;
+                            let title = lenient_text_attribute(web_attrs.next().flatten())?;
+                            (url, title)
+                        } else {
+                            (None, None)
+                        };
+                    Ok(FocusedAncestorNode {
+                        pid: node.pid(),
+                        role,
+                        hidden,
+                        window: owner_window,
+                        parent,
+                        web_area_url,
+                        web_area_title,
+                    })
+                }) {
+                    Ok(Some(resolved)) => resolved,
+                    Ok(None) | Err(_) => return Ok(None),
+                };
+            let (path, roles) =
+                match collapse_parent_only_ax_bridges(raw_path, raw_roles, same, |node| {
+                    node.attr("AXChildren")?
+                        .map(|value| value.array())
+                        .transpose()
+                        .map(|opt| opt.unwrap_or_default())
+                }) {
+                    Ok(Some(normalized)) => normalized,
+                    Ok(None) | Err(_) => return Ok(None),
+                };
+            let mut path_ids = Vec::with_capacity(path.len());
+            for element in &path {
+                path_ids.push(self.register(element)?);
+            }
+            let Some(&id) = path_ids.last() else {
+                return Ok(None);
+            };
+            let Some(control) = self.control_from_node_data(id, node_data) else {
+                return Ok(None);
+            };
+            self.control_paths.retain(|(existing, _)| *existing != id);
+            self.control_paths.push((id, path_ids.clone()));
+            self.validate(target)?;
+            Ok(Some((control, path, path_ids, roles)))
         }
         fn checked_control(
             &mut self,
@@ -4199,7 +4819,7 @@ mod macos {
                     Ok(())
                 },
                 Duration::from_millis(350),
-                Duration::from_millis(15),
+                Duration::from_millis(5),
             )?;
             Ok(live_title)
         }
@@ -4236,6 +4856,9 @@ mod macos {
             let window = captured.element.clone();
             self.elements.clear();
             self.control_paths.clear();
+            self.composer_scope = None;
+            self.last_web_area_ids.clear();
+            self.last_composer_snapshot = None;
             let window_id = if let Some((_, _, id)) =
                 self.windows.iter().find(|(bundle, old, _)| {
                     bundle == bundle_id && unsafe { CFEqual(old.0, window.0) } != 0
@@ -4552,7 +5175,16 @@ mod macos {
                 };
             let scope_element_id = match scope_selection {
                 Ok(Some(id)) => id,
-                Ok(None) => return Ok(snapshot),
+                Ok(None) => {
+                    if let [(_, input_path)] = input_controls.as_slice() {
+                        self.seed_composer_scope_from_capture(
+                            &identity,
+                            input_path,
+                            &snapshot.controls,
+                        );
+                    }
+                    return Ok(snapshot);
+                }
                 Err(err) if require_focused_pane => return Err(err),
                 Err(_) => return Ok(snapshot),
             };
@@ -4592,7 +5224,10 @@ mod macos {
             {
                 self.target = self.target_for(target).cloned();
                 self.elements.clear();
+                self.composer_scope = None;
+                self.last_web_area_ids.clear();
             }
+            self.last_composer_snapshot = None;
             let scope = self
                 .target_for(target)
                 .ok_or_else(|| blocked("ax_target_missing"))?
@@ -4670,7 +5305,8 @@ mod macos {
             })
         }
         fn press(&mut self, target: &ManagedWindowIdentity, control: u64) -> Result<(), String> {
-            let checked = self.checked_control(target, control);
+            self.last_composer_snapshot = None;
+            let checked = self.checked_control_fast(target, control);
             self.project_sidebar = None;
             let (control, element) = checked?;
             if !control.enabled || !control.pressable {
@@ -4690,97 +5326,9 @@ mod macos {
             &mut self,
             target: &ManagedWindowIdentity,
         ) -> Result<Option<ManagedControl>, String> {
-            let (application, window) = self.validate(target)?;
-            if self
-                .target
-                .as_ref()
-                .is_none_or(|current| current.identity != *target)
-            {
-                self.target = self.target_for(target).cloned();
-                self.elements.clear();
-                self.control_paths.clear();
-            }
-            let scope = self
-                .target_for(target)
-                .ok_or_else(|| blocked("ax_target_missing"))?
-                .scope
-                .clone();
-            let Ok(Some(focused)) = application.attr("AXFocusedUIElement") else {
-                return Ok(None);
-            };
-            if focused.pid() != Some(target.pid) {
-                return Ok(None);
-            }
-            let deadline = Instant::now() + Duration::from_millis(300);
-            let Ok(Some(node_data)) = Self::read_single_control_node(&focused, deadline) else {
-                return Ok(None);
-            };
-            if node_data.role != "AXTextArea"
-                || !node_data.enabled
-                || !node_data.editable
-                || !node_data.focused
-            {
-                return Ok(None);
-            }
-            let require_ag_hub = target.bundle_id == ManagedAdapter::Antigravity.bundle_id();
-            let same = |left: &Owned, right: &Owned| unsafe { CFEqual(left.0, right.0) } != 0;
-            let scope_ctx = FocusedInputScope {
-                scope: &scope,
-                window: &window,
-                pid: target.pid,
-                require_antigravity_hub_web_area: require_ag_hub,
-                deadline,
-            };
-            let path = match resolve_focused_input_path(focused, &scope_ctx, same, |node| {
-                let mut attrs = node
-                    .attributes(&["AXRole", "AXHidden", "AXWindow", "AXParent"], deadline)?
-                    .into_iter();
-                let role = text_attribute(attrs.next().flatten())?;
-                let hidden = bool_attribute(attrs.next().flatten())?.unwrap_or(false);
-                let owner_window = attrs.next().flatten();
-                let parent = attrs.next().flatten();
-                let (web_area_url, web_area_title) =
-                    if require_ag_hub && role.as_deref() == Some("AXWebArea") {
-                        let mut web_attrs = node
-                            .attributes(&["AXURL", "AXTitle"], deadline)?
-                            .into_iter();
-                        let url = web_attrs
-                            .next()
-                            .flatten()
-                            .map(lenient_url_attribute)
-                            .transpose()?;
-                        let title = lenient_text_attribute(web_attrs.next().flatten())?;
-                        (url, title)
-                    } else {
-                        (None, None)
-                    };
-                Ok(FocusedAncestorNode {
-                    pid: node.pid(),
-                    role,
-                    hidden,
-                    window: owner_window,
-                    parent,
-                    web_area_url,
-                    web_area_title,
-                })
-            }) {
-                Ok(Some(path)) => path,
-                Ok(None) | Err(_) => return Ok(None),
-            };
-            let mut path_ids = Vec::with_capacity(path.len());
-            for element in &path {
-                path_ids.push(self.register(element)?);
-            }
-            let Some(&id) = path_ids.last() else {
-                return Ok(None);
-            };
-            let Some(control) = self.control_from_node_data(id, node_data) else {
-                return Ok(None);
-            };
-            self.control_paths.retain(|(existing, _)| *existing != id);
-            self.control_paths.push((id, path_ids));
-            self.validate(target)?;
-            Ok(Some(control))
+            Ok(self
+                .read_focused_input_with_roles(target)?
+                .map(|(control, _, _, _)| control))
         }
         fn try_capture_focused_input(
             &mut self,
@@ -4793,7 +5341,59 @@ mod macos {
                 None => Ok(None),
             }
         }
+        fn try_capture_focused_composer(
+            &mut self,
+            bundle_id: &str,
+            activation: WindowActivationPolicy,
+        ) -> Result<Option<(ManagedWindow, u64)>, String> {
+            let (identity, _) = self.register_captured_window(bundle_id, activation)?;
+            let Some((focused_control, path, path_ids, roles)) =
+                self.read_focused_input_with_roles(&identity)?
+            else {
+                return Ok(None);
+            };
+            let focused_id = focused_control.id;
+            let deadline = Instant::now() + Duration::from_millis(300);
+            for candidate_idx in composer_ancestor_candidates_for_bundle(bundle_id, &roles) {
+                if Instant::now() >= deadline {
+                    break;
+                }
+                let composer_el = &path[candidate_idx];
+                let prefix_path = &path_ids[..candidate_idx];
+                let Ok(Some(composer_window)) =
+                    self.scan_composer_subtree(&identity, composer_el, prefix_path, deadline)
+                else {
+                    continue;
+                };
+                let has_focused_input = composer_window
+                    .controls
+                    .iter()
+                    .any(|c| c.id == focused_id && c.editable && c.focused);
+                if has_focused_input
+                    && Self::composer_has_recognized_action(bundle_id, &composer_window.controls)
+                {
+                    self.composer_scope = Some(ComposerScope {
+                        identity: identity.clone(),
+                        element: composer_el.clone(),
+                        prefix_path: prefix_path.to_vec(),
+                    });
+                    self.last_composer_snapshot = Some((Instant::now(), composer_window.clone()));
+                    return Ok(Some((composer_window, focused_id)));
+                }
+            }
+            Ok(None)
+        }
+        fn read_composer(
+            &mut self,
+            target: &ManagedWindowIdentity,
+        ) -> Result<ManagedWindow, String> {
+            if let Some(composer_window) = self.try_read_cached_composer(target)? {
+                return Ok(composer_window);
+            }
+            self.read(target)
+        }
         fn focus(&mut self, target: &ManagedWindowIdentity, control: u64) -> Result<(), String> {
+            self.last_composer_snapshot = None;
             let (metadata, element) = self.checked_exact_control(target, control)?;
             if !metadata.enabled || !metadata.editable || !element.settable("AXFocused")? {
                 return Err(blocked("ax_input_not_focusable"));
@@ -4808,6 +5408,7 @@ mod macos {
             target: &ManagedWindowIdentity,
             control: u64,
         ) -> Result<(), String> {
+            self.last_composer_snapshot = None;
             let (metadata, element) = self.checked_exact_control(target, control)?;
             if !metadata.enabled || !element.settable("AXFocused")? {
                 return Err(blocked("ax_control_not_focusable"));
@@ -4822,6 +5423,7 @@ mod macos {
             target: &ManagedWindowIdentity,
             request: &DialScrollRequest,
         ) -> Result<(), String> {
+            self.last_composer_snapshot = None;
             if request.sidebar && target.bundle_id == ManagedAdapter::Antigravity.bundle_id() {
                 let direction = if request.delta_lines < 0 {
                     SidebarStepDirection::Previous
@@ -4836,6 +5438,7 @@ mod macos {
                 if let [button] = buttons.as_slice() {
                     self.press(target, button.id)?;
                     let deadline = Instant::now() + Duration::from_millis(400);
+                    let mut backoff_ms = 2u64;
                     loop {
                         let current = self
                             .read(target)
@@ -4845,10 +5448,13 @@ mod macos {
                         }) {
                             return Ok(());
                         }
-                        if Instant::now() >= deadline {
+                        let now = Instant::now();
+                        if now >= deadline {
                             return Err("unconfirmed:scroll_bottom_readback".into());
                         }
-                        std::thread::sleep(Duration::from_millis(25));
+                        let remaining = deadline.saturating_duration_since(now);
+                        std::thread::sleep(remaining.min(Duration::from_millis(backoff_ms)));
+                        backoff_ms = next_poll_backoff_ms(backoff_ms);
                     }
                 }
                 if buttons.len() > 1 {
@@ -4986,7 +5592,8 @@ mod macos {
             control: u64,
             text: &str,
         ) -> Result<(), String> {
-            let (input, element) = self.checked_control(target, control)?;
+            self.last_composer_snapshot = None;
+            let (input, element) = self.checked_control_fast(target, control)?;
             if !input.enabled || !input.editable || !input.focused {
                 return Err(blocked("input_focus_changed"));
             }
@@ -5032,7 +5639,8 @@ mod macos {
             key: u16,
             modifiers: &[String],
         ) -> Result<(), String> {
-            let (input, _) = self.checked_control(target, control)?;
+            self.last_composer_snapshot = None;
+            let (input, _) = self.checked_control_fast(target, control)?;
             if !input.enabled || !input.editable || !input.focused {
                 return Err(blocked("input_focus_changed"));
             }
@@ -5063,18 +5671,61 @@ mod macos {
             Ok(())
         }
         fn submit(&mut self, target: &ManagedWindowIdentity, control: u64) -> Result<(), String> {
-            let (input, _) = self.checked_control(target, control)?;
-            if !input.focused {
-                return Err(blocked("input_focus_changed"));
+            let mut use_composer_fast_path = self
+                .composer_scope
+                .as_ref()
+                .is_some_and(|scope| scope.identity == *target);
+            if use_composer_fast_path {
+                self.validate(target)?;
+                if let Some((captured_at, snapshot)) = self.last_composer_snapshot.take() {
+                    if snapshot.identity == *target
+                        && captured_at.elapsed() <= Duration::from_millis(25)
+                        && snapshot
+                            .controls
+                            .iter()
+                            .any(|input| input.id == control && input.focused && input.editable)
+                    {
+                        crate::managed_controls::validate_codex_submit(&snapshot)?;
+                        let buttons = matching_submit_buttons(&snapshot.controls);
+                        if let [button] = buttons.as_slice() {
+                            return self.press(target, button.id);
+                        }
+                        if buttons.len() > 1 {
+                            return Err(blocked("ambiguous_or_missing_submit_control"));
+                        }
+                    }
+                }
+            } else {
+                let (input, _) = self.checked_control_fast(target, control)?;
+                if !input.focused {
+                    return Err(blocked("input_focus_changed"));
+                }
             }
-            let deadline = Instant::now() + Duration::from_millis(400);
+            let start = Instant::now();
+            let deadline = start + Duration::from_millis(400);
+            let composer_retry_deadline = start + Duration::from_millis(45);
+            let mut backoff_ms = 2u64;
             loop {
-                let window = self.read(target)?;
+                let window = if use_composer_fast_path {
+                    match self.try_read_cached_composer(target)? {
+                        Some(w) => w,
+                        None => {
+                            use_composer_fast_path = false;
+                            self.read(target)?
+                        }
+                    }
+                } else {
+                    self.read(target)?
+                };
                 if !window
                     .controls
                     .iter()
                     .any(|input| input.id == control && input.focused && input.editable)
                 {
+                    if use_composer_fast_path {
+                        use_composer_fast_path = false;
+                        continue;
+                    }
                     return Err(blocked("input_focus_changed"));
                 }
                 crate::managed_controls::validate_codex_submit(&window)?;
@@ -5082,10 +5733,20 @@ mod macos {
                 if let [button] = buttons.as_slice() {
                     return self.press(target, button.id);
                 }
-                if buttons.len() > 1 || Instant::now() >= deadline {
+                if buttons.len() > 1 {
                     return Err(blocked("ambiguous_or_missing_submit_control"));
                 }
-                std::thread::sleep(Duration::from_millis(25));
+                let now = Instant::now();
+                if use_composer_fast_path && now >= composer_retry_deadline {
+                    use_composer_fast_path = false;
+                    continue;
+                }
+                if now >= deadline {
+                    return Err(blocked("ambiguous_or_missing_submit_control"));
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                std::thread::sleep(remaining.min(Duration::from_millis(backoff_ms)));
+                backoff_ms = next_poll_backoff_ms(backoff_ms);
             }
         }
         fn step_sidebar_conversation(
@@ -5154,6 +5815,7 @@ mod macos {
             let _ = button.element.action("AXScrollToVisible");
             button.element.action("AXPress")?;
             let deadline = Instant::now() + Duration::from_millis(700);
+            let mut backoff_ms = 2u64;
             let (confirmed_observation, live_cid) = loop {
                 if let Ok(live_cid) = read_live_hub_cid(&window, hub_web_area.as_ref(), deadline) {
                     if live_cid.as_deref() != Some(active_cid.as_str()) {
@@ -5171,10 +5833,13 @@ mod macos {
                         break (Some(refreshed), refreshed_live_cid);
                     }
                 }
-                if Instant::now() >= deadline {
+                let now = Instant::now();
+                if now >= deadline {
                     return Err("unconfirmed:archive_conversation_readback".into());
                 }
-                std::thread::sleep(Duration::from_millis(25));
+                let remaining = deadline.saturating_duration_since(now);
+                std::thread::sleep(remaining.min(Duration::from_millis(backoff_ms)));
+                backoff_ms = next_poll_backoff_ms(backoff_ms);
             };
             let Some(next_cid) = follow_up_cid else {
                 return Ok(());
@@ -10906,6 +11571,484 @@ mod macos {
             )
             .unwrap();
             assert_eq!(out_of_scope, None);
+        }
+
+        #[test]
+        fn chromium_parent_only_scroll_area_bridge_collapses_and_passes_membership_validation() {
+            let deadline = Instant::now() + Duration::from_secs(1);
+            let same = |a: &&str, b: &&str| a == b;
+
+            // Live Chromium/Electron structure:
+            //   AXParent walk up:   textarea -> composer -> hub-web -> scroll-bridge -> host-group -> window
+            //   AXChildren walk down: window -> host-group -> hub-web -> composer -> textarea
+            //   (host-group.AXChildren skips scroll-bridge and points straight to hub-web)
+            let (raw_path, raw_roles) = resolve_focused_input_path_with_roles(
+                "textarea",
+                &FocusedInputScope {
+                    scope: &"window",
+                    window: &"window",
+                    pid: 42,
+                    require_antigravity_hub_web_area: true,
+                    deadline,
+                },
+                same,
+                |node| {
+                    Ok(match *node {
+                        "textarea" => FocusedAncestorNode {
+                            pid: Some(42),
+                            role: Some("AXTextArea".into()),
+                            hidden: false,
+                            window: Some("window"),
+                            parent: Some("composer"),
+                            web_area_url: None,
+                            web_area_title: None,
+                        },
+                        "composer" => FocusedAncestorNode {
+                            pid: Some(42),
+                            role: Some("AXGroup".into()),
+                            hidden: false,
+                            window: Some("window"),
+                            parent: Some("hub-web"),
+                            web_area_url: None,
+                            web_area_title: None,
+                        },
+                        "hub-web" => FocusedAncestorNode {
+                            pid: Some(42),
+                            role: Some("AXWebArea".into()),
+                            hidden: false,
+                            window: Some("window"),
+                            parent: Some("scroll-bridge"),
+                            web_area_url: Some("http://127.0.0.1:54294/c/conv-1".into()),
+                            web_area_title: Some("Chat - Antigravity".into()),
+                        },
+                        "scroll-bridge" => FocusedAncestorNode {
+                            pid: Some(42),
+                            role: Some("AXScrollArea".into()),
+                            hidden: false,
+                            window: Some("window"),
+                            parent: Some("host-group"),
+                            web_area_url: None,
+                            web_area_title: None,
+                        },
+                        "host-group" => FocusedAncestorNode {
+                            pid: Some(42),
+                            role: Some("AXGroup".into()),
+                            hidden: false,
+                            window: Some("window"),
+                            parent: Some("window"),
+                            web_area_url: None,
+                            web_area_title: None,
+                        },
+                        "window" => FocusedAncestorNode {
+                            pid: Some(42),
+                            role: Some("AXWindow".into()),
+                            hidden: false,
+                            window: Some("window"),
+                            parent: None,
+                            web_area_url: None,
+                            web_area_title: None,
+                        },
+                        other => panic!("unexpected node {other}"),
+                    })
+                },
+            )
+            .unwrap()
+            .expect("focused input path must resolve");
+
+            assert_eq!(
+                raw_path,
+                vec![
+                    "window",
+                    "host-group",
+                    "scroll-bridge",
+                    "hub-web",
+                    "composer",
+                    "textarea"
+                ]
+            );
+
+            // Before bridge collapse, validate_control_membership fails with ax_control_removed.
+            let children_of = |node: &&str| -> Result<Vec<&str>, String> {
+                Ok(match *node {
+                    "window" => vec!["host-group"],
+                    "host-group" => vec!["hub-web"], // skips scroll-bridge!
+                    "hub-web" => vec!["composer"],
+                    "composer" => vec!["textarea"],
+                    "textarea" => vec![],
+                    _ => vec![],
+                })
+            };
+            let raw_err = validate_control_membership(
+                &raw_path,
+                &"window",
+                &"window",
+                42,
+                deadline,
+                same,
+                |node| {
+                    Ok(ControlNode {
+                        pid: Some(42),
+                        role: Some("AXGroup".into()),
+                        hidden: false,
+                        window: Some("window"),
+                        children: children_of(node)?,
+                    })
+                },
+            )
+            .unwrap_err();
+            assert_eq!(raw_err, "blocked:ax_control_removed");
+
+            // After bridge collapse, scroll-bridge is removed and downward validation succeeds.
+            let (normalized, norm_roles) =
+                collapse_parent_only_ax_bridges(raw_path, raw_roles, same, children_of)
+                    .unwrap()
+                    .expect("bridge collapse must succeed");
+            assert_eq!(
+                normalized,
+                vec!["window", "host-group", "hub-web", "composer", "textarea"]
+            );
+            assert_eq!(
+                norm_roles.iter().map(|r| r.as_deref()).collect::<Vec<_>>(),
+                vec![
+                    Some("AXWindow"),
+                    Some("AXGroup"),
+                    Some("AXWebArea"),
+                    Some("AXGroup"),
+                    Some("AXTextArea"),
+                ]
+            );
+            validate_control_membership(
+                &normalized,
+                &"window",
+                &"window",
+                42,
+                deadline,
+                same,
+                |node| {
+                    Ok(ControlNode {
+                        pid: Some(42),
+                        role: Some("AXGroup".into()),
+                        hidden: false,
+                        window: Some("window"),
+                        children: children_of(node)?,
+                    })
+                },
+            )
+            .expect("collapsed path must pass downward validate_control_membership");
+
+            // When AXScrollArea IS genuinely in parent.AXChildren, keep it intact.
+            let kept = collapse_parent_only_ax_bridges(
+                vec!["host-group", "real-scroll", "hub-web"],
+                vec![
+                    Some("AXGroup".into()),
+                    Some("AXScrollArea".into()),
+                    Some("AXWebArea".into()),
+                ],
+                same,
+                |node| {
+                    Ok(if *node == "host-group" {
+                        vec!["real-scroll"]
+                    } else {
+                        vec![]
+                    })
+                },
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(kept.0, vec!["host-group", "real-scroll", "hub-web"]);
+
+            // When host-group contains neither AXScrollArea nor AXWebArea, reject fail-closed.
+            let rejected = collapse_parent_only_ax_bridges(
+                vec!["host-group", "scroll-bridge", "hub-web"],
+                vec![
+                    Some("AXGroup".into()),
+                    Some("AXScrollArea".into()),
+                    Some("AXWebArea".into()),
+                ],
+                same,
+                |_| Ok(vec!["unrelated"]),
+            )
+            .unwrap();
+            assert_eq!(rejected, None);
+        }
+
+        #[test]
+        fn composer_ancestor_candidates_stay_strictly_below_web_area_and_scope() {
+            // Antigravity-shaped path: AXWindow (0) .. AXWebArea (8) .. AXTextArea (36)
+            let mut roles: Vec<Option<String>> = vec![Some("AXGroup".into()); 37];
+            roles[0] = Some("AXWindow".into());
+            roles[8] = Some("AXWebArea".into());
+            roles[36] = Some("AXTextArea".into());
+            assert_eq!(composer_ancestor_candidates(&roles), vec![31, 30, 32]);
+
+            // Shallow web app where AXTextArea is only 3 steps below AXWebArea:
+            // must never climb to or above AXWebArea (index 2).
+            let shallow = vec![
+                Some("AXWindow".into()),
+                Some("AXGroup".into()),
+                Some("AXWebArea".into()),
+                Some("AXGroup".into()),
+                Some("AXGroup".into()),
+                Some("AXGroup".into()),
+                Some("AXTextArea".into()),
+            ];
+            assert!(composer_ancestor_candidates(&shallow)
+                .into_iter()
+                .all(|idx| idx > 2 && idx < 6));
+
+            // Codex/DSH shallow composer (AXTextArea 1-2 steps below composer container)
+            // must be discovered by bundle-aware candidates while staying below AXWebArea.
+            let codex_candidates =
+                composer_ancestor_candidates_for_bundle("com.openai.codex", &shallow);
+            assert_eq!(codex_candidates, vec![4, 3, 5]);
+        }
+
+        #[test]
+        fn antigravity_disabled_dictation_controls_remain_observed_as_passive() {
+            let provider = NativeAxProvider::default();
+            for label in [
+                "Record voice memo",
+                "Stop recording",
+                "Stop recording voice memo",
+                "Finalizing...",
+                "Transcribing...",
+            ] {
+                let control = provider
+                    .control_from_node_data(
+                        1,
+                        NodeData {
+                            role: "AXButton".into(),
+                            label: label.into(),
+                            enabled: false,
+                            pressable: false,
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap_or_else(|| panic!("expected passive observation for {label}"));
+                assert_eq!(control.label, label);
+                assert!(!control.enabled);
+                assert!(!control.pressable);
+            }
+        }
+
+        #[test]
+        fn read_observed_composer_node_batches_single_attribute_call_for_buttons_and_inputs() {
+            let mut attr_calls = 0usize;
+            let button = read_observed_composer_node(
+                ObservationPurpose::AntigravityControls,
+                |names| {
+                    attr_calls += 1;
+                    assert_eq!(
+                        names,
+                        &[
+                            "AXRole",
+                            "AXSubrole",
+                            "AXHidden",
+                            "AXChildren",
+                            "AXDescription",
+                            "AXTitle",
+                            "AXHelp",
+                            "AXEnabled",
+                            "AXFocused",
+                            "AXExpanded",
+                        ]
+                    );
+                    Ok(vec![
+                        Owned::text("AXButton"),
+                        None,
+                        unsafe { Owned::from_create(CFRetain(kCFBooleanFalse)) },
+                        None,
+                        Owned::text("Send"),
+                        None,
+                        None,
+                        unsafe { Owned::from_create(CFRetain(kCFBooleanTrue)) },
+                        None,
+                        None,
+                    ])
+                },
+                |_| Ok(false),
+                || Ok(vec!["AXPress".into()]),
+            )
+            .unwrap()
+            .expect("button must be observed");
+            assert_eq!(attr_calls, 1);
+            assert_eq!(button.role, "AXButton");
+            assert_eq!(button.label, "Send");
+            assert!(button.enabled);
+            assert!(button.pressable);
+
+            // Icon-only button with empty AXDescription and empty AXTitle falls back to AXHelp.
+            let mut help_attr_calls = 0usize;
+            let icon_only = read_observed_composer_node(
+                ObservationPurpose::AntigravityControls,
+                |_| {
+                    help_attr_calls += 1;
+                    Ok(vec![
+                        Owned::text("AXButton"),
+                        None,
+                        unsafe { Owned::from_create(CFRetain(kCFBooleanFalse)) },
+                        None,
+                        Owned::text("   "),
+                        Owned::text(""),
+                        Owned::text("Send (⌘↩)"),
+                        unsafe { Owned::from_create(CFRetain(kCFBooleanTrue)) },
+                        None,
+                        None,
+                    ])
+                },
+                |_| Ok(false),
+                || Ok(vec!["AXPress".into()]),
+            )
+            .unwrap()
+            .expect("icon-only button with AXHelp must be observed");
+            assert_eq!(help_attr_calls, 1);
+            assert_eq!(icon_only.label, "Send (⌘↩)");
+            assert!(icon_only.pressable);
+
+            // Non-empty AXTitle takes precedence over AXHelp.
+            let titled = read_observed_composer_node(
+                ObservationPurpose::AntigravityControls,
+                |_| {
+                    Ok(vec![
+                        Owned::text("AXButton"),
+                        None,
+                        unsafe { Owned::from_create(CFRetain(kCFBooleanFalse)) },
+                        None,
+                        None,
+                        Owned::text("Send"),
+                        Owned::text("Wrong tooltip"),
+                        unsafe { Owned::from_create(CFRetain(kCFBooleanTrue)) },
+                        None,
+                        None,
+                    ])
+                },
+                |_| Ok(false),
+                || Ok(vec!["AXPress".into()]),
+            )
+            .unwrap()
+            .expect("titled button must be observed");
+            assert_eq!(titled.label, "Send");
+
+            let mut input_attr_calls = 0usize;
+            let input = read_observed_composer_node(
+                ObservationPurpose::AntigravityControls,
+                |_| {
+                    input_attr_calls += 1;
+                    Ok(vec![
+                        Owned::text("AXTextArea"),
+                        None,
+                        unsafe { Owned::from_create(CFRetain(kCFBooleanFalse)) },
+                        None,
+                        Owned::text("Message input"),
+                        None,
+                        None,
+                        unsafe { Owned::from_create(CFRetain(kCFBooleanTrue)) },
+                        unsafe { Owned::from_create(CFRetain(kCFBooleanTrue)) },
+                        None,
+                    ])
+                },
+                |name| Ok(name == "AXValue"),
+                || Ok(vec![]),
+            )
+            .unwrap()
+            .expect("textarea must be observed");
+            assert_eq!(input_attr_calls, 1);
+            assert_eq!(input.role, "AXTextArea");
+            assert!(input.enabled);
+            assert!(input.editable);
+            assert!(input.focused);
+
+            let skipped = read_observed_composer_node(
+                ObservationPurpose::AntigravityControls,
+                |_| {
+                    Ok(vec![
+                        Owned::text("AXStaticText"),
+                        None,
+                        unsafe { Owned::from_create(CFRetain(kCFBooleanFalse)) },
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    ])
+                },
+                |_| Ok(false),
+                || Ok(vec![]),
+            )
+            .unwrap();
+            assert!(skipped.is_none());
+        }
+
+        #[test]
+        fn read_observed_node_falls_back_to_ax_help_only_for_unlabeled_buttons() {
+            let mut passes = Vec::new();
+            let icon_button = read_observed_node(
+                ObservationPurpose::AntigravityControls,
+                |names| {
+                    passes.push(names.iter().map(|s| (*s).to_string()).collect::<Vec<_>>());
+                    match names {
+                        ["AXRole", "AXSubrole", "AXHidden", "AXChildren"] => {
+                            Ok(vec![Owned::text("AXButton"), None, None, None])
+                        }
+                        ["AXDescription", "AXTitle", "AXEnabled"] => {
+                            Ok(vec![Owned::text(""), Owned::text("  "), unsafe {
+                                Owned::from_create(CFRetain(kCFBooleanTrue))
+                            }])
+                        }
+                        ["AXHelp"] => Ok(vec![Owned::text("Send message")]),
+                        other => panic!("unexpected batch: {other:?}"),
+                    }
+                },
+                |_| Ok(false),
+                || Ok(vec!["AXPress".into()]),
+            )
+            .unwrap()
+            .expect("icon-only button must be observed");
+            assert_eq!(passes.len(), 3);
+            assert_eq!(icon_button.label, "Send message");
+            assert!(icon_button.pressable);
+
+            // Non-button heading with empty description/title must NOT query AXHelp.
+            let mut heading_passes = 0usize;
+            let heading = read_observed_node(
+                ObservationPurpose::AntigravityControls,
+                |names| {
+                    heading_passes += 1;
+                    match names {
+                        ["AXRole", "AXSubrole", "AXHidden", "AXChildren"] => {
+                            Ok(vec![Owned::text("AXHeading"), None, None, None])
+                        }
+                        ["AXDescription", "AXTitle", "AXEnabled"] => Ok(vec![None, None, None]),
+                        other => panic!("heading must not query AXHelp: {other:?}"),
+                    }
+                },
+                |_| Ok(false),
+                || Ok(vec![]),
+            )
+            .unwrap()
+            .expect("heading observed");
+            assert_eq!(heading_passes, 2);
+            assert_eq!(heading.label, "");
+
+            // Transient AX error on lazy AXHelp query must propagate so tree rebuild retry runs.
+            let err = read_observed_node(
+                ObservationPurpose::AntigravityControls,
+                |names| match names {
+                    ["AXRole", "AXSubrole", "AXHidden", "AXChildren"] => {
+                        Ok(vec![Owned::text("AXButton"), None, None, None])
+                    }
+                    ["AXDescription", "AXTitle", "AXEnabled"] => Ok(vec![None, None, None]),
+                    ["AXHelp"] => Err(blocked("ax_batch_-25202")),
+                    other => panic!("unexpected batch: {other:?}"),
+                },
+                |_| Ok(false),
+                || Ok(vec!["AXPress".into()]),
+            )
+            .err()
+            .expect("transient AX error on AXHelp must propagate");
+            assert_eq!(err, "blocked:ax_batch_-25202");
         }
     }
 }
