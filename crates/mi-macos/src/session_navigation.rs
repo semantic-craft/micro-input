@@ -243,6 +243,7 @@ pub fn navigate_session_for_ports(
     }
     provider.select_conversation(&window, conversation, &mut validate_lease, &is_current)?;
     let deadline = Instant::now() + Duration::from_millis(1500);
+    let mut backoff_ms = 5u64;
     loop {
         let readback = provider
             .read(&window)
@@ -267,10 +268,13 @@ pub fn navigate_session_for_ports(
             }
             return Ok(());
         }
-        if Instant::now() >= deadline {
+        let now = Instant::now();
+        if now >= deadline {
             return Err("unconfirmed:session_readback_mismatch".into());
         }
-        std::thread::sleep(Duration::from_millis(50));
+        let remaining = deadline.saturating_duration_since(now);
+        std::thread::sleep(remaining.min(Duration::from_millis(backoff_ms)));
+        backoff_ms = (backoff_ms * 2).min(50);
     }
 }
 
@@ -473,6 +477,7 @@ fn navigate_codex_session_with(
     open_deeplink(&deeplink)?;
 
     let deadline = Instant::now() + timeout;
+    let mut backoff = poll_interval.min(Duration::from_millis(10));
     loop {
         if !is_current() {
             return Err("blocked:session_navigation_retired".into());
@@ -518,10 +523,13 @@ fn navigate_codex_session_with(
                 error
             }
         };
-        if Instant::now() >= deadline {
+        let now = Instant::now();
+        if now >= deadline {
             return Err(last_error);
         }
-        std::thread::sleep(poll_interval);
+        let remaining = deadline.saturating_duration_since(now);
+        std::thread::sleep(remaining.min(backoff));
+        backoff = backoff.saturating_mul(2).min(poll_interval);
     }
 }
 

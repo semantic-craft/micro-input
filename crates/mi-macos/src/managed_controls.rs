@@ -170,6 +170,43 @@ pub(crate) mod provider {
         ) -> Result<ManagedWindow, String> {
             self.read(target)
         }
+        fn try_capture_window_identity(
+            &mut self,
+            _bundle_id: &str,
+            _activation: WindowActivationPolicy,
+        ) -> Result<Option<ManagedWindowIdentity>, String> {
+            Ok(None)
+        }
+        fn try_read_active_picker_trigger(
+            &mut self,
+            _bundle_id: &str,
+            _target: &ManagedWindowIdentity,
+            _trigger_id: u64,
+            _activation: WindowActivationPolicy,
+        ) -> Result<Option<ManagedControl>, String> {
+            Ok(None)
+        }
+        fn try_fast_scroll(
+            &mut self,
+            _bundle_id: &str,
+            _request: &DialScrollRequest,
+            _activation: WindowActivationPolicy,
+        ) -> Option<Result<(), String>> {
+            None
+        }
+        fn capture_picker_menu(
+            &mut self,
+            bundle_id: &str,
+            activation: WindowActivationPolicy,
+        ) -> Result<ManagedWindow, String> {
+            self.capture(bundle_id, CaptureScope::WindowKey, activation)
+        }
+        fn read_picker_menu(
+            &mut self,
+            target: &ManagedWindowIdentity,
+        ) -> Result<ManagedWindow, String> {
+            self.read(target)
+        }
         fn press(&mut self, target: &ManagedWindowIdentity, control: u64) -> Result<(), String>;
         fn focus(&mut self, target: &ManagedWindowIdentity, control: u64) -> Result<(), String>;
         fn focus_control(
@@ -378,6 +415,7 @@ fn confirm_popup_expansion_with_reason<P: provider::ManagedAxProvider>(
     unconfirmed_reason: &str,
 ) -> Result<bool, String> {
     let deadline = Instant::now() + timeout;
+    let mut backoff_ms = 2u64;
     loop {
         let ctrl = provider
             .read_control(target, control_id)
@@ -386,10 +424,13 @@ fn confirm_popup_expansion_with_reason<P: provider::ManagedAxProvider>(
             Some(true) => return Ok(true),
             None => return Ok(false),
             Some(false) => {
-                if Instant::now() >= deadline {
+                let now = Instant::now();
+                if now >= deadline {
                     return Err(format!("unconfirmed:{unconfirmed_reason}"));
                 }
-                std::thread::sleep(Duration::from_millis(15));
+                let remaining = deadline.saturating_duration_since(now);
+                std::thread::sleep(remaining.min(Duration::from_millis(backoff_ms)));
+                backoff_ms = next_readback_backoff_ms(backoff_ms).min(15);
             }
         }
     }
@@ -417,6 +458,7 @@ fn poll_optional_popup_expansion<P: provider::ManagedAxProvider>(
     timeout: Duration,
 ) -> bool {
     let deadline = Instant::now() + timeout;
+    let mut backoff_ms = 2u64;
     loop {
         let Ok(ctrl) = provider.read_control(target, control_id) else {
             return false;
@@ -425,10 +467,13 @@ fn poll_optional_popup_expansion<P: provider::ManagedAxProvider>(
             Some(true) => return true,
             None => return false,
             Some(false) => {
-                if Instant::now() >= deadline {
+                let now = Instant::now();
+                if now >= deadline {
                     return false;
                 }
-                std::thread::sleep(Duration::from_millis(15));
+                let remaining = deadline.saturating_duration_since(now);
+                std::thread::sleep(remaining.min(Duration::from_millis(backoff_ms)));
+                backoff_ms = next_readback_backoff_ms(backoff_ms).min(15);
             }
         }
     }
@@ -487,13 +532,16 @@ enum ActivePickerKind {
 struct ActivePickerTarget {
     kind: ActivePickerKind,
     adapter: ManagedAdapter,
+    target: ManagedWindowIdentity,
     container: ContainerIdentity,
     updated_at: Instant,
     ax_open_confirmed: bool,
+    trigger_id: Option<u64>,
 }
 
 struct DismissRequest {
     target: Option<ManagedWindowIdentity>,
+    popover_item_id: Option<u64>,
     generation: u64,
     deadline: Option<Instant>,
     shutdown: bool,
@@ -563,6 +611,7 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
         let dismiss_state = Arc::new(DismissState {
             lock: Mutex::new(DismissRequest {
                 target: None,
+                popover_item_id: None,
                 generation: 0,
                 deadline: None,
                 shutdown: false,
@@ -604,6 +653,7 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
                                     if current.generation == gen && !current.shutdown {
                                         current.owned_by_us = false;
                                         current.target = None;
+                                        current.popover_item_id = None;
                                     }
                                 } else if let Ok(window) = p.read(&target) {
                                     let has_popover = window.controls.iter().any(|c| {
@@ -619,6 +669,7 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
                                             if current.generation == gen && !current.shutdown {
                                                 current.owned_by_us = false;
                                                 current.target = None;
+                                                current.popover_item_id = None;
                                             }
                                         }
                                     } else {
@@ -626,6 +677,7 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
                                         if current.generation == gen && !current.shutdown {
                                             current.owned_by_us = false;
                                             current.target = None;
+                                            current.popover_item_id = None;
                                         }
                                     }
                                 } else {
@@ -633,6 +685,7 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
                                     if current.generation == gen && !current.shutdown {
                                         current.owned_by_us = false;
                                         current.target = None;
+                                        current.popover_item_id = None;
                                     }
                                 }
                             }
@@ -657,11 +710,24 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
     }
 
     fn begin_codex_reasoning_turn(&self) -> bool {
+        self.begin_codex_reasoning_turn_with_popover().0
+    }
+
+    fn begin_codex_reasoning_turn_with_popover(
+        &self,
+    ) -> (bool, Option<(ManagedWindowIdentity, u64)>) {
         let mut state = self.dismiss_state.lock.lock().unwrap();
         state.generation = state.generation.wrapping_add(1);
         state.deadline = None;
         self.dismiss_state.cvar.notify_all();
-        state.owned_by_us
+        let cached = state.target.clone().zip(state.popover_item_id);
+        (state.owned_by_us, cached)
+    }
+
+    fn record_codex_popover_item(&self, target: &ManagedWindowIdentity, item_id: Option<u64>) {
+        let mut state = self.dismiss_state.lock.lock().unwrap();
+        state.target = item_id.map(|_| target.clone());
+        state.popover_item_id = item_id;
     }
 
     fn set_codex_popover_owned(&self, owned: bool) {
@@ -671,6 +737,7 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
         state.owned_by_us = owned;
         if !owned {
             state.target = None;
+            state.popover_item_id = None;
         }
         self.dismiss_state.cvar.notify_all();
     }
@@ -1062,6 +1129,7 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
                 "blocked:ax_control_removed" | "blocked:ax_target_missing"
             )
         };
+        let mut backoff_ms = 2u64;
         loop {
             let observed_expanded = match provider.read_control(&window.identity, btn_id) {
                 Ok(ctrl) => ctrl.expanded,
@@ -1079,7 +1147,8 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
             if observed_expanded == Some(open) {
                 return Ok(());
             }
-            if Instant::now() >= deadline {
+            let now = Instant::now();
+            if now >= deadline {
                 return Err(format!(
                     "unconfirmed:{}",
                     if open {
@@ -1089,7 +1158,9 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
                     }
                 ));
             }
-            std::thread::sleep(Duration::from_millis(15));
+            let remaining = deadline.saturating_duration_since(now);
+            std::thread::sleep(remaining.min(Duration::from_millis(backoff_ms)));
+            backoff_ms = next_readback_backoff_ms(backoff_ms);
         }
     }
 
@@ -1140,16 +1211,20 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
             let toggle_id = toggle.id;
             provider.press(&identity, toggle_id)?;
             let expand_deadline = Instant::now() + timeout;
+            let mut backoff_ms = 2u64;
             loop {
                 let polled = read(&mut *provider, &identity).map_err(unconfirmed_error)?;
                 if find_customize_sidebar_trigger(&polled).is_some() {
                     current = polled;
                     break;
                 }
-                if Instant::now() >= expand_deadline {
+                let now = Instant::now();
+                if now >= expand_deadline {
                     return Err(blocked("sidebar_customize_control_not_found"));
                 }
-                std::thread::sleep(Duration::from_millis(15));
+                let remaining = expand_deadline.saturating_duration_since(now);
+                std::thread::sleep(remaining.min(Duration::from_millis(backoff_ms)));
+                backoff_ms = next_readback_backoff_ms(backoff_ms);
             }
         }
 
@@ -1168,13 +1243,15 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
                 provider.press(&identity, trigger_id)?;
             }
             let menu_deadline = Instant::now() + timeout;
+            let mut backoff_ms = 2u64;
             loop {
                 let polled = read(&mut *provider, &identity).map_err(unconfirmed_error)?;
                 if find_group_by_menu_item(&polled).is_some() {
                     current = polled;
                     break;
                 }
-                if Instant::now() >= menu_deadline {
+                let now = Instant::now();
+                if now >= menu_deadline {
                     if find_customize_sidebar_trigger(&polled)
                         .is_some_and(|c| c.expanded == Some(true))
                     {
@@ -1182,7 +1259,9 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
                     }
                     return Err("unconfirmed:sidebar_customize_menu_open".into());
                 }
-                std::thread::sleep(Duration::from_millis(15));
+                let remaining = menu_deadline.saturating_duration_since(now);
+                std::thread::sleep(remaining.min(Duration::from_millis(backoff_ms)));
+                backoff_ms = next_readback_backoff_ms(backoff_ms);
             }
         }
 
@@ -1215,6 +1294,7 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
                 close_with_escape(&mut *provider, &current);
                 sent_escape = true;
             }
+            let mut close_backoff_ms = 2u64;
             loop {
                 if let Ok(polled) = read(&mut *provider, &identity) {
                     if is_sidebar_customize_menu_closed(&polled) {
@@ -1223,15 +1303,19 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
                     if !sent_escape && Instant::now() >= escape_fallback_at {
                         close_with_escape(&mut *provider, &polled);
                         sent_escape = true;
+                        close_backoff_ms = 2;
                     }
                 }
-                if Instant::now() >= close_deadline {
+                let now = Instant::now();
+                if now >= close_deadline {
                     if !sent_escape {
                         close_with_escape(&mut *provider, &current);
                     }
                     return Ok(());
                 }
-                std::thread::sleep(Duration::from_millis(15));
+                let remaining = close_deadline.saturating_duration_since(now);
+                std::thread::sleep(remaining.min(Duration::from_millis(close_backoff_ms)));
+                close_backoff_ms = next_readback_backoff_ms(close_backoff_ms);
             }
         }
 
@@ -1262,6 +1346,7 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
                 return Err(error);
             }
             let submenu_deadline = Instant::now() + timeout;
+            let mut submenu_backoff_ms = 2u64;
             loop {
                 let polled = match read(&mut *provider, &identity) {
                     Ok(window) => window,
@@ -1279,11 +1364,14 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
                     dismiss_sidebar_menus_with_escape(&mut *provider, &identity, escape_settle);
                     return Err(blocked("sidebar_grouping_option_unavailable"));
                 }
-                if Instant::now() >= submenu_deadline {
+                let now = Instant::now();
+                if now >= submenu_deadline {
                     dismiss_sidebar_menus_with_escape(&mut *provider, &identity, escape_settle);
                     return Err("unconfirmed:sidebar_grouping_submenu_open".into());
                 }
-                std::thread::sleep(Duration::from_millis(15));
+                let remaining = submenu_deadline.saturating_duration_since(now);
+                std::thread::sleep(remaining.min(Duration::from_millis(submenu_backoff_ms)));
+                submenu_backoff_ms = next_readback_backoff_ms(submenu_backoff_ms);
             }
         }
 
@@ -1303,6 +1391,7 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
         }
 
         let readback_deadline = Instant::now() + timeout;
+        let mut readback_backoff_ms = 2u64;
         loop {
             let polled = match read(&mut *provider, &identity) {
                 Ok(window) => window,
@@ -1314,11 +1403,14 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
             if is_sidebar_customize_menu_closed(&polled) {
                 return Ok(());
             }
-            if Instant::now() >= readback_deadline {
+            let now = Instant::now();
+            if now >= readback_deadline {
                 dismiss_sidebar_menus_with_escape(&mut *provider, &identity, escape_settle);
                 return Err("unconfirmed:sidebar_grouping_readback".into());
             }
-            std::thread::sleep(Duration::from_millis(15));
+            let remaining = readback_deadline.saturating_duration_since(now);
+            std::thread::sleep(remaining.min(Duration::from_millis(readback_backoff_ms)));
+            readback_backoff_ms = next_readback_backoff_ms(readback_backoff_ms);
         }
     }
 
@@ -1336,7 +1428,8 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
             CaptureScope::FullWindow,
             InteractiveBringToFront,
         )?;
-        provider.activate_window(&window.identity)?;
+        let identity = window.identity.clone();
+        provider.activate_window(&identity)?;
 
         let timeout = if self.readback_timeout.is_zero() {
             Duration::from_millis(1200)
@@ -1346,10 +1439,12 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
             self.readback_timeout.max(Duration::from_millis(1200))
         };
         let deadline = Instant::now() + timeout;
+        let mut initial_window = Some(window);
         let mut pressed_toggle_panel = false;
         let mut pressed_new_tab = false;
         let mut pressed_side_question = false;
         let mut pressed_new_side_question = false;
+        let mut backoff_ms = 2u64;
 
         let is_transient_removal = |err: &str| {
             matches!(
@@ -1364,7 +1459,7 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
                 || pressed_side_question
                 || pressed_new_side_question;
 
-            if Instant::now() >= deadline {
+            if initial_window.is_none() && Instant::now() >= deadline {
                 if pressed_any {
                     return Err("unconfirmed:side_question_open".into());
                 } else {
@@ -1372,10 +1467,13 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
                 }
             }
 
-            let current = match read(&mut *provider, &window.identity) {
-                Ok(window) => window,
-                Err(error) if pressed_any => return Err(format!("unconfirmed:{error}")),
-                Err(error) => return Err(error),
+            let current = match initial_window.take() {
+                Some(snapshot) => snapshot,
+                None => match read(&mut *provider, &identity) {
+                    Ok(window) => window,
+                    Err(error) if pressed_any => return Err(format!("unconfirmed:{error}")),
+                    Err(error) => return Err(error),
+                },
             };
 
             let side_question_input = current.controls.iter().find(|c| {
@@ -1387,9 +1485,11 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
 
             if let Some(input) = side_question_input {
                 let id = input.id;
-                if let Err(err) = provider.focus(&window.identity, id) {
+                if let Err(err) = provider.focus(&identity, id) {
                     if pressed_any && is_transient_removal(&err) && Instant::now() < deadline {
-                        std::thread::sleep(Duration::from_millis(25));
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        std::thread::sleep(remaining.min(Duration::from_millis(backoff_ms)));
+                        backoff_ms = next_readback_backoff_ms(backoff_ms);
                         continue;
                     }
                     return Err(err);
@@ -1400,17 +1500,21 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
                     self.readback_timeout.max(Duration::from_millis(300))
                 };
                 let focus_deadline = Instant::now() + focus_timeout;
+                let mut focus_backoff_ms = 2u64;
                 loop {
                     let control = provider
-                        .read_control(&window.identity, id)
+                        .read_control(&identity, id)
                         .map_err(|error| format!("unconfirmed:{error}"))?;
                     if control.id == id && control.editable && control.focused {
                         return Ok(());
                     }
-                    if Instant::now() >= focus_deadline {
+                    let now = Instant::now();
+                    if now >= focus_deadline {
                         return Err("unconfirmed:input_focus".into());
                     }
-                    std::thread::sleep(Duration::from_millis(25));
+                    let remaining = focus_deadline.saturating_duration_since(now);
+                    std::thread::sleep(remaining.min(Duration::from_millis(focus_backoff_ms)));
+                    focus_backoff_ms = next_readback_backoff_ms(focus_backoff_ms);
                 }
             }
 
@@ -1428,8 +1532,11 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
                     && c.pressable
             }) {
                 if !pressed_new_side_question {
-                    match provider.press(&window.identity, btn.id) {
-                        Ok(()) => pressed_new_side_question = true,
+                    match provider.press(&identity, btn.id) {
+                        Ok(()) => {
+                            pressed_new_side_question = true;
+                            backoff_ms = 2;
+                        }
                         Err(err)
                             if pressed_any
                                 && is_transient_removal(&err)
@@ -1437,7 +1544,6 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
                         Err(err) => return Err(err),
                     }
                 }
-                std::thread::sleep(Duration::from_millis(25));
             } else if let Some(btn) = current
                 .controls
                 .iter()
@@ -1447,8 +1553,11 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
                     return Err(blocked("side_question_unavailable"));
                 }
                 if !pressed_side_question {
-                    match provider.press(&window.identity, btn.id) {
-                        Ok(()) => pressed_side_question = true,
+                    match provider.press(&identity, btn.id) {
+                        Ok(()) => {
+                            pressed_side_question = true;
+                            backoff_ms = 2;
+                        }
                         Err(err)
                             if pressed_any
                                 && is_transient_removal(&err)
@@ -1456,11 +1565,13 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
                         Err(err) => return Err(err),
                     }
                 }
-                std::thread::sleep(Duration::from_millis(25));
             } else if let Some(btn) = toggle_panel_btn.filter(|btn| btn.expanded == Some(false)) {
                 if !pressed_toggle_panel {
-                    match provider.press(&window.identity, btn.id) {
-                        Ok(()) => pressed_toggle_panel = true,
+                    match provider.press(&identity, btn.id) {
+                        Ok(()) => {
+                            pressed_toggle_panel = true;
+                            backoff_ms = 2;
+                        }
                         Err(err)
                             if pressed_any
                                 && is_transient_removal(&err)
@@ -1468,13 +1579,15 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
                         Err(err) => return Err(err),
                     }
                 }
-                std::thread::sleep(Duration::from_millis(25));
             } else if let Some(btn) = current.controls.iter().find(|c| {
                 c.role == "AXButton" && ag::is_new_tab(&c.label) && c.enabled && c.pressable
             }) {
                 if !pressed_new_tab {
-                    match provider.press(&window.identity, btn.id) {
-                        Ok(()) => pressed_new_tab = true,
+                    match provider.press(&identity, btn.id) {
+                        Ok(()) => {
+                            pressed_new_tab = true;
+                            backoff_ms = 2;
+                        }
                         Err(err)
                             if pressed_any
                                 && is_transient_removal(&err)
@@ -1482,11 +1595,13 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
                         Err(err) => return Err(err),
                     }
                 }
-                std::thread::sleep(Duration::from_millis(25));
             } else if let Some(btn) = toggle_panel_btn.filter(|btn| btn.expanded != Some(true)) {
                 if !pressed_toggle_panel {
-                    match provider.press(&window.identity, btn.id) {
-                        Ok(()) => pressed_toggle_panel = true,
+                    match provider.press(&identity, btn.id) {
+                        Ok(()) => {
+                            pressed_toggle_panel = true;
+                            backoff_ms = 2;
+                        }
                         Err(err)
                             if pressed_any
                                 && is_transient_removal(&err)
@@ -1494,10 +1609,11 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
                         Err(err) => return Err(err),
                     }
                 }
-                std::thread::sleep(Duration::from_millis(25));
-            } else {
-                std::thread::sleep(Duration::from_millis(25));
             }
+
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            std::thread::sleep(remaining.min(Duration::from_millis(backoff_ms)));
+            backoff_ms = next_readback_backoff_ms(backoff_ms);
         }
     }
 
@@ -1533,6 +1649,7 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
         let mut pressed_new_tab = false;
         let mut pressed_clear_search = false;
         let mut pressed_browser = false;
+        let mut backoff_ms = 2u64;
 
         let is_transient_removal = |err: &str| {
             matches!(
@@ -1551,19 +1668,19 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
                          flag: &mut bool,
                          control_id: u64,
                          pressed_any: bool|
-         -> Result<(), String> {
+         -> Result<bool, String> {
             if *flag {
-                return Ok(());
+                return Ok(false);
             }
             match provider.press(&identity, control_id) {
                 Ok(()) => {
                     *flag = true;
-                    Ok(())
+                    Ok(true)
                 }
                 Err(err)
                     if pressed_any && is_transient_removal(&err) && Instant::now() < deadline =>
                 {
-                    Ok(())
+                    Ok(false)
                 }
                 Err(err) => Err(wrap_post_mutation(err, pressed_any)),
             }
@@ -1609,14 +1726,18 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
                             pressed_any,
                         ));
                     }
-                    try_press(
+                    if try_press(
                         &mut provider,
                         &mut pressed_toggle_panel,
                         btn.id,
                         pressed_any,
-                    )?;
+                    )? {
+                        backoff_ms = 2;
+                    }
                 }
-                std::thread::sleep(Duration::from_millis(25));
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                std::thread::sleep(remaining.min(Duration::from_millis(backoff_ms)));
+                backoff_ms = next_readback_backoff_ms(backoff_ms);
                 continue;
             }
 
@@ -1625,7 +1746,9 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
             }
 
             if pressed_browser {
-                std::thread::sleep(Duration::from_millis(25));
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                std::thread::sleep(remaining.min(Duration::from_millis(backoff_ms)));
+                backoff_ms = next_readback_backoff_ms(backoff_ms);
                 continue;
             }
 
@@ -1654,8 +1777,9 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
                         pressed_any,
                     ));
                 }
-                try_press(&mut provider, &mut pressed_browser, btn.id, pressed_any)?;
-                std::thread::sleep(Duration::from_millis(25));
+                if try_press(&mut provider, &mut pressed_browser, btn.id, pressed_any)? {
+                    backoff_ms = 2;
+                }
             } else if has_new_tab_search {
                 if let Some(btn) = current.controls.iter().find(|c| {
                     c.role == "AXButton"
@@ -1663,14 +1787,15 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
                         && c.enabled
                         && c.pressable
                 }) {
-                    try_press(
+                    if try_press(
                         &mut provider,
                         &mut pressed_clear_search,
                         btn.id,
                         pressed_any,
-                    )?;
+                    )? {
+                        backoff_ms = 2;
+                    }
                 }
-                std::thread::sleep(Duration::from_millis(25));
             } else if let Some(btn) = current
                 .controls
                 .iter()
@@ -1683,9 +1808,10 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
                             pressed_any,
                         ));
                     }
-                    try_press(&mut provider, &mut pressed_new_tab, btn.id, pressed_any)?;
+                    if try_press(&mut provider, &mut pressed_new_tab, btn.id, pressed_any)? {
+                        backoff_ms = 2;
+                    }
                 }
-                std::thread::sleep(Duration::from_millis(25));
             } else if let Some(btn) = toggle_panel_btn.filter(|btn| btn.expanded != Some(true)) {
                 if !pressed_toggle_panel {
                     if !btn.enabled || !btn.pressable {
@@ -1694,17 +1820,29 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
                             pressed_any,
                         ));
                     }
-                    try_press(
+                    if try_press(
                         &mut provider,
                         &mut pressed_toggle_panel,
                         btn.id,
                         pressed_any,
-                    )?;
+                    )? {
+                        backoff_ms = 2;
+                    }
                 }
-                std::thread::sleep(Duration::from_millis(25));
-            } else {
-                std::thread::sleep(Duration::from_millis(25));
             }
+
+            let next_deadline = if pressed_toggle_panel
+                || pressed_new_tab
+                || pressed_clear_search
+                || pressed_browser
+            {
+                deadline
+            } else {
+                discovery_deadline
+            };
+            let remaining = next_deadline.saturating_duration_since(Instant::now());
+            std::thread::sleep(remaining.min(Duration::from_millis(backoff_ms)));
+            backoff_ms = next_readback_backoff_ms(backoff_ms);
         }
     }
 
@@ -1739,13 +1877,25 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
             .provider
             .lock()
             .map_err(|_| blocked("ax_lock_poisoned"))?;
-        let window = capture(
-            &mut *provider,
-            ManagedAdapter::Antigravity,
-            CaptureScope::FullWindow,
+        let identity = match provider.try_capture_window_identity(
+            ManagedAdapter::Antigravity.bundle_id(),
             InteractiveBringToFront,
-        )?;
-        provider.archive_conversation(&window.identity)
+        )? {
+            Some(identity) => {
+                validate_target(&identity, ManagedAdapter::Antigravity.bundle_id())?;
+                identity
+            }
+            None => {
+                capture(
+                    &mut *provider,
+                    ManagedAdapter::Antigravity,
+                    CaptureScope::FullWindow,
+                    InteractiveBringToFront,
+                )?
+                .identity
+            }
+        };
+        provider.archive_conversation(&identity)
     }
 
     pub fn active_conversation_id(&self, adapter: &str) -> Result<String, String> {
@@ -1786,13 +1936,31 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
             } else {
                 SidebarStepDirection::Next
             };
-            let window = capture(
-                &mut *provider,
-                adapter,
-                CaptureScope::FullWindow,
-                InteractiveBringToFront,
-            )?;
-            return provider.step_sidebar_conversation(&window.identity, direction);
+            let identity = match provider
+                .try_capture_window_identity(adapter.bundle_id(), InteractiveBringToFront)?
+            {
+                Some(identity) => {
+                    validate_target(&identity, adapter.bundle_id())?;
+                    identity
+                }
+                None => {
+                    capture(
+                        &mut *provider,
+                        adapter,
+                        CaptureScope::FullWindow,
+                        InteractiveBringToFront,
+                    )?
+                    .identity
+                }
+            };
+            return provider.step_sidebar_conversation(&identity, direction);
+        }
+        if !request.jump_to_bottom {
+            if let Some(result) =
+                provider.try_fast_scroll(adapter.bundle_id(), request, InteractiveBringToFront)
+            {
+                return result;
+            }
         }
         let window = capture(
             &mut *provider,
@@ -2122,20 +2290,63 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
         }
     }
 
+    fn active_picker_trigger(
+        &self,
+        kind: ActivePickerKind,
+        adapter: ManagedAdapter,
+    ) -> Option<(ManagedWindowIdentity, u64)> {
+        let Ok(mut guard) = self.active_picker_target.lock() else {
+            return None;
+        };
+        let active = guard.as_ref()?;
+        if active.updated_at.elapsed() >= MODEL_PICKER_FALLBACK_TTL {
+            *guard = None;
+            return None;
+        }
+        if active.kind == kind && active.adapter == adapter && active.ax_open_confirmed {
+            active.trigger_id.map(|id| (active.target.clone(), id))
+        } else {
+            None
+        }
+    }
+
+    fn refresh_active_picker_target(
+        &self,
+        kind: ActivePickerKind,
+        adapter: ManagedAdapter,
+        identity: &ManagedWindowIdentity,
+    ) {
+        if let Ok(mut guard) = self.active_picker_target.lock() {
+            if let Some(active) = guard.as_mut() {
+                if active.updated_at.elapsed() >= MODEL_PICKER_FALLBACK_TTL {
+                    *guard = None;
+                } else if active.kind == kind
+                    && active.adapter == adapter
+                    && active.container == identity.container()
+                {
+                    active.updated_at = Instant::now();
+                }
+            }
+        }
+    }
+
     fn record_active_picker_target(
         &self,
         kind: ActivePickerKind,
         adapter: ManagedAdapter,
         identity: &ManagedWindowIdentity,
         ax_open_confirmed: bool,
+        trigger_id: Option<u64>,
     ) {
         if let Ok(mut guard) = self.active_picker_target.lock() {
             *guard = Some(ActivePickerTarget {
                 kind,
                 adapter,
+                target: identity.clone(),
                 container: identity.container(),
                 updated_at: Instant::now(),
                 ax_open_confirmed,
+                trigger_id,
             });
         }
     }
@@ -2150,7 +2361,7 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
         provider: &mut P,
         window: &ManagedWindow,
         trigger: &ManagedControl,
-    ) -> Result<(ManagedWindowIdentity, bool), String> {
+    ) -> Result<(ManagedWindowIdentity, bool, Option<u64>), String> {
         let trigger_id = trigger.id;
         let initial_expanded = trigger.expanded;
         let is_popup = trigger.role == "AXPopUpButton";
@@ -2171,7 +2382,11 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
                 false
             }
         };
-        Ok((window.identity.clone(), confirmed))
+        Ok((
+            window.identity.clone(),
+            confirmed,
+            is_popup.then_some(trigger_id),
+        ))
     }
 
     fn open_subagent_picker_in_window(
@@ -2179,30 +2394,34 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
         provider: &mut P,
         adapter: ManagedAdapter,
         window: ManagedWindow,
-    ) -> Result<(ManagedWindowIdentity, bool, SubagentOpenResult), String> {
+    ) -> Result<(ManagedWindowIdentity, bool, Option<u64>, SubagentOpenResult), String> {
         match adapter {
             ManagedAdapter::Antigravity => {
                 if let Some(trigger) =
                     select_latest_subagent_trigger(&window, ag::is_subagent_popup_trigger, None)
                 {
-                    let (id, confirmed) =
+                    let (id, confirmed, trigger_id) =
                         Self::press_subagent_trigger_in_window(provider, &window, trigger)?;
-                    return Ok((id, confirmed, SubagentOpenResult::PopupOpened));
+                    return Ok((id, confirmed, trigger_id, SubagentOpenResult::PopupOpened));
                 }
-                let full_window = capture(
-                    provider,
-                    adapter,
-                    CaptureScope::FullWindow,
-                    InteractiveBringToFront,
-                )?;
+                let full_window = if window.identity.scope_id == 0 {
+                    window
+                } else {
+                    capture(
+                        provider,
+                        adapter,
+                        CaptureScope::FullWindow,
+                        InteractiveBringToFront,
+                    )?
+                };
                 if let Some(trigger) = select_latest_subagent_trigger(
                     &full_window,
                     ag::is_subagent_popup_trigger,
                     None,
                 ) {
-                    let (id, confirmed) =
+                    let (id, confirmed, trigger_id) =
                         Self::press_subagent_trigger_in_window(provider, &full_window, trigger)?;
-                    return Ok((id, confirmed, SubagentOpenResult::PopupOpened));
+                    return Ok((id, confirmed, trigger_id, SubagentOpenResult::PopupOpened));
                 }
                 if let Some(overview_btn) = full_window.controls.iter().rfind(|c| {
                     c.enabled
@@ -2215,6 +2434,7 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
                     return Ok((
                         full_window.identity,
                         false,
+                        None,
                         SubagentOpenResult::OpenedDirectly,
                     ));
                 }
@@ -2229,6 +2449,7 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
                     return Ok((
                         full_window.identity,
                         false,
+                        None,
                         SubagentOpenResult::OpenedDirectly,
                     ));
                 }
@@ -2240,9 +2461,12 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
                     is_dsh_subagent_picker_trigger,
                     Some(is_dsh_subagent_picker_trigger),
                 ) {
-                    let (id, confirmed) =
+                    let (id, confirmed, trigger_id) =
                         Self::press_subagent_trigger_in_window(provider, &window, trigger)?;
-                    return Ok((id, confirmed, SubagentOpenResult::PopupOpened));
+                    return Ok((id, confirmed, trigger_id, SubagentOpenResult::PopupOpened));
+                }
+                if window.identity.scope_id == 0 {
+                    return Err(blocked("subagent_picker_unavailable"));
                 }
                 let full_window = capture(
                     provider,
@@ -2255,9 +2479,9 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
                     is_dsh_subagent_picker_trigger,
                     Some(is_dsh_subagent_picker_trigger),
                 ) {
-                    let (id, confirmed) =
+                    let (id, confirmed, trigger_id) =
                         Self::press_subagent_trigger_in_window(provider, &full_window, trigger)?;
-                    return Ok((id, confirmed, SubagentOpenResult::PopupOpened));
+                    return Ok((id, confirmed, trigger_id, SubagentOpenResult::PopupOpened));
                 }
                 Err(blocked("subagent_picker_unavailable"))
             }
@@ -2267,9 +2491,12 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
                     is_codex_subagent_picker_trigger,
                     Some(is_codex_subagent_picker_trigger),
                 ) {
-                    let (id, confirmed) =
+                    let (id, confirmed, trigger_id) =
                         Self::press_subagent_trigger_in_window(provider, &window, trigger)?;
-                    return Ok((id, confirmed, SubagentOpenResult::PopupOpened));
+                    return Ok((id, confirmed, trigger_id, SubagentOpenResult::PopupOpened));
+                }
+                if window.identity.scope_id == 0 {
+                    return Err(blocked("subagent_picker_unavailable"));
                 }
                 let full_window = capture(
                     provider,
@@ -2282,9 +2509,9 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
                     is_codex_subagent_picker_trigger,
                     Some(is_codex_subagent_picker_trigger),
                 ) {
-                    let (id, confirmed) =
+                    let (id, confirmed, trigger_id) =
                         Self::press_subagent_trigger_in_window(provider, &full_window, trigger)?;
-                    return Ok((id, confirmed, SubagentOpenResult::PopupOpened));
+                    return Ok((id, confirmed, trigger_id, SubagentOpenResult::PopupOpened));
                 }
                 Err(blocked("subagent_picker_unavailable"))
             }
@@ -2297,13 +2524,14 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
         provider: &mut P,
         adapter: ManagedAdapter,
         window: ManagedWindow,
-    ) -> Result<(ManagedWindowIdentity, bool), String> {
+    ) -> Result<(ManagedWindowIdentity, bool, Option<u64>), String> {
         match adapter {
             ManagedAdapter::Antigravity => {
                 if let Some(trigger) =
                     select_unique_model_trigger(&window, ag::is_model_picker_trigger)?
                 {
                     let trigger_id = trigger.id;
+                    let is_popup = trigger.role == "AXPopUpButton";
                     let initial_expanded = trigger.expanded;
                     provider.activate_window(&window.identity)?;
                     let confirmed = if initial_expanded == Some(true) {
@@ -2321,24 +2549,38 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
                             false
                         }
                     };
-                    return Ok((window.identity, confirmed));
+                    return Ok((window.identity, confirmed, is_popup.then_some(trigger_id)));
                 }
-                let fallback_window = capture(
-                    provider,
-                    adapter,
-                    CaptureScope::FocusedPane,
-                    InteractiveBringToFront,
-                )?;
+                let fallback_window = if window.identity.scope_id == 0
+                    && window
+                        .controls
+                        .iter()
+                        .filter(|c| c.role == "AXTextArea" && c.enabled && c.editable)
+                        .count()
+                        == 1
+                {
+                    window
+                } else {
+                    capture(
+                        provider,
+                        adapter,
+                        CaptureScope::FocusedPane,
+                        InteractiveBringToFront,
+                    )?
+                };
                 let control =
                     focus_in_window(provider, &fallback_window.identity, self.readback_timeout)?;
                 let cmd = vec!["command".to_string()];
                 provider.shortcut(&fallback_window.identity, control, 0x2C, &cmd)?;
-                Ok((fallback_window.identity, false))
+                Ok((fallback_window.identity, false, None))
             }
             ManagedAdapter::Codex => {
                 provider.activate_window(&window.identity)?;
+                let expanded_popup_id = unique_codex_model_trigger(&window)
+                    .filter(|c| c.role == "AXPopUpButton" && c.expanded == Some(true))
+                    .map(|c| c.id);
                 if is_codex_model_popover_visible(&window) {
-                    return Ok((window.identity, true));
+                    return Ok((window.identity, true, expanded_popup_id));
                 }
                 let observable_popup_id = unique_codex_model_trigger(&window)
                     .filter(|c| c.role == "AXPopUpButton" && c.expanded == Some(false))
@@ -2348,18 +2590,26 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
                     .send_window_key(&window.identity, 0x2E, &ctrl_shift)
                     .is_ok()
                 {
-                    let confirmed = if let Some(trigger_id) = observable_popup_id {
-                        poll_optional_popup_expansion(
+                    let (confirmed, tracked_trigger) = if let Some(trigger_id) = observable_popup_id
+                    {
+                        if poll_optional_popup_expansion(
                             provider,
                             &window.identity,
                             trigger_id,
                             Duration::from_millis(60),
-                        ) || read(provider, &window.identity)
-                            .is_ok_and(|updated| is_codex_model_popover_visible(&updated))
+                        ) {
+                            (true, Some(trigger_id))
+                        } else {
+                            (
+                                read(provider, &window.identity)
+                                    .is_ok_and(|updated| is_codex_model_popover_visible(&updated)),
+                                None,
+                            )
+                        }
                     } else {
-                        false
+                        (false, None)
                     };
-                    return Ok((window.identity, confirmed));
+                    return Ok((window.identity, confirmed, tracked_trigger));
                 }
                 let trigger = unique_codex_model_trigger(&window)
                     .ok_or_else(|| blocked("model_picker_control_unavailable"))?;
@@ -2367,7 +2617,7 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
                 let was_collapsed_popup =
                     trigger.role == "AXPopUpButton" && trigger.expanded == Some(false);
                 provider.press(&window.identity, trigger_id)?;
-                let mut confirmed = if was_collapsed_popup {
+                let popup_expanded = if was_collapsed_popup {
                     poll_optional_popup_expansion(
                         provider,
                         &window.identity,
@@ -2377,6 +2627,7 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
                 } else {
                     false
                 };
+                let mut confirmed = popup_expanded;
                 if let Ok(updated) = read(provider, &window.identity) {
                     if is_codex_model_popover_visible(&updated) {
                         confirmed = true;
@@ -2395,7 +2646,11 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
                         let _ = provider.press(&window.identity, item.id);
                     }
                 }
-                Ok((window.identity, confirmed))
+                Ok((
+                    window.identity,
+                    confirmed,
+                    popup_expanded.then_some(trigger_id),
+                ))
             }
             ManagedAdapter::Dsh => {
                 provider.activate_window(&window.identity)?;
@@ -2403,6 +2658,7 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
                     select_unique_model_trigger(&window, is_dsh_model_picker_trigger)?
                 {
                     let trigger_id = trigger.id;
+                    let is_popup = trigger.role == "AXPopUpButton";
                     let initial_expanded = trigger.expanded;
                     let confirmed = if initial_expanded == Some(true) {
                         true
@@ -2419,7 +2675,7 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
                             false
                         }
                     };
-                    return Ok((window.identity, confirmed));
+                    return Ok((window.identity, confirmed, is_popup.then_some(trigger_id)));
                 }
                 let cmd = vec!["command".to_string()];
                 if let Ok(control) =
@@ -2429,7 +2685,7 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
                 } else {
                     provider.send_window_key(&window.identity, 0x2C, &cmd)?;
                 }
-                Ok((window.identity, false))
+                Ok((window.identity, false, None))
             }
             ManagedAdapter::GrokBot => Err(blocked("model_picker_control_unavailable")),
         }
@@ -2444,19 +2700,46 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
             .provider
             .lock()
             .map_err(|_| blocked("ax_lock_poisoned"))?;
-        let window = capture(
-            &mut *provider,
-            adapter,
-            CaptureScope::WindowKey,
-            InteractiveBringToFront,
-        )?;
-        let (target_identity, ax_open_confirmed) =
+        let composer_window = match adapter {
+            ManagedAdapter::Antigravity => provider
+                .try_capture_focused_composer(adapter.bundle_id(), InteractiveBringToFront)?
+                .and_then(|(w, _)| {
+                    (validate_target(&w.identity, adapter.bundle_id()).is_ok()
+                        && matches!(
+                            select_unique_model_trigger(&w, ag::is_model_picker_trigger),
+                            Ok(Some(_))
+                        ))
+                    .then_some(w)
+                }),
+            ManagedAdapter::Dsh => provider
+                .try_capture_focused_composer(adapter.bundle_id(), InteractiveBringToFront)?
+                .and_then(|(w, _)| {
+                    (validate_target(&w.identity, adapter.bundle_id()).is_ok()
+                        && matches!(
+                            select_unique_model_trigger(&w, is_dsh_model_picker_trigger),
+                            Ok(Some(_))
+                        ))
+                    .then_some(w)
+                }),
+            ManagedAdapter::Codex | ManagedAdapter::GrokBot => None,
+        };
+        let window = match composer_window {
+            Some(window) => window,
+            None => capture(
+                &mut *provider,
+                adapter,
+                CaptureScope::WindowKey,
+                InteractiveBringToFront,
+            )?,
+        };
+        let (target_identity, ax_open_confirmed, trigger_id) =
             self.open_model_picker_in_window(&mut *provider, adapter, window)?;
         self.record_active_picker_target(
             ActivePickerKind::Model,
             adapter,
             &target_identity,
             ax_open_confirmed,
+            trigger_id,
         );
         Ok(())
     }
@@ -2470,6 +2753,28 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
             .provider
             .lock()
             .map_err(|_| blocked("ax_lock_poisoned"))?;
+        if let Some((target, trigger_id)) =
+            self.active_picker_trigger(ActivePickerKind::Model, adapter)
+        {
+            if let Ok(Some(control)) = provider.try_read_active_picker_trigger(
+                adapter.bundle_id(),
+                &target,
+                trigger_id,
+                InteractiveBringToFront,
+            ) {
+                if control.role == "AXPopUpButton" && control.expanded == Some(true) {
+                    provider.send_window_key(&target, key_code, &[])?;
+                    self.record_active_picker_target(
+                        ActivePickerKind::Model,
+                        adapter,
+                        &target,
+                        true,
+                        Some(trigger_id),
+                    );
+                    return Ok(());
+                }
+            }
+        }
         let window = capture(
             &mut *provider,
             adapter,
@@ -2484,11 +2789,36 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
             ObservedModelPickerPopupState::Closed => false,
             ObservedModelPickerPopupState::Unknown => prior_ax_confirmed.is_some(),
         };
-        let (target_identity, ax_open_confirmed) = if is_open {
+        let (target_identity, ax_open_confirmed, trigger_id) = if is_open {
+            let observed_trigger_id = if observed == ObservedModelPickerPopupState::Open {
+                match adapter {
+                    ManagedAdapter::Antigravity => {
+                        select_unique_model_trigger(&window, ag::is_model_picker_trigger)
+                            .ok()
+                            .flatten()
+                            .filter(|c| c.role == "AXPopUpButton" && c.expanded == Some(true))
+                            .map(|c| c.id)
+                    }
+                    ManagedAdapter::Dsh => {
+                        select_unique_model_trigger(&window, is_dsh_model_picker_trigger)
+                            .ok()
+                            .flatten()
+                            .filter(|c| c.role == "AXPopUpButton" && c.expanded == Some(true))
+                            .map(|c| c.id)
+                    }
+                    ManagedAdapter::Codex => unique_codex_model_trigger(&window)
+                        .filter(|c| c.role == "AXPopUpButton" && c.expanded == Some(true))
+                        .map(|c| c.id),
+                    ManagedAdapter::GrokBot => None,
+                }
+            } else {
+                None
+            };
             (
                 window.identity,
                 observed == ObservedModelPickerPopupState::Open
                     || prior_ax_confirmed.unwrap_or(false),
+                observed_trigger_id,
             )
         } else {
             self.open_model_picker_in_window(&mut *provider, adapter, window)?
@@ -2499,6 +2829,7 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
             adapter,
             &target_identity,
             ax_open_confirmed,
+            trigger_id,
         );
         Ok(())
     }
@@ -2512,6 +2843,22 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
             .provider
             .lock()
             .map_err(|_| blocked("ax_lock_poisoned"))?;
+        if let Some((target, trigger_id)) =
+            self.active_picker_trigger(ActivePickerKind::Model, adapter)
+        {
+            if let Ok(Some(control)) = provider.try_read_active_picker_trigger(
+                adapter.bundle_id(),
+                &target,
+                trigger_id,
+                InteractiveBringToFront,
+            ) {
+                if control.role == "AXPopUpButton" && control.expanded == Some(true) {
+                    self.clear_active_picker_target();
+                    provider.send_window_key(&target, 0x24, &[])?;
+                    return Ok(ModelPickerConfirmResult::Confirmed);
+                }
+            }
+        }
         let window = capture(
             &mut *provider,
             adapter,
@@ -2546,7 +2893,7 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
             CaptureScope::WindowKey,
             InteractiveBringToFront,
         )?;
-        let (target_identity, ax_open_confirmed, mode) =
+        let (target_identity, ax_open_confirmed, trigger_id, mode) =
             self.open_subagent_picker_in_window(&mut *provider, adapter, window)?;
         match mode {
             SubagentOpenResult::PopupOpened => {
@@ -2555,6 +2902,7 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
                     adapter,
                     &target_identity,
                     ax_open_confirmed,
+                    trigger_id,
                 );
             }
             SubagentOpenResult::OpenedDirectly => {
@@ -2573,13 +2921,35 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
             .provider
             .lock()
             .map_err(|_| blocked("ax_lock_poisoned"))?;
+        if let Some((target, trigger_id)) =
+            self.active_picker_trigger(ActivePickerKind::Subagent, adapter)
+        {
+            if let Ok(Some(control)) = provider.try_read_active_picker_trigger(
+                adapter.bundle_id(),
+                &target,
+                trigger_id,
+                InteractiveBringToFront,
+            ) {
+                if control.role == "AXPopUpButton" && control.expanded == Some(true) {
+                    provider.send_window_key(&target, key_code, &[])?;
+                    self.record_active_picker_target(
+                        ActivePickerKind::Subagent,
+                        adapter,
+                        &target,
+                        true,
+                        Some(trigger_id),
+                    );
+                    return Ok(());
+                }
+            }
+        }
         let window = capture(
             &mut *provider,
             adapter,
             CaptureScope::WindowKey,
             InteractiveBringToFront,
         )?;
-        let mut resolved_identity = window.identity.clone();
+        let mut resolved_window = window.clone();
         let mut prior_ax_confirmed =
             self.active_picker_state(ActivePickerKind::Subagent, adapter, &window.identity);
         let mut observed = observe_subagent_picker_popup_state(&window, adapter);
@@ -2597,7 +2967,7 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
                     &full_window.identity,
                 );
                 if full_observed != ObservedModelPickerPopupState::Unknown || full_prior.is_some() {
-                    resolved_identity = full_window.identity;
+                    resolved_window = full_window;
                     observed = full_observed;
                     prior_ax_confirmed = full_prior;
                 }
@@ -2608,20 +2978,34 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
             ObservedModelPickerPopupState::Closed => false,
             ObservedModelPickerPopupState::Unknown => prior_ax_confirmed.is_some(),
         };
-        let (target_identity, ax_open_confirmed) = if is_open {
+        let (target_identity, ax_open_confirmed, trigger_id) = if is_open {
+            let observed_trigger_id = if observed == ObservedModelPickerPopupState::Open {
+                let matcher: fn(&str) -> bool = match adapter {
+                    ManagedAdapter::Antigravity => ag::is_subagent_popup_trigger,
+                    ManagedAdapter::Dsh => is_dsh_subagent_picker_trigger,
+                    ManagedAdapter::Codex => is_codex_subagent_picker_trigger,
+                    ManagedAdapter::GrokBot => |_| false,
+                };
+                select_latest_subagent_trigger(&resolved_window, matcher, None)
+                    .filter(|c| c.role == "AXPopUpButton" && c.expanded == Some(true))
+                    .map(|c| c.id)
+            } else {
+                None
+            };
             (
-                resolved_identity,
+                resolved_window.identity,
                 observed == ObservedModelPickerPopupState::Open
                     || prior_ax_confirmed.unwrap_or(false),
+                observed_trigger_id,
             )
         } else {
-            let (id, confirmed, mode) =
+            let (id, confirmed, trigger_id, mode) =
                 self.open_subagent_picker_in_window(&mut *provider, adapter, window)?;
             if mode == SubagentOpenResult::OpenedDirectly {
                 self.clear_active_picker_target();
                 return Ok(());
             }
-            (id, confirmed)
+            (id, confirmed, trigger_id)
         };
         provider.send_window_key(&target_identity, key_code, &[])?;
         self.record_active_picker_target(
@@ -2629,6 +3013,7 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
             adapter,
             &target_identity,
             ax_open_confirmed,
+            trigger_id,
         );
         Ok(())
     }
@@ -2645,6 +3030,22 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
             .provider
             .lock()
             .map_err(|_| blocked("ax_lock_poisoned"))?;
+        if let Some((target, trigger_id)) =
+            self.active_picker_trigger(ActivePickerKind::Subagent, adapter)
+        {
+            if let Ok(Some(control)) = provider.try_read_active_picker_trigger(
+                adapter.bundle_id(),
+                &target,
+                trigger_id,
+                InteractiveBringToFront,
+            ) {
+                if control.role == "AXPopUpButton" && control.expanded == Some(true) {
+                    self.clear_active_picker_target();
+                    provider.send_window_key(&target, 0x24, &[])?;
+                    return Ok(ModelPickerConfirmResult::Confirmed);
+                }
+            }
+        }
         let window = capture(
             &mut *provider,
             adapter,
@@ -2701,36 +3102,78 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
             .provider
             .lock()
             .map_err(|_| blocked("ax_lock_poisoned"))?;
-        let window = capture(
-            &mut *provider,
-            adapter,
-            CaptureScope::WindowKey,
-            InteractiveBringToFront,
-        )?;
+        if matches!(key_code, 0x7B | 0x7C) {
+            if let Some((target, trigger_id)) =
+                self.active_picker_trigger(ActivePickerKind::Model, adapter)
+            {
+                if let Ok(Some(control)) = provider.try_read_active_picker_trigger(
+                    adapter.bundle_id(),
+                    &target,
+                    trigger_id,
+                    InteractiveBringToFront,
+                ) {
+                    if control.role == "AXPopUpButton" && control.expanded == Some(true) {
+                        provider.send_window_key(&target, key_code, &[])?;
+                        self.refresh_active_picker_target(
+                            ActivePickerKind::Model,
+                            adapter,
+                            &target,
+                        );
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        let identity =
+            provider.capture_window_identity(adapter.bundle_id(), InteractiveBringToFront)?;
+        validate_target(&identity, adapter.bundle_id())?;
         if key_code == 0x35 {
             self.clear_active_picker_target();
         } else if matches!(key_code, 0x7B | 0x7C) {
-            if let Some(ax_open_confirmed) =
-                self.active_picker_state(ActivePickerKind::Model, adapter, &window.identity)
-            {
-                self.record_active_picker_target(
-                    ActivePickerKind::Model,
-                    adapter,
-                    &window.identity,
-                    ax_open_confirmed,
-                );
-            }
+            self.refresh_active_picker_target(ActivePickerKind::Model, adapter, &identity);
         }
-        provider.send_window_key(&window.identity, key_code, &[])
+        provider.send_window_key(&identity, key_code, &[])
     }
 
     pub fn codex_reasoning(&self, action: CodexReasoningAction) -> Result<(), String> {
-        let prior_owned_by_us = self.begin_codex_reasoning_turn();
+        let (prior_owned_by_us, cached_popover) = self.begin_codex_reasoning_turn_with_popover();
         let adapter = ManagedAdapter::Codex;
         let mut provider = self
             .provider
             .lock()
             .map_err(|_| blocked("ax_lock_poisoned"))?;
+        if matches!(
+            action,
+            CodexReasoningAction::DecreaseEffort | CodexReasoningAction::IncreaseEffort
+        ) {
+            if let Some((target, item_id)) = cached_popover {
+                if let Ok(Some(control)) = provider.try_read_active_picker_trigger(
+                    adapter.bundle_id(),
+                    &target,
+                    item_id,
+                    InteractiveBringToFront,
+                ) {
+                    if control.role == "AXMenuItem" && is_codex_popover_menu_item(&control.label) {
+                        let key_code = match action {
+                            CodexReasoningAction::DecreaseEffort => 0x7B,
+                            CodexReasoningAction::IncreaseEffort => 0x7C,
+                            _ => unreachable!(),
+                        };
+                        if let Err(e) = provider.send_window_key(&target, key_code, &[]) {
+                            if prior_owned_by_us {
+                                let _ = provider.send_window_key(&target, 0x35, &[]);
+                                self.set_codex_popover_owned(false);
+                            }
+                            return Err(e);
+                        }
+                        if prior_owned_by_us {
+                            self.schedule_auto_dismiss(&target);
+                        }
+                        return Ok(());
+                    }
+                }
+            }
+        }
         let mut window = capture(
             &mut *provider,
             adapter,
@@ -2738,11 +3181,13 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
             InteractiveBringToFront,
         )?;
 
-        let is_popover_visible = |w: &ManagedWindow| {
+        let popover_item_id = |w: &ManagedWindow| {
             w.controls
                 .iter()
-                .any(|c| c.role == "AXMenuItem" && is_codex_popover_menu_item(&c.label))
+                .find(|c| c.role == "AXMenuItem" && is_codex_popover_menu_item(&c.label))
+                .map(|c| c.id)
         };
+        let is_popover_visible = |w: &ManagedWindow| popover_item_id(w).is_some();
 
         let popover_owned = if !is_popover_visible(&window) {
             let mut explicit = Vec::new();
@@ -2789,6 +3234,7 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
         } else {
             prior_owned_by_us
         };
+        self.record_codex_popover_item(&window.identity, popover_item_id(&window));
 
         match action {
             CodexReasoningAction::DecreaseEffort | CodexReasoningAction::IncreaseEffort => {
@@ -2861,6 +3307,10 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
                     if cur_window.controls.iter().any(|c| {
                         c.role == "AXMenuItem" && c.label.trim().eq_ignore_ascii_case(target_label)
                     }) {
+                        self.record_codex_popover_item(
+                            &cur_window.identity,
+                            popover_item_id(&cur_window),
+                        );
                         flipped = true;
                         break;
                     }

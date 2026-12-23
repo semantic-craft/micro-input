@@ -2804,10 +2804,19 @@ fn normalize_ax_label_compact(raw: &str) -> String {
 }
 
 fn is_model_picker_popup_open(window: &ManagedWindow) -> bool {
-    window
-        .controls
-        .iter()
-        .any(|c| c.enabled && (c.role == "AXMenuItem" || c.expanded == Some(true)))
+    window.controls.iter().any(|c| {
+        if !c.enabled {
+            return false;
+        }
+        if c.role == "AXMenuItem" {
+            return !crate::antigravity_ax_labels::is_group_by_menu_item(&c.label)
+                && !crate::antigravity_ax_labels::is_group_by_status(&c.label)
+                && !crate::antigravity_ax_labels::is_group_by_project(&c.label);
+        }
+        c.role == "AXPopUpButton"
+            && c.expanded == Some(true)
+            && !crate::antigravity_ax_labels::is_customize_sidebar(&c.label)
+    })
 }
 
 fn lookup_unique_picker_item(window: &ManagedWindow, query: &str) -> AxItemLookup {
@@ -2897,11 +2906,7 @@ pub fn apply_model_via_ax_fallback<D: HostOsDriver, P: ManagedAxProvider>(
     }
 
     let mut window = provider
-        .capture(
-            request.bundle_id,
-            CaptureScope::WindowKey,
-            WindowActivationPolicy::PreserveFocus,
-        )
+        .capture_picker_menu(request.bundle_id, WindowActivationPolicy::PreserveFocus)
         .map_err(|_| "blocked:model_apply_ambiguous".to_string())?;
     if !window
         .identity
@@ -2925,8 +2930,14 @@ pub fn apply_model_via_ax_fallback<D: HostOsDriver, P: ManagedAxProvider>(
             .send_window_key(&window.identity, open_key, &open_mods)
             .map_err(|_| "blocked:model_apply_ambiguous".to_string())?;
         opened_here = true;
-        for _ in 0..MAX_AX_LOOKUP_POLLS {
-            if let Ok(updated) = provider.read(&window.identity) {
+        let retry_waits_ms = [0u64, 10, 20, 35];
+        for poll in 0..MAX_AX_LOOKUP_POLLS {
+            if let Some(&wait_ms) = retry_waits_ms.get(poll) {
+                if wait_ms > 0 {
+                    std::thread::sleep(Duration::from_millis(wait_ms));
+                }
+            }
+            if let Ok(updated) = provider.read_picker_menu(&window.identity) {
                 window = updated;
                 if is_model_picker_popup_open(&window)
                     || !matches!(
@@ -2953,14 +2964,17 @@ pub fn apply_model_via_ax_fallback<D: HostOsDriver, P: ManagedAxProvider>(
         .press(&window.identity, model_control_id)
         .map_err(|_| "blocked:model_apply_ambiguous".to_string())?;
 
+    let mut cached_after = None;
+    let mut effort_pressed = false;
     if let Some(effort) = request.effort.map(str::trim).filter(|e| !e.is_empty()) {
-        if let Ok(after_model) = provider.read(&window.identity) {
+        if let Ok(after_model) = provider.read_picker_menu(&window.identity) {
             if is_model_picker_popup_open(&after_model) {
                 match lookup_unique_picker_item(&after_model, effort) {
                     AxItemLookup::Unique(effort_id) => {
                         provider
                             .press(&window.identity, effort_id)
                             .map_err(|_| "blocked:model_apply_ambiguous".to_string())?;
+                        effort_pressed = true;
                     }
                     AxItemLookup::Ambiguous => {
                         if opened_here {
@@ -2968,21 +2982,28 @@ pub fn apply_model_via_ax_fallback<D: HostOsDriver, P: ManagedAxProvider>(
                         }
                         return Err("blocked:model_apply_ambiguous".into());
                     }
-                    AxItemLookup::Missing => {}
+                    AxItemLookup::Missing => {
+                        cached_after = Some(after_model);
+                    }
                 }
+            } else {
+                cached_after = Some(after_model);
             }
         }
     }
 
-    let mut after = provider
-        .read(&window.identity)
-        .map_err(|_| "blocked:model_apply_ambiguous".to_string())?;
+    let mut after = match cached_after {
+        Some(snapshot) if !effort_pressed => snapshot,
+        _ => provider
+            .read_picker_menu(&window.identity)
+            .map_err(|_| "blocked:model_apply_ambiguous".to_string())?,
+    };
     if is_model_picker_popup_open(&after) {
         provider
             .send_window_key(&window.identity, KEY_CODE_RETURN, &[])
             .map_err(|_| "blocked:model_apply_ambiguous".to_string())?;
         after = provider
-            .read(&window.identity)
+            .read_picker_menu(&window.identity)
             .map_err(|_| "blocked:model_apply_ambiguous".to_string())?;
         if is_model_picker_popup_open(&after) {
             return Err("blocked:model_apply_ambiguous".into());
@@ -3378,7 +3399,7 @@ impl<D: HostOsDriver, P: ManagedAxProvider + 'static> LiveHostActionExecutor<D, 
             Focus if managed => controls.focus_input(adapter),
             Focus => self.driver.open_application(bundle),
             NewConversation => {
-                self.driver.open_application(bundle)?;
+                ensure_frontmost_application(&self.driver, bundle)?;
                 controls.new_conversation_in_project(adapter)
             }
             SideQuestion => controls.open_side_question(adapter),
@@ -3396,7 +3417,7 @@ impl<D: HostOsDriver, P: ManagedAxProvider + 'static> LiveHostActionExecutor<D, 
             LiveVoice => controls.toggle_live_voice(adapter),
             Shortcut(key, modifiers) => self.agent_shortcut(adapter, key, &modifiers),
             PulseFn => {
-                let _ = self.driver.open_application(bundle);
+                let _ = ensure_frontmost_application(&self.driver, bundle);
                 self.pulse_apple_fn(profile_id, target)
             }
         }
@@ -3413,13 +3434,13 @@ impl<D: HostOsDriver, P: ManagedAxProvider + 'static> LiveHostActionExecutor<D, 
             let pid = if bundle == "com.openai.codex" && find_pid_for_bundle_id(bundle).is_some() {
                 crate::native_ax::activate_focused_codex_window()?
             } else {
-                self.driver.open_application(bundle)?;
+                ensure_frontmost_application(&self.driver, bundle)?;
                 find_pid_for_bundle_id(bundle)
                     .ok_or_else(|| "blocked:agent_process_not_found".to_string())?
             };
             return self.driver.post_shortcut_to_pid(pid, key, modifiers);
         }
-        self.driver.open_application(bundle)?;
+        ensure_frontmost_application(&self.driver, bundle)?;
         self.driver.post_key_shortcut(key, modifiers, true)?;
         self.driver.post_key_shortcut(key, modifiers, false)
     }
@@ -3760,7 +3781,7 @@ impl<D: HostOsDriver, P: ManagedAxProvider + 'static> LiveHostActionExecutor<D, 
                     };
                 }
                 if let Some(bundle_id) = target_bundle_id {
-                    if let Err(err) = self.driver.open_application(bundle_id) {
+                    if let Err(err) = ensure_frontmost_application(&self.driver, bundle_id) {
                         return make_receipt("failed", err);
                     }
                 }
@@ -3830,7 +3851,7 @@ impl<D: HostOsDriver, P: ManagedAxProvider + 'static> LiveHostActionExecutor<D, 
                     };
                 }
                 if let Some(bundle_id) = target_bundle_id {
-                    if let Err(err) = self.driver.open_application(bundle_id) {
+                    if let Err(err) = ensure_frontmost_application(&self.driver, bundle_id) {
                         return make_receipt("failed", err);
                     }
                 }
@@ -4096,12 +4117,26 @@ fn managed_error_outcome(error: &str) -> &'static str {
     }
 }
 
+fn ensure_frontmost_application<D: HostOsDriver + ?Sized>(
+    driver: &D,
+    bundle_id: &str,
+) -> Result<(), String> {
+    if !driver
+        .frontmost_bundle_id()
+        .is_some_and(|front| front.eq_ignore_ascii_case(bundle_id))
+    {
+        driver.open_application(bundle_id)?;
+    }
+    Ok(())
+}
+
 fn legacy_submit_agent_input<D: HostOsDriver + ?Sized>(
     driver: &D,
     adapter: &str,
     prompt: Option<&str>,
 ) -> Result<(), String> {
-    driver.open_application(
+    ensure_frontmost_application(
+        driver,
         bundle_id_for_adapter(adapter).ok_or("blocked:unsupported_agent_adapter")?,
     )?;
     let submit_modifiers = submit_modifiers_for_adapter(adapter);
@@ -4127,7 +4162,8 @@ fn legacy_insert_agent_prompt<D: HostOsDriver + ?Sized>(
     adapter: &str,
     prompt: &str,
 ) -> Result<(), String> {
-    driver.open_application(
+    ensure_frontmost_application(
+        driver,
         bundle_id_for_adapter(adapter).ok_or("blocked:unsupported_agent_adapter")?,
     )?;
     let snapshot = driver.snapshot_clipboard(MAX_CLIPBOARD_STASH_BYTES);

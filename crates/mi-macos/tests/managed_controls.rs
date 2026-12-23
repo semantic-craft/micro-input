@@ -10410,3 +10410,1577 @@ fn submit_with_prompt_uses_focused_composer_fast_path_without_full_capture_or_re
     assert_eq!(st.inserted, vec!["continue"]);
     assert_eq!(st.submits, 1);
 }
+
+#[test]
+fn open_side_question_reuses_initial_capture_without_extra_read() {
+    struct State {
+        identity: ManagedWindowIdentity,
+        controls: Vec<ManagedControl>,
+        reads: usize,
+        focuses: usize,
+    }
+    #[derive(Clone)]
+    struct FastSideQuestionProvider(Arc<Mutex<State>>);
+    impl ManagedAxProvider for FastSideQuestionProvider {
+        fn activate_window(&mut self, _: &ManagedWindowIdentity) -> Result<(), String> {
+            Ok(())
+        }
+        fn capture(
+            &mut self,
+            _: &str,
+            _: CaptureScope,
+            _: WindowActivationPolicy,
+        ) -> Result<ManagedWindow, String> {
+            let st = self.0.lock().unwrap();
+            Ok(ManagedWindow {
+                identity: st.identity.clone(),
+                controls: st.controls.clone(),
+            })
+        }
+        fn read(&mut self, _: &ManagedWindowIdentity) -> Result<ManagedWindow, String> {
+            let mut st = self.0.lock().unwrap();
+            st.reads += 1;
+            Ok(ManagedWindow {
+                identity: st.identity.clone(),
+                controls: st.controls.clone(),
+            })
+        }
+        fn read_control(
+            &mut self,
+            _: &ManagedWindowIdentity,
+            id: u64,
+        ) -> Result<ManagedControl, String> {
+            let st = self.0.lock().unwrap();
+            st.controls
+                .iter()
+                .find(|c| c.id == id)
+                .cloned()
+                .ok_or_else(|| "blocked:ax_control_removed".into())
+        }
+        fn press(&mut self, _: &ManagedWindowIdentity, _: u64) -> Result<(), String> {
+            Ok(())
+        }
+        fn focus(&mut self, _: &ManagedWindowIdentity, id: u64) -> Result<(), String> {
+            let mut st = self.0.lock().unwrap();
+            st.focuses += 1;
+            if let Some(c) = st.controls.iter_mut().find(|c| c.id == id) {
+                c.focused = true;
+            }
+            Ok(())
+        }
+        fn scroll(
+            &mut self,
+            _: &ManagedWindowIdentity,
+            _: &DialScrollRequest,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn shortcut(
+            &mut self,
+            _: &ManagedWindowIdentity,
+            _: u64,
+            _: u16,
+            _: &[String],
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn insert_text(
+            &mut self,
+            _: &ManagedWindowIdentity,
+            _: u64,
+            _: &str,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn submit(&mut self, _: &ManagedWindowIdentity, _: u64) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    let provider = FastSideQuestionProvider(Arc::new(Mutex::new(State {
+        identity: ManagedWindowIdentity {
+            bundle_id: "com.google.antigravity".into(),
+            pid: 7001,
+            window_id: 1,
+            scope_id: 0,
+            title: "Antigravity".into(),
+        },
+        controls: vec![ManagedControl {
+            id: 42,
+            role: "AXTextArea".into(),
+            label: "Side Question Input".into(),
+            enabled: true,
+            pressable: false,
+            editable: true,
+            focused: false,
+            expanded: None,
+        }],
+        reads: 0,
+        focuses: 0,
+    })));
+    let controls =
+        ManagedAxControls::with_readback_timeout(provider.clone(), Duration::from_millis(120));
+    controls.open_side_question("antigravity").unwrap();
+    let st = provider.0.lock().unwrap();
+    assert_eq!(st.focuses, 1);
+    assert_eq!(
+        st.reads, 0,
+        "open_side_question must reuse initial capture without an immediate full read()"
+    );
+}
+
+#[test]
+fn archive_sidebar_scroll_and_model_picker_keys_skip_full_window_crawls() {
+    #[derive(Default)]
+    struct State {
+        captures: Vec<CaptureScope>,
+        identity_captures: usize,
+        try_identity_captures: usize,
+        archives: usize,
+        sidebar_steps: Vec<SidebarStepDirection>,
+        window_keys: Vec<u16>,
+    }
+    #[derive(Clone, Default)]
+    struct FastIdentityProvider(Arc<Mutex<State>>);
+    impl FastIdentityProvider {
+        fn identity(bundle_id: &str) -> ManagedWindowIdentity {
+            ManagedWindowIdentity {
+                bundle_id: bundle_id.into(),
+                pid: 7002,
+                window_id: 3,
+                scope_id: 0,
+                title: "Antigravity".into(),
+            }
+        }
+    }
+    impl ManagedAxProvider for FastIdentityProvider {
+        fn activate_window(&mut self, _: &ManagedWindowIdentity) -> Result<(), String> {
+            Ok(())
+        }
+        fn capture(
+            &mut self,
+            bundle_id: &str,
+            scope: CaptureScope,
+            _: WindowActivationPolicy,
+        ) -> Result<ManagedWindow, String> {
+            self.0.lock().unwrap().captures.push(scope);
+            Ok(ManagedWindow {
+                identity: Self::identity(bundle_id),
+                controls: vec![],
+            })
+        }
+        fn capture_window_identity(
+            &mut self,
+            bundle_id: &str,
+            _: WindowActivationPolicy,
+        ) -> Result<ManagedWindowIdentity, String> {
+            self.0.lock().unwrap().identity_captures += 1;
+            Ok(Self::identity(bundle_id))
+        }
+        fn try_capture_window_identity(
+            &mut self,
+            bundle_id: &str,
+            _: WindowActivationPolicy,
+        ) -> Result<Option<ManagedWindowIdentity>, String> {
+            self.0.lock().unwrap().try_identity_captures += 1;
+            Ok(Some(Self::identity(bundle_id)))
+        }
+        fn read(&mut self, target: &ManagedWindowIdentity) -> Result<ManagedWindow, String> {
+            Ok(ManagedWindow {
+                identity: target.clone(),
+                controls: vec![],
+            })
+        }
+        fn press(&mut self, _: &ManagedWindowIdentity, _: u64) -> Result<(), String> {
+            Ok(())
+        }
+        fn focus(&mut self, _: &ManagedWindowIdentity, _: u64) -> Result<(), String> {
+            Ok(())
+        }
+        fn scroll(
+            &mut self,
+            _: &ManagedWindowIdentity,
+            _: &DialScrollRequest,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn shortcut(
+            &mut self,
+            _: &ManagedWindowIdentity,
+            _: u64,
+            _: u16,
+            _: &[String],
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn insert_text(
+            &mut self,
+            _: &ManagedWindowIdentity,
+            _: u64,
+            _: &str,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn submit(&mut self, _: &ManagedWindowIdentity, _: u64) -> Result<(), String> {
+            Ok(())
+        }
+        fn send_window_key(
+            &mut self,
+            _: &ManagedWindowIdentity,
+            key_code: u16,
+            _: &[String],
+        ) -> Result<(), String> {
+            self.0.lock().unwrap().window_keys.push(key_code);
+            Ok(())
+        }
+        fn archive_conversation(&mut self, _: &ManagedWindowIdentity) -> Result<(), String> {
+            self.0.lock().unwrap().archives += 1;
+            Ok(())
+        }
+        fn step_sidebar_conversation(
+            &mut self,
+            _: &ManagedWindowIdentity,
+            direction: SidebarStepDirection,
+        ) -> Result<(), String> {
+            self.0.lock().unwrap().sidebar_steps.push(direction);
+            Ok(())
+        }
+    }
+
+    let provider = FastIdentityProvider::default();
+    let controls = ManagedAxControls::new(provider.clone());
+    controls.archive_conversation("antigravity").unwrap();
+    controls
+        .scroll(&DialScrollRequest {
+            target_bundle_id: "com.google.antigravity".into(),
+            delta_lines: -3,
+            sidebar: true,
+            jump_to_bottom: false,
+        })
+        .unwrap();
+    controls.send_model_picker_key("antigravity", 0x7E).unwrap();
+    controls.send_model_picker_key("antigravity", 0x35).unwrap();
+
+    let st = provider.0.lock().unwrap();
+    assert!(
+        st.captures.is_empty(),
+        "archive, sidebar scroll, and direct window keys must perform 0 tree crawls, got {:?}",
+        st.captures
+    );
+    assert_eq!(st.try_identity_captures, 2);
+    assert_eq!(st.identity_captures, 2);
+    assert_eq!(st.archives, 1);
+    assert_eq!(st.sidebar_steps, vec![SidebarStepDirection::Previous]);
+    assert_eq!(st.window_keys, vec![0x7E, 0x35]);
+}
+
+#[test]
+fn picker_composer_and_active_trigger_fast_paths_bypass_full_window_crawls() {
+    struct State {
+        identity: ManagedWindowIdentity,
+        model_trigger: ManagedControl,
+        subagent_trigger: ManagedControl,
+        include_model_in_composer: bool,
+        captures: Vec<CaptureScope>,
+        composer_captures: usize,
+        trigger_fast_reads: usize,
+        window_keys: Vec<u16>,
+    }
+    #[derive(Clone)]
+    struct FastPickerProvider(Arc<Mutex<State>>);
+    impl ManagedAxProvider for FastPickerProvider {
+        fn activate_window(&mut self, _: &ManagedWindowIdentity) -> Result<(), String> {
+            Ok(())
+        }
+        fn capture(
+            &mut self,
+            _: &str,
+            scope: CaptureScope,
+            _: WindowActivationPolicy,
+        ) -> Result<ManagedWindow, String> {
+            let mut st = self.0.lock().unwrap();
+            st.captures.push(scope);
+            Ok(ManagedWindow {
+                identity: st.identity.clone(),
+                controls: vec![st.model_trigger.clone(), st.subagent_trigger.clone()],
+            })
+        }
+        fn capture_window_identity(
+            &mut self,
+            _: &str,
+            _: WindowActivationPolicy,
+        ) -> Result<ManagedWindowIdentity, String> {
+            Ok(self.0.lock().unwrap().identity.clone())
+        }
+        fn try_capture_focused_composer(
+            &mut self,
+            _: &str,
+            _: WindowActivationPolicy,
+        ) -> Result<Option<(ManagedWindow, u64)>, String> {
+            let mut st = self.0.lock().unwrap();
+            st.composer_captures += 1;
+            let mut controls = vec![ManagedControl {
+                id: 1,
+                role: "AXTextArea".into(),
+                label: String::new(),
+                enabled: true,
+                pressable: false,
+                editable: true,
+                focused: true,
+                expanded: None,
+            }];
+            if st.include_model_in_composer {
+                controls.push(st.model_trigger.clone());
+            }
+            Ok(Some((
+                ManagedWindow {
+                    identity: st.identity.clone(),
+                    controls,
+                },
+                1,
+            )))
+        }
+        fn try_read_active_picker_trigger(
+            &mut self,
+            _: &str,
+            _: &ManagedWindowIdentity,
+            trigger_id: u64,
+            _: WindowActivationPolicy,
+        ) -> Result<Option<ManagedControl>, String> {
+            let mut st = self.0.lock().unwrap();
+            st.trigger_fast_reads += 1;
+            if trigger_id == st.model_trigger.id {
+                Ok(Some(st.model_trigger.clone()))
+            } else if trigger_id == st.subagent_trigger.id {
+                Ok(Some(st.subagent_trigger.clone()))
+            } else {
+                Ok(None)
+            }
+        }
+        fn read(&mut self, _: &ManagedWindowIdentity) -> Result<ManagedWindow, String> {
+            let st = self.0.lock().unwrap();
+            Ok(ManagedWindow {
+                identity: st.identity.clone(),
+                controls: vec![st.model_trigger.clone(), st.subagent_trigger.clone()],
+            })
+        }
+        fn read_control(
+            &mut self,
+            _: &ManagedWindowIdentity,
+            id: u64,
+        ) -> Result<ManagedControl, String> {
+            let st = self.0.lock().unwrap();
+            if id == st.model_trigger.id {
+                Ok(st.model_trigger.clone())
+            } else if id == st.subagent_trigger.id {
+                Ok(st.subagent_trigger.clone())
+            } else {
+                Err("blocked:ax_control_removed".into())
+            }
+        }
+        fn press(&mut self, _: &ManagedWindowIdentity, id: u64) -> Result<(), String> {
+            let mut st = self.0.lock().unwrap();
+            if id == st.model_trigger.id {
+                st.model_trigger.expanded = Some(true);
+            } else if id == st.subagent_trigger.id {
+                st.subagent_trigger.expanded = Some(true);
+            }
+            Ok(())
+        }
+        fn focus(&mut self, _: &ManagedWindowIdentity, _: u64) -> Result<(), String> {
+            Ok(())
+        }
+        fn scroll(
+            &mut self,
+            _: &ManagedWindowIdentity,
+            _: &DialScrollRequest,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn shortcut(
+            &mut self,
+            _: &ManagedWindowIdentity,
+            _: u64,
+            _: u16,
+            _: &[String],
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn insert_text(
+            &mut self,
+            _: &ManagedWindowIdentity,
+            _: u64,
+            _: &str,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn submit(&mut self, _: &ManagedWindowIdentity, _: u64) -> Result<(), String> {
+            Ok(())
+        }
+        fn send_window_key(
+            &mut self,
+            _: &ManagedWindowIdentity,
+            key_code: u16,
+            _: &[String],
+        ) -> Result<(), String> {
+            self.0.lock().unwrap().window_keys.push(key_code);
+            Ok(())
+        }
+    }
+
+    let provider = FastPickerProvider(Arc::new(Mutex::new(State {
+        identity: ManagedWindowIdentity {
+            bundle_id: "com.google.antigravity".into(),
+            pid: 7003,
+            window_id: 4,
+            scope_id: 0,
+            title: "Antigravity".into(),
+        },
+        model_trigger: ManagedControl {
+            id: 20,
+            role: "AXPopUpButton".into(),
+            label: "Select model: Gemini 2.5 Pro".into(),
+            enabled: true,
+            pressable: true,
+            editable: false,
+            focused: false,
+            expanded: Some(false),
+        },
+        subagent_trigger: ManagedControl {
+            id: 30,
+            role: "AXPopUpButton".into(),
+            label: "Subagents (2)".into(),
+            enabled: true,
+            pressable: true,
+            editable: false,
+            focused: false,
+            expanded: Some(false),
+        },
+        include_model_in_composer: true,
+        captures: Vec::new(),
+        composer_captures: 0,
+        trigger_fast_reads: 0,
+        window_keys: Vec::new(),
+    })));
+    let controls = ManagedAxControls::new(provider.clone());
+
+    // 1. open_model_picker -> effort key -> step -> confirm: ZERO full captures!
+    controls.open_model_picker("antigravity").unwrap();
+    controls.send_model_picker_key("antigravity", 0x7C).unwrap();
+    controls.step_model_picker("antigravity", 0x7D).unwrap();
+    assert_eq!(
+        controls.confirm_model_picker("antigravity").unwrap(),
+        ModelPickerConfirmResult::Confirmed
+    );
+    {
+        let st = provider.0.lock().unwrap();
+        assert_eq!(st.composer_captures, 1);
+        assert!(
+            st.captures.is_empty(),
+            "open/effort/step/confirm with active trigger must do 0 full captures, got {:?}",
+            st.captures
+        );
+        assert_eq!(st.trigger_fast_reads, 3);
+        assert_eq!(st.window_keys, vec![0x7C, 0x7D, 0x24]);
+    }
+
+    // 2. If user closed popup externally (expanded == false), confirm falls back cleanly.
+    provider.0.lock().unwrap().model_trigger.expanded = Some(false);
+    controls.open_model_picker("antigravity").unwrap();
+    provider.0.lock().unwrap().model_trigger.expanded = Some(false);
+    assert_eq!(
+        controls.confirm_model_picker("antigravity").unwrap(),
+        ModelPickerConfirmResult::PopupAlreadyClosed
+    );
+    assert_eq!(provider.0.lock().unwrap().captures.len(), 1);
+
+    // 3. Subagent picker step + confirm also hit try_read_active_picker_trigger with 0 extra captures.
+    provider.0.lock().unwrap().captures.clear();
+    provider.0.lock().unwrap().trigger_fast_reads = 0;
+    assert_eq!(
+        controls.open_subagent_picker("antigravity").unwrap(),
+        SubagentOpenResult::PopupOpened
+    );
+    controls.step_subagent_picker("antigravity", 0x7D).unwrap();
+    assert_eq!(
+        controls.confirm_subagent_picker("antigravity").unwrap(),
+        ModelPickerConfirmResult::Confirmed
+    );
+    {
+        let st = provider.0.lock().unwrap();
+        assert_eq!(st.captures, vec![CaptureScope::WindowKey]);
+        assert_eq!(st.trigger_fast_reads, 2);
+    }
+}
+
+#[test]
+fn open_subagent_picker_skips_duplicate_full_window_capture_when_scope_is_already_full() {
+    #[derive(Default)]
+    struct State {
+        scope_id: u64,
+        captures: Vec<CaptureScope>,
+        pressed: Vec<u64>,
+    }
+    #[derive(Clone, Default)]
+    struct ScopeProvider(Arc<Mutex<State>>);
+    impl ManagedAxProvider for ScopeProvider {
+        fn activate_window(&mut self, _: &ManagedWindowIdentity) -> Result<(), String> {
+            Ok(())
+        }
+        fn capture(
+            &mut self,
+            bundle_id: &str,
+            scope: CaptureScope,
+            _: WindowActivationPolicy,
+        ) -> Result<ManagedWindow, String> {
+            let mut st = self.0.lock().unwrap();
+            st.captures.push(scope);
+            let controls = if scope == CaptureScope::FullWindow || st.scope_id == 0 {
+                vec![ManagedControl {
+                    id: 88,
+                    role: "AXButton".into(),
+                    label: "Open Subagent: Worker".into(),
+                    enabled: true,
+                    pressable: true,
+                    editable: false,
+                    focused: false,
+                    expanded: None,
+                }]
+            } else {
+                vec![]
+            };
+            Ok(ManagedWindow {
+                identity: ManagedWindowIdentity {
+                    bundle_id: bundle_id.into(),
+                    pid: 7004,
+                    window_id: 5,
+                    scope_id: if scope == CaptureScope::FullWindow {
+                        0
+                    } else {
+                        st.scope_id
+                    },
+                    title: "Antigravity".into(),
+                },
+                controls,
+            })
+        }
+        fn read(&mut self, target: &ManagedWindowIdentity) -> Result<ManagedWindow, String> {
+            Ok(ManagedWindow {
+                identity: target.clone(),
+                controls: vec![],
+            })
+        }
+        fn press(&mut self, _: &ManagedWindowIdentity, id: u64) -> Result<(), String> {
+            self.0.lock().unwrap().pressed.push(id);
+            Ok(())
+        }
+        fn focus(&mut self, _: &ManagedWindowIdentity, _: u64) -> Result<(), String> {
+            Ok(())
+        }
+        fn scroll(
+            &mut self,
+            _: &ManagedWindowIdentity,
+            _: &DialScrollRequest,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn shortcut(
+            &mut self,
+            _: &ManagedWindowIdentity,
+            _: u64,
+            _: u16,
+            _: &[String],
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn insert_text(
+            &mut self,
+            _: &ManagedWindowIdentity,
+            _: u64,
+            _: &str,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn submit(&mut self, _: &ManagedWindowIdentity, _: u64) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    // Full-window scope (scope_id == 0): only 1 capture, no redundant FullWindow re-capture.
+    let full_scope = ScopeProvider(Arc::new(Mutex::new(State {
+        scope_id: 0,
+        ..Default::default()
+    })));
+    let controls = ManagedAxControls::new(full_scope.clone());
+    assert_eq!(
+        controls.open_subagent_picker("antigravity").unwrap(),
+        SubagentOpenResult::OpenedDirectly
+    );
+    assert_eq!(
+        full_scope.0.lock().unwrap().captures,
+        vec![CaptureScope::WindowKey]
+    );
+    assert_eq!(full_scope.0.lock().unwrap().pressed, vec![88]);
+
+    // Pane-scoped (scope_id == 7): still widens to FullWindow.
+    let pane_scope = ScopeProvider(Arc::new(Mutex::new(State {
+        scope_id: 7,
+        ..Default::default()
+    })));
+    let pane_controls = ManagedAxControls::new(pane_scope.clone());
+    assert_eq!(
+        pane_controls.open_subagent_picker("antigravity").unwrap(),
+        SubagentOpenResult::OpenedDirectly
+    );
+    assert_eq!(
+        pane_scope.0.lock().unwrap().captures,
+        vec![CaptureScope::WindowKey, CaptureScope::FullWindow]
+    );
+    assert_eq!(pane_scope.0.lock().unwrap().pressed, vec![88]);
+}
+
+#[test]
+fn fast_scroll_propagates_unconfirmed_without_double_scroll_and_jump_bypasses_fast_path() {
+    struct State {
+        fast_result: Option<Result<(), String>>,
+        fast_calls: usize,
+        captures: usize,
+        scrolls: usize,
+    }
+    #[derive(Clone)]
+    struct FastScrollProvider(Arc<Mutex<State>>);
+    impl ManagedAxProvider for FastScrollProvider {
+        fn activate_window(&mut self, _: &ManagedWindowIdentity) -> Result<(), String> {
+            Ok(())
+        }
+        fn capture(
+            &mut self,
+            bundle_id: &str,
+            _: CaptureScope,
+            _: WindowActivationPolicy,
+        ) -> Result<ManagedWindow, String> {
+            self.0.lock().unwrap().captures += 1;
+            Ok(ManagedWindow {
+                identity: ManagedWindowIdentity {
+                    bundle_id: bundle_id.into(),
+                    pid: 7005,
+                    window_id: 6,
+                    scope_id: 0,
+                    title: "Antigravity".into(),
+                },
+                controls: vec![ManagedControl {
+                    id: 1,
+                    role: "AXTextArea".into(),
+                    label: String::new(),
+                    enabled: true,
+                    pressable: false,
+                    editable: true,
+                    focused: true,
+                    expanded: None,
+                }],
+            })
+        }
+        fn try_fast_scroll(
+            &mut self,
+            _: &str,
+            _: &DialScrollRequest,
+            _: WindowActivationPolicy,
+        ) -> Option<Result<(), String>> {
+            let mut st = self.0.lock().unwrap();
+            st.fast_calls += 1;
+            st.fast_result.clone()
+        }
+        fn read(&mut self, target: &ManagedWindowIdentity) -> Result<ManagedWindow, String> {
+            Ok(ManagedWindow {
+                identity: target.clone(),
+                controls: vec![ManagedControl {
+                    id: 1,
+                    role: "AXTextArea".into(),
+                    label: String::new(),
+                    enabled: true,
+                    pressable: false,
+                    editable: true,
+                    focused: true,
+                    expanded: None,
+                }],
+            })
+        }
+        fn press(&mut self, _: &ManagedWindowIdentity, _: u64) -> Result<(), String> {
+            Ok(())
+        }
+        fn focus(&mut self, _: &ManagedWindowIdentity, _: u64) -> Result<(), String> {
+            Ok(())
+        }
+        fn scroll(
+            &mut self,
+            _: &ManagedWindowIdentity,
+            _: &DialScrollRequest,
+        ) -> Result<(), String> {
+            self.0.lock().unwrap().scrolls += 1;
+            Ok(())
+        }
+        fn shortcut(
+            &mut self,
+            _: &ManagedWindowIdentity,
+            _: u64,
+            _: u16,
+            _: &[String],
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn insert_text(
+            &mut self,
+            _: &ManagedWindowIdentity,
+            _: u64,
+            _: &str,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn submit(&mut self, _: &ManagedWindowIdentity, _: u64) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    let provider = FastScrollProvider(Arc::new(Mutex::new(State {
+        fast_result: Some(Err("unconfirmed:scroll_dispatched".into())),
+        fast_calls: 0,
+        captures: 0,
+        scrolls: 0,
+    })));
+    let controls = ManagedAxControls::new(provider.clone());
+    let err = controls
+        .scroll(&DialScrollRequest {
+            target_bundle_id: "com.google.antigravity".into(),
+            delta_lines: 4,
+            sidebar: false,
+            jump_to_bottom: false,
+        })
+        .unwrap_err();
+    assert_eq!(err, "unconfirmed:scroll_dispatched");
+    {
+        let st = provider.0.lock().unwrap();
+        assert_eq!(st.fast_calls, 1);
+        assert_eq!(
+            st.captures, 0,
+            "unconfirmed:scroll_dispatched must NOT fall back and double-scroll"
+        );
+        assert_eq!(st.scrolls, 0);
+    }
+
+    // jump_to_bottom must bypass try_fast_scroll.
+    controls
+        .scroll(&DialScrollRequest {
+            target_bundle_id: "com.google.antigravity".into(),
+            delta_lines: 0,
+            sidebar: false,
+            jump_to_bottom: true,
+        })
+        .unwrap();
+    {
+        let st = provider.0.lock().unwrap();
+        assert_eq!(st.fast_calls, 1);
+        assert_eq!(st.captures, 1);
+        assert_eq!(st.scrolls, 1);
+    }
+}
+
+#[test]
+fn apply_model_via_ax_fallback_ignores_expanded_side_panel_and_uses_picker_menu() {
+    struct PickerMenuProvider {
+        initial: ManagedWindow,
+        reads: std::collections::VecDeque<ManagedWindow>,
+        picker_captures: usize,
+        picker_reads: usize,
+        standard_captures: usize,
+        standard_reads: usize,
+        pressed: Vec<u64>,
+        keys: Vec<(u16, Vec<String>)>,
+    }
+    impl ManagedAxProvider for PickerMenuProvider {
+        fn activate_window(&mut self, _: &ManagedWindowIdentity) -> Result<(), String> {
+            Ok(())
+        }
+        fn capture(
+            &mut self,
+            _: &str,
+            _: CaptureScope,
+            _: WindowActivationPolicy,
+        ) -> Result<ManagedWindow, String> {
+            self.standard_captures += 1;
+            Ok(self.initial.clone())
+        }
+        fn capture_picker_menu(
+            &mut self,
+            _: &str,
+            _: WindowActivationPolicy,
+        ) -> Result<ManagedWindow, String> {
+            self.picker_captures += 1;
+            Ok(self.initial.clone())
+        }
+        fn read(&mut self, _: &ManagedWindowIdentity) -> Result<ManagedWindow, String> {
+            self.standard_reads += 1;
+            Ok(self.initial.clone())
+        }
+        fn read_picker_menu(&mut self, _: &ManagedWindowIdentity) -> Result<ManagedWindow, String> {
+            self.picker_reads += 1;
+            Ok(self
+                .reads
+                .pop_front()
+                .unwrap_or_else(|| self.initial.clone()))
+        }
+        fn press(&mut self, _: &ManagedWindowIdentity, control: u64) -> Result<(), String> {
+            self.pressed.push(control);
+            Ok(())
+        }
+        fn focus(&mut self, _: &ManagedWindowIdentity, _: u64) -> Result<(), String> {
+            Ok(())
+        }
+        fn scroll(
+            &mut self,
+            _: &ManagedWindowIdentity,
+            _: &DialScrollRequest,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn shortcut(
+            &mut self,
+            _: &ManagedWindowIdentity,
+            _: u64,
+            _: u16,
+            _: &[String],
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn insert_text(
+            &mut self,
+            _: &ManagedWindowIdentity,
+            _: u64,
+            _: &str,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn submit(&mut self, _: &ManagedWindowIdentity, _: u64) -> Result<(), String> {
+            Ok(())
+        }
+        fn send_window_key(
+            &mut self,
+            _: &ManagedWindowIdentity,
+            key_code: u16,
+            modifiers: &[String],
+        ) -> Result<(), String> {
+            self.keys.push((key_code, modifiers.to_vec()));
+            Ok(())
+        }
+    }
+
+    let id = ManagedWindowIdentity {
+        bundle_id: "com.google.antigravity".into(),
+        pid: 7006,
+        window_id: 8,
+        scope_id: 0,
+        title: "Antigravity".into(),
+    };
+    let noise_controls = vec![
+        ManagedControl {
+            id: 1,
+            role: "AXButton".into(),
+            label: "Toggle Side Panel".into(),
+            enabled: true,
+            pressable: true,
+            editable: false,
+            focused: false,
+            expanded: Some(true),
+        },
+        ManagedControl {
+            id: 2,
+            role: "AXPopUpButton".into(),
+            label: "Customize sidebar".into(),
+            enabled: true,
+            pressable: true,
+            editable: false,
+            focused: false,
+            expanded: Some(true),
+        },
+        ManagedControl {
+            id: 3,
+            role: "AXMenuItem".into(),
+            label: "Group by".into(),
+            enabled: true,
+            pressable: true,
+            editable: false,
+            focused: false,
+            expanded: None,
+        },
+    ];
+    let closed_with_noise = ManagedWindow {
+        identity: id.clone(),
+        controls: noise_controls.clone(),
+    };
+    let mut open_controls = noise_controls;
+    open_controls.push(ManagedControl {
+        id: 55,
+        role: "AXMenuItem".into(),
+        label: "Gemini 2.5 Pro".into(),
+        enabled: true,
+        pressable: true,
+        editable: false,
+        focused: false,
+        expanded: None,
+    });
+    let open_menu = ManagedWindow {
+        identity: id,
+        controls: open_controls,
+    };
+
+    let driver = RecordingOsDriver::new(true);
+    driver.set_frontmost_bundle_id(Some("com.google.antigravity".into()));
+    let mut provider = PickerMenuProvider {
+        initial: closed_with_noise.clone(),
+        reads: std::collections::VecDeque::from([open_menu, closed_with_noise]),
+        picker_captures: 0,
+        picker_reads: 0,
+        standard_captures: 0,
+        standard_reads: 0,
+        pressed: Vec::new(),
+        keys: Vec::new(),
+    };
+    let req = mi_macos::executor::AxModelFallbackRequest {
+        adapter: "antigravity",
+        bundle_id: "com.google.antigravity",
+        model_id: "Gemini 2.5 Pro",
+        effort: None,
+    };
+    let detail =
+        mi_macos::executor::apply_model_via_ax_fallback(&driver, &mut provider, &req).unwrap();
+    assert_eq!(detail, "antigravity/model-apply-ax:Gemini 2.5 Pro:");
+    assert_eq!(provider.picker_captures, 1);
+    assert_eq!(provider.picker_reads, 2);
+    assert_eq!(provider.standard_captures, 0);
+    assert_eq!(provider.standard_reads, 0);
+    assert_eq!(
+        provider.keys.len(),
+        1,
+        "must open picker despite expanded Toggle Side Panel / Customize sidebar"
+    );
+    assert_eq!(provider.pressed, vec![55]);
+}
+
+#[test]
+fn executor_skips_open_application_when_target_already_frontmost() {
+    let driver = RecordingOsDriver::new(true);
+    driver.set_frontmost_bundle_id(Some("com.apple.TextEdit".into()));
+    let executor = LiveHostActionExecutor::new(driver.clone());
+
+    let shortcut_receipt = executor.execute(
+        "General",
+        "K01",
+        &ResolvedHostAction::Shortcut {
+            key_code: 0x08,
+            modifiers: vec!["command".into()],
+            target_bundle_id: Some("com.apple.TextEdit".into()),
+            key: "C".into(),
+        },
+    );
+    assert_eq!(shortcut_receipt.outcome, "executed", "{shortcut_receipt:?}");
+
+    let paste_receipt = executor.execute(
+        "General",
+        "K02",
+        &ResolvedHostAction::PasteText {
+            text: "hello".into(),
+            target_bundle_id: Some("com.apple.TextEdit".into()),
+            adapter: None,
+            no_newline: false,
+            submit: false,
+        },
+    );
+    assert_eq!(paste_receipt.outcome, "executed", "{paste_receipt:?}");
+    assert!(
+        !driver
+            .events()
+            .iter()
+            .any(|e| matches!(e, RecordedOsEvent::OpenApplication(_))),
+        "already-frontmost Shortcut/PasteText must skip open_application: {:?}",
+        driver.events()
+    );
+
+    // OpenApp always calls open_application even when frontmost (e.g. to reopen closed window).
+    let open_receipt = executor.execute(
+        "General",
+        "K03",
+        &ResolvedHostAction::OpenApp {
+            bundle_id: "com.apple.TextEdit".into(),
+        },
+    );
+    assert_eq!(open_receipt.outcome, "executed", "{open_receipt:?}");
+    assert!(driver.events().contains(&RecordedOsEvent::OpenApplication(
+        "com.apple.TextEdit".into()
+    )));
+
+    // Different frontmost app -> Shortcut MUST call open_application.
+    let other_driver = RecordingOsDriver::new(true);
+    other_driver.set_frontmost_bundle_id(Some("com.apple.Safari".into()));
+    let other_exec = LiveHostActionExecutor::new(other_driver.clone());
+    let switched = other_exec.execute(
+        "General",
+        "K01",
+        &ResolvedHostAction::Shortcut {
+            key_code: 0x08,
+            modifiers: vec!["command".into()],
+            target_bundle_id: Some("com.apple.TextEdit".into()),
+            key: "C".into(),
+        },
+    );
+    assert_eq!(switched.outcome, "executed", "{switched:?}");
+    assert!(other_driver
+        .events()
+        .contains(&RecordedOsEvent::OpenApplication(
+            "com.apple.TextEdit".into()
+        )));
+}
+
+#[test]
+fn send_model_picker_effort_key_preserves_active_trigger_cache_without_capture_window_identity() {
+    struct State {
+        window: ManagedWindow,
+        cache_valid: bool,
+        full_captures: usize,
+        identity_captures: usize,
+        trigger_probes: usize,
+        keys: Vec<u16>,
+    }
+    #[derive(Clone)]
+    struct CacheSensitiveProvider(std::sync::Arc<std::sync::Mutex<State>>);
+    impl ManagedAxProvider for CacheSensitiveProvider {
+        fn activate_window(&mut self, _: &ManagedWindowIdentity) -> Result<(), String> {
+            Ok(())
+        }
+        fn capture(
+            &mut self,
+            _: &str,
+            _: CaptureScope,
+            _: WindowActivationPolicy,
+        ) -> Result<ManagedWindow, String> {
+            let mut st = self.0.lock().unwrap();
+            st.full_captures += 1;
+            st.cache_valid = true;
+            Ok(st.window.clone())
+        }
+        fn capture_window_identity(
+            &mut self,
+            _: &str,
+            _: WindowActivationPolicy,
+        ) -> Result<ManagedWindowIdentity, String> {
+            let mut st = self.0.lock().unwrap();
+            st.identity_captures += 1;
+            // Mirrors NativeAxProvider::register_captured_window clearing elements/control_paths.
+            st.cache_valid = false;
+            Ok(st.window.identity.clone())
+        }
+        fn try_capture_focused_composer(
+            &mut self,
+            _: &str,
+            _: WindowActivationPolicy,
+        ) -> Result<Option<(ManagedWindow, u64)>, String> {
+            let mut st = self.0.lock().unwrap();
+            st.cache_valid = true;
+            Ok(Some((st.window.clone(), 1)))
+        }
+        fn try_read_active_picker_trigger(
+            &mut self,
+            _: &str,
+            _: &ManagedWindowIdentity,
+            trigger_id: u64,
+            _: WindowActivationPolicy,
+        ) -> Result<Option<ManagedControl>, String> {
+            let mut st = self.0.lock().unwrap();
+            st.trigger_probes += 1;
+            if !st.cache_valid {
+                return Ok(None);
+            }
+            Ok(st
+                .window
+                .controls
+                .iter()
+                .find(|c| c.id == trigger_id)
+                .cloned())
+        }
+        fn read(&mut self, _: &ManagedWindowIdentity) -> Result<ManagedWindow, String> {
+            Ok(self.0.lock().unwrap().window.clone())
+        }
+        fn read_control(
+            &mut self,
+            _: &ManagedWindowIdentity,
+            control: u64,
+        ) -> Result<ManagedControl, String> {
+            self.0
+                .lock()
+                .unwrap()
+                .window
+                .controls
+                .iter()
+                .find(|c| c.id == control)
+                .cloned()
+                .ok_or_else(|| "blocked:ax_control_removed".into())
+        }
+        fn press(&mut self, _: &ManagedWindowIdentity, control: u64) -> Result<(), String> {
+            let mut st = self.0.lock().unwrap();
+            if let Some(c) = st.window.controls.iter_mut().find(|c| c.id == control) {
+                c.expanded = Some(true);
+            }
+            Ok(())
+        }
+        fn focus(&mut self, _: &ManagedWindowIdentity, _: u64) -> Result<(), String> {
+            Ok(())
+        }
+        fn scroll(
+            &mut self,
+            _: &ManagedWindowIdentity,
+            _: &DialScrollRequest,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn shortcut(
+            &mut self,
+            _: &ManagedWindowIdentity,
+            _: u64,
+            _: u16,
+            _: &[String],
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn insert_text(
+            &mut self,
+            _: &ManagedWindowIdentity,
+            _: u64,
+            _: &str,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn submit(&mut self, _: &ManagedWindowIdentity, _: u64) -> Result<(), String> {
+            Ok(())
+        }
+        fn send_window_key(
+            &mut self,
+            _: &ManagedWindowIdentity,
+            key_code: u16,
+            _: &[String],
+        ) -> Result<(), String> {
+            self.0.lock().unwrap().keys.push(key_code);
+            Ok(())
+        }
+    }
+
+    let window = ManagedWindow {
+        identity: ManagedWindowIdentity {
+            bundle_id: "com.google.antigravity".into(),
+            pid: 7101,
+            window_id: 9,
+            scope_id: 0,
+            title: "Antigravity".into(),
+        },
+        controls: vec![
+            ManagedControl {
+                id: 1,
+                role: "AXTextArea".into(),
+                label: "Ask anything".into(),
+                enabled: true,
+                pressable: false,
+                editable: true,
+                focused: true,
+                expanded: None,
+            },
+            ManagedControl {
+                id: 42,
+                role: "AXPopUpButton".into(),
+                label: "Select model: Gemini 2.5 Pro".into(),
+                enabled: true,
+                pressable: true,
+                editable: false,
+                focused: false,
+                expanded: Some(false),
+            },
+        ],
+    };
+    let provider = CacheSensitiveProvider(std::sync::Arc::new(std::sync::Mutex::new(State {
+        window,
+        cache_valid: false,
+        full_captures: 0,
+        identity_captures: 0,
+        trigger_probes: 0,
+        keys: Vec::new(),
+    })));
+    let controls = ManagedAxControls::new(provider.clone());
+
+    controls.open_model_picker("antigravity").unwrap();
+    controls.send_model_picker_key("antigravity", 0x7C).unwrap();
+    controls.step_model_picker("antigravity", 0x7D).unwrap();
+    assert_eq!(
+        controls.confirm_model_picker("antigravity").unwrap(),
+        ModelPickerConfirmResult::Confirmed
+    );
+
+    let st = provider.0.lock().unwrap();
+    assert_eq!(st.full_captures, 0, "must never fall back to full capture");
+    assert_eq!(
+        st.identity_captures, 0,
+        "effort key must not invoke destructive capture_window_identity while picker is open"
+    );
+    assert_eq!(
+        st.trigger_probes, 3,
+        "effort key, step, and confirm must all use O(1) trigger probe"
+    );
+    assert_eq!(st.keys, vec![0x7C, 0x7D, 0x24]);
+}
+
+#[test]
+fn apply_model_via_ax_fallback_reuses_after_model_snapshot_when_effort_not_pressed() {
+    struct RowPickerProvider {
+        initial: ManagedWindow,
+        reads: std::collections::VecDeque<ManagedWindow>,
+        picker_reads: usize,
+        pressed: Vec<u64>,
+    }
+    impl ManagedAxProvider for RowPickerProvider {
+        fn activate_window(&mut self, _: &ManagedWindowIdentity) -> Result<(), String> {
+            Ok(())
+        }
+        fn capture(
+            &mut self,
+            _: &str,
+            _: CaptureScope,
+            _: WindowActivationPolicy,
+        ) -> Result<ManagedWindow, String> {
+            Ok(self.initial.clone())
+        }
+        fn capture_picker_menu(
+            &mut self,
+            _: &str,
+            _: WindowActivationPolicy,
+        ) -> Result<ManagedWindow, String> {
+            Ok(self.initial.clone())
+        }
+        fn read(&mut self, _: &ManagedWindowIdentity) -> Result<ManagedWindow, String> {
+            Ok(self.initial.clone())
+        }
+        fn read_picker_menu(&mut self, _: &ManagedWindowIdentity) -> Result<ManagedWindow, String> {
+            self.picker_reads += 1;
+            Ok(self
+                .reads
+                .pop_front()
+                .unwrap_or_else(|| self.initial.clone()))
+        }
+        fn press(&mut self, _: &ManagedWindowIdentity, control: u64) -> Result<(), String> {
+            self.pressed.push(control);
+            Ok(())
+        }
+        fn focus(&mut self, _: &ManagedWindowIdentity, _: u64) -> Result<(), String> {
+            Ok(())
+        }
+        fn scroll(
+            &mut self,
+            _: &ManagedWindowIdentity,
+            _: &DialScrollRequest,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn shortcut(
+            &mut self,
+            _: &ManagedWindowIdentity,
+            _: u64,
+            _: u16,
+            _: &[String],
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn insert_text(
+            &mut self,
+            _: &ManagedWindowIdentity,
+            _: u64,
+            _: &str,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn submit(&mut self, _: &ManagedWindowIdentity, _: u64) -> Result<(), String> {
+            Ok(())
+        }
+        fn send_window_key(
+            &mut self,
+            _: &ManagedWindowIdentity,
+            _: u16,
+            _: &[String],
+        ) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    let id = ManagedWindowIdentity {
+        bundle_id: "com.openai.codex".into(),
+        pid: 7102,
+        window_id: 10,
+        scope_id: 0,
+        title: "Codex".into(),
+    };
+    let closed = ManagedWindow {
+        identity: id.clone(),
+        controls: vec![],
+    };
+    let open_row_menu = ManagedWindow {
+        identity: id,
+        controls: vec![ManagedControl {
+            id: 88,
+            role: "AXRow".into(),
+            label: "GPT-5.4".into(),
+            enabled: true,
+            pressable: true,
+            editable: false,
+            focused: false,
+            expanded: None,
+        }],
+    };
+    let driver = RecordingOsDriver::new(true);
+    driver.set_frontmost_bundle_id(Some("com.openai.codex".into()));
+    let mut provider = RowPickerProvider {
+        initial: closed.clone(),
+        reads: std::collections::VecDeque::from([open_row_menu, closed]),
+        picker_reads: 0,
+        pressed: Vec::new(),
+    };
+    let req = mi_macos::executor::AxModelFallbackRequest {
+        adapter: "codex",
+        bundle_id: "com.openai.codex",
+        model_id: "GPT-5.4",
+        effort: Some("high"),
+    };
+    let detail =
+        mi_macos::executor::apply_model_via_ax_fallback(&driver, &mut provider, &req).unwrap();
+    assert_eq!(detail, "codex/model-apply-ax:GPT-5.4:high");
+    assert_eq!(provider.pressed, vec![88]);
+    assert_eq!(
+        provider.picker_reads, 2,
+        "after_model already closed must be reused without a 3rd full read_picker_menu"
+    );
+}
+
+#[test]
+fn codex_reasoning_consecutive_effort_turns_use_fast_popover_probe_and_fallback_when_closed() {
+    struct State {
+        window: ManagedWindow,
+        captures: usize,
+        trigger_probes: usize,
+        keys: Vec<u16>,
+    }
+    #[derive(Clone)]
+    struct CodexFastProvider(std::sync::Arc<std::sync::Mutex<State>>);
+    impl ManagedAxProvider for CodexFastProvider {
+        fn activate_window(&mut self, _: &ManagedWindowIdentity) -> Result<(), String> {
+            Ok(())
+        }
+        fn capture(
+            &mut self,
+            _: &str,
+            _: CaptureScope,
+            _: WindowActivationPolicy,
+        ) -> Result<ManagedWindow, String> {
+            let mut st = self.0.lock().unwrap();
+            st.captures += 1;
+            Ok(st.window.clone())
+        }
+        fn try_read_active_picker_trigger(
+            &mut self,
+            _: &str,
+            _: &ManagedWindowIdentity,
+            trigger_id: u64,
+            _: WindowActivationPolicy,
+        ) -> Result<Option<ManagedControl>, String> {
+            let mut st = self.0.lock().unwrap();
+            st.trigger_probes += 1;
+            Ok(st
+                .window
+                .controls
+                .iter()
+                .find(|c| c.id == trigger_id)
+                .cloned())
+        }
+        fn read(&mut self, _: &ManagedWindowIdentity) -> Result<ManagedWindow, String> {
+            Ok(self.0.lock().unwrap().window.clone())
+        }
+        fn press(&mut self, _: &ManagedWindowIdentity, control: u64) -> Result<(), String> {
+            let mut st = self.0.lock().unwrap();
+            if control == 10 {
+                st.window.controls.push(ManagedControl {
+                    id: 90,
+                    role: "AXMenuItem".into(),
+                    label: "Enable Fast mode".into(),
+                    enabled: true,
+                    pressable: true,
+                    editable: false,
+                    focused: false,
+                    expanded: None,
+                });
+            }
+            Ok(())
+        }
+        fn focus(&mut self, _: &ManagedWindowIdentity, _: u64) -> Result<(), String> {
+            Ok(())
+        }
+        fn scroll(
+            &mut self,
+            _: &ManagedWindowIdentity,
+            _: &DialScrollRequest,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn shortcut(
+            &mut self,
+            _: &ManagedWindowIdentity,
+            _: u64,
+            _: u16,
+            _: &[String],
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn insert_text(
+            &mut self,
+            _: &ManagedWindowIdentity,
+            _: u64,
+            _: &str,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn submit(&mut self, _: &ManagedWindowIdentity, _: u64) -> Result<(), String> {
+            Ok(())
+        }
+        fn send_window_key(
+            &mut self,
+            _: &ManagedWindowIdentity,
+            key_code: u16,
+            _: &[String],
+        ) -> Result<(), String> {
+            self.0.lock().unwrap().keys.push(key_code);
+            Ok(())
+        }
+    }
+
+    let window = ManagedWindow {
+        identity: ManagedWindowIdentity {
+            bundle_id: "com.openai.codex".into(),
+            pid: 7103,
+            window_id: 11,
+            scope_id: 0,
+            title: "Codex".into(),
+        },
+        controls: vec![ManagedControl {
+            id: 10,
+            role: "AXPopUpButton".into(),
+            label: "Select effort".into(),
+            enabled: true,
+            pressable: true,
+            editable: false,
+            focused: false,
+            expanded: None,
+        }],
+    };
+    let provider = CodexFastProvider(std::sync::Arc::new(std::sync::Mutex::new(State {
+        window,
+        captures: 0,
+        trigger_probes: 0,
+        keys: Vec::new(),
+    })));
+    let controls =
+        ManagedAxControls::with_auto_dismiss_delay(provider.clone(), Duration::from_secs(10));
+
+    // Turn 1 opens popover via full capture.
+    controls
+        .codex_reasoning(mi_macos::managed_controls::CodexReasoningAction::IncreaseEffort)
+        .unwrap();
+    // Turn 2 hits O(1) popover item probe with zero full capture.
+    controls
+        .codex_reasoning(mi_macos::managed_controls::CodexReasoningAction::DecreaseEffort)
+        .unwrap();
+    {
+        let st = provider.0.lock().unwrap();
+        assert_eq!(st.captures, 1, "turn 2 must skip full capture");
+        assert_eq!(st.trigger_probes, 1);
+        assert_eq!(st.keys, vec![0x7C, 0x7B]);
+    }
+
+    // Externally close popover -> turn 3 probes, misses, falls back to capture and reopens.
+    provider
+        .0
+        .lock()
+        .unwrap()
+        .window
+        .controls
+        .retain(|c| c.role != "AXMenuItem");
+    controls
+        .codex_reasoning(mi_macos::managed_controls::CodexReasoningAction::IncreaseEffort)
+        .unwrap();
+    let st = provider.0.lock().unwrap();
+    assert_eq!(st.captures, 2, "closed popover must fall back to capture");
+    assert_eq!(st.trigger_probes, 2);
+    assert_eq!(st.keys, vec![0x7C, 0x7B, 0x7C]);
+}
+
+#[test]
+fn executor_legacy_agent_commands_skip_open_application_when_frontmost() {
+    let driver = RecordingOsDriver::new(true);
+    driver.set_frontmost_bundle_id(Some("com.openai.atlas".into()));
+    let executor = LiveHostActionExecutor::new(driver.clone());
+
+    let submit_receipt = executor.execute(
+        "ChatGPT",
+        "K01",
+        &ResolvedHostAction::AgentCommand {
+            adapter: "chatgpt".into(),
+            command: "submit".into(),
+        },
+    );
+    assert_eq!(submit_receipt.outcome, "executed", "{submit_receipt:?}");
+
+    let insert_receipt = executor.execute(
+        "ChatGPT",
+        "K02",
+        &ResolvedHostAction::AgentCommand {
+            adapter: "chatgpt".into(),
+            command: "prompt:hello".into(),
+        },
+    );
+    assert_eq!(insert_receipt.outcome, "executed", "{insert_receipt:?}");
+
+    let shortcut_receipt = executor.execute(
+        "ChatGPT",
+        "K03",
+        &ResolvedHostAction::AgentCommand {
+            adapter: "chatgpt".into(),
+            command: "new-chat".into(),
+        },
+    );
+    assert_eq!(shortcut_receipt.outcome, "executed", "{shortcut_receipt:?}");
+
+    assert!(
+        !driver
+            .events()
+            .iter()
+            .any(|e| matches!(e, RecordedOsEvent::OpenApplication(_))),
+        "frontmost legacy agent submit/insert/shortcut must skip open_application: {:?}",
+        driver.events()
+    );
+
+    // Non-frontmost app must still call open_application.
+    let other_driver = RecordingOsDriver::new(true);
+    other_driver.set_frontmost_bundle_id(Some("com.apple.Safari".into()));
+    let other_exec = LiveHostActionExecutor::new(other_driver.clone());
+    let switched = other_exec.execute(
+        "ChatGPT",
+        "K01",
+        &ResolvedHostAction::AgentCommand {
+            adapter: "chatgpt".into(),
+            command: "submit".into(),
+        },
+    );
+    assert_eq!(switched.outcome, "executed", "{switched:?}");
+    assert!(other_driver
+        .events()
+        .contains(&RecordedOsEvent::OpenApplication("com.openai.atlas".into())));
+}

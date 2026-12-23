@@ -1609,6 +1609,7 @@ impl RexControls {
         )?;
 
         let deadline = Instant::now() + STOP_CONFIRM_TIMEOUT;
+        let mut backoff = Duration::from_millis(10).min(STOP_POLL_INTERVAL);
         loop {
             match client.program_status_raw(&observed.session_id, &observed.block_id) {
                 Ok(result) => {
@@ -1647,7 +1648,8 @@ impl RexControls {
             if remaining.is_zero() {
                 return Err("unconfirmed:rex_stop_unconfirmed".into());
             }
-            std::thread::sleep(remaining.min(STOP_POLL_INTERVAL));
+            std::thread::sleep(remaining.min(backoff));
+            backoff = backoff.saturating_mul(2).min(STOP_POLL_INTERVAL);
         }
     }
 }

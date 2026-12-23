@@ -487,6 +487,12 @@ mod macos {
                 size: Size { width, height },
             })
         }
+        fn approx_eq(self, other: Self) -> bool {
+            (self.origin.x - other.origin.x).abs() <= 1.0
+                && (self.origin.y - other.origin.y).abs() <= 1.0
+                && (self.size.width - other.size.width).abs() <= 1.0
+                && (self.size.height - other.size.height).abs() <= 1.0
+        }
     }
 
     fn scroll_candidate_points(window: Rect, input: Rect, preferred: Option<Rect>) -> Vec<Point> {
@@ -989,6 +995,7 @@ mod macos {
         ProjectSidebar,
         Sessions,
         SessionDocuments,
+        ModelPickerMenu { antigravity: bool },
     }
 
     fn is_antigravity_hub_web_area(url: Option<&str>, title: Option<&str>) -> bool {
@@ -1402,8 +1409,12 @@ mod macos {
                 .transpose()?
                 .unwrap_or_default()
         };
+        let picker_item = button || role == "AXRow";
         let status_group = role == "AXGroup" && subrole.as_deref() == Some("AXApplicationStatus");
         let session_container = purpose == ObservationPurpose::Sessions
+            && !children.is_empty()
+            && matches!(role.as_str(), "AXGroup" | "AXScrollArea" | "AXList");
+        let picker_container = matches!(purpose, ObservationPurpose::ModelPickerMenu { .. })
             && !children.is_empty()
             && matches!(role.as_str(), "AXGroup" | "AXScrollArea" | "AXList");
         let project_container =
@@ -1417,7 +1428,9 @@ mod macos {
             ObservationPurpose::Controls | ObservationPurpose::AntigravityControls if input => {
                 &["AXEnabled", "AXFocused"]
             }
-            ObservationPurpose::Controls | ObservationPurpose::AntigravityControls
+            ObservationPurpose::Controls
+            | ObservationPurpose::AntigravityControls
+            | ObservationPurpose::ModelPickerMenu { .. }
                 if role == "AXPopUpButton" =>
             {
                 &["AXDescription", "AXTitle", "AXEnabled", "AXExpanded"]
@@ -1426,6 +1439,15 @@ mod macos {
                 if button || role == "AXHeading" || status_group =>
             {
                 &["AXDescription", "AXTitle", "AXEnabled"]
+            }
+            ObservationPurpose::ModelPickerMenu { .. } if picker_item => {
+                &["AXDescription", "AXTitle", "AXEnabled"]
+            }
+            ObservationPurpose::ModelPickerMenu { antigravity: true } if role == "AXWebArea" => {
+                &["AXURL", "AXTitle"]
+            }
+            ObservationPurpose::ModelPickerMenu { .. } if picker_container => {
+                &["AXDescription", "AXTitle"]
             }
             ObservationPurpose::ProjectSidebar
                 if matches!(role.as_str(), "AXButton" | "AXLink") =>
@@ -1515,6 +1537,56 @@ mod macos {
                     }
                 }
                 data.pressable = button && actions()?.iter().any(|action| action == "AXPress");
+            }
+            ObservationPurpose::ModelPickerMenu { .. } if picker_item => {
+                let desc = lenient_text_attribute(attrs.next().flatten())?;
+                let title = lenient_text_attribute(attrs.next().flatten())?;
+                data.label = desc
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| title.filter(|s| !s.trim().is_empty()))
+                    .unwrap_or_default();
+                data.enabled = bool_attribute(attrs.next().flatten())?.unwrap_or(true);
+                if data.role == "AXPopUpButton" {
+                    data.expanded = bool_attribute(attrs.next().flatten())?;
+                }
+                if data.label.trim().is_empty() {
+                    let help_attrs = attributes(&["AXHelp"])?;
+                    if let Some(help) = help_attrs
+                        .into_iter()
+                        .next()
+                        .flatten()
+                        .and_then(|value| lenient_text_attribute(Some(value)).ok().flatten())
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        data.label = help;
+                    }
+                }
+                data.pressable = !data.label.trim().is_empty()
+                    && actions()?.iter().any(|action| action == "AXPress");
+            }
+            ObservationPurpose::ModelPickerMenu { antigravity: true }
+                if data.role == "AXWebArea" =>
+            {
+                data.url = attrs
+                    .next()
+                    .flatten()
+                    .map(lenient_url_attribute)
+                    .transpose()?;
+                let title = lenient_text_attribute(attrs.next().flatten())?;
+                if !is_antigravity_hub_web_area(data.url.as_deref(), title.as_deref()) {
+                    data.children.clear();
+                }
+            }
+            ObservationPurpose::ModelPickerMenu { .. } if picker_container => {
+                for value in attrs {
+                    if lenient_text_attribute(value)?
+                        .as_deref()
+                        .is_some_and(crate::antigravity_ax_labels::is_chat_transcript_region)
+                    {
+                        data.children.clear();
+                        break;
+                    }
+                }
             }
             ObservationPurpose::ProjectSidebar
                 if matches!(data.role.as_str(), "AXButton" | "AXLink") =>
@@ -1983,26 +2055,36 @@ mod macos {
 
     pub(crate) fn activate_focused_codex_window() -> Result<i32, String> {
         let window = CapturedWindow::capture(ManagedAdapter::Codex.bundle_id(), true)?;
-        window
-            .application
-            .set("AXFrontmost", unsafe { kCFBooleanTrue })?;
-        window.element.action("AXRaise")?;
-        let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            window.validate(None)?;
-            let focused = window.application.attr("AXFocusedWindow")?;
-            if window.application.bool_attr("AXFrontmost")? == Some(true)
-                && focused
-                    .as_ref()
-                    .is_some_and(|focused| unsafe { CFEqual(focused.0, window.element.0) != 0 })
-            {
-                return Ok(window.pid);
-            }
-            if Instant::now() >= deadline {
-                return Err(blocked("target_window_not_focused"));
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        activate_window_with(
+            || {
+                window.validate(None)?;
+                Ok(())
+            },
+            |_| {
+                let mut attrs = window
+                    .application
+                    .attributes(
+                        &["AXFrontmost", "AXFocusedWindow"],
+                        Instant::now() + Duration::from_millis(200),
+                    )?
+                    .into_iter();
+                let frontmost = bool_attribute(attrs.next().flatten())? == Some(true);
+                let focused = attrs.next().flatten();
+                Ok(frontmost
+                    && focused.as_ref().is_some_and(|focused| unsafe {
+                        CFEqual(focused.0, window.element.0) != 0
+                    }))
+            },
+            |_| {
+                window
+                    .application
+                    .set("AXFrontmost", unsafe { kCFBooleanTrue })?;
+                window.element.action("AXRaise")
+            },
+            Duration::from_secs(2),
+            Duration::from_millis(5),
+        )?;
+        Ok(window.pid)
     }
 
     pub(crate) fn observe_pid_focused_window(pid: i32) -> Option<PidFocusedWindow> {
@@ -3749,9 +3831,24 @@ mod macos {
         prefix_path: Vec<u64>,
     }
 
+    #[derive(Debug, Clone)]
+    enum ScrollFastBackend {
+        ScrollBar(Owned),
+        TargetedEvent { point: Point, window_bounds: Rect },
+    }
+
+    #[derive(Debug, Clone)]
+    struct ScrollFastTarget {
+        identity: ManagedWindowIdentity,
+        sidebar: bool,
+        backend: ScrollFastBackend,
+        updated_at: Instant,
+    }
+
     #[derive(Debug, Default)]
     pub struct NativeAxProvider {
         project_sidebar: Option<ManagedWindowIdentity>,
+        picker_menu: Option<ManagedWindowIdentity>,
         target: Option<Target>,
         retained_targets: Vec<Target>,
         elements: Vec<Owned>,
@@ -3762,6 +3859,8 @@ mod macos {
         composer_scope: Option<ComposerScope>,
         last_web_area_ids: Vec<u64>,
         last_composer_snapshot: Option<(Instant, ManagedWindow)>,
+        last_capture_snapshot: Option<(Instant, ManagedWindow)>,
+        scroll_fast_target: Option<ScrollFastTarget>,
     }
 
     impl NativeAxProvider {
@@ -3876,6 +3975,32 @@ mod macos {
                 expanded: data.expanded,
             })
         }
+        fn picker_menu_control_from_node(id: u64, data: &NodeData) -> Option<ManagedControl> {
+            let role_ok = matches!(
+                data.role.as_str(),
+                "AXMenuItem"
+                    | "AXRow"
+                    | "AXButton"
+                    | "AXPopUpButton"
+                    | "AXRadioButton"
+                    | "AXCheckBox"
+                    | "AXSwitch"
+                    | "AXToggleButton"
+            );
+            if !role_ok || data.label.trim().is_empty() {
+                return None;
+            }
+            Some(ManagedControl {
+                id,
+                role: data.role.clone(),
+                label: data.label.clone(),
+                enabled: data.enabled,
+                pressable: data.pressable,
+                editable: false,
+                focused: false,
+                expanded: data.expanded,
+            })
+        }
         fn element_in_window(
             &self,
             element: &Owned,
@@ -3971,14 +4096,15 @@ mod macos {
                 data.editable = data.role != "AXSecureTextField"
                     && subrole.as_deref() != Some("AXSecureTextField")
                     && element.settable("AXValue")?;
-            } else if button || data.role == "AXHeading" {
-                let desc = text_attribute(raw_desc)?;
-                let title = text_attribute(raw_title)?;
+            } else if button || data.role == "AXRow" || data.role == "AXHeading" {
+                let is_pressable_role = button || data.role == "AXRow";
+                let desc = lenient_text_attribute(raw_desc)?;
+                let title = lenient_text_attribute(raw_title)?;
                 data.label = desc
                     .filter(|s| !s.trim().is_empty())
                     .or_else(|| title.filter(|s| !s.trim().is_empty()))
                     .or_else(|| {
-                        button
+                        is_pressable_role
                             .then(|| lenient_text_attribute(raw_help).ok().flatten())
                             .flatten()
                             .filter(|s| !s.trim().is_empty())
@@ -3993,8 +4119,8 @@ mod macos {
                 {
                     data.expanded = bool_attribute(raw_expanded).ok().flatten();
                 }
-                data.pressable =
-                    button && element.actions()?.iter().any(|action| action == "AXPress");
+                data.pressable = is_pressable_role
+                    && element.actions()?.iter().any(|action| action == "AXPress");
             } else if data.role == "AXGroup" && subrole.as_deref() == Some("AXApplicationStatus") {
                 data.label = text_attribute(raw_desc)?
                     .filter(|s| !s.trim().is_empty())
@@ -4441,6 +4567,8 @@ mod macos {
                     || (adapter == Some(ManagedAdapter::Antigravity)
                         && (crate::antigravity_ax_labels::is_live_voice_start(&c.label)
                             || crate::antigravity_ax_labels::is_live_voice_end(&c.label)))
+                    || classify_ax_control(adapter, &c.role, &c.label, c.pressable, c.editable)
+                        == Some(AxControlClass::ModelPicker)
             })
         }
         fn scan_composer_subtree(
@@ -4759,9 +4887,12 @@ mod macos {
             )?;
             let node_data = Self::read_single_control_node(&element, deadline)?
                 .ok_or_else(|| blocked("ax_control_removed"))?;
-            let metadata = self
-                .control_from_node_data(id, node_data)
-                .ok_or_else(|| blocked("ax_control_removed"))?;
+            let metadata = if self.picker_menu.as_ref() == Some(target) {
+                Self::picker_menu_control_from_node(id, &node_data)
+            } else {
+                self.control_from_node_data(id, node_data)
+            }
+            .ok_or_else(|| blocked("ax_control_removed"))?;
             self.validate(target)?;
             if Instant::now() >= deadline {
                 return Err(blocked("ax_control_validation_timeout"));
@@ -4852,6 +4983,7 @@ mod macos {
         ) -> Result<(ManagedWindowIdentity, Owned), String> {
             let captured = CapturedWindow::capture(bundle_id, true)?;
             self.project_sidebar = None;
+            self.picker_menu = None;
             let pid = captured.pid;
             let window = captured.element.clone();
             self.elements.clear();
@@ -4859,6 +4991,8 @@ mod macos {
             self.composer_scope = None;
             self.last_web_area_ids.clear();
             self.last_composer_snapshot = None;
+            self.last_capture_snapshot = None;
+            self.scroll_fast_target = None;
             let window_id = if let Some((_, _, id)) =
                 self.windows.iter().find(|(bundle, old, _)| {
                     bundle == bundle_id && unsafe { CFEqual(old.0, window.0) } != 0
@@ -4921,7 +5055,11 @@ mod macos {
                 if unsafe { CFEqual(hit.0, window.0) } != 0 {
                     return depth > 0;
                 }
-                let Ok(Some(role)) = hit.string_attr("AXRole") else {
+                let Ok(attrs) = hit.attributes(&["AXRole", "AXParent"], deadline) else {
+                    return false;
+                };
+                let mut iter = attrs.into_iter();
+                let Ok(Some(role)) = text_attribute(iter.next().flatten()) else {
                     return false;
                 };
                 if matches!(
@@ -4947,7 +5085,7 @@ mod macos {
                 ) {
                     return false;
                 }
-                let Ok(Some(parent)) = hit.attr("AXParent") else {
+                let Some(parent) = iter.next().flatten() else {
                     return false;
                 };
                 hit = parent;
@@ -5022,6 +5160,15 @@ mod macos {
                 return Err(blocked("scroll_target_changed"));
             }
             unsafe { CGEventPostToPid(target.pid, event.0.cast_mut()) };
+            self.scroll_fast_target = Some(ScrollFastTarget {
+                identity: target.clone(),
+                sidebar: request.sidebar,
+                backend: ScrollFastBackend::TargetedEvent {
+                    point,
+                    window_bounds: bounds,
+                },
+                updated_at: Instant::now(),
+            });
             Err("unconfirmed:scroll_dispatched".into())
         }
         fn observe_antigravity_sidebar(&self, window: &Owned) -> Result<WindowObservation, String> {
@@ -5032,6 +5179,7 @@ mod macos {
             if let Some(toggle_idx) = find_collapsed_toggle_sidebar_button(&observation) {
                 observation.nodes[toggle_idx].element.action("AXPress")?;
                 let deadline = Instant::now() + Duration::from_millis(500);
+                let mut backoff_ms = 2u64;
                 loop {
                     if let Ok(refreshed) =
                         observe_window_until(window.clone(), ObservationPurpose::Sessions, deadline)
@@ -5043,10 +5191,13 @@ mod macos {
                             break;
                         }
                     }
-                    if Instant::now() >= deadline {
+                    let now = Instant::now();
+                    if now >= deadline {
                         break;
                     }
-                    std::thread::sleep(Duration::from_millis(25));
+                    let remaining = deadline.saturating_duration_since(now);
+                    std::thread::sleep(remaining.min(Duration::from_millis(backoff_ms)));
+                    backoff_ms = next_poll_backoff_ms(backoff_ms);
                 }
             }
             Ok(observation)
@@ -5159,6 +5310,8 @@ mod macos {
                             .collect();
                         if primary_paths.len() < input_paths.len() {
                             if primary_paths.len() == 1 {
+                                self.last_capture_snapshot =
+                                    Some((Instant::now(), snapshot.clone()));
                                 return Ok(snapshot);
                             } else if primary_paths.len() > 1 {
                                 crate::managed_controls::select_input_scope(
@@ -5183,10 +5336,14 @@ mod macos {
                             &snapshot.controls,
                         );
                     }
+                    self.last_capture_snapshot = Some((Instant::now(), snapshot.clone()));
                     return Ok(snapshot);
                 }
                 Err(err) if require_focused_pane => return Err(err),
-                Err(_) => return Ok(snapshot),
+                Err(_) => {
+                    self.last_capture_snapshot = Some((Instant::now(), snapshot.clone()));
+                    return Ok(snapshot);
+                }
             };
             let scope = self.element(scope_element_id)?;
             let scope_id = self.scope_identity(pid, window_id, &scope, previous_target.as_ref())?;
@@ -5204,7 +5361,9 @@ mod macos {
                         .any(|(id, path)| *id == control.id && path.contains(&scope_element_id))
                 })
                 .collect();
-            Ok(ManagedWindow { identity, controls })
+            let scoped = ManagedWindow { identity, controls };
+            self.last_capture_snapshot = Some((Instant::now(), scoped.clone()));
+            Ok(scoped)
         }
 
         fn capture_window_identity(
@@ -5214,6 +5373,291 @@ mod macos {
         ) -> Result<ManagedWindowIdentity, String> {
             self.register_captured_window(bundle_id, activation)
                 .map(|(identity, _)| identity)
+        }
+        fn try_capture_window_identity(
+            &mut self,
+            bundle_id: &str,
+            activation: WindowActivationPolicy,
+        ) -> Result<Option<ManagedWindowIdentity>, String> {
+            self.capture_window_identity(bundle_id, activation)
+                .map(Some)
+        }
+        fn try_read_active_picker_trigger(
+            &mut self,
+            bundle_id: &str,
+            target: &ManagedWindowIdentity,
+            trigger_id: u64,
+            activation: WindowActivationPolicy,
+        ) -> Result<Option<ManagedControl>, String> {
+            if target.bundle_id != bundle_id {
+                return Ok(None);
+            }
+            let Some(current) = self
+                .target
+                .as_ref()
+                .filter(|current| current.identity == *target)
+            else {
+                return Ok(None);
+            };
+            let Ok(active_window) = CapturedWindow::capture(bundle_id, true) else {
+                return Ok(None);
+            };
+            if active_window.pid != target.pid
+                || unsafe { CFEqual(active_window.element.0, current.window.element.0) } == 0
+            {
+                return Ok(None);
+            }
+            if activation == WindowActivationPolicy::InteractiveBringToFront {
+                let Ok(live_title) = self.activate_window_inner(target) else {
+                    return Ok(None);
+                };
+                if live_title != target.title {
+                    return Ok(None);
+                }
+            }
+            match self.checked_exact_control(target, trigger_id) {
+                Ok((control, _)) => Ok(Some(control)),
+                Err(_) => Ok(None),
+            }
+        }
+        fn try_fast_scroll(
+            &mut self,
+            bundle_id: &str,
+            request: &DialScrollRequest,
+            activation: WindowActivationPolicy,
+        ) -> Option<Result<(), String>> {
+            if request.jump_to_bottom
+                || (request.sidebar && bundle_id == ManagedAdapter::Antigravity.bundle_id())
+            {
+                return None;
+            }
+            let cached = self.scroll_fast_target.as_ref()?.clone();
+            if cached.identity.bundle_id != bundle_id
+                || cached.sidebar != request.sidebar
+                || cached.updated_at.elapsed() > Duration::from_secs(2)
+            {
+                self.scroll_fast_target = None;
+                return None;
+            }
+            let Some(current) = self
+                .target
+                .as_ref()
+                .filter(|current| current.identity == cached.identity)
+            else {
+                self.scroll_fast_target = None;
+                return None;
+            };
+            let Ok(active_window) = CapturedWindow::capture(bundle_id, true) else {
+                self.scroll_fast_target = None;
+                return None;
+            };
+            if active_window.pid != cached.identity.pid
+                || unsafe { CFEqual(active_window.element.0, current.window.element.0) } == 0
+            {
+                self.scroll_fast_target = None;
+                return None;
+            }
+            if activation == WindowActivationPolicy::InteractiveBringToFront {
+                let Ok(live_title) = self.activate_window_inner(&cached.identity) else {
+                    self.scroll_fast_target = None;
+                    return None;
+                };
+                if live_title != cached.identity.title {
+                    self.scroll_fast_target = None;
+                    return None;
+                }
+            }
+            let Ok((app, window)) = self.validate(&cached.identity) else {
+                self.scroll_fast_target = None;
+                return None;
+            };
+            match cached.backend {
+                ScrollFastBackend::ScrollBar(ref bar) => {
+                    if bar.pid() != Some(cached.identity.pid)
+                        || !self.element_in_window(
+                            bar,
+                            &window,
+                            cached.identity.pid,
+                            Instant::now() + Duration::from_millis(200),
+                        )
+                        || bar.settable("AXValue") != Ok(true)
+                    {
+                        self.scroll_fast_target = None;
+                        return None;
+                    }
+                    let Ok(attrs) = bar.attributes(
+                        &["AXValue", "AXMinValue", "AXMaxValue"],
+                        Instant::now() + Duration::from_millis(200),
+                    ) else {
+                        self.scroll_fast_target = None;
+                        return None;
+                    };
+                    let mut iter = attrs.into_iter();
+                    let Some(current_val) = iter.next().flatten().and_then(|v| v.number()) else {
+                        self.scroll_fast_target = None;
+                        return None;
+                    };
+                    let Some(min) = iter.next().flatten().and_then(|v| v.number()) else {
+                        self.scroll_fast_target = None;
+                        return None;
+                    };
+                    let Some(max) = iter.next().flatten().and_then(|v| v.number()) else {
+                        self.scroll_fast_target = None;
+                        return None;
+                    };
+                    if max <= min {
+                        self.scroll_fast_target = None;
+                        return None;
+                    }
+                    let next = (current_val
+                        + (max - min) * f64::from(request.clamped_delta_lines()) / 100.0)
+                        .clamp(min, max);
+                    let value = unsafe {
+                        Owned::from_create(CFNumberCreate(
+                            std::ptr::null(),
+                            13,
+                            (&next as *const f64).cast(),
+                        ))
+                    }?;
+                    let res = write_with_readback(
+                        || bar.set("AXValue", value.0),
+                        || {
+                            self.validate(&cached.identity)?;
+                            Ok(bar
+                                .attr("AXValue")?
+                                .and_then(|value| value.number())
+                                .is_some_and(|value| (value - next).abs() <= 0.001 * (max - min)))
+                        },
+                        "scroll_readback",
+                    );
+                    match res {
+                        Ok(()) => {
+                            if let Some(slot) = self.scroll_fast_target.as_mut() {
+                                slot.updated_at = Instant::now();
+                            }
+                            Some(Ok(()))
+                        }
+                        Err(err) if err.starts_with("unconfirmed:") => Some(Err(err)),
+                        Err(_) => {
+                            self.scroll_fast_target = None;
+                            None
+                        }
+                    }
+                }
+                ScrollFastBackend::TargetedEvent {
+                    point,
+                    window_bounds,
+                } => {
+                    let live_bounds = match window.rect() {
+                        Ok(Some(rect)) if rect.approx_eq(window_bounds) => rect,
+                        _ => {
+                            self.scroll_fast_target = None;
+                            return None;
+                        }
+                    };
+                    let _ = live_bounds;
+                    if !self.hit_is_passive_target(
+                        &app,
+                        &window,
+                        cached.identity.pid,
+                        point,
+                        Instant::now() + Duration::from_millis(200),
+                    ) {
+                        self.scroll_fast_target = None;
+                        return None;
+                    }
+                    let delta = request.clamped_delta_lines();
+                    if delta == 0 {
+                        if let Some(slot) = self.scroll_fast_target.as_mut() {
+                            slot.updated_at = Instant::now();
+                        }
+                        return Some(Ok(()));
+                    }
+                    let event = unsafe {
+                        Owned::from_create(CGEventCreateScrollWheelEvent2(
+                            std::ptr::null_mut(),
+                            1,
+                            1,
+                            -delta,
+                            0,
+                            0,
+                        ))
+                    }?;
+                    unsafe {
+                        CGEventSetLocation(event.0.cast_mut(), point);
+                        CGEventSetFlags(event.0.cast_mut(), 0);
+                    }
+                    if self.validate(&cached.identity).is_err() {
+                        self.scroll_fast_target = None;
+                        return None;
+                    }
+                    unsafe { CGEventPostToPid(cached.identity.pid, event.0.cast_mut()) };
+                    if let Some(slot) = self.scroll_fast_target.as_mut() {
+                        slot.updated_at = Instant::now();
+                    }
+                    Some(Err("unconfirmed:scroll_dispatched".into()))
+                }
+            }
+        }
+        fn capture_picker_menu(
+            &mut self,
+            bundle_id: &str,
+            activation: WindowActivationPolicy,
+        ) -> Result<ManagedWindow, String> {
+            let (identity, _) = self.register_captured_window(bundle_id, activation)?;
+            self.read_picker_menu(&identity)
+        }
+        fn read_picker_menu(
+            &mut self,
+            target: &ManagedWindowIdentity,
+        ) -> Result<ManagedWindow, String> {
+            self.validate(target)?;
+            if self
+                .target
+                .as_ref()
+                .is_none_or(|current| current.identity != *target)
+            {
+                self.target = self.target_for(target).cloned();
+                self.elements.clear();
+                self.composer_scope = None;
+                self.last_web_area_ids.clear();
+            }
+            self.project_sidebar = None;
+            self.last_composer_snapshot = None;
+            self.last_capture_snapshot = None;
+            self.picker_menu = Some(target.clone());
+            let scope = self
+                .target_for(target)
+                .ok_or_else(|| blocked("ax_target_missing"))?
+                .scope
+                .clone();
+            let observation = observe_window(
+                scope,
+                ObservationPurpose::ModelPickerMenu {
+                    antigravity: target.bundle_id == ManagedAdapter::Antigravity.bundle_id(),
+                },
+            )?;
+            self.control_paths.clear();
+            let mut controls = Vec::new();
+            let mut paths: Vec<Vec<u64>> = Vec::with_capacity(observation.nodes.len());
+            for node in &observation.nodes {
+                let id = self.register(&node.element)?;
+                let mut path = node
+                    .parent
+                    .map(|index| paths[index].clone())
+                    .unwrap_or_default();
+                path.push(id);
+                paths.push(path.clone());
+                if let Some(control) = Self::picker_menu_control_from_node(id, &node.data) {
+                    self.control_paths.push((id, path));
+                    controls.push(control);
+                }
+            }
+            self.validate(target)?;
+            Ok(ManagedWindow {
+                identity: target.clone(),
+                controls,
+            })
         }
         fn read(&mut self, target: &ManagedWindowIdentity) -> Result<ManagedWindow, String> {
             self.validate(target)?;
@@ -5227,7 +5671,9 @@ mod macos {
                 self.composer_scope = None;
                 self.last_web_area_ids.clear();
             }
+            self.picker_menu = None;
             self.last_composer_snapshot = None;
+            self.last_capture_snapshot = None;
             let scope = self
                 .target_for(target)
                 .ok_or_else(|| blocked("ax_target_missing"))?
@@ -5306,8 +5752,11 @@ mod macos {
         }
         fn press(&mut self, target: &ManagedWindowIdentity, control: u64) -> Result<(), String> {
             self.last_composer_snapshot = None;
+            self.last_capture_snapshot = None;
+            self.scroll_fast_target = None;
             let checked = self.checked_control_fast(target, control);
             self.project_sidebar = None;
+            self.picker_menu = None;
             let (control, element) = checked?;
             if !control.enabled || !control.pressable {
                 return Err(blocked("ax_control_not_pressable"));
@@ -5394,11 +5843,13 @@ mod macos {
         }
         fn focus(&mut self, target: &ManagedWindowIdentity, control: u64) -> Result<(), String> {
             self.last_composer_snapshot = None;
+            self.last_capture_snapshot = None;
+            self.picker_menu = None;
+            self.scroll_fast_target = None;
             let (metadata, element) = self.checked_exact_control(target, control)?;
             if !metadata.enabled || !metadata.editable || !element.settable("AXFocused")? {
                 return Err(blocked("ax_input_not_focusable"));
             }
-            self.validate(target)?;
             self.activate_window(target)?;
             self.validate(target).map_err(unconfirmed)?;
             element.set("AXFocused", unsafe { kCFBooleanTrue })
@@ -5409,11 +5860,13 @@ mod macos {
             control: u64,
         ) -> Result<(), String> {
             self.last_composer_snapshot = None;
+            self.last_capture_snapshot = None;
+            self.picker_menu = None;
+            self.scroll_fast_target = None;
             let (metadata, element) = self.checked_exact_control(target, control)?;
             if !metadata.enabled || !element.settable("AXFocused")? {
                 return Err(blocked("ax_control_not_focusable"));
             }
-            self.validate(target)?;
             self.activate_window(target)?;
             self.validate(target).map_err(unconfirmed)?;
             element.set("AXFocused", unsafe { kCFBooleanTrue })
@@ -5424,6 +5877,7 @@ mod macos {
             request: &DialScrollRequest,
         ) -> Result<(), String> {
             self.last_composer_snapshot = None;
+            self.picker_menu = None;
             if request.sidebar && target.bundle_id == ManagedAdapter::Antigravity.bundle_id() {
                 let direction = if request.delta_lines < 0 {
                     SidebarStepDirection::Previous
@@ -5432,21 +5886,41 @@ mod macos {
                 };
                 return self.step_sidebar_conversation(target, direction);
             }
-            let snapshot = self.read(target)?;
+            let snapshot = match self.last_capture_snapshot.take() {
+                Some((captured_at, snapshot))
+                    if snapshot.identity == *target
+                        && captured_at.elapsed() <= Duration::from_millis(50) =>
+                {
+                    self.validate(target)?;
+                    snapshot
+                }
+                _ => self.read(target)?,
+            };
             if request.jump_to_bottom && !request.sidebar {
                 let buttons = matching_scroll_bottom_buttons(&snapshot.controls);
                 if let [button] = buttons.as_slice() {
-                    self.press(target, button.id)?;
+                    let button_id = button.id;
+                    let button_label = button.label.clone();
+                    self.press(target, button_id)?;
                     let deadline = Instant::now() + Duration::from_millis(400);
                     let mut backoff_ms = 2u64;
                     loop {
-                        let current = self
-                            .read(target)
-                            .map_err(|error| format!("unconfirmed:{error}"))?;
-                        if !current.controls.iter().any(|control| {
-                            control.enabled && control.pressable && control.label == button.label
-                        }) {
-                            return Ok(());
+                        match self.checked_exact_control(target, button_id) {
+                            Ok((ctrl, _))
+                                if ctrl.enabled && ctrl.pressable && ctrl.label == button_label => {
+                            }
+                            _ => {
+                                let current = self
+                                    .read(target)
+                                    .map_err(|error| format!("unconfirmed:{error}"))?;
+                                if !current.controls.iter().any(|control| {
+                                    control.enabled
+                                        && control.pressable
+                                        && control.label == button_label
+                                }) {
+                                    return Ok(());
+                                }
+                            }
                         }
                         let now = Instant::now();
                         if now >= deadline {
@@ -5543,16 +6017,25 @@ mod macos {
             if bar.pid() != Some(target.pid) {
                 return Err(blocked("scrollbar_pid_mismatch"));
             }
-            let current = bar
-                .attr("AXValue")?
+            let mut bar_attrs = bar
+                .attributes(
+                    &["AXValue", "AXMinValue", "AXMaxValue"],
+                    Instant::now() + Duration::from_millis(200),
+                )?
+                .into_iter();
+            let current = bar_attrs
+                .next()
+                .flatten()
                 .and_then(|v| v.number())
                 .ok_or_else(|| blocked("scroll_position_unavailable"))?;
-            let min = bar
-                .attr("AXMinValue")?
+            let min = bar_attrs
+                .next()
+                .flatten()
                 .and_then(|v| v.number())
                 .ok_or_else(|| blocked("scroll_range_unavailable"))?;
-            let max = bar
-                .attr("AXMaxValue")?
+            let max = bar_attrs
+                .next()
+                .flatten()
                 .and_then(|v| v.number())
                 .ok_or_else(|| blocked("scroll_range_unavailable"))?;
             if max <= min {
@@ -5573,7 +6056,7 @@ mod macos {
                 ))
             }
             .ok_or_else(|| blocked("scroll_value_unavailable"))?;
-            write_with_readback(
+            let res = write_with_readback(
                 || bar.set("AXValue", value.0),
                 || {
                     self.validate(target)?;
@@ -5583,7 +6066,16 @@ mod macos {
                         .is_some_and(|value| (value - next).abs() <= 0.001 * (max - min)))
                 },
                 "scroll_readback",
-            )
+            );
+            if res.is_ok() && !request.jump_to_bottom {
+                self.scroll_fast_target = Some(ScrollFastTarget {
+                    identity: target.clone(),
+                    sidebar: request.sidebar,
+                    backend: ScrollFastBackend::ScrollBar(bar.clone()),
+                    updated_at: Instant::now(),
+                });
+            }
+            res
         }
 
         fn insert_text(
@@ -5593,15 +6085,24 @@ mod macos {
             text: &str,
         ) -> Result<(), String> {
             self.last_composer_snapshot = None;
+            self.last_capture_snapshot = None;
+            self.picker_menu = None;
+            self.scroll_fast_target = None;
             let (input, element) = self.checked_control_fast(target, control)?;
             if !input.enabled || !input.editable || !input.focused {
                 return Err(blocked("input_focus_changed"));
             }
-            let original = element
-                .string_attr("AXValue")?
+            let mut attrs = element
+                .attributes(
+                    &["AXValue", "AXSelectedTextRange"],
+                    Instant::now() + Duration::from_millis(200),
+                )?
+                .into_iter();
+            let original = text_attribute(attrs.next().flatten())?
                 .ok_or_else(|| blocked("input_value_unavailable"))?;
-            let range = element
-                .attr("AXSelectedTextRange")?
+            let range = attrs
+                .next()
+                .flatten()
                 .ok_or_else(|| blocked("input_selection_unavailable"))?;
             if unsafe { CFGetTypeID(range.0) != AXValueGetTypeID() } {
                 return Err(blocked("input_selection_unavailable"));
@@ -5640,17 +6141,30 @@ mod macos {
             modifiers: &[String],
         ) -> Result<(), String> {
             self.last_composer_snapshot = None;
+            self.last_capture_snapshot = None;
+            self.picker_menu = None;
+            self.scroll_fast_target = None;
             let (input, _) = self.checked_control_fast(target, control)?;
             if !input.enabled || !input.editable || !input.focused {
                 return Err(blocked("input_focus_changed"));
             }
-            let (app, window) = self.validate(target)?;
-            let focused = app
-                .attr("AXFocusedWindow")?
+            let target_ref = self
+                .target_for(target)
+                .ok_or_else(|| blocked("ax_target_missing"))?;
+            let app = target_ref.window.application.clone();
+            let window = target_ref.window.element.clone();
+            let mut app_attrs = app
+                .attributes(
+                    &["AXFrontmost", "AXFocusedWindow"],
+                    Instant::now() + Duration::from_millis(200),
+                )?
+                .into_iter();
+            let frontmost = bool_attribute(app_attrs.next().flatten())? == Some(true);
+            let focused = app_attrs
+                .next()
+                .flatten()
                 .ok_or_else(|| blocked("target_window_not_focused"))?;
-            if app.bool_attr("AXFrontmost")? != Some(true)
-                || unsafe { CFEqual(focused.0, window.0) } == 0
-            {
+            if !frontmost || unsafe { CFEqual(focused.0, window.0) } == 0 {
                 return Err(blocked("target_window_not_focused"));
             }
             let down = unsafe {
@@ -5671,6 +6185,9 @@ mod macos {
             Ok(())
         }
         fn submit(&mut self, target: &ManagedWindowIdentity, control: u64) -> Result<(), String> {
+            self.last_capture_snapshot = None;
+            self.picker_menu = None;
+            self.scroll_fast_target = None;
             let mut use_composer_fast_path = self
                 .composer_scope
                 .as_ref()
@@ -5754,6 +6271,8 @@ mod macos {
             target: &ManagedWindowIdentity,
             direction: SidebarStepDirection,
         ) -> Result<(), String> {
+            self.last_capture_snapshot = None;
+            self.scroll_fast_target = None;
             let (_, window) = self.validate(target)?;
             let observation = self.observe_antigravity_sidebar(&window)?;
             let links = collect_ordered_sidebar_conversation_links(&observation);
@@ -5786,6 +6305,8 @@ mod macos {
             )
         }
         fn archive_conversation(&mut self, target: &ManagedWindowIdentity) -> Result<(), String> {
+            self.last_capture_snapshot = None;
+            self.scroll_fast_target = None;
             let (_, window) = self.validate(target)?;
             let observation = self.observe_antigravity_sidebar(&window)?;
             let (hub_web_area, Some(active_cid)) = read_hub_active_cid(&observation) else {
@@ -5816,23 +6337,29 @@ mod macos {
             button.element.action("AXPress")?;
             let deadline = Instant::now() + Duration::from_millis(700);
             let mut backoff_ms = 2u64;
+            let mut poll_idx = 0usize;
             let (confirmed_observation, live_cid) = loop {
                 if let Ok(live_cid) = read_live_hub_cid(&window, hub_web_area.as_ref(), deadline) {
                     if live_cid.as_deref() != Some(active_cid.as_str()) {
                         break (None, live_cid);
                     }
                 }
-                if let Ok(refreshed) =
-                    observe_window_until(window.clone(), ObservationPurpose::Sessions, deadline)
-                {
-                    if collect_ordered_sidebar_conversation_links(&refreshed)
-                        .iter()
-                        .all(|(cid, _)| cid != &active_cid)
+                let should_crawl_sidebar =
+                    hub_web_area.is_none() || (poll_idx >= 2 && poll_idx % 3 == 2);
+                if should_crawl_sidebar {
+                    if let Ok(refreshed) =
+                        observe_window_until(window.clone(), ObservationPurpose::Sessions, deadline)
                     {
-                        let (_, refreshed_live_cid) = read_hub_active_cid(&refreshed);
-                        break (Some(refreshed), refreshed_live_cid);
+                        if collect_ordered_sidebar_conversation_links(&refreshed)
+                            .iter()
+                            .all(|(cid, _)| cid != &active_cid)
+                        {
+                            let (_, refreshed_live_cid) = read_hub_active_cid(&refreshed);
+                            break (Some(refreshed), refreshed_live_cid);
+                        }
                     }
                 }
+                poll_idx += 1;
                 let now = Instant::now();
                 if now >= deadline {
                     return Err("unconfirmed:archive_conversation_readback".into());
@@ -5889,6 +6416,7 @@ mod macos {
             key_code: u16,
             modifiers: &[String],
         ) -> Result<(), String> {
+            self.scroll_fast_target = None;
             self.validate(target)?;
             let down = unsafe {
                 Owned::from_create(CGEventCreateKeyboardEvent(
@@ -12049,6 +12577,203 @@ mod macos {
             .err()
             .expect("transient AX error on AXHelp must propagate");
             assert_eq!(err, "blocked:ax_batch_-25202");
+        }
+
+        #[test]
+        fn model_picker_menu_purpose_retains_model_items_and_prunes_chat_transcript() {
+            let menu_item = read_observed_node(
+                ObservationPurpose::ModelPickerMenu { antigravity: true },
+                |names| match names {
+                    ["AXRole", "AXSubrole", "AXHidden", "AXChildren"] => {
+                        Ok(vec![Owned::text("AXMenuItem"), None, None, None])
+                    }
+                    ["AXDescription", "AXTitle", "AXEnabled"] => {
+                        Ok(vec![Owned::text("Gemini 2.5 Pro"), None, unsafe {
+                            Owned::from_create(CFRetain(kCFBooleanTrue))
+                        }])
+                    }
+                    other => panic!("unexpected batch: {other:?}"),
+                },
+                |_| Ok(false),
+                || Ok(vec!["AXPress".into()]),
+            )
+            .unwrap()
+            .expect("model AXMenuItem must be observed");
+            assert_eq!(menu_item.role, "AXMenuItem");
+            assert_eq!(menu_item.label, "Gemini 2.5 Pro");
+            assert!(menu_item.enabled);
+            assert!(menu_item.pressable);
+            assert!(
+                NativeAxProvider::managed_control_from_node(
+                    Some(ManagedAdapter::Antigravity),
+                    77,
+                    &menu_item,
+                )
+                .is_none(),
+                "standard catalog intentionally omits arbitrary model menu items"
+            );
+            let picker_ctrl = NativeAxProvider::picker_menu_control_from_node(77, &menu_item)
+                .expect("picker_menu_control_from_node must retain model menu items");
+            assert_eq!(picker_ctrl.id, 77);
+            assert_eq!(picker_ctrl.label, "Gemini 2.5 Pro");
+            assert!(picker_ctrl.pressable);
+
+            // Empty-label menu items must be dropped by picker_menu_control_from_node
+            // and must not trigger redundant AXActions IPC in read_observed_node.
+            let blank_observed = read_observed_node(
+                ObservationPurpose::ModelPickerMenu { antigravity: false },
+                |names| match names {
+                    ["AXRole", "AXSubrole", "AXHidden", "AXChildren"] => {
+                        Ok(vec![Owned::text("AXButton"), None, None, None])
+                    }
+                    ["AXDescription", "AXTitle", "AXEnabled"] => Ok(vec![None, None, None]),
+                    ["AXHelp"] => Ok(vec![None]),
+                    other => panic!("unexpected batch: {other:?}"),
+                },
+                |_| Ok(false),
+                || panic!("blank-label ModelPickerMenu control must skip AXActions IPC"),
+            )
+            .unwrap()
+            .expect("blank button observed");
+            assert!(!blank_observed.pressable);
+            assert!(NativeAxProvider::picker_menu_control_from_node(78, &blank_observed).is_none());
+
+            // AXRow picker items (e.g. Cursor/Electron listboxes) must be observed and retained.
+            let row_item = read_observed_node(
+                ObservationPurpose::ModelPickerMenu { antigravity: false },
+                |names| match names {
+                    ["AXRole", "AXSubrole", "AXHidden", "AXChildren"] => {
+                        Ok(vec![Owned::text("AXRow"), None, None, None])
+                    }
+                    ["AXDescription", "AXTitle", "AXEnabled"] => {
+                        Ok(vec![None, Owned::text("GPT-5.4"), unsafe {
+                            Owned::from_create(CFRetain(kCFBooleanTrue))
+                        }])
+                    }
+                    other => panic!("unexpected batch: {other:?}"),
+                },
+                |_| Ok(false),
+                || Ok(vec!["AXPress".into()]),
+            )
+            .unwrap()
+            .expect("model AXRow must be observed");
+            let row_ctrl = NativeAxProvider::picker_menu_control_from_node(79, &row_item)
+                .expect("picker_menu_control_from_node must retain AXRow items");
+            assert_eq!(row_ctrl.role, "AXRow");
+            assert_eq!(row_ctrl.label, "GPT-5.4");
+            assert!(row_ctrl.pressable);
+
+            // Chat transcript region must be pruned in ModelPickerMenu to avoid crawling messages.
+            let child = Owned::text("child-sentinel").unwrap();
+            let children_array = unsafe {
+                let ptrs = [child.0];
+                Owned::from_create(CFArrayCreate(
+                    std::ptr::null(),
+                    ptrs.as_ptr(),
+                    1,
+                    (&raw const kCFTypeArrayCallBacks).cast(),
+                ))
+            };
+            let transcript = read_observed_node(
+                ObservationPurpose::ModelPickerMenu { antigravity: true },
+                |names| match names {
+                    ["AXRole", "AXSubrole", "AXHidden", "AXChildren"] => Ok(vec![
+                        Owned::text("AXScrollArea"),
+                        None,
+                        None,
+                        children_array.clone(),
+                    ]),
+                    ["AXDescription", "AXTitle"] => {
+                        Ok(vec![Owned::text("Conversation turns"), None])
+                    }
+                    other => panic!("unexpected batch: {other:?}"),
+                },
+                |_| Ok(false),
+                || Ok(vec![]),
+            )
+            .unwrap()
+            .expect("transcript container observed");
+            assert!(
+                transcript.children.is_empty(),
+                "ModelPickerMenu must prune chat_transcript_region children"
+            );
+
+            // Non-hub AXWebArea must be pruned when antigravity: true.
+            let external_web = read_observed_node(
+                ObservationPurpose::ModelPickerMenu { antigravity: true },
+                |names| match names {
+                    ["AXRole", "AXSubrole", "AXHidden", "AXChildren"] => Ok(vec![
+                        Owned::text("AXWebArea"),
+                        None,
+                        None,
+                        children_array.clone(),
+                    ]),
+                    ["AXURL", "AXTitle"] => Ok(vec![
+                        Owned::text("https://example.com"),
+                        Owned::text("Docs"),
+                    ]),
+                    other => panic!("unexpected batch: {other:?}"),
+                },
+                |_| Ok(false),
+                || Ok(vec![]),
+            )
+            .unwrap()
+            .expect("web area observed");
+            assert!(
+                external_web.children.is_empty(),
+                "Antigravity ModelPickerMenu must prune non-hub AXWebArea children"
+            );
+
+            // Non-Antigravity ModelPickerMenu must NOT prune AXWebArea children.
+            let codex_web = read_observed_node(
+                ObservationPurpose::ModelPickerMenu { antigravity: false },
+                |names| match names {
+                    ["AXRole", "AXSubrole", "AXHidden", "AXChildren"] => Ok(vec![
+                        Owned::text("AXWebArea"),
+                        None,
+                        None,
+                        children_array.clone(),
+                    ]),
+                    other => panic!("unexpected batch: {other:?}"),
+                },
+                |_| Ok(false),
+                || Ok(vec![]),
+            )
+            .unwrap()
+            .expect("non-Antigravity web area observed");
+            assert_eq!(codex_web.children.len(), 1);
+        }
+
+        #[test]
+        fn composer_has_recognized_action_accepts_model_picker_triggers() {
+            let ag_model = ManagedControl {
+                id: 1,
+                role: "AXPopUpButton".into(),
+                label: "Select model: Gemini 2.5 Pro".into(),
+                enabled: true,
+                pressable: true,
+                editable: false,
+                focused: false,
+                expanded: Some(false),
+            };
+            assert!(NativeAxProvider::composer_has_recognized_action(
+                ManagedAdapter::Antigravity.bundle_id(),
+                std::slice::from_ref(&ag_model),
+            ));
+            let dsh_model = ManagedControl {
+                id: 2,
+                role: "AXPopUpButton".into(),
+                label: "Model".into(),
+                enabled: true,
+                pressable: true,
+                editable: false,
+                focused: false,
+                expanded: Some(false),
+            };
+            assert!(NativeAxProvider::composer_has_recognized_action(
+                ManagedAdapter::Dsh.bundle_id(),
+                std::slice::from_ref(&dsh_model),
+            ));
         }
     }
 }

@@ -83,25 +83,33 @@ struct CursorWindow {
 
 impl CursorWindow {
     fn capture() -> Result<Self, String> {
+        let mut matched_roots: Vec<(Owned, Owned)> = Vec::new();
         let window = CapturedWindow::capture_matching(CURSOR_BUNDLE_ID, true, |window| {
-            agents_web_area(window).map(|area| area.is_some())
+            if let Some(area) = agents_web_area(window)? {
+                matched_roots.push((window.clone(), area));
+                Ok(true)
+            } else {
+                Ok(false)
+            }
         })?;
-        Self::read(window)
+        match select_matched_root(matched_roots, &window.element) {
+            Some(root) => Self::read_with_root(window, root),
+            None => Self::read(window),
+        }
     }
 
     fn read(window: CapturedWindow) -> Result<Self, String> {
         window.validate(None)?;
         let root = agents_web_area(&window.element)?
             .ok_or_else(|| blocked("cursor_agents_window_missing"))?;
+        Self::read_with_root(window, root)
+    }
+
+    fn read_with_root(window: CapturedWindow, root: Owned) -> Result<Self, String> {
         let tree = observe_tree(
             root.clone(),
             Instant::now() + Duration::from_secs(1),
             |element| {
-                if !same(element, &root)
-                    && element.string_attr("AXRole")?.as_deref() == Some("AXWebArea")
-                {
-                    return Ok(None);
-                }
                 let deadline = Instant::now() + Duration::from_millis(180);
                 let mut observed = read_observed_node(
                     ObservationPurpose::Controls,
@@ -109,12 +117,21 @@ impl CursorWindow {
                     |name| element.settable(name),
                     || element.actions(),
                 )?;
+                if !same(element, &root)
+                    && observed
+                        .as_ref()
+                        .is_some_and(|data| data.role == "AXWebArea")
+                {
+                    return Ok(None);
+                }
                 if let Some(data) = observed.as_mut() {
                     if data.label.is_empty()
                         && matches!(data.role.as_str(), "AXTextField" | "AXComboBox")
                     {
-                        for attribute in ["AXPlaceholderValue", "AXValue"] {
-                            if let Some(label) = element.string_attr(attribute)? {
+                        for raw in
+                            element.attributes(&["AXPlaceholderValue", "AXValue"], deadline)?
+                        {
+                            if let Some(label) = text_attribute(raw)? {
                                 if MODEL_SEARCH.contains(&label.as_str()) {
                                     data.label = label;
                                     break;
@@ -272,8 +289,25 @@ impl CursorWindow {
         node.element.action("AXPress")
     }
 
-    fn focused_key_target(&self) -> Result<(), String> {
+    fn focused_key_target(&self) -> Result<bool, String> {
         self.window.validate(None)?;
+        let mut attrs = self
+            .window
+            .application
+            .attributes(
+                &["AXFrontmost", "AXFocusedWindow"],
+                Instant::now() + Duration::from_millis(200),
+            )?
+            .into_iter();
+        let frontmost = bool_attribute(attrs.next().flatten())? == Some(true);
+        let focused = attrs.next().flatten();
+        if frontmost
+            && focused
+                .as_ref()
+                .is_some_and(|node| same(node, &self.window.element))
+        {
+            return Ok(false);
+        }
         self.window
             .application
             .set("AXFrontmost", unsafe { kCFBooleanTrue })?;
@@ -285,7 +319,7 @@ impl CursorWindow {
         {
             return Err(blocked("cursor_window_focus_unconfirmed"));
         }
-        Ok(())
+        Ok(true)
     }
 
     fn key(
@@ -306,20 +340,34 @@ impl CursorWindow {
         admitted: &dyn Fn() -> bool,
     ) -> Result<(), String> {
         check_admitted(admitted)?;
-        self.focused_key_target()?;
-        let current = Self::read(self.window.clone())?;
+        let raised = self.focused_key_target()?;
+        let refreshed;
+        let current = if raised {
+            refreshed = Self::read(self.window.clone())?;
+            &refreshed
+        } else {
+            self
+        };
         if !model {
             current.overlay_field(false)?;
         }
         let scope = current.overlay_results(model)?;
-        let focused = current.window.application.attr("AXFocusedWindow")?;
-        if !focused
+        let mut focus_attrs = current
+            .window
+            .application
+            .attributes(
+                &["AXFocusedWindow", "AXFocusedUIElement"],
+                Instant::now() + Duration::from_millis(200),
+            )?
+            .into_iter();
+        let focused_window = focus_attrs.next().flatten();
+        if !focused_window
             .as_ref()
             .is_some_and(|node| same(node, &current.window.element))
         {
             return Err(blocked("cursor_window_focus_unconfirmed"));
         }
-        let focused = current.window.application.attr("AXFocusedUIElement")?;
+        let focused = focus_attrs.next().flatten();
         let mut options = current.overlay_options(scope);
         let first = options.next();
         let last = options.last().or(first);
@@ -408,16 +456,20 @@ impl CursorWindow {
         mut predicate: impl FnMut(&Self) -> bool,
     ) -> Result<Self, String> {
         let deadline = Instant::now() + Duration::from_millis(1400);
+        let mut backoff_ms = 2u64;
         loop {
             if let Ok(current) = Self::read(self.window.clone()) {
                 if predicate(&current) {
                     return Ok(current);
                 }
             }
-            if Instant::now() >= deadline {
+            let now = Instant::now();
+            if now >= deadline {
                 return Err(format!("unconfirmed:{reason}"));
             }
-            std::thread::sleep(Duration::from_millis(30));
+            let remaining = deadline.saturating_duration_since(now);
+            std::thread::sleep(remaining.min(Duration::from_millis(backoff_ms)));
+            backoff_ms = next_poll_backoff_ms(backoff_ms);
         }
     }
 
@@ -513,8 +565,7 @@ impl CursorWindow {
 
     fn select_row(&self, row: &ObservedNode, admitted: &dyn Fn() -> bool) -> Result<(), String> {
         let label = row.data.label.as_str();
-        let fresh = Self::read(self.window.clone())?;
-        let rows = fresh.sidebar_rows();
+        let rows = self.sidebar_rows();
         if rows
             .iter()
             .filter(|(_, candidate)| candidate.data.label == label)
@@ -529,12 +580,12 @@ impl CursorWindow {
                 same(&row.element, &candidate.element) && candidate.data.label == label
             })
             .ok_or_else(|| blocked("cursor_session_changed"))?;
-        if fresh.selected_title()? == Some(label) {
+        if self.selected_title()? == Some(label) {
             return Ok(());
         }
         let _ = target.element.action("AXScrollToVisible");
-        fresh.press(target, admitted)?;
-        fresh.wait_for("cursor_session_readback", |snapshot| {
+        self.press(target, admitted)?;
+        self.wait_for("cursor_session_readback", |snapshot| {
             snapshot.selected_title() == Ok(Some(label))
         })?;
         Ok(())
@@ -850,32 +901,48 @@ fn exclusive_composer_scope(
 }
 
 fn node_name(node: &ObservedNode) -> Option<String> {
-    node.element
-        .string_attr("AXDescription")
-        .ok()
-        .flatten()
-        .filter(|name| !name.is_empty())
-        .or_else(|| node.element.string_attr("AXTitle").ok().flatten())
+    let mut attrs = node
+        .element
+        .attributes(
+            &["AXDescription", "AXTitle"],
+            Instant::now() + Duration::from_millis(100),
+        )
+        .ok()?
+        .into_iter();
+    let desc = text_attribute(attrs.next().flatten()).ok().flatten();
+    let title = text_attribute(attrs.next().flatten()).ok().flatten();
+    desc.filter(|name| !name.is_empty()).or(title)
 }
 
 fn agents_web_area(window: &Owned) -> Result<Option<Owned>, String> {
     find_agents_web_area(window, |element| {
-        let role = element.string_attr("AXRole")?.unwrap_or_default();
+        let mut attrs = element
+            .attributes(
+                &["AXRole", "AXTitle", "AXDescription", "AXChildren"],
+                Instant::now() + Duration::from_millis(200),
+            )?
+            .into_iter();
+        let role = text_attribute(attrs.next().flatten())?.unwrap_or_default();
+        let title = text_attribute(attrs.next().flatten())?;
+        let description = text_attribute(attrs.next().flatten())?;
+        let raw_children = attrs.next().flatten();
         let label = if role == "AXWebArea" {
-            let title = element.string_attr("AXTitle")?;
             if title.as_deref() == Some(AGENTS_WEB_AREA) {
                 title.unwrap_or_default()
             } else {
-                element.string_attr("AXDescription")?.unwrap_or_default()
+                description.unwrap_or_default()
             }
         } else {
             String::new()
         };
-        let children = element
-            .attr("AXChildren")?
-            .map(|children| children.array())
-            .transpose()?
-            .unwrap_or_default();
+        let children = if role == "AXWebArea" {
+            Vec::new()
+        } else {
+            raw_children
+                .map(|children| children.array())
+                .transpose()?
+                .unwrap_or_default()
+        };
         Ok(NodeData {
             role,
             label,
@@ -883,6 +950,12 @@ fn agents_web_area(window: &Owned) -> Result<Option<Owned>, String> {
             ..NodeData::default()
         })
     })
+}
+
+fn select_matched_root(matched_roots: Vec<(Owned, Owned)>, target_window: &Owned) -> Option<Owned> {
+    matched_roots
+        .into_iter()
+        .find_map(|(win, root)| same(&win, target_window).then_some(root))
 }
 
 fn find_agents_web_area(
@@ -1117,8 +1190,13 @@ impl CursorControls {
             self.pending_submission = None;
             return Err(blocked("cursor_composer_changed"));
         }
+        let had_dictation = self.dictation.is_some();
         self.stop_dictation()?;
-        let target = CursorWindow::read(target.window)?;
+        let target = if had_dictation {
+            CursorWindow::read(target.window)?
+        } else {
+            target
+        };
         let composer = target.composer()?;
         if !expected.matches(&target, &composer.element)
             || self
@@ -1527,5 +1605,22 @@ mod tests {
         assert_eq!(adjacent_after_archive(&[1, 2, 3], 1), Some(&3));
         assert_eq!(adjacent_after_archive(&[1, 2, 3], 2), Some(&2));
         assert_eq!(adjacent_after_archive(&[1], 0), None);
+    }
+
+    #[test]
+    fn select_matched_root_returns_root_for_selected_window_not_last_scanned() {
+        let win_a = Owned::text("cursor-window-a").unwrap();
+        let win_b = Owned::text("cursor-window-b").unwrap();
+        let root_a = Owned::text("agents-web-area-a").unwrap();
+        let root_b = Owned::text("agents-web-area-b").unwrap();
+        let matched = vec![
+            (win_a.clone(), root_a.clone()),
+            (win_b.clone(), root_b.clone()),
+        ];
+        let picked = select_matched_root(matched, &win_a).expect("must find win_a root");
+        assert!(same(&picked, &root_a));
+        assert!(!same(&picked, &root_b));
+        let unmatched = Owned::text("cursor-window-c").unwrap();
+        assert!(select_matched_root(vec![(win_a, root_a)], &unmatched).is_none());
     }
 }

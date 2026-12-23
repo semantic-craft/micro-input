@@ -1320,8 +1320,13 @@ fn execute_navigation(
                 }
                 Ok(())
             };
-            validate()?;
-            driver.open_application("com.google.antigravity")?;
+            if !driver
+                .frontmost_bundle_id()
+                .is_some_and(|front| front.eq_ignore_ascii_case("com.google.antigravity"))
+            {
+                validate()?;
+                driver.open_application("com.google.antigravity")?;
+            }
             mi_macos::session_navigation::navigate_antigravity_session_for_ports(
                 instance.pid,
                 instance.ui_ports(),
@@ -1354,7 +1359,6 @@ fn execute_navigation(
                 }
                 Ok(())
             };
-            validate()?;
             mi_macos::navigate_codex_session(codex_home, thread_id, host_id, validate, || {
                 !cancelled.load(Ordering::Acquire)
             })
