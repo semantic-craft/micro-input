@@ -549,7 +549,6 @@ mod macos {
             wheel3: i32,
         ) -> *mut c_void;
         fn CGEventPostToPid(pid: i32, event: *mut c_void);
-        fn AXIsProcessTrusted() -> bool;
         fn AXUIElementCreateApplication(pid: i32) -> Ref;
         fn AXUIElementGetPid(element: Ref, pid: *mut i32) -> i32;
         fn AXUIElementCopyElementAtPosition(element: Ref, x: f32, y: f32, result: *mut Ref) -> i32;
@@ -1734,7 +1733,7 @@ mod macos {
     }
 
     fn accessibility_trusted() -> bool {
-        let trusted = unsafe { AXIsProcessTrusted() };
+        let trusted = crate::accessibility_trust::is_process_accessibility_trusted();
         if !trusted {
             ACCESSIBILITY.0.lock().unwrap().clear();
         }

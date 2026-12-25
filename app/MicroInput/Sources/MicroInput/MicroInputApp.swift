@@ -631,6 +631,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSM
 @main
 struct MicroInputMain {
     static func main() {
+        if let exitCode = MacOSPermProbe.maybeHandleCommandLine(CommandLine.arguments) {
+            Darwin.exit(exitCode)
+        }
         let app = NSApplication.shared
         let delegate = MainActor.assumeIsolated { AppDelegate() }
         app.delegate = delegate

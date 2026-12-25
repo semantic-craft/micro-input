@@ -1,3 +1,4 @@
+pub mod accessibility_trust;
 pub mod antigravity_ax_labels;
 pub mod app_cache;
 pub mod ax_catalog;
@@ -17,6 +18,18 @@ pub mod scenarios;
 pub mod session_navigation;
 pub mod status_item;
 
+pub use accessibility_trust::{
+    collect_macos_perm_probe_report, current_accessibility_trust_state,
+    current_macos_is_27_3_or_newer, current_macos_product_version,
+    evaluate_accessibility_trust_state, is_macos_27_3_or_newer, is_process_accessibility_trusted,
+    maybe_handle_macos_perm_probe_cli, open_accessibility_settings_with_runner,
+    parse_macos_perm_probe_args, parse_macos_product_version, preflight_input_monitoring_access,
+    preflight_post_event_access, preflight_screen_capture_access,
+    query_accessibility_trust_snapshot, register_accessibility_in_recently_requested,
+    write_macos_perm_probe_report_atomic, AccessibilityTrustSnapshot, AccessibilityTrustState,
+    MacOsProductVersion, MacosPermProbeReport, ACCESSIBILITY_SETTINGS_EXTENSION_URL,
+    ACCESSIBILITY_SETTINGS_LEGACY_URL, MACOS_PERM_PROBE_SCHEMA_V1,
+};
 pub use app_cache::{AppBundleCache, AppBundleInfo, OTHER_APPS_WILDCARD_BUNDLE_ID};
 pub use ax_catalog::ManagedAdapter;
 pub use codex_sessions::{

@@ -68,12 +68,6 @@ type CGEventSourceRef = *mut std::ffi::c_void;
 type CGEventRef = *mut std::ffi::c_void;
 #[cfg(target_os = "macos")]
 type CFTypeRef = *const std::ffi::c_void;
-#[cfg(target_os = "macos")]
-type CFStringRef = *const std::ffi::c_void;
-#[cfg(target_os = "macos")]
-type CFDictionaryRef = *const std::ffi::c_void;
-#[cfg(target_os = "macos")]
-type CFIndex = isize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MouseButtonKind {
@@ -135,8 +129,6 @@ const CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE: i32 = 1;
 const CG_HID_EVENT_TAP: u32 = 0;
 #[cfg(target_os = "macos")]
 const CG_SCROLL_EVENT_UNIT_LINE: u32 = 1;
-#[cfg(target_os = "macos")]
-const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
 
 /// CoreGraphics wildcard mask (`kCGEventMaskForAllEvents`).
 pub const CG_EVENT_MASK_FOR_ALL_EVENTS: u64 = !0u64;
@@ -234,12 +226,7 @@ unsafe extern "C" {}
 #[cfg(target_os = "macos")]
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
-    fn AXIsProcessTrusted() -> bool;
-    fn AXIsProcessTrustedWithOptions(options: CFDictionaryRef) -> bool;
-    static kCFBooleanTrue: CFTypeRef;
-    static kCFBooleanFalse: CFTypeRef;
-    static kCFTypeDictionaryKeyCallBacks: u8;
-    static kCFTypeDictionaryValueCallBacks: u8;
+    fn AXIsProcessTrustedWithOptions(options: crate::accessibility_trust::CFDictionaryRef) -> bool;
     fn CGEventSourceCreate(state_id: i32) -> CGEventSourceRef;
     fn CGEventCreate(source: CGEventSourceRef) -> CGEventRef;
     fn CGEventGetLocation(event: CGEventRef) -> CGPoint;
@@ -273,68 +260,15 @@ unsafe extern "C" {
         display_count: *mut u32,
     ) -> i32;
     fn CGDisplayBounds(display: u32) -> CGRect;
-    fn CFStringCreateWithBytes(
-        alloc: CFTypeRef,
-        bytes: *const u8,
-        num_bytes: CFIndex,
-        encoding: u32,
-        is_external_representation: u8,
-    ) -> CFStringRef;
-    fn CFDictionaryCreate(
-        allocator: CFTypeRef,
-        keys: *const CFTypeRef,
-        values: *const CFTypeRef,
-        num_values: CFIndex,
-        key_call_backs: CFTypeRef,
-        value_call_backs: CFTypeRef,
-    ) -> CFDictionaryRef;
     fn CFRelease(cf: CFTypeRef);
 }
 
 #[cfg(target_os = "macos")]
 unsafe fn with_accessibility_prompt_options<R>(
     prompt: bool,
-    f: impl FnOnce(CFDictionaryRef) -> R,
+    f: impl FnOnce(crate::accessibility_trust::CFDictionaryRef) -> R,
 ) -> Option<R> {
-    let key = cf_string_from_str("AXTrustedCheckOptionPrompt");
-    if key.is_null() {
-        return None;
-    }
-    let value = if prompt {
-        kCFBooleanTrue
-    } else {
-        kCFBooleanFalse
-    };
-    let keys = [key as CFTypeRef];
-    let values = [value];
-    let dict = CFDictionaryCreate(
-        std::ptr::null(),
-        keys.as_ptr(),
-        values.as_ptr(),
-        1,
-        (&raw const kCFTypeDictionaryKeyCallBacks).cast(),
-        (&raw const kCFTypeDictionaryValueCallBacks).cast(),
-    );
-    let out = if !dict.is_null() {
-        let res = f(dict);
-        CFRelease(dict);
-        Some(res)
-    } else {
-        None
-    };
-    CFRelease(key);
-    out
-}
-
-#[cfg(target_os = "macos")]
-unsafe fn cf_string_from_str(s: &str) -> CFStringRef {
-    CFStringCreateWithBytes(
-        std::ptr::null(),
-        s.as_ptr(),
-        s.len() as CFIndex,
-        K_CF_STRING_ENCODING_UTF8,
-        0,
-    )
+    crate::accessibility_trust::with_accessibility_prompt_options(prompt, f)
 }
 
 #[cfg(target_os = "macos")]
@@ -1664,14 +1598,7 @@ impl HostOsDriver for MacOsSystemDriver {
     }
 
     fn is_accessibility_trusted(&self) -> bool {
-        #[cfg(target_os = "macos")]
-        {
-            unsafe { AXIsProcessTrusted() }
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            false
-        }
+        crate::accessibility_trust::is_process_accessibility_trusted()
     }
 
     fn is_secure_input_enabled(&self) -> bool {
@@ -1702,15 +1629,19 @@ impl HostOsDriver for MacOsSystemDriver {
                 AXIsProcessTrustedWithOptions(options)
             });
         }
-        let status = Command::new("/usr/bin/open")
-            .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
-            .status()
-            .map_err(|e| e.to_string())?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err(format!("open accessibility settings exited with {status}"))
-        }
+        crate::accessibility_trust::open_accessibility_settings_with_runner(|url| {
+            let status = Command::new("/usr/bin/open")
+                .arg(url)
+                .status()
+                .map_err(|e| e.to_string())?;
+            if status.success() {
+                Ok(())
+            } else {
+                Err(format!(
+                    "open accessibility settings ({url}) exited with {status}"
+                ))
+            }
+        })
     }
 
     fn open_application(&self, bundle_id: &str) -> Result<(), String> {
@@ -4505,21 +4436,33 @@ mod serialized_effect_tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn accessibility_prompt_options_builds_single_entry_cf_dictionary() {
+    fn accessibility_prompt_options_builds_version_adaptive_cf_dictionary() {
         #[link(name = "CoreFoundation", kind = "framework")]
         unsafe extern "C" {
-            fn CFDictionaryGetCount(the_dict: CFDictionaryRef) -> CFIndex;
-            fn CFDictionaryGetValue(the_dict: CFDictionaryRef, key: CFTypeRef) -> CFTypeRef;
+            static kCFBooleanFalse: CFTypeRef;
+            fn CFDictionaryGetCount(
+                the_dict: crate::accessibility_trust::CFDictionaryRef,
+            ) -> crate::accessibility_trust::CFIndex;
+            fn CFDictionaryGetValue(
+                the_dict: crate::accessibility_trust::CFDictionaryRef,
+                key: CFTypeRef,
+            ) -> CFTypeRef;
         }
+        let expected_count = if crate::accessibility_trust::current_macos_is_27_3_or_newer() {
+            2
+        } else {
+            1
+        };
         unsafe {
             let result = with_accessibility_prompt_options(false, |dict| {
                 let count = CFDictionaryGetCount(dict);
-                let key = cf_string_from_str("AXTrustedCheckOptionPrompt");
+                let key =
+                    crate::accessibility_trust::cf_string_from_str("AXTrustedCheckOptionPrompt");
                 let value = CFDictionaryGetValue(dict, key as CFTypeRef);
                 CFRelease(key);
                 (count, value == kCFBooleanFalse)
             });
-            assert_eq!(result, Some((1, true)));
+            assert_eq!(result, Some((expected_count, true)));
         }
     }
 
