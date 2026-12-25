@@ -599,7 +599,7 @@ public struct CandidateDeviceModel: Equatable, Sendable, Identifiable {
 }
 
 public struct HeaderSliceModel: Equatable {
-    public var engineVersion: String = "0.15.2"
+    public var engineVersion: String = "0.15.3"
     public var readyKind: String = "Ready"
     public var readyText: String = "已就绪"
     public var bannerKind: String = "Ready"
