@@ -2131,6 +2131,107 @@ final class MicroInputTests: XCTestCase {
         legacyMenu.hostExecutionEnabled = true
         XCTAssertEqual(legacyMenu.displaySubtitle(locale: .zhHans), "已锁定 · 按键映射已启用")
     }
+
+    func testMacOSPermProbeEvaluationAndAtomicOutput() throws {
+        let parsedVer = try XCTUnwrap(MacOSPermProbe.parseProductVersion("27.3.1\0"))
+        XCTAssertEqual(parsedVer.major, 27)
+        XCTAssertEqual(parsedVer.minor, 3)
+        XCTAssertEqual(parsedVer.patch, 1)
+        XCTAssertNil(MacOSPermProbe.parseProductVersion("27"))
+        XCTAssertNil(MacOSPermProbe.parseProductVersion("27.3.1.2"))
+        XCTAssertGreaterThanOrEqual(MacOSPermProbe.currentProductVersion().major, 14)
+
+        XCTAssertEqual(
+            MacOSPermProbe.evaluateAccessibilityTrustState(
+                osMajor: 26,
+                osMinor: 4,
+                processTrusted: true,
+                allAppsTrusted: nil,
+                postEventTrusted: false
+            ),
+            .granted
+        )
+        XCTAssertEqual(
+            MacOSPermProbe.evaluateAccessibilityTrustState(
+                osMajor: 27,
+                osMinor: 2,
+                processTrusted: true,
+                allAppsTrusted: false,
+                postEventTrusted: false
+            ),
+            .granted
+        )
+        XCTAssertEqual(
+            MacOSPermProbe.evaluateAccessibilityTrustState(
+                osMajor: 27,
+                osMinor: 3,
+                processTrusted: false,
+                allAppsTrusted: true,
+                postEventTrusted: true
+            ),
+            .denied
+        )
+        XCTAssertEqual(
+            MacOSPermProbe.evaluateAccessibilityTrustState(
+                osMajor: 27,
+                osMinor: 3,
+                processTrusted: true,
+                allAppsTrusted: false,
+                postEventTrusted: true
+            ),
+            .limited
+        )
+        XCTAssertEqual(
+            MacOSPermProbe.evaluateAccessibilityTrustState(
+                osMajor: 27,
+                osMinor: 3,
+                processTrusted: true,
+                allAppsTrusted: true,
+                postEventTrusted: false
+            ),
+            .needsRestart
+        )
+        XCTAssertEqual(
+            MacOSPermProbe.evaluateAccessibilityTrustState(
+                osMajor: 27,
+                osMinor: 3,
+                processTrusted: true,
+                allAppsTrusted: true,
+                postEventTrusted: true
+            ),
+            .granted
+        )
+
+        XCTAssertNil(try MacOSPermProbe.parseArguments(["--unrelated"]))
+        XCTAssertEqual(
+            try MacOSPermProbe.parseArguments(["--macos-perm-probe", "/var/tmp/probe.json", "--prompt"]),
+            MacOSPermProbe.ParsedArgs(outputPath: "/var/tmp/probe.json", prompt: true)
+        )
+
+        let dir = try makeIsolatedTempDir("macos-perm-probe")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let outURL = dir.appendingPathComponent("probe.json")
+        let report = MacOSPermProbeReport(
+            bundleId: "craft.semantic.micro-input.dev",
+            axState: .needsRestart,
+            processTrusted: true,
+            allAppsTrusted: true,
+            postEventTrusted: false,
+            screenRecording: false,
+            inputMonitoring: true
+        )
+        try MacOSPermProbe.writeReportAtomically(report, toPath: outURL.path)
+        let raw = try Data(contentsOf: outURL)
+        let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: raw) as? [String: Any])
+        XCTAssertEqual(obj["schema"] as? String, "macos-perm-probe-v1")
+        XCTAssertEqual(obj["bundle_id"] as? String, "craft.semantic.micro-input.dev")
+        XCTAssertEqual(obj["ax_state"] as? String, "needs_restart")
+        XCTAssertEqual(obj["process_trusted"] as? Bool, true)
+        XCTAssertEqual(obj["all_apps_trusted"] as? Bool, true)
+        XCTAssertEqual(obj["post_event_trusted"] as? Bool, false)
+        XCTAssertEqual(obj["screen_recording"] as? Bool, false)
+        XCTAssertEqual(obj["input_monitoring"] as? Bool, true)
+    }
 }
 
 @MainActor
