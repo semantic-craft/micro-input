@@ -4,7 +4,7 @@ resolver = "2"
 [workspace.package]
 version = "0.15.3"
 edition = "2021"
-license = "MIT"
+license-file = "LICENSE"
 repository = "https://github.com/semantic-craft/micro-input"
 description = "Native macOS workbench and host controller for Work Louder Creator Micro 2"
 [workspace.dependencies]

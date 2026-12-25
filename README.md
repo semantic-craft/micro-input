@@ -8,7 +8,7 @@
 
 面向 macOS 开发者的独立 AI Coding 工作台与 **Work Louder Creator Micro 2** 原生配置器。哪怕手头没有 Creator Micro 2，仓库里已经跑通的本机 **Antigravity** 状态解析与低延迟辅助功能控制链依然与硬件协议完全解耦，可以直接帮你为自己桌面上的 QMK 或 VIA 键盘、Stream Deck、Loupedeck、多键鼠标、语音脚踏板或 DIY 控制器开发 Antigravity 联动功能，同时也能不接硬件直接运行软件查看与直达会话；而接上 Creator Micro 2 后，它则一站取代官方 `Input.app` 与固定插件，覆盖通用键位映射、安全固件升级、Antigravity 深度控制与可自定义 Codex 交互。
 
-Micro Input 采用纯 Rust 内核、极简 C-ABI 边界与原生 SwiftUI 和 AppKit 薄壳架构，已通过 Apple 公证的安装版完整包体为 23 MB（发布压缩包 9.9 MB），遵循 [MIT 许可证](LICENSE)。它不依赖 Electron，不在未确认硬件状态时静默改写设备 Flash，也不在文档中隐瞒尚未验证的固件能力。
+Micro Input 采用纯 Rust 内核、极简 C-ABI 边界与原生 SwiftUI 和 AppKit 薄壳架构，已通过 Apple 公证的安装版完整包体为 23 MB（发布压缩包 9.9 MB），遵循 [Semantic Craft No-Claude License 1.0（禁止 Claude / Anthropic）](LICENSE)。它不依赖 Electron，不在未确认硬件状态时静默改写设备 Flash，也不在文档中隐瞒尚未验证的固件能力。
 
 ### 安装与更新
 
@@ -158,7 +158,7 @@ scripts/run             # 启动当前 checkout 构建的 target/MicroInput.app�
 
 A standalone macOS AI coding workbench and native **Work Louder Creator Micro 2** configurator. Even without owning a Creator Micro 2 keypad, the local **Antigravity** session parser and low-latency macOS Accessibility control chain in this repository stay completely decoupled from hardware HID code, so you can reuse them to build Antigravity integrations for the QMK or VIA keyboard, Stream Deck, Loupedeck, multi-button mouse, voice foot pedal, or DIY controller already on your desk, or run the app offline to inspect and jump directly to active coding sessions. With a Creator Micro 2 connected, Micro Input replaces Electron-based `Input.app` workflows and fixed vendor plugins for daily key remapping, safe official firmware upgrades, Antigravity ergonomics, and customizable Codex controls.
 
-Micro Input uses a pure Rust core, a minimal C-ABI static boundary, and a native SwiftUI and AppKit shell weighing 23 MB in its Apple-notarized installed app bundle (9.9 MB zipped release archive) under the [MIT License](LICENSE). Latest release: [v0.15.3](docs/releases/v0.15.3.md) ([24s Demo Video](https://github.com/semantic-craft/micro-input/releases/download/v0.12.0/micro-input-landing-en.mp4)). It drops Electron, refuses silent Flash writes on unverified hardware states, and tracks unverified firmware behaviors openly in repository documentation.
+Micro Input uses a pure Rust core, a minimal C-ABI static boundary, and a native SwiftUI and AppKit shell weighing 23 MB in its Apple-notarized installed app bundle (9.9 MB zipped release archive) under the [Semantic Craft No-Claude License 1.0 (Claude / Anthropic Prohibited)](LICENSE). Latest release: [v0.15.3](docs/releases/v0.15.3.md) ([24s Demo Video](https://github.com/semantic-craft/micro-input/releases/download/v0.12.0/micro-input-landing-en.mp4)). It drops Electron, refuses silent Flash writes on unverified hardware states, and tracks unverified firmware behaviors openly in repository documentation.
 
 [![Micro Input v0.12.0 Demo Video](https://github.com/semantic-craft/micro-input/releases/download/v0.12.0/micro-input-readme-preview-en.webp)](https://github.com/semantic-craft/micro-input/releases/download/v0.12.0/micro-input-landing-en.mp4)
 
