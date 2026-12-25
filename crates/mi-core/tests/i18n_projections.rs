@@ -1630,3 +1630,106 @@ fn antigravity_sidebar_grouping_actions_project_bilingual_captions_cheat_sheet_a
     assert_eq!(ag17.label, "Group Sidebar by Project");
     assert_eq!(ag17.short_label, "By Proj");
 }
+
+#[test]
+fn codex_deeplink_actions_and_errors_localize_cleanly_in_zh_and_en() {
+    let temp = TempDir::new().unwrap();
+    let mut store = open_persisted_isolated_store(temp.path());
+    store
+        .dispatch_command(WorkbenchCommand::Header(HeaderAction::SetUiLanguage {
+            language: UiLanguagePreference::En,
+        }))
+        .unwrap();
+    let codex_pid = store
+        .document_store
+        .draft
+        .document
+        .editable
+        .graph
+        .profiles
+        .iter()
+        .find(|(_, p)| p.name == mi_model::preset::LOCAL_CODEX_PROFILE_NAME)
+        .unwrap()
+        .0
+        .clone();
+    store.select_and_activate_profile(&codex_pid).unwrap();
+
+    let cell7 = store
+        .projection()
+        .canvas
+        .keycap_cells
+        .iter()
+        .find(|c| c.binding_id == "AG07")
+        .unwrap()
+        .clone();
+    assert_eq!(cell7.full_action_title, "Copy Thread Deeplink");
+    assert_eq!(cell7.concise_caption, "Copy Link");
+    assert!(!contains_cjk(&cell7.full_action_title));
+    assert!(!contains_cjk(&cell7.concise_caption));
+
+    match &store.projection().inspector.body {
+        InspectorBodyProjection::Editable(body) => {
+            for (action_id, expected_name) in [
+                ("codex-copy-deeplink", "Copy Thread Deeplink"),
+                ("codex-focus-input", "Codex · Focus Current Input"),
+                ("host-insert-codex-deeplink", "Insert Codex Thread Deeplink"),
+            ] {
+                let row = body
+                    .filtered_actions
+                    .iter()
+                    .find(|r| r.action_id == action_id)
+                    .unwrap_or_else(|| panic!("missing catalog row {action_id}"));
+                assert_eq!(row.name, expected_name);
+                assert!(!contains_cjk(&row.name));
+                assert!(!contains_cjk(&row.category));
+                assert!(!contains_cjk(&row.detail));
+            }
+        }
+        InspectorBodyProjection::ProtectedLocked(_) => {
+            panic!("expected editable Codex layer")
+        }
+    }
+
+    store
+        .dispatch_command(WorkbenchCommand::Overlay(
+            HostOverlayAction::ToggleCheatSheet,
+        ))
+        .unwrap();
+    let ActiveHudContent::InteractiveCheatSheet(sheet) = &store.projection().overlay.content else {
+        panic!("expected interactive cheat sheet");
+    };
+    assert_cheat_sheet_english_budgets(sheet);
+    let ag07 = sheet
+        .key_cells
+        .iter()
+        .find(|c| c.binding_id == "AG07")
+        .unwrap();
+    assert!(!contains_cjk(&ag07.label));
+    assert!(!contains_cjk(&ag07.short_label));
+
+    assert_eq!(
+        mi_core::i18n::localize_managed_error_detail(
+            "blocked:codex_thread_ambiguous",
+            ResolvedLocale::ZhHans
+        ),
+        "存在多个同名 Codex 会话，无法唯一确定链接"
+    );
+    let en_ambig = mi_core::i18n::localize_managed_error_detail(
+        "blocked:codex_thread_ambiguous",
+        ResolvedLocale::En,
+    );
+    assert!(!en_ambig.is_empty() && !contains_cjk(&en_ambig));
+
+    assert_eq!(
+        mi_core::i18n::localize_managed_error_detail(
+            "blocked:codex_resume_error",
+            ResolvedLocale::ZhHans
+        ),
+        "Codex 当前会话恢复失败，无法获取链接"
+    );
+    let en_resume = mi_core::i18n::localize_managed_error_detail(
+        "blocked:codex_resume_error",
+        ResolvedLocale::En,
+    );
+    assert!(!en_resume.is_empty() && !contains_cjk(&en_resume));
+}

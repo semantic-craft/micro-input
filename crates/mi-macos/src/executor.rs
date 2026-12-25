@@ -438,6 +438,7 @@ pub fn native_shortcut_for_agent_command(
         ("cursor", "model" | "effort" | "model-picker-open") => Some((0x2C, mods(&["command"]))),
         ("codex", "live-voice") => Some((0x09, mods(&["control", "shift"]))),
         ("codex", "new-tab") => Some((0x11, mods(&["command"]))),
+        ("codex", "side-chat") => Some((0x01, mods(&["command", "option"]))),
         ("codex", "terminal") => Some((0x32, mods(&["control"]))),
         ("codex", "cycle-workspace-layout") => Some((0x0B, mods(&["command", "shift"]))),
         ("chatgpt", "new-chat") => Some((0x2D, mods(&["command"]))),
@@ -537,6 +538,7 @@ enum AgentEffect<'a> {
     Grouping(AntigravitySidebarGrouping),
     Archive,
     CopyId,
+    CopyCodexDeeplink,
     Reasoning(CodexReasoningAction),
     LiveVoice,
     Shortcut(u16, Vec<String>),
@@ -595,6 +597,7 @@ impl<'a> AgentEffect<'a> {
             }
             ("antigravity", "archive-conversation") => Archive,
             ("antigravity", "copy-conversation-id") => CopyId,
+            ("codex", "copy-deeplink") => CopyCodexDeeplink,
             ("codex", "effort-down") => Reasoning(CodexReasoningAction::DecreaseEffort),
             ("codex", "effort-up") => Reasoning(CodexReasoningAction::IncreaseEffort),
             ("codex", "toggle-fast-mode") => Reasoning(CodexReasoningAction::ToggleFastMode),
@@ -2094,6 +2097,7 @@ pub enum RecordedOsEvent {
         dy_lines: i32,
     },
     CopyConversationId(String),
+    CopyCodexDeeplink,
 }
 
 #[derive(Debug)]
@@ -2104,6 +2108,7 @@ struct RecordingState {
     clipboard: ClipboardSnapshot,
     clipboard_write_error: Option<String>,
     active_conversation_id_result: Option<Result<String, String>>,
+    active_codex_deeplink_result: Option<Result<String, String>>,
     events: Vec<RecordedOsEvent>,
 }
 
@@ -2133,6 +2138,7 @@ impl RecordingOsDriver {
                 },
                 clipboard_write_error: None,
                 active_conversation_id_result: None,
+                active_codex_deeplink_result: None,
                 events: Vec::new(),
             })),
         }
@@ -2144,6 +2150,10 @@ impl RecordingOsDriver {
 
     pub fn set_active_conversation_id_result(&self, result: Option<Result<String, String>>) {
         self.state.lock().unwrap().active_conversation_id_result = result;
+    }
+
+    pub fn set_active_codex_deeplink_result(&self, result: Option<Result<String, String>>) {
+        self.state.lock().unwrap().active_codex_deeplink_result = result;
     }
 
     pub fn set_accessibility_trusted(&self, trusted: bool) {
@@ -2482,6 +2492,16 @@ impl ManagedAxProvider for RecordingOsDriver {
             .active_conversation_id_result
             .clone()
             .unwrap_or_else(|| Ok("recorded-conversation-id".into()))
+    }
+
+    fn active_codex_deeplink(&mut self, target: &ManagedWindowIdentity) -> Result<String, String> {
+        let _ = recorded_adapter(target)?;
+        let mut state = self.state.lock().unwrap();
+        state.events.push(RecordedOsEvent::CopyCodexDeeplink);
+        state
+            .active_codex_deeplink_result
+            .clone()
+            .unwrap_or_else(|| Ok("codex://threads/01a1c5b2-d0fd-7001-96e4-f8395067a8f0".into()))
     }
 }
 
@@ -3153,6 +3173,45 @@ impl<D: HostOsDriver, P: ManagedAxProvider + 'static> LiveHostActionExecutor<D, 
         }
     }
 
+    fn execute_insert_codex_deeplink(
+        &self,
+        profile_id: &str,
+        binding_id: &str,
+        make_receipt: &impl Fn(&str, String) -> HostActionReceipt,
+    ) -> HostActionReceipt {
+        if !self.driver.is_accessibility_trusted() {
+            return make_receipt("blocked", "accessibility_untrusted".to_string());
+        }
+        let deeplink = match self.managed_controls.active_codex_deeplink() {
+            Ok(deeplink) => deeplink,
+            Err(error) => return make_receipt(managed_error_outcome(&error), error),
+        };
+        let snapshot = self.driver.snapshot_clipboard(MAX_CLIPBOARD_STASH_BYTES);
+        let written_cc = match self.driver.write_clipboard_plain_text_checked(&deeplink) {
+            Ok(cc) => cc,
+            Err(err) => return make_receipt("failed", err),
+        };
+        let cmd_mod = vec!["command".to_string()];
+        let paste_res = self
+            .driver
+            .post_key_shortcut(KEY_CODE_V, &cmd_mod, true)
+            .and_then(|()| self.driver.post_key_shortcut(KEY_CODE_V, &cmd_mod, false));
+        let _ = self.driver.restore_clipboard(&snapshot, written_cc);
+        match paste_res {
+            Ok(()) => HostActionReceipt {
+                action_type: "agent_command".to_string(),
+                binding_id: binding_id.to_string(),
+                detail: "host/insert-codex-deeplink".to_string(),
+                outcome: "executed".to_string(),
+                profile_id: profile_id.to_string(),
+                target: "host".to_string(),
+                text_byte_len: Some(deeplink.len()),
+                timestamp_ms: now_timestamp_ms(),
+            },
+            Err(err) => make_receipt("failed", err),
+        }
+    }
+
     pub fn is_accessibility_trusted(&self) -> bool {
         self.driver.is_accessibility_trusted()
     }
@@ -3411,6 +3470,12 @@ impl<D: HostOsDriver, P: ManagedAxProvider + 'static> LiveHostActionExecutor<D, 
                 let id = controls.active_conversation_id(adapter)?;
                 self.driver
                     .write_clipboard_plain_text_checked(&id)
+                    .map(|_| ())
+            }
+            CopyCodexDeeplink => {
+                let deeplink = controls.active_codex_deeplink()?;
+                self.driver
+                    .write_clipboard_plain_text_checked(&deeplink)
                     .map(|_| ())
             }
             Reasoning(action) => controls.codex_reasoning(action),
@@ -3942,6 +4007,13 @@ impl<D: HostOsDriver, P: ManagedAxProvider + 'static> LiveHostActionExecutor<D, 
             ResolvedHostAction::AgentCommand { adapter, command } => {
                 if adapter == "host" && mi_model::is_host_mouse_command(command) {
                     return self.execute_host_mouse_command(command, &make_receipt);
+                }
+                if adapter == "host" && command == "insert-codex-deeplink" {
+                    return self.execute_insert_codex_deeplink(
+                        profile_id,
+                        binding_id,
+                        &make_receipt,
+                    );
                 }
                 if matches!(adapter.as_str(), "four-app" | "unified-inbox")
                     && command.starts_with("slot-open:")

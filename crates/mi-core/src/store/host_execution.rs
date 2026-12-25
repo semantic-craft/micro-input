@@ -931,7 +931,7 @@ impl WorkbenchStore {
 
         if let ResolvedHostAction::AgentCommand { adapter, command } = &mut action {
             if matches!(adapter.as_str(), "host" | "active-agent")
-                && !mi_model::is_host_mouse_command(command)
+                && !mi_model::is_host_global_command(command)
             {
                 *adapter = if command.starts_with("model-picker")
                     || command.starts_with("search-")

@@ -172,6 +172,8 @@ impl DocumentStore {
                         "close-side-panel" => "关闭右边栏",
                         "archive-conversation" => "归档当前会话",
                         "copy-conversation-id" => "复制当前会话 ID",
+                        "copy-deeplink" => "复制链接",
+                        "insert-codex-deeplink" => "插 Codex 链",
                         "prev-conversation" => "上一会话（侧栏轮转）",
                         "next-conversation" => "下一会话（侧栏轮转）",
                         "voice-reply" | "toggle-voice-reply" => "切换语音回复",
@@ -202,6 +204,7 @@ impl DocumentStore {
                         "slot-open:4" | "sidebar-slot:4" => "会话 5",
                         "slot-open:5" | "sidebar-slot:5" => "会话 6",
                         "new-tab" => "新建标签页",
+                        "side-chat" => "打开 Side Chat",
                         "cycle-workspace-layout" => "内置浏览器 · 布局",
                         "toggle-dictation" => "点击听写",
                         "effort-down" => "降低推理档位",
@@ -444,8 +447,8 @@ mod tests {
                     assert_eq!(by_id(&binding)["label"], format!("会话 {}", slot + 1));
                 }
                 assert_eq!(by_id("AG06")["label"], "Gemini Live 实时语音");
-                assert_eq!(by_id("AG07")["label"], "聚焦输入框");
-                assert_eq!(by_id("AG08")["label"], "新建标签页");
+                assert_eq!(by_id("AG07")["label"], "复制链接");
+                assert_eq!(by_id("AG08")["label"], "打开 Side Chat");
                 assert_eq!(by_id("AG09")["label"], "内置浏览器 · 布局");
                 assert_eq!(by_id("AG10")["label"], "新建会话");
                 assert_eq!(by_id("AG11")["label"], "点击听写");

@@ -47,10 +47,17 @@ fn r26_local_codex_starter() -> Draft {
             )
             .unwrap();
     }
-    for slot in [8, 9, 10] {
+    for slot in [7, 8, 9, 10] {
         draft.unassign(&json!(pid), &json!(lid), slot).unwrap();
     }
     for (slot, id, name, detail, command) in [
+        (
+            7,
+            "desktop-input",
+            "聚焦当前输入框",
+            "com.openai.codex",
+            "focus-input",
+        ),
         (
             8,
             "desktop-terminal",
@@ -203,9 +210,45 @@ fn previous_local_codex_starter() -> Draft {
     draft
 }
 
-fn v2_subagent_local_codex_starter() -> Draft {
+fn r27_new_tab_local_codex_starter() -> Draft {
     let mut draft = Draft::default();
     preset::install_agent_starter_profiles(&mut draft).unwrap();
+    let (pid, lid) = local_codex_ids(&draft);
+    draft.unassign(&json!(pid), &json!(lid), 7).unwrap();
+    draft
+        .assign(
+            &json!(pid),
+            &json!(lid),
+            7,
+            Action {
+                id: "desktop-input".into(),
+                name: "聚焦当前输入框".into(),
+                category: "Agent".into(),
+                detail: "com.openai.codex".into(),
+                payload: json!({"type": "agent_command", "adapter": "codex", "command": "focus-input"}),
+            },
+        )
+        .unwrap();
+    draft.unassign(&json!(pid), &json!(lid), 8).unwrap();
+    draft
+        .assign(
+            &json!(pid),
+            &json!(lid),
+            8,
+            Action {
+                id: "desktop-new-tab".into(),
+                name: "新建标签页".into(),
+                category: "Agent".into(),
+                detail: "在当前窗口新建标签页（Cmd+T）".into(),
+                payload: json!({"type": "agent_command", "adapter": "codex", "command": "new-tab"}),
+            },
+        )
+        .unwrap();
+    draft
+}
+
+fn v2_subagent_local_codex_starter() -> Draft {
+    let mut draft = r27_new_tab_local_codex_starter();
     let (pid, lid) = local_codex_ids(&draft);
     for slot in 0..=5u32 {
         draft.unassign(&json!(pid), &json!(lid), slot).unwrap();
@@ -346,8 +389,8 @@ fn local_codex_bottom_seven_route_to_distinct_commands() {
     let (pid, lid) = local_codex_ids(&draft);
     for (slot, command) in [
         (6, "live-voice"),
-        (7, "focus-input"),
-        (8, "new-tab"),
+        (7, "copy-deeplink"),
+        (8, "side-chat"),
         (9, "cycle-workspace-layout"),
         (10, "new-chat"),
         (11, "toggle-dictation"),
@@ -372,9 +415,9 @@ fn local_codex_bottom_seven_route_to_distinct_commands() {
             "{command}"
         );
         if slot == 8 {
-            assert_eq!(action.id, "desktop-new-tab");
-            assert_eq!(action.name, "新建标签页");
-            assert_eq!(action.detail, "在当前窗口新建标签页（Cmd+T）");
+            assert_eq!(action.id, "desktop-side-chat");
+            assert_eq!(action.name, "打开 Side Chat");
+            assert_eq!(action.detail, "打开 Codex Side Chat 侧栏（Option+Cmd+S）");
         }
         if slot == 9 {
             assert_eq!(action.id, "desktop-workspace-layout");
@@ -397,6 +440,7 @@ fn local_codex_bottom_seven_route_to_distinct_commands() {
 fn unchanged_local_codex_starters_migrate_top_six_and_bottom_seven_preserving_native_profile() {
     use mi_model::host_router::{resolve_host_action, ResolvedHostAction};
     for mut draft in [
+        r27_new_tab_local_codex_starter(),
         v2_subagent_local_codex_starter(),
         r26_local_codex_starter(),
         r25_local_codex_starter(),
@@ -435,8 +479,8 @@ fn unchanged_local_codex_starters_migrate_top_six_and_bottom_seven_preserving_na
         );
         for (slot, command) in [
             (6, "live-voice"),
-            (7, "focus-input"),
-            (8, "new-tab"),
+            (7, "copy-deeplink"),
+            (8, "side-chat"),
             (9, "cycle-workspace-layout"),
             (10, "new-chat"),
             (11, "toggle-dictation"),
@@ -462,6 +506,7 @@ fn unchanged_local_codex_starters_migrate_top_six_and_bottom_seven_preserving_na
 #[test]
 fn customized_local_codex_assignments_are_never_migrated() {
     for mut draft in [
+        r27_new_tab_local_codex_starter(),
         v2_subagent_local_codex_starter(),
         r26_local_codex_starter(),
         r25_local_codex_starter(),
@@ -1879,7 +1924,7 @@ fn antigravity_archive_slot7_and_sidebar_scroll_joystick_migrate_in_place_preser
         mi_model::host_router::resolve_host_action(&d.document, Some(&codex_pid), "AG07", true),
         Some(mi_model::host_router::ResolvedHostAction::AgentCommand {
             adapter: "codex".into(),
-            command: "focus-input".into(),
+            command: "copy-deeplink".into(),
         })
     );
     let dsh_pid = ids
@@ -2438,4 +2483,293 @@ fn antigravity_v2_sidebar_scroll_joystick_migrates_once_and_preserves_v3_rebinds
         Some(mi_model::host_router::ResolvedHostAction::PasteText { text, .. })
             if text == "keep-slot9"
     ));
+}
+
+#[test]
+fn codex_copy_deeplink_focus_input_and_host_insert_are_verified_catalog_actions() {
+    let catalog = mi_model::draft::actions();
+    for (id, expected_adapter, expected_cmd, expected_en_name) in [
+        (
+            "codex-copy-deeplink",
+            "codex",
+            "copy-deeplink",
+            "Copy Thread Deeplink",
+        ),
+        (
+            "codex-focus-input",
+            "codex",
+            "focus-input",
+            "Codex · Focus Current Input",
+        ),
+        (
+            "host-insert-codex-deeplink",
+            "host",
+            "insert-codex-deeplink",
+            "Insert Codex Thread Deeplink",
+        ),
+    ] {
+        let action = catalog
+            .iter()
+            .find(|a| a.id == id)
+            .unwrap_or_else(|| panic!("missing built-in action {id}"));
+        action.validate().unwrap();
+        assert_eq!(action.payload["adapter"], expected_adapter);
+        assert_eq!(action.payload["command"], expected_cmd);
+        let cap = mi_model::action_library::capability(action, false);
+        assert!(cap.host_required, "{id} must require host");
+        assert!(
+            cap.execution_available,
+            "{id} must be verified desktop action"
+        );
+        let en = mi_model::i18n::localize_action(action, mi_model::ResolvedLocale::En);
+        assert_eq!(en.name, expected_en_name);
+        assert!(!en.summary.is_empty());
+    }
+}
+
+#[test]
+fn codex_pre_v1_focus_input_slot7_migrates_once_and_preserves_custom_and_rebind() {
+    let focus_input_catalog = mi_model::draft::actions()
+        .into_iter()
+        .find(|a| a.id == "codex-focus-input")
+        .expect("codex-focus-input in catalog");
+    let legacy_focus_input = Action {
+        id: "desktop-input".into(),
+        name: "聚焦当前输入框".into(),
+        category: "Agent".into(),
+        detail: "com.openai.codex".into(),
+        payload: json!({"type":"agent_command","adapter":"codex","command":"focus-input"}),
+    };
+    let v1_source = json!({
+        "kind": "starter-profile",
+        "preset": "codex",
+        "version": preset::CODEX_STARTER_VERSION_COPY_DEEPLINK_SLOT7,
+    });
+
+    for customize_other_slot in [false, true] {
+        let mut d = Draft::default();
+        let ids = preset::install_agent_starter_profiles(&mut d).unwrap();
+        let (codex_pid, codex_lid) = local_codex_ids(&d);
+        let native_pid = ids
+            .iter()
+            .find(|pid| d.document.editable.graph.profiles[*pid].name == "Codex")
+            .unwrap()
+            .clone();
+        let native_lid = d.document.editable.graph.profiles[&native_pid].layer_order[0].clone();
+        let native_before =
+            serde_json::to_value(&d.document.editable.graph.layers[&native_lid]).unwrap();
+
+        assert_eq!(
+            d.document.editable.source_refs.get(&codex_pid),
+            Some(&v1_source)
+        );
+
+        d.assign(
+            &json!(codex_pid),
+            &json!(codex_lid),
+            7,
+            legacy_focus_input.clone(),
+        )
+        .unwrap();
+        if customize_other_slot {
+            d.assign(
+                &json!(codex_pid),
+                &json!(codex_lid),
+                8,
+                Action {
+                    id: "custom-codex-slot8".into(),
+                    name: "自定义槽位8".into(),
+                    category: "文本".into(),
+                    detail: "保留".into(),
+                    payload: json!({"type":"text","text":"keep-codex-slot8"}),
+                },
+            )
+            .unwrap();
+        }
+        d.mutate(|doc| {
+            doc.editable.source_refs.remove(&codex_pid);
+            Ok(())
+        })
+        .unwrap();
+
+        assert!(!preset::starter_profiles_up_to_date(&d.document));
+        let rev_before = d.revision;
+        preset::install_agent_starter_profiles(&mut d).unwrap();
+        assert_eq!(d.revision, rev_before + 1);
+        assert!(preset::starter_profiles_up_to_date(&d.document));
+        assert_eq!(
+            d.document.editable.source_refs.get(&codex_pid),
+            Some(&v1_source)
+        );
+        assert_eq!(
+            mi_model::host_router::resolve_host_action(&d.document, Some(&codex_pid), "AG07", true),
+            Some(mi_model::host_router::ResolvedHostAction::AgentCommand {
+                adapter: "codex".into(),
+                command: "copy-deeplink".into(),
+            })
+        );
+        if customize_other_slot {
+            assert!(matches!(
+                mi_model::host_router::resolve_host_action(
+                    &d.document,
+                    Some(&codex_pid),
+                    "AG08",
+                    true
+                ),
+                Some(mi_model::host_router::ResolvedHostAction::PasteText { text, .. })
+                    if text == "keep-codex-slot8"
+            ));
+        }
+        assert_eq!(
+            serde_json::to_value(&d.document.editable.graph.layers[&native_lid]).unwrap(),
+            native_before
+        );
+
+        // Idempotency on second pass
+        let rev_after_migrate = d.revision;
+        preset::install_agent_starter_profiles(&mut d).unwrap();
+        assert_eq!(d.revision, rev_after_migrate);
+
+        // Post-migration manual rebind back to codex-focus-input is preserved
+        d.assign(
+            &json!(codex_pid),
+            &json!(codex_lid),
+            7,
+            focus_input_catalog.clone(),
+        )
+        .unwrap();
+        assert!(preset::starter_profiles_up_to_date(&d.document));
+        let rev_after_rebind = d.revision;
+        preset::install_agent_starter_profiles(&mut d).unwrap();
+        assert_eq!(d.revision, rev_after_rebind);
+        assert_eq!(
+            mi_model::host_router::resolve_host_action(&d.document, Some(&codex_pid), "AG07", true),
+            Some(mi_model::host_router::ResolvedHostAction::AgentCommand {
+                adapter: "codex".into(),
+                command: "focus-input".into(),
+            })
+        );
+    }
+
+    // Customized AG07 on pre-v1 profile is never overwritten
+    let mut custom_slot7 = Draft::default();
+    preset::install_agent_starter_profiles(&mut custom_slot7).unwrap();
+    let (codex_pid, codex_lid) = local_codex_ids(&custom_slot7);
+    custom_slot7
+        .assign(
+            &json!(codex_pid),
+            &json!(codex_lid),
+            7,
+            Action {
+                id: "my-slot7".into(),
+                name: "我的槽位7".into(),
+                category: "文本".into(),
+                detail: "保留".into(),
+                payload: json!({"type":"text","text":"custom-slot7"}),
+            },
+        )
+        .unwrap();
+    custom_slot7
+        .mutate(|doc| {
+            doc.editable.source_refs.remove(&codex_pid);
+            Ok(())
+        })
+        .unwrap();
+    assert!(preset::starter_profiles_up_to_date(&custom_slot7.document));
+    let before = custom_slot7.document.editable.clone();
+    preset::install_agent_starter_profiles(&mut custom_slot7).unwrap();
+    assert!(custom_slot7.document.editable == before);
+
+    // AppliedSixLayerPlan::migrate_starter_defaults mirrors Codex slot 7 update
+    let mut fresh = Draft::default();
+    preset::install_agent_starter_profiles(&mut fresh).unwrap();
+    let (codex_pid, _) = local_codex_ids(&fresh);
+    let mut plan = mi_model::apply::AppliedSixLayerPlan {
+        desired: mi_model::board_layers::BoardLayerPlan::default(),
+        bottom_row_layout: mi_model::host_router::BottomRowLayout::Split,
+        hosts: vec![mi_model::apply::AppliedHostLayer {
+            profile_id: codex_pid.clone(),
+            adapter: "codex".into(),
+            actions: std::array::from_fn(|slot| {
+                if slot == 7 {
+                    Some(mi_model::host_router::ResolvedHostAction::AgentCommand {
+                        adapter: "codex".into(),
+                        command: "focus-input".into(),
+                    })
+                } else {
+                    None
+                }
+            }),
+            encoder_hold_action: None,
+            joystick_mode: Some("MOUSE".into()),
+        }],
+        codex_joystick_mode: Some("MOUSE".into()),
+    };
+    assert!(plan.migrate_starter_defaults(&fresh.document));
+    assert_eq!(
+        plan.hosts[0].actions[7],
+        Some(mi_model::host_router::ResolvedHostAction::AgentCommand {
+            adapter: "codex".into(),
+            command: "copy-deeplink".into(),
+        })
+    );
+    assert!(!plan.migrate_starter_defaults(&fresh.document));
+}
+
+#[test]
+fn host_insert_codex_deeplink_preserves_host_adapter_across_all_profiles() {
+    use mi_model::host_router::{
+        compile_profile_slots, BottomRowLayout, CanonicalAgent, ResolvedHostAction,
+        UnsupportedActionPolicy,
+    };
+
+    let insert_action = mi_model::draft::actions()
+        .into_iter()
+        .find(|a| a.id == "host-insert-codex-deeplink")
+        .expect("host-insert-codex-deeplink in catalog");
+    let mut draft = Draft::default();
+    let ids = preset::install_agent_starter_profiles(&mut draft).unwrap();
+
+    for (profile_name, target) in [
+        ("Antigravity", Some(CanonicalAgent::Antigravity)),
+        ("Cursor", Some(CanonicalAgent::Cursor)),
+        (
+            preset::LOCAL_CODEX_PROFILE_NAME,
+            Some(CanonicalAgent::Codex),
+        ),
+        (
+            "DeepSeek Coder (DSH)",
+            Some(CanonicalAgent::DeepseekHarness),
+        ),
+        ("其他软件", Some(CanonicalAgent::OtherApps)),
+        ("其他软件", None),
+    ] {
+        let pid = ids
+            .iter()
+            .find(|id| draft.document.editable.graph.profiles[*id].name == profile_name)
+            .unwrap_or_else(|| panic!("missing profile {profile_name}"))
+            .clone();
+        let lid = draft.document.editable.graph.profiles[&pid].layer_order[0].clone();
+        draft
+            .assign(&json!(pid), &json!(lid), 7, insert_action.clone())
+            .unwrap();
+
+        let compiled = compile_profile_slots(
+            &draft.document,
+            Some(&pid),
+            target,
+            false,
+            BottomRowLayout::Split,
+            UnsupportedActionPolicy::BestEffort,
+        )
+        .unwrap();
+        assert_eq!(
+            compiled.actions[7],
+            Some(ResolvedHostAction::AgentCommand {
+                adapter: "host".into(),
+                command: "insert-codex-deeplink".into(),
+            }),
+            "profile={profile_name} target={target:?} must keep adapter == host"
+        );
+    }
 }

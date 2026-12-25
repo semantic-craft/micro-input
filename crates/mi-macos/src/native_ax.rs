@@ -134,6 +134,9 @@ impl ManagedAxProvider for NativeAxProvider {
     fn active_conversation_id(&mut self, _: &ManagedWindowIdentity) -> Result<String, String> {
         Err(blocked("macos_required"))
     }
+    fn active_codex_deeplink(&mut self, _: &ManagedWindowIdentity) -> Result<String, String> {
+        Err(blocked("macos_required"))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2626,6 +2629,7 @@ mod macos {
         description: String,
         value: String,
         aria_current: Option<String>,
+        url: Option<String>,
         children: Vec<Owned>,
     }
 
@@ -2637,6 +2641,7 @@ mod macos {
         description: String,
         value: String,
         aria_current: Option<String>,
+        url: Option<String>,
     }
 
     fn read_codex_ax_node(
@@ -2663,6 +2668,7 @@ mod macos {
             "AXImage" => &["AXDescription", "AXTitle", "AXValue"],
             "AXButton" => &["AXDescription", "AXTitle", "AXARIACurrent"],
             "AXStaticText" | "AXHeading" | "AXLink" => &["AXValue", "AXTitle", "AXDescription"],
+            "AXWebArea" => &["AXURL"],
             _ => &[],
         };
         let mut extra = if names.is_empty() {
@@ -2705,6 +2711,14 @@ mod macos {
                     optional_codex_text_attribute(extra.next().flatten()).unwrap_or_default();
                 data.description =
                     optional_codex_text_attribute(extra.next().flatten()).unwrap_or_default();
+            }
+            "AXWebArea" => {
+                data.url = extra
+                    .next()
+                    .flatten()
+                    .and_then(|value| lenient_url_attribute(value).ok())
+                    .map(|url| url.trim().to_owned())
+                    .filter(|url| !url.is_empty());
             }
             _ => {}
         }
@@ -2756,6 +2770,7 @@ mod macos {
                     description: data.description,
                     value: data.value,
                     aria_current: data.aria_current,
+                    url: data.url,
                 });
             }
             if retry_invalid {
@@ -2856,6 +2871,7 @@ mod macos {
         active_sidebar_texts: Vec<String>,
         attention_sidebar_titles: Vec<String>,
         main_pane_texts: Vec<String>,
+        web_area_urls: Vec<String>,
         saw_failed_to_resume: bool,
         saw_no_rollout: bool,
     }
@@ -2946,6 +2962,7 @@ mod macos {
         let mut toolbar_project = None;
         let mut active_sidebar_texts = Vec::new();
         let mut main_pane_texts = Vec::new();
+        let mut web_area_urls = Vec::new();
         let mut saw_failed_to_resume = false;
         let mut saw_no_rollout = false;
 
@@ -2964,6 +2981,13 @@ mod macos {
 
             if !in_web_area[i] {
                 continue;
+            }
+            if node.role == "AXWebArea" {
+                if let Some(url) = node.url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    if !web_area_urls.iter().any(|existing| existing == url) {
+                        web_area_urls.push(url.to_owned());
+                    }
+                }
             }
             let Some(text) = codex_node_text(node) else {
                 continue;
@@ -2997,6 +3021,7 @@ mod macos {
             active_sidebar_texts,
             attention_sidebar_titles,
             main_pane_texts,
+            web_area_urls,
             saw_failed_to_resume,
             saw_no_rollout,
         }
@@ -3016,6 +3041,7 @@ mod macos {
             toolbar_project: parsed.toolbar_project,
             active_sidebar_texts: parsed.active_sidebar_texts,
             main_pane_texts: parsed.main_pane_texts,
+            web_area_urls: parsed.web_area_urls,
             has_resume_error,
         }
     }
@@ -6410,6 +6436,21 @@ mod macos {
             let (_, active_cid) = read_hub_active_cid(&observation);
             active_cid.ok_or_else(|| blocked("no_active_conversation"))
         }
+        fn active_codex_deeplink(
+            &mut self,
+            target: &ManagedWindowIdentity,
+        ) -> Result<String, String> {
+            let (_, window) = self.validate(target)?;
+            let deadline = Instant::now() + Duration::from_millis(1500);
+            let nodes = collect_codex_nodes(window, deadline, |element| {
+                read_codex_ax_node(|names| element.attributes(names, deadline))
+            })?;
+            self.validate(target)?;
+            let snapshot = summarize_codex_window(target.title.clone(), &nodes);
+            let codex_home = crate::session_navigation::default_codex_home()
+                .ok_or_else(|| blocked("codex_home_unavailable"))?;
+            crate::codex_sessions::resolve_active_codex_thread_deeplink(&codex_home, &snapshot)
+        }
         fn send_window_key(
             &mut self,
             target: &ManagedWindowIdentity,
@@ -8689,6 +8730,7 @@ mod macos {
                 description: desc.into(),
                 value: val.into(),
                 aria_current: aria.map(str::to_owned),
+                url: None,
             };
             let nodes = vec![
                 n(None, "AXWindow", "Same Title", "", "", None),
@@ -8741,7 +8783,26 @@ mod macos {
                     "Bullet item inside main pane".to_string()
                 ]
             );
+            assert!(snap.web_area_urls.is_empty());
             assert!(!snap.has_resume_error);
+
+            let mut url_nodes = nodes.clone();
+            url_nodes[3].url =
+                Some("  app://-/threads/01a1c5b2-d0fd-7001-96e4-f8395067a8f0  ".into());
+            url_nodes.push(CodexObservedNode {
+                parent: Some(0),
+                role: "AXWebArea".into(),
+                title: String::new(),
+                description: String::new(),
+                value: String::new(),
+                aria_current: None,
+                url: Some("app://-/threads/01a1c5b2-d0fd-7001-96e4-f8395067a8f0".into()),
+            });
+            let url_snap = summarize_codex_window("Same Title".into(), &url_nodes);
+            assert_eq!(
+                url_snap.web_area_urls,
+                vec!["app://-/threads/01a1c5b2-d0fd-7001-96e4-f8395067a8f0".to_string()]
+            );
 
             let err_nodes = vec![
                 n(None, "AXWindow", "ChatGPT", "", "", None),

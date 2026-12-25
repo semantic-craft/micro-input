@@ -757,6 +757,11 @@ fn popover_cheat_sheet_preview_tracks_active_profile_merges_wide_key_and_isolate
     );
     assert_eq!(format_popover_cheat_label("滚动到对话底部"), "跳到底部");
     assert_eq!(format_popover_cheat_label("打开 Side Question"), "Side Q");
+    assert_eq!(format_popover_cheat_label("打开 Side Chat"), "Side Chat");
+    assert_eq!(
+        format_popover_cheat_label("Codex · 打开 Side Chat"),
+        "Side Chat"
+    );
 
     let dir = tempdir().expect("tempdir");
     let mut cfg = WorkbenchStoreConfig::isolated(dir.path());

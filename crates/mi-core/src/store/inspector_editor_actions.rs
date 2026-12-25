@@ -2090,10 +2090,22 @@ pub(super) fn resolve_silkscreen_icon(slot: u32, action: Option<&Action>) -> Str
     if a.id.contains("copy-conversation-id") || cmd == Some("copy-conversation-id") {
         return "📋".to_string();
     }
+    if a.id.contains("copy-deeplink")
+        || a.id.contains("insert-codex-deeplink")
+        || matches!(cmd, Some("copy-deeplink" | "insert-codex-deeplink"))
+    {
+        return "🔗".to_string();
+    }
     if a.id.contains("archive") || cmd == Some("archive-conversation") {
         return "🗄".to_string();
     }
-    if a.id.contains("side-panel") || matches!(cmd, Some("open-side-panel" | "close-side-panel")) {
+    if a.id.contains("side-panel")
+        || a.id.contains("side-chat")
+        || matches!(
+            cmd,
+            Some("open-side-panel" | "close-side-panel" | "side-chat")
+        )
+    {
         return "◫".to_string();
     }
     if a.id.contains("sidebar-group-by-status") || cmd == Some("sidebar-group-by-status") {

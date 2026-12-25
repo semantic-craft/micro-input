@@ -49,7 +49,7 @@ Micro Input 一方面在 macOS 上完整接管日常配置、通用快捷键映�
 #### 超越内置插件的可自定义 Codex 交互
 
 - **解放官方插件写死的 20 个控制位，与 Antigravity 双层独立亮灯共存。** 出厂固件内置 Codex 布局将顶部 `KV_OAI_AG00` 至 `AG05`、底部 `KV_OAI_ACT06` 至 `ACT12` 与旋钮摇杆绑定为原厂插件固定动作，日常缺少高频编码与模型操控入口，且多窗口并存时难以稳定命中焦点。Micro Input 独占 USB Vendor 接口并用可编辑本机方案 `Codex · Micro Input` 接管全部 20 个控制位；顶部 6 键（六层第 1 层 `AG00–AG05`）开箱独立呈现 Codex 待审批、未读报错与未读完成会话并支持一键直达，自动识别多项目窗口侧栏审批徽标与子代理状态上卷，与第 2 层 Antigravity（`AG06–AG11`）实时共存且互不抢占槽位。
-- **补齐原厂插件缺少的实用编码动作。** 默认下排七键直接提供实时语音、聚焦 `com.openai.codex` 输入框、新建标签页 `Cmd+T`、切换内置浏览器与工作区布局 `Cmd+Shift+B`、在当前项目新建对话 `Cmd+N`、点击听写以及停听写提交；所有多窗口场景自动锁定当前焦点 Codex 窗口，避免误操作切到背景项目。
+- **补齐原厂插件缺少的实用编码动作。** 默认下排七键直接提供实时语音、复制当前会话链接（Deeplink）、打开 Side Chat（`Option+Cmd+S`）、切换内置浏览器与工作区布局 `Cmd+Shift+B`、在当前项目新建对话 `Cmd+N`、点击听写以及停听写提交；所有多窗口场景自动锁定当前焦点 Codex 窗口，避免误操作切到背景项目。
 - **模型、推理力度、滚动与短语指令随心组合。** 可在工作台为 Codex 单独绑定推理档位递增与递减、切换 Fast 与 Standard 速度模式、不抢窗口焦点的对话上下滚动与一键跳到底部、直接旋转旋钮原位切模型与按下旋钮搜会话，或是将「点击听写」改回「按住说话」、把单键映射成不破坏原剪贴板的 `Continue`、`Test`、`Review`、`Commit`、`Summary` 与自定义工程短语粘贴或显式提交，也能混搭通用 Mac 快捷键与跨应用审批和停止按键。
 
 #### 在 macOS 覆盖通用按键配置与最新固件升级
@@ -201,7 +201,7 @@ Micro Input handles daily macOS key configuration and official firmware updates 
 #### Customizable Codex Controls Beyond the Stock Plugin
 
 - **Frees all 20 controls locked by the factory Codex plugin and coexists live with Antigravity.** Firmware 0.6.3 hardcodes top slots `KV_OAI_AG00` through `AG05`, bottom actions `KV_OAI_ACT06` through `ACT12`, and stock encoder bindings, missing common editor controls and failing to track active multi-window focus reliably. Micro Input claims exclusive USB Vendor access and exposes an editable `Codex · Micro Input` profile across every control while preserving factory device originals untouched. Top six slots on Layer 1 (`AG00–AG05`) independently track Codex approvals, unread errors, and unread completions alongside Antigravity on Layer 2 (`AG06–AG11`), including multi-window sidebar badge scanning and child subagent status rollup.
-- **Adds everyday coding shortcuts missing from the vendor plugin.** The upgraded bottom seven keys map real-time voice, `com.openai.codex` input focus, new tab `Cmd+T`, browser and workspace layout toggle `Cmd+Shift+B`, new chat in project `Cmd+N`, click dictation, and submit after confirmed dictation completion, anchored to the currently focused Codex window across multiple projects.
+- **Adds everyday coding shortcuts missing from the vendor plugin.** The upgraded bottom seven keys map real-time voice, active thread deeplink copy, Side Chat (`Option+Cmd+S`), browser and workspace layout toggle `Cmd+Shift+B`, new chat in project `Cmd+N`, click dictation, and submit after confirmed dictation completion, anchored to the currently focused Codex window across multiple projects.
 - **Freely remix models, effort, scroll, voice modes, and prompts.** Remap controls in the workbench to dedicated `effort-up` and `effort-down` adjustments, Fast and Standard mode switching, non-focus-stealing chat scrolling and scroll-to-bottom, direct-turn encoder model picking and press-to-search, switching between click dictation and `push-to-talk`, clipboard-safe `Continue`, `Test`, `Review`, `Commit`, and `Summary` prompt actions, or generic macOS shortcuts and cross-app approval keys.
 
 #### Full General-Key Mapping and Official Firmware Updates on macOS

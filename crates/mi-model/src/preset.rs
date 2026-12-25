@@ -722,6 +722,7 @@ fn legacy_agent_specs() -> Vec<AgentProfileSpec> {
 }
 
 pub const LOCAL_CODEX_PROFILE_NAME: &str = "Codex · Micro Input";
+pub const CODEX_STARTER_VERSION_COPY_DEEPLINK_SLOT7: u64 = 1;
 pub const ANTIGRAVITY_STARTER_VERSION_COPY_CID_SLOT7: u64 = 2;
 pub const ANTIGRAVITY_STARTER_VERSION_SIDEBAR_GROUPING_JOYSTICK: u64 = 3;
 
@@ -1530,6 +1531,31 @@ fn agent_starter_specs() -> (Vec<AgentProfileSpec>, Vec<AgentProfileSpec>) {
         .find(|(name, _)| *name == LOCAL_CODEX_PROFILE_NAME)
     {
         replace_codex_top_six_with_session_keys(codex_assignments);
+        legacy_specs.push((LOCAL_CODEX_PROFILE_NAME, codex_assignments.clone()));
+        let mut codex_deeplink_with_legacy_new_tab = codex_assignments.clone();
+        codex_deeplink_with_legacy_new_tab.retain(|(slot, ..)| *slot != 7);
+        codex_deeplink_with_legacy_new_tab.push(canonical_codex_copy_deeplink_slot7());
+        codex_deeplink_with_legacy_new_tab.sort_by_key(|(slot, ..)| *slot);
+        legacy_specs.push((LOCAL_CODEX_PROFILE_NAME, codex_deeplink_with_legacy_new_tab));
+        for item in codex_assignments.iter_mut() {
+            if item.0 == 8 {
+                *item = (
+                    8,
+                    "desktop-side-chat",
+                    "打开 Side Chat",
+                    "Agent",
+                    "打开 Codex Side Chat 侧栏（Option+Cmd+S）",
+                    ActionKind::AgentCommand {
+                        adapter: "codex".into(),
+                        command: "side-chat".into(),
+                    },
+                );
+            }
+        }
+        legacy_specs.push((LOCAL_CODEX_PROFILE_NAME, codex_assignments.clone()));
+        codex_assignments.retain(|(slot, ..)| *slot != 7);
+        codex_assignments.push(canonical_codex_copy_deeplink_slot7());
+        codex_assignments.sort_by_key(|(slot, ..)| *slot);
     }
 
     specs.push(("Rex", rex_starter_assignments()));
@@ -1829,6 +1855,20 @@ fn canonical_antigravity_copy_conversation_id_slot7() -> AgentAssignment {
         ActionKind::AgentCommand {
             adapter: "antigravity".into(),
             command: "copy-conversation-id".into(),
+        },
+    )
+}
+
+fn canonical_codex_copy_deeplink_slot7() -> AgentAssignment {
+    (
+        7,
+        "codex-copy-deeplink",
+        "复制当前会话 Deeplink",
+        "Agent",
+        "复制 Codex 当前打开会话的 Deeplink 到剪贴板（不抢焦点）",
+        ActionKind::AgentCommand {
+            adapter: "codex".into(),
+            command: "copy-deeplink".into(),
         },
     )
 }
@@ -2699,8 +2739,10 @@ pub fn starter_profiles_up_to_date(doc: &LocalDocumentV2) -> bool {
         return false;
     };
     if local_codex_profile_needs_starter_slot_migration(doc, local_id)
+        || has_explicit_stale_codex_starter_version(doc, local_id)
         || local.layer_order.first().is_some_and(|lid| {
-            coding_agent_layer_needs_encoder_migration(doc, LOCAL_CODEX_PROFILE_NAME, lid)
+            local_codex_layer_needs_copy_deeplink_slot7_migration(doc, local_id, lid)
+                || coding_agent_layer_needs_encoder_migration(doc, LOCAL_CODEX_PROFILE_NAME, lid)
         })
     {
         return false;
@@ -3238,6 +3280,33 @@ pub fn install_agent_starter_profiles(draft: &mut Draft) -> Result<Vec<String>, 
                             Ok(())
                         })?;
                     }
+                    if profile_name == LOCAL_CODEX_PROFILE_NAME {
+                        if local_codex_layer_needs_copy_deeplink_slot7_migration(
+                            &work.document,
+                            &pid,
+                            &lid,
+                        ) {
+                            let (_, id, name, category, detail, kind) =
+                                canonical_codex_copy_deeplink_slot7();
+                            let new_action = crate::draft::Action {
+                                id: id.into(),
+                                name: name.into(),
+                                category: category.into(),
+                                detail: detail.into(),
+                                payload: serde_json::to_value(kind).map_err(|e| e.to_string())?,
+                            };
+                            work.mutate(|doc| {
+                                rebind_starter_slot_action(doc, &lid, "logical-7", new_action);
+                                stamp_codex_starter_version(doc, &pid);
+                                Ok(())
+                            })?;
+                        } else if has_explicit_stale_codex_starter_version(&work.document, &pid) {
+                            work.mutate(|doc| {
+                                stamp_codex_starter_version(doc, &pid);
+                                Ok(())
+                            })?;
+                        }
+                    }
                     if coding_agent_layer_needs_cockpit_top_six_migration(
                         &work.document,
                         profile_name,
@@ -3437,6 +3506,9 @@ pub fn install_agent_starter_profiles(draft: &mut Draft) -> Result<Vec<String>, 
             }
             if profile_name == "Antigravity" {
                 stamp_antigravity_starter_version(doc, &pid);
+            }
+            if profile_name == LOCAL_CODEX_PROFILE_NAME {
+                stamp_codex_starter_version(doc, &pid);
             }
             let p = doc
                 .editable
@@ -3655,6 +3727,12 @@ fn starter_profile_needs_legacy_spec_migration(doc: &LocalDocumentV2, profile_id
     {
         return true;
     }
+    if profile.name == LOCAL_CODEX_PROFILE_NAME
+        && (local_codex_layer_needs_copy_deeplink_slot7_migration(doc, profile_id, lid)
+            || has_explicit_stale_codex_starter_version(doc, profile_id))
+    {
+        return true;
+    }
     let (specs, legacy_specs) = agent_starter_specs();
     let already_current = layer_has_expected_starter_joystick(&profile.name, layer)
         && specs
@@ -3752,6 +3830,73 @@ fn stamp_antigravity_starter_version(doc: &mut LocalDocumentV2, profile_id: &str
             "version": ANTIGRAVITY_STARTER_VERSION_SIDEBAR_GROUPING_JOYSTICK,
         }),
     );
+}
+
+fn codex_starter_version(doc: &LocalDocumentV2, profile_id: &str) -> u64 {
+    doc.editable
+        .source_refs
+        .get(profile_id)
+        .filter(|source| {
+            source.get("kind").and_then(Value::as_str) == Some("starter-profile")
+                && source.get("preset").and_then(Value::as_str) == Some("codex")
+        })
+        .and_then(|source| source.get("version").and_then(Value::as_u64))
+        .unwrap_or(0)
+}
+
+fn has_explicit_stale_codex_starter_version(doc: &LocalDocumentV2, profile_id: &str) -> bool {
+    doc.editable
+        .source_refs
+        .get(profile_id)
+        .is_some_and(|source| {
+            source.get("kind").and_then(Value::as_str) == Some("starter-profile")
+                && source.get("preset").and_then(Value::as_str) == Some("codex")
+                && source.get("version").and_then(Value::as_u64).unwrap_or(0)
+                    < CODEX_STARTER_VERSION_COPY_DEEPLINK_SLOT7
+        })
+}
+
+fn stamp_codex_starter_version(doc: &mut LocalDocumentV2, profile_id: &str) {
+    doc.editable.source_refs.insert(
+        profile_id.to_owned(),
+        json!({
+            "kind": "starter-profile",
+            "preset": "codex",
+            "version": CODEX_STARTER_VERSION_COPY_DEEPLINK_SLOT7,
+        }),
+    );
+}
+
+fn is_unmodified_codex_focus_input_slot7(action: &crate::draft::Action) -> bool {
+    action.id == "desktop-input"
+        && action.payload.get("adapter").and_then(Value::as_str) == Some("codex")
+        && action.payload.get("command").and_then(Value::as_str) == Some("focus-input")
+}
+
+fn local_codex_layer_needs_copy_deeplink_slot7_migration(
+    doc: &LocalDocumentV2,
+    profile_id: &str,
+    layer_id: &str,
+) -> bool {
+    if doc.is_protected_oai_layer(layer_id) {
+        return false;
+    }
+    if codex_starter_version(doc, profile_id) >= CODEX_STARTER_VERSION_COPY_DEEPLINK_SLOT7 {
+        return false;
+    }
+    let Some(layer) = doc.editable.graph.layers.get(layer_id) else {
+        return false;
+    };
+    if layer.name != "基础层" {
+        return false;
+    }
+    layer
+        .controls
+        .values()
+        .find(|b| b.logical_control == "logical-7")
+        .and_then(|b| b.action_id.as_ref())
+        .and_then(|aid| doc.editable.graph.actions.get(aid))
+        .is_some_and(is_unmodified_codex_focus_input_slot7)
 }
 
 fn is_unmodified_antigravity_focus_input_slot7(action: &crate::draft::Action) -> bool {
@@ -4289,6 +4434,41 @@ impl crate::apply::AppliedSixLayerPlan {
                         host.actions[7] = Some(ResolvedHostAction::AgentCommand {
                             adapter: "antigravity".into(),
                             command: "archive-conversation".into(),
+                        });
+                        changed = true;
+                    }
+                }
+            }
+            if host.adapter == "codex" && host.actions.len() > 7 {
+                let d7 = slot_action("logical-7");
+                if is_action_cmd(d7, "codex-copy-deeplink", "copy-deeplink") {
+                    let baked_focus_input = matches!(
+                        host.actions[7].as_ref(),
+                        Some(ResolvedHostAction::AgentCommand { adapter, command })
+                            if adapter == "codex" && command == "focus-input"
+                    );
+                    if baked_focus_input {
+                        host.actions[7] = Some(ResolvedHostAction::AgentCommand {
+                            adapter: "codex".into(),
+                            command: "copy-deeplink".into(),
+                        });
+                        changed = true;
+                    }
+                }
+            }
+            if host.adapter == "codex" && host.actions.len() > 8 {
+                let d8 = slot_action("logical-8");
+                if is_action_cmd(d8, "desktop-side-chat", "side-chat") {
+                    let baked_legacy_slot8 = matches!(
+                        host.actions[8].as_ref(),
+                        Some(ResolvedHostAction::AgentCommand { adapter, command })
+                            if adapter == "codex"
+                                && matches!(command.as_str(), "new-tab" | "terminal")
+                    );
+                    if baked_legacy_slot8 {
+                        host.actions[8] = Some(ResolvedHostAction::AgentCommand {
+                            adapter: "codex".into(),
+                            command: "side-chat".into(),
                         });
                         changed = true;
                     }

@@ -202,8 +202,8 @@ fn opening_saved_desktop_presets_migrates_unchanged_local_codex_once() {
     }
     for (slot, command) in [
         (6, "live-voice"),
-        (7, "focus-input"),
-        (8, "new-tab"),
+        (7, "copy-deeplink"),
+        (8, "side-chat"),
         (9, "cycle-workspace-layout"),
         (10, "new-chat"),
         (11, "toggle-dictation"),
@@ -271,10 +271,17 @@ fn restore_r26_local_codex_starter(store: &mut WorkbenchStore) -> (String, Strin
                     },
                 )?;
             }
-            for slot in [8, 9, 10] {
+            for slot in [7, 8, 9, 10] {
                 draft.unassign(&json!(pid), &json!(lid), slot)?;
             }
             for (slot, id, name, detail, command) in [
+                (
+                    7,
+                    "desktop-input",
+                    "聚焦当前输入框",
+                    "com.openai.codex",
+                    "focus-input",
+                ),
                 (
                     8,
                     "desktop-terminal",
@@ -339,8 +346,8 @@ fn opening_saved_r26_desktop_presets_migrates_unchanged_codex_and_preserves_cust
     let doc = &reopened.document_store.draft.document;
     for (slot, command) in [
         (6, "live-voice"),
-        (7, "focus-input"),
-        (8, "new-tab"),
+        (7, "copy-deeplink"),
+        (8, "side-chat"),
         (9, "cycle-workspace-layout"),
         (10, "new-chat"),
         (11, "toggle-dictation"),
@@ -408,6 +415,164 @@ fn opening_saved_r26_desktop_presets_migrates_unchanged_codex_and_preserves_cust
     assert_eq!(
         std::fs::read(temp_custom.path().join("workbench.json")).unwrap(),
         custom_before
+    );
+}
+
+#[test]
+fn opening_saved_v0152_desktop_presets_migrates_codex_slot8_to_side_chat_and_preserves_custom() {
+    use mi_model::draft::Action;
+    use mi_model::host_router::{resolve_host_action, ResolvedHostAction};
+    use serde_json::json;
+
+    let temp = TempDir::new().unwrap();
+    let mut store = WorkbenchStore::open_isolated(temp.path()).unwrap();
+    let (pid, lid) = {
+        let doc = &store.document_store.draft.document;
+        let (pid, profile) = doc
+            .editable
+            .graph
+            .profiles
+            .iter()
+            .find(|(_, profile)| profile.name == mi_model::preset::LOCAL_CODEX_PROFILE_NAME)
+            .unwrap();
+        (pid.clone(), profile.layer_order[0].clone())
+    };
+    store
+        .document_store
+        .update(|draft| {
+            draft.assign(
+                &json!(pid),
+                &json!(lid),
+                8,
+                Action {
+                    id: "desktop-new-tab".into(),
+                    name: "新建标签页".into(),
+                    category: "Agent".into(),
+                    detail: "在当前窗口新建标签页（Cmd+T）".into(),
+                    payload: json!({
+                        "type": "agent_command",
+                        "adapter": "codex",
+                        "command": "new-tab"
+                    }),
+                },
+            )
+        })
+        .unwrap();
+    let revision_before = store.document_store.draft.revision;
+    std::fs::write(
+        temp.path().join("workbench.json"),
+        serde_json::to_vec(&store.document_store.draft.document).unwrap(),
+    )
+    .unwrap();
+    drop(store);
+
+    let mut reopened = WorkbenchStore::open_isolated(temp.path()).unwrap();
+    assert!(reopened.has_all_desktop_agent_presets());
+    assert_eq!(reopened.document_store.draft.revision, revision_before + 1);
+    assert_eq!(
+        resolve_host_action(
+            &reopened.document_store.draft.document,
+            Some(&pid),
+            "AG08",
+            true
+        ),
+        Some(ResolvedHostAction::AgentCommand {
+            adapter: "codex".into(),
+            command: "side-chat".into(),
+        })
+    );
+    {
+        let doc = &reopened.document_store.draft.document;
+        let layer = &doc.editable.graph.layers[&lid];
+        let aid8 = layer
+            .controls
+            .values()
+            .find(|b| b.logical_control == "logical-8")
+            .and_then(|b| b.action_id.as_ref())
+            .unwrap();
+        let action8 = &doc.editable.graph.actions[aid8];
+        assert_eq!(action8.id, "desktop-side-chat");
+        assert_eq!(action8.name, "打开 Side Chat");
+        assert_eq!(action8.detail, "打开 Codex Side Chat 侧栏（Option+Cmd+S）");
+    }
+    let migrated_bytes = std::fs::read(temp.path().join("workbench.json")).unwrap();
+    let migrated_revision = reopened.document_store.draft.revision;
+    reopened.set_status_message("已就绪");
+    reopened.prepare_desktop_profiles().unwrap();
+    assert_eq!(reopened.status_message(), "已就绪");
+    assert_eq!(reopened.document_store.draft.revision, migrated_revision);
+    drop(reopened);
+
+    let reopened = WorkbenchStore::open_isolated(temp.path()).unwrap();
+    assert_eq!(reopened.document_store.draft.revision, migrated_revision);
+    assert_eq!(
+        std::fs::read(temp.path().join("workbench.json")).unwrap(),
+        migrated_bytes
+    );
+
+    let temp_custom = TempDir::new().unwrap();
+    let mut store_custom = WorkbenchStore::open_isolated(temp_custom.path()).unwrap();
+    let (cpid, clid) = {
+        let doc = &store_custom.document_store.draft.document;
+        let (pid, profile) = doc
+            .editable
+            .graph
+            .profiles
+            .iter()
+            .find(|(_, profile)| profile.name == mi_model::preset::LOCAL_CODEX_PROFILE_NAME)
+            .unwrap();
+        (pid.clone(), profile.layer_order[0].clone())
+    };
+    store_custom
+        .document_store
+        .update(|draft| {
+            draft.assign(
+                &json!(cpid),
+                &json!(clid),
+                8,
+                Action {
+                    id: "custom-codex-slot-8".into(),
+                    name: "自定义 Codex Slot 8".into(),
+                    category: "快捷键".into(),
+                    detail: "custom codex slot 8".into(),
+                    payload: json!({
+                        "type": "shortcut",
+                        "key": "K",
+                        "modifiers": ["command"],
+                        "target": "com.openai.codex"
+                    }),
+                },
+            )
+        })
+        .unwrap();
+    let custom_before = serde_json::to_vec(&store_custom.document_store.draft.document).unwrap();
+    std::fs::write(temp_custom.path().join("workbench.json"), &custom_before).unwrap();
+    let custom_rev = store_custom.document_store.draft.revision;
+    drop(store_custom);
+
+    let mut reopened_custom = WorkbenchStore::open_isolated(temp_custom.path()).unwrap();
+    assert!(reopened_custom.has_all_desktop_agent_presets());
+    reopened_custom.set_status_message("已就绪");
+    reopened_custom.prepare_desktop_profiles().unwrap();
+    assert_eq!(reopened_custom.status_message(), "已就绪");
+    assert_eq!(reopened_custom.document_store.draft.revision, custom_rev);
+    assert_eq!(
+        std::fs::read(temp_custom.path().join("workbench.json")).unwrap(),
+        custom_before
+    );
+    assert_eq!(
+        resolve_host_action(
+            &reopened_custom.document_store.draft.document,
+            Some(&cpid),
+            "AG08",
+            true
+        ),
+        Some(ResolvedHostAction::Shortcut {
+            key: "K".into(),
+            key_code: 0x28,
+            modifiers: vec!["command".into()],
+            target_bundle_id: Some("com.openai.codex".into()),
+        })
     );
 }
 
@@ -3550,6 +3715,30 @@ fn open_isolated_migrates_persisted_v2_local_codex_and_lights_six_layer_session_
                     payload: json!({"type": "agent_command", "adapter": "host", "command": "mouse-click:left"}),
                 },
             )?;
+            draft.assign(
+                &json!(local_codex_pid),
+                &json!(local_codex_lid),
+                7,
+                Action {
+                    id: "desktop-input".into(),
+                    name: "聚焦当前输入框".into(),
+                    category: "Agent".into(),
+                    detail: "com.openai.codex".into(),
+                    payload: json!({"type": "agent_command", "adapter": "codex", "command": "focus-input"}),
+                },
+            )?;
+            draft.assign(
+                &json!(local_codex_pid),
+                &json!(local_codex_lid),
+                8,
+                Action {
+                    id: "desktop-new-tab".into(),
+                    name: "新建标签页".into(),
+                    category: "Agent".into(),
+                    detail: "在当前窗口新建标签页（Cmd+T）".into(),
+                    payload: json!({"type": "agent_command", "adapter": "codex", "command": "new-tab"}),
+                },
+            )?;
             Ok(())
         })
         .unwrap();
@@ -3572,6 +3761,14 @@ fn open_isolated_migrates_persisted_v2_local_codex_and_lights_six_layer_session_
     baked_codex_actions[1] = Some(ResolvedHostAction::AgentCommand {
         adapter: "host".into(),
         command: "mouse-click:left".into(),
+    });
+    baked_codex_actions[7] = Some(ResolvedHostAction::AgentCommand {
+        adapter: "codex".into(),
+        command: "focus-input".into(),
+    });
+    baked_codex_actions[8] = Some(ResolvedHostAction::AgentCommand {
+        adapter: "codex".into(),
+        command: "new-tab".into(),
     });
     applied_plan.hosts.push(mi_model::apply::AppliedHostLayer {
         profile_id: local_codex_pid.clone(),
@@ -3656,6 +3853,20 @@ fn open_isolated_migrates_persisted_v2_local_codex_and_lights_six_layer_session_
             })
         );
     }
+    assert_eq!(
+        migrated_codex_host.actions[7],
+        Some(ResolvedHostAction::AgentCommand {
+            adapter: "codex".into(),
+            command: "copy-deeplink".into(),
+        })
+    );
+    assert_eq!(
+        migrated_codex_host.actions[8],
+        Some(ResolvedHostAction::AgentCommand {
+            adapter: "codex".into(),
+            command: "side-chat".into(),
+        })
+    );
 
     let codex_candidates: Vec<FourAppLiveCandidate> = (0..6usize)
         .map(|slot| FourAppLiveCandidate {

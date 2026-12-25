@@ -563,10 +563,13 @@ pub(crate) fn concise_dial_caption_alias(label: &str) -> Option<&'static str> {
         "搜索会话" => Some("搜索会话"),
         "选择 Subagent" => Some("Subagent"),
         "打开 Side Question" => Some("Side Q"),
+        "打开 Side Chat" => Some("Side Chat"),
         "打开右边栏" => Some("开右边栏"),
         "关闭右边栏" => Some("关右边栏"),
         "侧栏按状态分组" => Some("按状态"),
         "侧栏按项目分组" => Some("按项目"),
+        "复制当前会话 Deeplink" => Some("复制链接"),
+        "插入 Codex 当前会话链接" => Some("插 Codex 链"),
         _ => None,
     }
 }

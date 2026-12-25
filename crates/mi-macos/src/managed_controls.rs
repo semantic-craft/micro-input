@@ -259,6 +259,12 @@ pub(crate) mod provider {
         ) -> Result<String, String> {
             Err(blocked("no_active_conversation"))
         }
+        fn active_codex_deeplink(
+            &mut self,
+            _target: &ManagedWindowIdentity,
+        ) -> Result<String, String> {
+            Err(blocked("unsupported_agent_adapter"))
+        }
     }
 }
 
@@ -1913,6 +1919,22 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
         validate_target(&identity, ManagedAdapter::Antigravity.bundle_id())?;
         let cid = provider.active_conversation_id(&identity)?;
         let trimmed = cid.trim();
+        if trimmed.is_empty() {
+            return Err(blocked("no_active_conversation"));
+        }
+        Ok(trimmed.to_string())
+    }
+
+    pub fn active_codex_deeplink(&self) -> Result<String, String> {
+        let mut provider = self
+            .provider
+            .lock()
+            .map_err(|_| blocked("ax_lock_poisoned"))?;
+        let identity =
+            provider.capture_window_identity(ManagedAdapter::Codex.bundle_id(), PreserveFocus)?;
+        validate_target(&identity, ManagedAdapter::Codex.bundle_id())?;
+        let deeplink = provider.active_codex_deeplink(&identity)?;
+        let trimmed = deeplink.trim();
         if trimmed.is_empty() {
             return Err(blocked("no_active_conversation"));
         }

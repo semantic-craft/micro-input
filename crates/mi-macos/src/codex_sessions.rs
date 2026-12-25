@@ -3,7 +3,8 @@ mod sqlite_ro;
 pub mod wal_watch;
 
 pub use readback::{
-    build_codex_thread_deeplink, read_codex_thread_fingerprint, verify_codex_window_readback,
+    build_codex_thread_deeplink, extract_codex_thread_from_url, read_codex_thread_fingerprint,
+    resolve_active_codex_thread_deeplink, verify_codex_window_readback,
 };
 #[cfg(test)]
 use readback::{MAX_ITEM_JSON_BYTES, MAX_THREAD_CORPUS_BYTES, MAX_THREAD_SNIPPETS};
@@ -58,12 +59,13 @@ pub struct CodexThreadFingerprint {
     pub conflicting_sibling_snippets: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CodexWindowSnapshot {
     pub window_title: String,
     pub toolbar_project: Option<String>,
     pub active_sidebar_texts: Vec<String>,
     pub main_pane_texts: Vec<String>,
+    pub web_area_urls: Vec<String>,
     pub has_resume_error: bool,
 }
 
@@ -446,6 +448,14 @@ impl CodexCoreDbs {
             state: SqliteDb::open_readonly(&codex_home.join("state_5.sqlite"))?,
         })
     }
+
+    fn is_thread_archived(&self, thread_id: &str) -> Result<bool, String> {
+        let mut stmt = self
+            .state
+            .prepare("SELECT archived FROM threads WHERE id = ?1 LIMIT 1")?;
+        stmt.bind_text(1, thread_id)?;
+        Ok(stmt.step()? && stmt.col_int64(0) != 0)
+    }
 }
 
 impl SqliteDb {
@@ -489,21 +499,20 @@ impl SqliteDb {
 }
 
 impl CodexDbs {
-    fn open(codex_home: &Path) -> Result<Self, String> {
-        let core = CodexCoreDbs::open(codex_home)?;
+    fn from_core(codex_home: &Path, core: CodexCoreDbs) -> Result<Self, String> {
         let history = HistoryDb {
             db: SqliteDb::open_readonly(&codex_home.join("thread_history_1.sqlite"))?,
         };
         Ok(Self { core, history })
     }
 
+    fn open(codex_home: &Path) -> Result<Self, String> {
+        let core = CodexCoreDbs::open(codex_home)?;
+        Self::from_core(codex_home, core)
+    }
+
     fn is_thread_archived(&self, thread_id: &str) -> Result<bool, String> {
-        let mut stmt = self
-            .core
-            .state
-            .prepare("SELECT archived FROM threads WHERE id = ?1 LIMIT 1")?;
-        stmt.bind_text(1, thread_id)?;
-        Ok(stmt.step()? && stmt.col_int64(0) != 0)
+        self.core.is_thread_archived(thread_id)
     }
 
     #[cfg(test)]

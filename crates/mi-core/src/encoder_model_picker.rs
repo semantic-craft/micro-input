@@ -1237,7 +1237,7 @@ impl<T> EncoderModelPicker<T> {
         {
             if binding == "ENC_CLK"
                 && matches!(target.as_str(), "host" | "active-agent")
-                && !mi_model::is_host_mouse_command(command)
+                && !mi_model::is_host_global_command(command)
             {
                 if let Some(adapter) = adapter {
                     *target = adapter.into();

@@ -280,6 +280,11 @@ fn bottom_row_2u_wide_key_merge_split_and_silkscreen_icon_label_toggles() {
         format_concise_keycap_caption_localized("Open Side Question", ResolvedLocale::En),
         "Side Q"
     );
+    assert_eq!(format_concise_keycap_caption("打开 Side Chat"), "Side Chat");
+    assert_eq!(
+        format_concise_keycap_caption_localized("Open Side Chat", ResolvedLocale::En),
+        "Side Chat"
+    );
 }
 
 #[test]

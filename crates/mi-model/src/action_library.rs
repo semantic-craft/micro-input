@@ -302,6 +302,22 @@ pub fn capability(action: &Action, command_execution_enabled: bool) -> ActionCap
                     "按当前宿主速度档位（0/1/2）实时移动光标、发送左/右/中键点击或四向滚轮事件",
                 )
             }
+            Ok(ActionKind::AgentCommand { adapter, command })
+                if adapter == "host" && command == "insert-codex-deeplink" =>
+            {
+                prerequisites.push(
+                    "需要 Codex 运行、Mac 宿主常驻及辅助功能权限；后台读取当前会话链接并零切窗粘贴（不回车）"
+                        .into(),
+                );
+                (
+                    "host / insert-codex-deeplink".into(),
+                    true,
+                    true,
+                    "",
+                    "Mac 宿主 Codex Deeplink 读取与粘贴器（PreserveFocus + 剪贴板暂存恢复 + Cmd+V）",
+                    "后台读取 Codex 当前打开会话的 Deeplink 并直接粘贴到当前光标处，随后恢复原剪贴板",
+                )
+            }
             Ok(ActionKind::AgentCommand { adapter, command }) => {
                 let desktop = (matches!(adapter.as_str(), "codex" | "antigravity" | "dsh-desktop")
                     && (matches!(
@@ -341,11 +357,13 @@ pub fn capability(action: &Action, command_execution_enabled: bool) -> ActionCap
                                 command.as_str(),
                                 "live-voice"
                                     | "new-tab"
+                                    | "side-chat"
                                     | "cycle-workspace-layout"
                                     | "toggle-dictation"
                                     | "effort-down"
                                     | "effort-up"
                                     | "toggle-fast-mode"
+                                    | "copy-deeplink"
                             ))
                         || (adapter == "antigravity"
                             && matches!(

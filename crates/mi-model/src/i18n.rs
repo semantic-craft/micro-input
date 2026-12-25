@@ -357,6 +357,8 @@ fn compact_zh_cheat(raw: &str) -> String {
         "关闭右边栏" => "关右边栏".into(),
         "归档当前会话" => "归档会话".into(),
         "复制当前会话 ID" => "复制 ID".into(),
+        "复制当前会话 Deeplink" => "复制链接".into(),
+        "插入 Codex 当前会话链接" => "插 Codex 链".into(),
         "侧栏上一会话" => "侧栏上条".into(),
         "侧栏下一会话" => "侧栏下条".into(),
         "侧栏按状态分组" => "按状态".into(),
@@ -653,6 +655,12 @@ const ACTION_NAME_EN_TABLE: &[(&str, &str, &str, &str)] = &[
         "Focus Input",
     ),
     (
+        "Codex · 聚焦当前输入框",
+        "Codex · Focus Current Input",
+        "Focus Input",
+        "Focus Input",
+    ),
+    (
         "选项目 / 新建项目",
         "Select / New Project",
         "Projects",
@@ -707,6 +715,18 @@ const ACTION_NAME_EN_TABLE: &[(&str, &str, &str, &str)] = &[
         "Copy Conversation ID",
         "Copy Conv ID",
         "Copy ID",
+    ),
+    (
+        "复制当前会话 Deeplink",
+        "Copy Thread Deeplink",
+        "Copy Link",
+        "Copy Link",
+    ),
+    (
+        "插入 Codex 当前会话链接",
+        "Insert Codex Thread Deeplink",
+        "Insert Link",
+        "Codex Link",
     ),
     (
         "侧栏上一会话",
@@ -1082,6 +1102,18 @@ const ACTION_NAME_EN_TABLE: &[(&str, &str, &str, &str)] = &[
         "Codex · Toggle Fast Mode",
         "Fast Mode",
         "Fast Mode",
+    ),
+    (
+        "Codex · 打开 Side Chat",
+        "Codex · Open Side Chat",
+        "Side Chat",
+        "Side Chat",
+    ),
+    (
+        "Codex · 新建标签页",
+        "Codex · New Tab",
+        "New Tab",
+        "New Tab",
     ),
     (
         "降低推理档位",
@@ -1706,6 +1738,10 @@ const ACTION_DETAIL_EN_TABLE: &[(&str, &str)] = &[
         "在当前窗口新建标签页（Cmd+T）",
         "Opens a new tab in current window (Cmd+T)",
     ),
+    (
+        "打开 Codex Side Chat 侧栏（Option+Cmd+S）",
+        "Opens Codex Side Chat pane (Option+Cmd+S)",
+    ),
     ("新建聊天（Cmd+N）", "Starts a new chat (Cmd+N)"),
     (
         "切换侧栏项目或打开新项目目录（Cmd+;）",
@@ -1878,6 +1914,18 @@ const ACTION_DETAIL_EN_TABLE: &[(&str, &str)] = &[
     (
         "复制 Antigravity 当前打开会话的 ID 到剪贴板",
         "Copies the active Antigravity conversation ID to the clipboard",
+    ),
+    (
+        "复制 Codex 当前打开会话的 Deeplink 到剪贴板（不抢焦点）",
+        "Copies the active Codex thread deeplink to the clipboard without stealing focus",
+    ),
+    (
+        "激活 Codex 并聚焦当前对话输入框",
+        "Activates Codex and focuses the active chat composer",
+    ),
+    (
+        "后台读取 Codex 当前会话 Deeplink 并直接粘贴到当前光标处（不切窗口、不回车）",
+        "Reads the active Codex thread deeplink in the background and pastes it at the cursor without switching windows or pressing Enter",
     ),
     (
         "在 Antigravity 左侧对话导航栏向上切换并滚动对话",
@@ -2248,6 +2296,9 @@ const MODEL_EN_TABLE: &[(&str, &str)] = &[
     ("需要 Mac 宿主常驻与辅助功能（CGEvent）权限；无焦点抢占移动指针、点击与四向滚轮", "Requires running macOS host and Accessibility (CGEvent) permission; moves cursor/clicks/scrolls without stealing focus"),
     ("Mac 宿主 CoreGraphics 指针、点击、四向滚轮与三档速度控制器", "macOS Host CoreGraphics Cursor, Click, 4-Way Scroll & 3-Speed Controller"),
     ("按当前宿主速度档位（0/1/2）实时移动光标、发送左/右/中键点击或四向滚轮事件", "Moves cursor, clicks left/right/middle, or scrolls 4 ways at current host speed (0/1/2)"),
+    ("需要 Codex 运行、Mac 宿主常驻及辅助功能权限；后台读取当前会话链接并零切窗粘贴（不回车）", "Requires running Codex, macOS host, and Accessibility permission; reads active thread link in background and pastes without switching windows or pressing Enter"),
+    ("Mac 宿主 Codex Deeplink 读取与粘贴器（PreserveFocus + 剪贴板暂存恢复 + Cmd+V）", "macOS Host Codex Deeplink Reader & Paster (PreserveFocus + staged clipboard + Cmd+V)"),
+    ("后台读取 Codex 当前打开会话的 Deeplink 并直接粘贴到当前光标处，随后恢复原剪贴板", "Reads the active Codex thread deeplink in the background, pastes at cursor, and restores the clipboard"),
     ("需要目标应用、辅助功能权限及唯一可访问控件", "Requires target app, Accessibility permission, and a uniquely addressable control"),
     ("Mac 宿主适配器（CLI / 辅助功能）", "macOS Host Adapter (CLI / Accessibility)"),
     ("工具适配器未验证、未接入；引用仅为本地意图", "Adapter unverified and not wired; stored as local draft intent only"),
@@ -2300,6 +2351,11 @@ const MODEL_EN_TABLE: &[(&str, &str)] = &[
     ("Antigravity · 关闭右边栏", "Antigravity · Close Right Panel"),
     ("归档当前会话", "Archive Current Conversation"),
     ("复制当前会话 ID", "Copy Conversation ID"),
+    ("复制当前会话 Deeplink", "Copy Thread Deeplink"),
+    ("复制链接", "Copy Link"),
+    ("Codex · 聚焦当前输入框", "Codex · Focus Current Input"),
+    ("插入 Codex 当前会话链接", "Insert Codex Thread Deeplink"),
+    ("插 Codex 链", "Codex Link"),
     ("侧栏上一会话", "Previous Sidebar Conversation"),
     ("侧栏下一会话", "Next Sidebar Conversation"),
     ("侧栏按状态分组", "Group Sidebar by Status"),
@@ -2344,6 +2400,7 @@ const MODEL_EN_TABLE: &[(&str, &str)] = &[
     ("会话 5", "Session 5"),
     ("会话 6", "Session 6"),
     ("新建标签页", "New Tab"),
+    ("打开 Side Chat", "Open Side Chat"),
     ("内置浏览器 · 布局", "Built-in Browser · Layout"),
     ("点击听写", "Toggle Dictation"),
     ("降低推理档位", "Lower Reasoning Effort"),

@@ -649,7 +649,14 @@ impl CodexKeycapId {
             if a.id.contains("submit") {
                 return Self::Play;
             }
-            if a.id.contains("copy-conversation-id") || cmd == Some("copy-conversation-id") {
+            if a.id.contains("copy-conversation-id")
+                || a.id.contains("copy-deeplink")
+                || a.id.contains("insert-codex-deeplink")
+                || matches!(
+                    cmd,
+                    Some("copy-conversation-id" | "copy-deeplink" | "insert-codex-deeplink")
+                )
+            {
                 return Self::Upload;
             }
             if a.id.contains("stop")
@@ -664,9 +671,10 @@ impl CodexKeycapId {
             if a.id.contains("split")
                 || a.id.contains("side-question")
                 || a.id.contains("side-panel")
+                || a.id.contains("side-chat")
                 || matches!(
                     cmd,
-                    Some("side-question" | "open-side-panel" | "close-side-panel")
+                    Some("side-question" | "open-side-panel" | "close-side-panel" | "side-chat")
                 )
             {
                 return Self::Split;

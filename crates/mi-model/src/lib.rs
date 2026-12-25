@@ -637,6 +637,10 @@ pub fn is_host_mouse_command(command: &str) -> bool {
     )
 }
 
+pub fn is_host_global_command(command: &str) -> bool {
+    is_host_mouse_command(command) || command == "insert-codex-deeplink"
+}
+
 #[cfg(test)]
 mod firmware_and_mouse_tests {
     use super::*;
@@ -751,9 +755,13 @@ mod firmware_and_mouse_tests {
         ];
         for cmd in valid {
             assert!(is_host_mouse_command(cmd), "expected valid: {cmd}");
+            assert!(is_host_global_command(cmd), "expected global: {cmd}");
         }
+        assert!(!is_host_mouse_command("insert-codex-deeplink"));
+        assert!(is_host_global_command("insert-codex-deeplink"));
         for bad in ["mouse-move:diagonal", "mouse-speed:3", "submit", ""] {
             assert!(!is_host_mouse_command(bad), "expected invalid: {bad}");
+            assert!(!is_host_global_command(bad), "expected non-global: {bad}");
         }
     }
 

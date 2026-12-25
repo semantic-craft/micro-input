@@ -540,8 +540,8 @@ fn native_codex_all_controls_keep_existing_actions_in_locked_and_manual_routes()
         assert_eq!(plan.profile_id, native);
         for (slot, command) in [
             (6, "live-voice"),
-            (7, "focus-input"),
-            (8, "new-tab"),
+            (7, "copy-deeplink"),
+            (8, "side-chat"),
             (9, "cycle-workspace-layout"),
             (10, "new-chat"),
             (11, "toggle-dictation"),
@@ -865,6 +865,62 @@ fn idle_poll_at_skips_commit_local_update_and_does_not_bump_projection_generatio
         assert!(!store.poll_at(now + offset));
         assert_eq!(store.projection_generation(), initial_gen);
         assert_eq!(store.projection().status_message, initial_status);
+    }
+}
+
+#[test]
+fn host_insert_codex_deeplink_keeps_host_adapter_in_compile_and_execution_routing() {
+    let (_dir, mut store, now) = active_store();
+    store
+        .document_store
+        .set_unified_profile_mode(false)
+        .unwrap();
+    store.bottom_row_layout = BottomRowLayout::Split;
+
+    for target_agent in [
+        CanonicalAgent::Antigravity,
+        CanonicalAgent::Cursor,
+        CanonicalAgent::Codex,
+        CanonicalAgent::DeepseekHarness,
+        CanonicalAgent::OtherApps,
+    ] {
+        let target_pid = store.find_canonical_profile_id(target_agent).unwrap();
+        let edit_pid = if target_agent == CanonicalAgent::Codex {
+            store.local_codex_profile_id().unwrap()
+        } else {
+            target_pid.clone()
+        };
+        store
+            .select_and_activate_profile_at(&edit_pid, now, false)
+            .unwrap();
+        store
+            .dispatch_inspector_action(InspectorAction::SelectSlot(7))
+            .unwrap();
+        store
+            .dispatch_inspector_action(InspectorAction::AssignCatalogAction(
+                "host-insert-codex-deeplink".into(),
+            ))
+            .unwrap();
+
+        let compiled = store.compile_profile_twenty_slots(&target_pid).unwrap();
+        assert_eq!(
+            compiled.actions[7],
+            Some(ResolvedHostAction::AgentCommand {
+                adapter: "host".into(),
+                command: "insert-codex-deeplink".into(),
+            }),
+            "{target_agent:?} compile_profile_twenty_slots must keep adapter == host"
+        );
+
+        let mut event = input(9, InputEventKind::Pressed);
+        event.binding_id = Some("AG07".into());
+        let receipt = store
+            .route_board_input(event, now)
+            .expect("host/insert-codex-deeplink should route");
+        assert_eq!(
+            receipt.detail, "host/insert-codex-deeplink",
+            "{target_agent:?} runtime execution must keep adapter == host"
+        );
     }
 }
 

@@ -855,6 +855,7 @@ mod tests {
                         toolbar_project: None,
                         active_sidebar_texts: vec![],
                         main_pane_texts: vec![],
+                        web_area_urls: vec![],
                         has_resume_error: false,
                     })
                 } else {
@@ -863,6 +864,7 @@ mod tests {
                         toolbar_project: Some("micro-input".into()),
                         active_sidebar_texts: vec!["Same Title".into()],
                         main_pane_texts: vec!["Alpha unique reply from thread A".into()],
+                        web_area_urls: vec![],
                         has_resume_error: false,
                     })
                 }
@@ -913,6 +915,7 @@ mod tests {
                     toolbar_project: Some("micro-input".into()),
                     active_sidebar_texts: vec![],
                     main_pane_texts: vec!["Beta conflicting sibling reply".into()],
+                    web_area_urls: vec![],
                     has_resume_error: false,
                 })
             },
@@ -932,6 +935,7 @@ mod tests {
             toolbar_project: Some("micro-input".into()),
             active_sidebar_texts: vec!["Same Title".into()],
             main_pane_texts: vec!["Alpha unique reply from thread A".into()],
+            web_area_urls: vec![],
             has_resume_error: false,
         };
         let mut polls = 0usize;

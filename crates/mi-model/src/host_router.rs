@@ -775,7 +775,7 @@ fn convert_action(
                     return None;
                 }
             }
-            let resolved_adapter = if adapter == "host" && crate::is_host_mouse_command(&command) {
+            let resolved_adapter = if adapter == "host" && crate::is_host_global_command(&command) {
                 adapter
             } else if matches!(adapter.as_str(), "host" | "active-agent")
                 && (command == "submit"
@@ -1011,7 +1011,7 @@ fn normalize_host_action(
         }
         ResolvedHostAction::AgentCommand { adapter, command } => {
             if matches!(adapter.as_str(), "host" | "active-agent")
-                && !crate::is_host_mouse_command(command)
+                && !crate::is_host_global_command(command)
             {
                 if let Some(name) = adapter_name {
                     *adapter = name.into();

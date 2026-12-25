@@ -1,11 +1,15 @@
-use super::{is_valid_uuid, CodexDbs, CodexThreadFingerprint, CodexWindowSnapshot};
+use super::{
+    is_valid_uuid, workspace_matches_toolbar_project, CodexCoreDbs, CodexDbs,
+    CodexThreadFingerprint, CodexWindowSnapshot,
+};
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 const MAX_SNIPPETS: usize = 8;
 const MAX_SNIPPET_CHARS: usize = 80;
 const MIN_SUBSTRING_SNIPPET_CHARS: usize = 12;
+const MAX_RESOLVE_CANDIDATES: usize = 24;
 pub(super) const MAX_ITEM_JSON_BYTES: usize = 262_144;
 pub(super) const MAX_THREAD_CORPUS_BYTES: usize = 65_536;
 pub(super) const MAX_THREAD_SNIPPETS: usize = 512;
@@ -200,6 +204,20 @@ pub fn read_codex_thread_fingerprint(
         return Err("blocked:empty_codex_host_id".into());
     }
     let dbs = CodexDbs::open(codex_home)?;
+    read_codex_thread_fingerprint_with_dbs(&dbs, thread_id, host_id)
+}
+
+fn read_codex_thread_fingerprint_with_dbs(
+    dbs: &CodexDbs,
+    thread_id: &str,
+    host_id: &str,
+) -> Result<CodexThreadFingerprint, String> {
+    if !is_valid_uuid(thread_id) {
+        return Err(format!("blocked:invalid_codex_thread_id:{thread_id}"));
+    }
+    if host_id.trim().is_empty() {
+        return Err("blocked:empty_codex_host_id".into());
+    }
 
     let mut target_stmt = dbs.core.codex.prepare(
         "SELECT c.display_title, COALESCE(c.cwd, '') \
@@ -317,6 +335,95 @@ fn percent_encode_query_value(raw: &str) -> String {
     out
 }
 
+fn percent_decode_query_value(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+pub fn extract_codex_thread_from_url(url: &str) -> Option<(String, Option<String>)> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let without_frag = trimmed.split('#').next()?;
+    let (path_part, query_part) = match without_frag.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (without_frag, None),
+    };
+
+    let after_threads = if let Some((scheme, rest)) = path_part.split_once("://") {
+        if scheme.eq_ignore_ascii_case("codex") {
+            rest.strip_prefix("threads/")?
+        } else {
+            rest.rsplit_once("/threads/")?.1
+        }
+    } else if let Some(rest) = path_part.strip_prefix("/threads/") {
+        rest
+    } else if let Some(rest) = path_part.strip_prefix("threads/") {
+        rest
+    } else {
+        path_part.rsplit_once("/threads/")?.1
+    };
+
+    let raw_tid = after_threads.split('/').next()?;
+    if !is_valid_uuid(raw_tid) {
+        return None;
+    }
+    let trailing = after_threads.strip_prefix(raw_tid)?;
+    if !trailing.is_empty() && trailing != "/" {
+        return None;
+    }
+
+    let mut host_id: Option<String> = None;
+    if let Some(query) = query_part {
+        for pair in query.split('&') {
+            if pair.is_empty() {
+                continue;
+            }
+            let (key, value) = match pair.split_once('=') {
+                Some((k, v)) => (k, Some(v)),
+                None => (pair, None),
+            };
+            if key != "hostId" {
+                continue;
+            }
+            if host_id.is_some() {
+                return None;
+            }
+            let raw_value = value?;
+            if raw_value.is_empty() {
+                return None;
+            }
+            let decoded = percent_decode_query_value(raw_value)?;
+            if decoded.is_empty()
+                || decoded.trim() != decoded
+                || decoded.chars().any(char::is_control)
+            {
+                return None;
+            }
+            host_id = Some(decoded);
+        }
+    }
+
+    Some((raw_tid.to_ascii_lowercase(), host_id))
+}
+
 pub fn build_codex_thread_deeplink(thread_id: &str, host_id: &str) -> Result<String, String> {
     if !is_valid_uuid(thread_id) {
         return Err(format!("blocked:invalid_codex_thread_id:{thread_id}"));
@@ -369,16 +476,25 @@ fn snippet_matches_snapshot(snippet: &str, snap_ctx: &SnapshotTextIndex<'_>) -> 
     snap_ctx.searchable.iter().any(|t| t.contains(&collapsed))
 }
 
-pub fn verify_codex_window_readback(
+fn verify_codex_window_readback_inner(
     fp: &CodexThreadFingerprint,
     snap: &CodexWindowSnapshot,
+    allow_sidebar_title_fallback: bool,
 ) -> Result<(), String> {
     if snap.has_resume_error {
         return Err("unconfirmed:codex_resume_error".into());
     }
     let expected_title = fp.display_title.trim();
-    if !expected_title.is_empty() && snap.window_title.trim() != expected_title {
-        return Err("unconfirmed:codex_title_mismatch".into());
+    if !expected_title.is_empty() {
+        let title_matches_window = snap.window_title.trim() == expected_title;
+        let title_matches_sidebar = allow_sidebar_title_fallback
+            && snap
+                .active_sidebar_texts
+                .iter()
+                .any(|text| text.trim() == expected_title);
+        if !title_matches_window && !title_matches_sidebar {
+            return Err("unconfirmed:codex_title_mismatch".into());
+        }
     }
     if let Some(expected_project) = fp
         .project_name
@@ -411,4 +527,203 @@ pub fn verify_codex_window_readback(
         return Err("unconfirmed:codex_target_snippet_missing".into());
     }
     Ok(())
+}
+
+pub fn verify_codex_window_readback(
+    fp: &CodexThreadFingerprint,
+    snap: &CodexWindowSnapshot,
+) -> Result<(), String> {
+    verify_codex_window_readback_inner(fp, snap, false)
+}
+
+fn resolve_host_id_for_url_thread(codex_home: &Path, thread_id: &str) -> Result<String, String> {
+    let core = match CodexCoreDbs::open(codex_home) {
+        Ok(core) => core,
+        Err(err)
+            if err.starts_with("blocked:codex_home_missing:")
+                || err.starts_with("blocked:codex_sqlite_missing:") =>
+        {
+            return Ok("local".to_owned());
+        }
+        Err(err) => return Err(err),
+    };
+    if core.is_thread_archived(thread_id)? {
+        return Err("blocked:no_active_conversation".into());
+    }
+    let mut stmt = core.codex.prepare(
+        "SELECT c.host_id, c.missing_candidate, \
+                COALESCE(h.host_kind, ''), COALESCE(c.source_kind, '') \
+         FROM local_thread_catalog c \
+         LEFT JOIN local_thread_catalog_hosts h ON c.host_id = h.host_id \
+         WHERE c.thread_id = ?1",
+    )?;
+    stmt.bind_text(1, thread_id)?;
+    let mut valid_hosts = BTreeSet::new();
+    let mut saw_chatgpt = false;
+    while stmt.step()? {
+        let host_id = stmt.col_text(0)?;
+        let missing_candidate = stmt.col_int64(1) != 0;
+        let host_kind = stmt.col_text(2)?;
+        let source_kind = stmt.col_text(3)?;
+        if host_kind == "chatgpt" || source_kind == "chatgpt" {
+            saw_chatgpt = true;
+            continue;
+        }
+        if !missing_candidate && !host_id.trim().is_empty() {
+            valid_hosts.insert(host_id.trim().to_owned());
+        }
+    }
+    match valid_hosts.len() {
+        0 => {
+            if saw_chatgpt {
+                Err("blocked:no_active_conversation".into())
+            } else {
+                Ok("local".to_owned())
+            }
+        }
+        1 => Ok(valid_hosts.into_iter().next().unwrap()),
+        _ => Err("blocked:codex_thread_ambiguous".into()),
+    }
+}
+
+pub fn resolve_active_codex_thread_deeplink(
+    codex_home: &Path,
+    snap: &CodexWindowSnapshot,
+) -> Result<String, String> {
+    if snap.has_resume_error {
+        return Err("blocked:codex_resume_error".into());
+    }
+
+    // Fast path: inspect AXWebArea AXURL values first.
+    let mut url_threads: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for raw_url in &snap.web_area_urls {
+        if let Some((thread_id, host_id_opt)) = extract_codex_thread_from_url(raw_url) {
+            let entry = url_threads.entry(thread_id).or_default();
+            if let Some(host_id) = host_id_opt {
+                entry.insert(host_id);
+            }
+        }
+    }
+    if url_threads.len() > 1 {
+        return Err("blocked:codex_thread_ambiguous".into());
+    }
+    if let Some((thread_id, host_ids)) = url_threads.into_iter().next() {
+        if host_ids.len() > 1 {
+            return Err("blocked:codex_thread_ambiguous".into());
+        }
+        let host_id = if let Some(host_id) = host_ids.into_iter().next() {
+            host_id
+        } else {
+            resolve_host_id_for_url_thread(codex_home, &thread_id)?
+        };
+        return build_codex_thread_deeplink(&thread_id, &host_id);
+    }
+
+    // Fallback path: AX snapshot + read-only SQLite + fingerprint disambiguation.
+    let window_title = snap.window_title.trim();
+    let has_active_sidebar = snap
+        .active_sidebar_texts
+        .iter()
+        .any(|text| !text.trim().is_empty());
+    let has_main_pane = snap
+        .main_pane_texts
+        .iter()
+        .any(|text| !text.trim().is_empty());
+    if !has_active_sidebar && !has_main_pane {
+        return Err("blocked:no_active_conversation".into());
+    }
+    if window_title == "ChatGPT" && (!has_active_sidebar || !has_main_pane) {
+        return Err("blocked:no_active_conversation".into());
+    }
+    let use_sidebar_title = window_title.is_empty() || window_title == "Codex";
+    if use_sidebar_title && !has_active_sidebar {
+        return Err("blocked:no_active_conversation".into());
+    }
+
+    let core = CodexCoreDbs::open(codex_home)?;
+    let (child_thread_ids, _) = core.state.load_parent_hierarchy()?;
+
+    let mut target_titles: Vec<&str> = Vec::new();
+    if use_sidebar_title {
+        for raw in &snap.active_sidebar_texts {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && !target_titles.contains(&trimmed) {
+                target_titles.push(trimmed);
+                if target_titles.len() >= 32 {
+                    break;
+                }
+            }
+        }
+    } else {
+        target_titles.push(window_title);
+    }
+
+    let mut stmt = core.codex.prepare(
+        "SELECT c.thread_id, c.host_id, c.display_title, COALESCE(c.cwd, ''), \
+                COALESCE(c.source_updated_at, c.source_recency_at, 0) \
+         FROM local_thread_catalog c \
+         LEFT JOIN local_thread_catalog_hosts h ON c.host_id = h.host_id \
+         WHERE c.missing_candidate = 0 \
+           AND COALESCE(h.host_kind, '') != 'chatgpt' \
+           AND COALESCE(c.source_kind, '') != 'chatgpt' \
+           AND TRIM(c.display_title) = ?1 \
+         ORDER BY COALESCE(c.source_updated_at, c.source_recency_at, 0) DESC \
+         LIMIT 64",
+    )?;
+
+    let mut seen_pairs: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut ranked_candidates: Vec<(f64, String, String)> = Vec::new();
+    for target_title in target_titles {
+        stmt.reset()?;
+        stmt.bind_text(1, target_title)?;
+        while stmt.step()? {
+            let thread_id = stmt.col_text(0)?;
+            let host_id = stmt.col_text(1)?;
+            let cwd = stmt.col_text(3)?;
+            let recency = stmt.col_double(4);
+            let host_trimmed = host_id.trim();
+            if !is_valid_uuid(&thread_id)
+                || host_trimmed.is_empty()
+                || child_thread_ids.contains(&thread_id)
+                || !workspace_matches_toolbar_project(&cwd, snap.toolbar_project.as_deref())
+            {
+                continue;
+            }
+            if core.is_thread_archived(&thread_id)? {
+                continue;
+            }
+            let key = (thread_id.clone(), host_trimmed.to_owned());
+            if seen_pairs.insert(key) {
+                ranked_candidates.push((recency, thread_id, host_trimmed.to_owned()));
+            }
+        }
+    }
+    drop(stmt);
+
+    ranked_candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
+    ranked_candidates.truncate(MAX_RESOLVE_CANDIDATES);
+
+    if ranked_candidates.is_empty() {
+        return Err("blocked:no_active_conversation".into());
+    }
+
+    let dbs = CodexDbs::from_core(codex_home, core)?;
+    let mut verified: Vec<(String, String)> = Vec::new();
+    for (_, thread_id, host_id) in ranked_candidates {
+        let Ok(fp) = read_codex_thread_fingerprint_with_dbs(&dbs, &thread_id, &host_id) else {
+            continue;
+        };
+        if verify_codex_window_readback_inner(&fp, snap, use_sidebar_title).is_ok() {
+            verified.push((thread_id, host_id));
+            if verified.len() >= 2 {
+                return Err("blocked:codex_thread_ambiguous".into());
+            }
+        }
+    }
+
+    match verified.as_slice() {
+        [(thread_id, host_id)] => build_codex_thread_deeplink(thread_id, host_id),
+        [] => Err("blocked:no_active_conversation".into()),
+        _ => Err("blocked:codex_thread_ambiguous".into()),
+    }
 }

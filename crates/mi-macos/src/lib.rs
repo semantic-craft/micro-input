@@ -20,10 +20,11 @@ pub mod status_item;
 pub use app_cache::{AppBundleCache, AppBundleInfo, OTHER_APPS_WILDCARD_BUNDLE_ID};
 pub use ax_catalog::ManagedAdapter;
 pub use codex_sessions::{
-    apply_codex_window_signals, build_codex_thread_deeplink, observe_codex_threads,
-    read_codex_thread_fingerprint, verify_codex_window_readback, CodexLiveWindowSignals,
-    CodexObservationCache, CodexObservedStatus, CodexThreadFingerprint, CodexThreadObservation,
-    CodexWalEvent, CodexWalWaker, CodexWalWatcher, CodexWindowSnapshot,
+    apply_codex_window_signals, build_codex_thread_deeplink, extract_codex_thread_from_url,
+    observe_codex_threads, read_codex_thread_fingerprint, resolve_active_codex_thread_deeplink,
+    verify_codex_window_readback, CodexLiveWindowSignals, CodexObservationCache,
+    CodexObservedStatus, CodexThreadFingerprint, CodexThreadObservation, CodexWalEvent,
+    CodexWalWaker, CodexWalWatcher, CodexWindowSnapshot,
 };
 pub use diagnostics::{write_private_json, DiagnosticRedactor};
 pub use executor::{
