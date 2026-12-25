@@ -679,10 +679,21 @@ impl CodexKeycapId {
             {
                 return Self::Split;
             }
-            if a.id.contains("sidebar-group-by-status") || cmd == Some("sidebar-group-by-status") {
+            if a.id.contains("sidebar-group-by-status")
+                || a.id.contains("sidebar-activity-view")
+                || matches!(
+                    cmd,
+                    Some("sidebar-group-by-status" | "sidebar-activity-view")
+                )
+            {
                 return Self::Apps;
             }
-            if a.id.contains("sidebar-group-by-project") || cmd == Some("sidebar-group-by-project")
+            if a.id.contains("sidebar-group-by-project")
+                || a.id.contains("sidebar-project-view")
+                || matches!(
+                    cmd,
+                    Some("sidebar-group-by-project" | "sidebar-project-view")
+                )
             {
                 return Self::Folder;
             }

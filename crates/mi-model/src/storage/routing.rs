@@ -185,6 +185,8 @@ impl DocumentStore {
                         "sidebar-scroll-down" => "侧栏下一会话",
                         "sidebar-group-by-status" => "侧栏按状态分组",
                         "sidebar-group-by-project" => "侧栏按项目分组",
+                        "sidebar-activity-view" => "侧栏活动视图",
+                        "sidebar-project-view" => "侧栏项目视图",
                         "prev-project" => "上一项目",
                         "next-project" => "下一项目",
                         "cycle-working-prev" => "上一个 Working 会话",

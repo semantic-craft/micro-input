@@ -550,7 +550,7 @@ fn starter_plan_compiles_antigravity_layer_as_radial_and_codex_dsh_as_mouse_on_v
     assert_eq!(
         plan.board_layer_joystick_modes(),
         [
-            Some("MOUSE"),
+            None,
             None,
             Some("MOUSE"),
             Some("MOUSE"),
@@ -570,7 +570,7 @@ fn starter_plan_compiles_antigravity_layer_as_radial_and_codex_dsh_as_mouse_on_v
     let layers = parsed["profiles"][compiled.profile_index as usize]["layers"]
         .as_array()
         .unwrap();
-    assert_eq!(layers[0]["layout"]["joystick"], json!({"type": "MOUSE"}));
+    assert_eq!(layers[0]["layout"]["joystick"]["type"], json!("VENDOR"));
     assert_eq!(layers[1]["layout"]["joystick"]["type"], json!("RADIAL"));
     let sectors: Vec<&str> = layers[1]["layout"]["joystick"]["sectors"]
         .as_array()

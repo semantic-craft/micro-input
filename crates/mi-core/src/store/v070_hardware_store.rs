@@ -3268,7 +3268,7 @@ mod tests {
         let desired = mi_model::board_layers::BoardLayerPlan::recommended(
             native_codex_id,
             ag_id.clone(),
-            dsh_id,
+            dsh_id.clone(),
         );
         let compiled = mi_model::apply::AppliedSixLayerPlan::compile(
             &desired,
@@ -3318,23 +3318,47 @@ mod tests {
                 .count()
         };
 
+        // Codex · Micro Input also uses 4-way logical_sectors (transport layer L2), so selecting it
+        // from Antigravity keeps active_layer=2 with zero extra kb.pl.set; side-button stepping
+        // L2->L3 pulls the board back to L2 so Codex's 4-way joystick tokens remain active.
+        let before_codex_select = pl_set_count();
+        store
+            .dispatch_command(WorkbenchCommand::Sidebar(
+                crate::sidebar::SidebarAction::SelectProfile(local_codex_id.clone()),
+            ))
+            .unwrap();
+        assert_eq!(store.projection().v070_hardware.active_layer, Some(2));
+        assert_eq!(pl_set_count(), before_codex_select);
+        store
+            .dispatch_command(WorkbenchCommand::Sidebar(
+                crate::sidebar::SidebarAction::SelectProfile(ag_id.clone()),
+            ))
+            .unwrap();
+
+        // Exercise L2 (logical_sectors) <-> L3 (MOUSE) skip-if-equal, FIFO echo, and coalescing
+        // across Antigravity and DeepSeek Coder (DSH).
+        store
+            .document_store
+            .set_quick_switch_profile_ids(vec![ag_id.clone(), dsh_id.clone()])
+            .unwrap();
+        store.commit_runtime_update();
+
         let before_step = pl_set_count();
         link.push_wire(json!({"m": "kb.pl", "p": {"p": 3, "l": 3}}));
         poll_until(&mut store, |s| {
-            s.projection().sidebar.active_host_profile_id.as_deref()
-                == Some(local_codex_id.as_str())
+            s.projection().sidebar.active_host_profile_id.as_deref() == Some(dsh_id.as_str())
         });
         assert_eq!(store.projection().v070_hardware.active_layer, Some(3));
         assert_eq!(
             pl_set_count(),
             before_step,
-            "stepping L2->L3 when switching Antigravity->Codex must emit zero extra kb.pl.set"
+            "stepping L2->L3 when switching Antigravity->DSH must emit zero extra kb.pl.set"
         );
         assert_eq!(
             store.projection().sidebar.active_profile_display_name,
-            "Codex"
+            "Deepseek Harness"
         );
-        assert_eq!(store.status_message, "已切换方案 · Codex");
+        assert_eq!(store.status_message, "已切换方案 · Deepseek Harness");
 
         let before_back = pl_set_count();
         link.push_wire(json!({"m": "kb.pl", "p": {"p": 3, "l": 4}}));
@@ -3357,7 +3381,7 @@ mod tests {
         let before_select = pl_set_count();
         store
             .dispatch_command(WorkbenchCommand::Sidebar(
-                crate::sidebar::SidebarAction::SelectProfile(local_codex_id.clone()),
+                crate::sidebar::SidebarAction::SelectProfile(dsh_id.clone()),
             ))
             .unwrap();
         assert!(store.v070_hardware.expected_layer_echo.is_some());

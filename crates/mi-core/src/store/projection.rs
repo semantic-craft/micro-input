@@ -205,10 +205,6 @@ impl ProjectionInputs<'_> {
         self.active_profile_display_name_for(self.resolved_locale)
     }
 
-    pub(super) fn active_profile_canonical_display_name(&self) -> String {
-        self.active_profile_display_name_for(mi_model::ResolvedLocale::ZhHans)
-    }
-
     fn active_profile_display_name_for(&self, locale: mi_model::ResolvedLocale) -> String {
         let Some(pid) = self.resolved_active_profile_id() else {
             return crate::i18n::tr("未选择方案", locale).to_string();

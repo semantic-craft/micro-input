@@ -193,6 +193,10 @@ fn codex_dial_actions_are_executable_and_reported_in_action_library() {
         "codex-toggle-fast-mode",
         "codex-side-chat",
         "codex-new-tab",
+        "codex-sidebar-activity-view",
+        "codex-sidebar-project-view",
+        "codex-open-side-panel",
+        "codex-close-side-panel",
     ];
     for id in expected_ids {
         let entry = codex_entries

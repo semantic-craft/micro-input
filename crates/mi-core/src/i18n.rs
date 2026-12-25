@@ -1673,6 +1673,8 @@ pub fn concise_keycap_caption_en(raw_label: &str) -> String {
         "Group Sidebar by Project" => return "By Project".to_string(),
         "Copy Thread Deeplink" => return "Copy Link".to_string(),
         "Insert Codex Thread Deeplink" => return "Codex Link".to_string(),
+        "Sidebar Activity View" => return "Activity".to_string(),
+        "Sidebar Project View" => return "By Project".to_string(),
         _ => {}
     }
     if let Some(num) = segment.strip_prefix("Session ") {

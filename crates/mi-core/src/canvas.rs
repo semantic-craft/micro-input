@@ -570,6 +570,8 @@ pub(crate) fn concise_dial_caption_alias(label: &str) -> Option<&'static str> {
         "侧栏按项目分组" => Some("按项目"),
         "复制当前会话 Deeplink" => Some("复制链接"),
         "插入 Codex 当前会话链接" => Some("插 Codex 链"),
+        "侧栏活动视图" => Some("活动视图"),
+        "侧栏项目视图" => Some("项目视图"),
         _ => None,
     }
 }

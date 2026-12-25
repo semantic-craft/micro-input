@@ -294,8 +294,8 @@ fn local_codex_top_six_route_to_session_open_slots_and_migrate_v2_subagent_start
     let (pid, lid) = local_codex_ids(&draft);
     let layer = &draft.document.editable.graph.layers[&lid];
     let cs = layer.control_settings.as_ref().unwrap();
-    assert_eq!(cs.joystick_mode, "mouse");
-    assert_eq!(cs.active_sectors, 0);
+    assert_eq!(cs.joystick_mode, "logical_sectors");
+    assert_eq!(cs.active_sectors, 4);
     for slot in 0..6u32 {
         assert_eq!(
             resolve_host_action(&draft.document, Some(&pid), &format!("AG{slot:02}"), true),
@@ -315,13 +315,19 @@ fn local_codex_top_six_route_to_session_open_slots_and_migrate_v2_subagent_start
         assert_eq!(action.category, "Codex 会话");
         assert_eq!(action.detail, "切换并回读对应状态的 Codex 会话");
     }
-    for slot in 16..=19u32 {
+    for (slot, expected_id) in [
+        (16u32, "codex-sidebar-activity-view"),
+        (17u32, "codex-open-side-panel"),
+        (18u32, "codex-sidebar-project-view"),
+        (19u32, "codex-close-side-panel"),
+    ] {
         let binding = layer
             .controls
             .values()
             .find(|b| b.logical_control == format!("logical-{slot}"))
             .unwrap();
-        assert!(binding.action_id.is_none());
+        let action = &draft.document.editable.graph.actions[binding.action_id.as_ref().unwrap()];
+        assert_eq!(action.id, expected_id);
     }
     assert!(preset::starter_profiles_up_to_date(&draft.document));
 
@@ -2544,6 +2550,7 @@ fn codex_pre_v1_focus_input_slot7_migrates_once_and_preserves_custom_and_rebind(
         "kind": "starter-profile",
         "preset": "codex",
         "version": preset::CODEX_STARTER_VERSION_COPY_DEEPLINK_SLOT7,
+        "joystick_version": 1,
     });
 
     for customize_other_slot in [false, true] {
@@ -2772,4 +2779,159 @@ fn host_insert_codex_deeplink_preserves_host_adapter_across_all_profiles() {
             "profile={profile_name} target={target:?} must keep adapter == host"
         );
     }
+}
+
+#[test]
+fn local_codex_starter_installs_four_way_joystick_and_migrates_legacy_mouse_preserving_customizations(
+) {
+    let mut d = Draft::default();
+    preset::install_agent_starter_profiles(&mut d).unwrap();
+    let (codex_pid, codex_lid) = local_codex_ids(&d);
+    let cs = d.document.editable.graph.layers[&codex_lid]
+        .control_settings
+        .as_ref()
+        .expect("Codex · Micro Input control_settings");
+    assert_eq!(cs.joystick_mode, "logical_sectors");
+    assert_eq!(cs.active_sectors, 4);
+
+    for (binding, expected_cmd) in [
+        ("AG15", "sidebar-activity-view"),
+        ("AG16", "open-side-panel"),
+        ("AG17", "sidebar-project-view"),
+        ("AG18", "close-side-panel"),
+    ] {
+        assert_eq!(
+            mi_model::host_router::resolve_host_action(
+                &d.document,
+                Some(&codex_pid),
+                binding,
+                true
+            ),
+            Some(mi_model::host_router::ResolvedHostAction::AgentCommand {
+                adapter: "codex".into(),
+                command: expected_cmd.into(),
+            }),
+            "binding {binding}"
+        );
+    }
+    assert!(preset::starter_profiles_up_to_date(&d.document));
+
+    // Simulate pre-v1 Codex · Micro Input with mouse joystick and a user-customized slot 7:
+    // joystick slots 16..=19 must upgrade once while preserving custom slot 7.
+    let existing_hold = d.document.editable.graph.layers[&codex_lid]
+        .control_settings
+        .as_ref()
+        .and_then(|c| c.encoder_hold_action_id.as_ref())
+        .and_then(|aid| d.document.editable.graph.actions.get(aid))
+        .cloned();
+    for slot in 16..=19u32 {
+        d.unassign(&json!(codex_pid), &json!(codex_lid), slot)
+            .unwrap();
+    }
+    d.set_control_settings(
+        &codex_pid,
+        &codex_lid,
+        mi_model::control_settings::ControlSettings {
+            joystick_mode: "mouse".into(),
+            active_sectors: 0,
+            encoder_hold_action_id: None,
+        },
+    )
+    .unwrap();
+    if let Some(hold) = existing_hold.clone() {
+        d.assign_encoder_hold(&json!(codex_pid), &json!(codex_lid), hold)
+            .unwrap();
+    }
+    d.assign(
+        &json!(codex_pid),
+        &json!(codex_lid),
+        7,
+        Action {
+            id: "custom-codex-slot7".into(),
+            name: "自定义槽位7".into(),
+            category: "文本".into(),
+            detail: "保留".into(),
+            payload: json!({"type": "text", "text": "keep-codex-7"}),
+        },
+    )
+    .unwrap();
+    d.mutate(|doc| {
+        doc.editable.source_refs.insert(
+            codex_pid.clone(),
+            json!({
+                "kind": "starter-profile",
+                "preset": "codex",
+                "version": 1,
+            }),
+        );
+        Ok(())
+    })
+    .unwrap();
+    assert!(!preset::starter_profiles_up_to_date(&d.document));
+
+    let rev_before = d.revision;
+    preset::install_agent_starter_profiles(&mut d).unwrap();
+    assert!(d.revision > rev_before);
+    assert!(preset::starter_profiles_up_to_date(&d.document));
+    assert_eq!(
+        d.document.editable.source_refs.get(&codex_pid),
+        Some(&json!({
+            "kind": "starter-profile",
+            "preset": "codex",
+            "version": 1,
+            "joystick_version": 1,
+        }))
+    );
+    assert_eq!(
+        mi_model::host_router::resolve_host_action(&d.document, Some(&codex_pid), "AG15", true),
+        Some(mi_model::host_router::ResolvedHostAction::AgentCommand {
+            adapter: "codex".into(),
+            command: "sidebar-activity-view".into(),
+        })
+    );
+    assert_eq!(
+        mi_model::host_router::resolve_host_action(&d.document, Some(&codex_pid), "AG17", true),
+        Some(mi_model::host_router::ResolvedHostAction::AgentCommand {
+            adapter: "codex".into(),
+            command: "sidebar-project-view".into(),
+        })
+    );
+    assert!(matches!(
+        mi_model::host_router::resolve_host_action(&d.document, Some(&codex_pid), "AG07", true),
+        Some(mi_model::host_router::ResolvedHostAction::PasteText { text, .. })
+            if text == "keep-codex-7"
+    ));
+
+    // If the user subsequently switches Codex · Micro Input back to mouse mode after v1 stamp,
+    // their explicit choice must be preserved untouched.
+    for slot in 16..=19u32 {
+        d.unassign(&json!(codex_pid), &json!(codex_lid), slot)
+            .unwrap();
+    }
+    d.set_control_settings(
+        &codex_pid,
+        &codex_lid,
+        mi_model::control_settings::ControlSettings {
+            joystick_mode: "mouse".into(),
+            active_sectors: 0,
+            encoder_hold_action_id: None,
+        },
+    )
+    .unwrap();
+    if let Some(hold) = existing_hold {
+        d.assign_encoder_hold(&json!(codex_pid), &json!(codex_lid), hold)
+            .unwrap();
+    }
+    assert!(preset::starter_profiles_up_to_date(&d.document));
+    let rev_user_mouse = d.revision;
+    preset::install_agent_starter_profiles(&mut d).unwrap();
+    assert_eq!(d.revision, rev_user_mouse);
+    assert_eq!(
+        d.document.editable.graph.layers[&codex_lid]
+            .control_settings
+            .as_ref()
+            .unwrap()
+            .joystick_mode,
+        "mouse"
+    );
 }

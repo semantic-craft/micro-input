@@ -1555,6 +1555,21 @@ fn agent_starter_specs() -> (Vec<AgentProfileSpec>, Vec<AgentProfileSpec>) {
         legacy_specs.push((LOCAL_CODEX_PROFILE_NAME, codex_assignments.clone()));
         codex_assignments.retain(|(slot, ..)| *slot != 7);
         codex_assignments.push(canonical_codex_copy_deeplink_slot7());
+        let codex_with_joystick: Vec<Vec<AgentAssignment>> = legacy_specs
+            .iter()
+            .filter(|(name, _)| *name == LOCAL_CODEX_PROFILE_NAME)
+            .filter(|(_, a)| a.iter().all(|(slot, ..)| *slot < 16))
+            .map(|(_, a)| {
+                let mut with_js = a.clone();
+                with_js.extend(canonical_codex_joystick_assignments());
+                with_js.sort_by_key(|(slot, ..)| *slot);
+                with_js
+            })
+            .collect();
+        for with_js in codex_with_joystick {
+            legacy_specs.push((LOCAL_CODEX_PROFILE_NAME, with_js));
+        }
+        codex_assignments.extend(canonical_codex_joystick_assignments());
         codex_assignments.sort_by_key(|(slot, ..)| *slot);
     }
 
@@ -1916,6 +1931,55 @@ fn canonical_antigravity_joystick_assignments() -> [AgentAssignment; 4] {
             "收起 Antigravity 右侧边栏（若已收起则保持不变）",
             ActionKind::AgentCommand {
                 adapter: "antigravity".into(),
+                command: "close-side-panel".into(),
+            },
+        ),
+    ]
+}
+
+fn canonical_codex_joystick_assignments() -> [AgentAssignment; 4] {
+    [
+        (
+            16,
+            "codex-sidebar-activity-view",
+            "侧栏活动视图",
+            "Agent",
+            "将 Codex 左侧会话栏切换为活动视图，筛选运行中、未读与待回复会话（Option+Cmd+U）",
+            ActionKind::AgentCommand {
+                adapter: "codex".into(),
+                command: "sidebar-activity-view".into(),
+            },
+        ),
+        (
+            17,
+            "codex-open-side-panel",
+            "打开右边栏",
+            "Agent",
+            "展开 Codex 右侧面板或标签页分屏（若已展开则保持不变）",
+            ActionKind::AgentCommand {
+                adapter: "codex".into(),
+                command: "open-side-panel".into(),
+            },
+        ),
+        (
+            18,
+            "codex-sidebar-project-view",
+            "侧栏项目视图",
+            "Agent",
+            "退出 Codex 活动视图并回到按项目组织的常规侧栏（若已在项目视图则保持不变）",
+            ActionKind::AgentCommand {
+                adapter: "codex".into(),
+                command: "sidebar-project-view".into(),
+            },
+        ),
+        (
+            19,
+            "codex-close-side-panel",
+            "关闭右边栏",
+            "Agent",
+            "收起 Codex 右侧面板或标签页分屏（若已收起则保持不变）",
+            ActionKind::AgentCommand {
+                adapter: "codex".into(),
                 command: "close-side-panel".into(),
             },
         ),
@@ -2743,6 +2807,7 @@ pub fn starter_profiles_up_to_date(doc: &LocalDocumentV2) -> bool {
         || local.layer_order.first().is_some_and(|lid| {
             local_codex_layer_needs_copy_deeplink_slot7_migration(doc, local_id, lid)
                 || coding_agent_layer_needs_encoder_migration(doc, LOCAL_CODEX_PROFILE_NAME, lid)
+                || local_codex_layer_needs_joystick_migration(doc, local_id, lid)
         })
     {
         return false;
@@ -3298,6 +3363,14 @@ pub fn install_agent_starter_profiles(draft: &mut Draft) -> Result<Vec<String>, 
                             work.mutate(|doc| {
                                 rebind_starter_slot_action(doc, &lid, "logical-7", new_action);
                                 stamp_codex_starter_version(doc, &pid);
+                                if doc.editable.graph.layers.get(&lid).is_some_and(|layer| {
+                                    layer_has_expected_starter_joystick(
+                                        LOCAL_CODEX_PROFILE_NAME,
+                                        layer,
+                                    )
+                                }) {
+                                    stamp_local_codex_starter_version(doc, &pid);
+                                }
                                 Ok(())
                             })?;
                         } else if has_explicit_stale_codex_starter_version(&work.document, &pid) {
@@ -3386,6 +3459,51 @@ pub fn install_agent_starter_profiles(draft: &mut Draft) -> Result<Vec<String>, 
                                 work.assign_encoder_hold(&json!(pid), &json!(lid), hold_action)?;
                             }
                         }
+                    }
+                    if profile_name == LOCAL_CODEX_PROFILE_NAME
+                        && local_codex_layer_needs_joystick_migration(&work.document, &pid, &lid)
+                    {
+                        for slot in 16..=19u32 {
+                            work.unassign(&json!(pid), &json!(lid), slot)?;
+                        }
+                        let existing_hold = work
+                            .document
+                            .editable
+                            .graph
+                            .layers
+                            .get(&lid)
+                            .and_then(|l| l.control_settings.as_ref())
+                            .and_then(|cs| cs.encoder_hold_action_id.as_ref())
+                            .and_then(|aid| work.document.editable.graph.actions.get(aid))
+                            .cloned();
+                        work.set_control_settings(
+                            &pid,
+                            &lid,
+                            crate::control_settings::ControlSettings {
+                                joystick_mode: "logical_sectors".into(),
+                                active_sectors: 4,
+                                encoder_hold_action_id: None,
+                            },
+                        )?;
+                        if let Some(hold_action) = existing_hold {
+                            work.assign_encoder_hold(&json!(pid), &json!(lid), hold_action)?;
+                        }
+                        for (slot, id, name, category, detail, kind) in
+                            canonical_codex_joystick_assignments()
+                        {
+                            let action = crate::draft::Action {
+                                id: id.into(),
+                                name: name.into(),
+                                category: category.into(),
+                                detail: detail.into(),
+                                payload: serde_json::to_value(kind).map_err(|e| e.to_string())?,
+                            };
+                            work.assign(&json!(pid), &json!(lid), slot, action)?;
+                        }
+                        work.mutate(|doc| {
+                            stamp_local_codex_starter_version(doc, &pid);
+                            Ok(())
+                        })?;
                     }
                     if coding_agent_layer_needs_encoder_migration(
                         &work.document,
@@ -3509,6 +3627,7 @@ pub fn install_agent_starter_profiles(draft: &mut Draft) -> Result<Vec<String>, 
             }
             if profile_name == LOCAL_CODEX_PROFILE_NAME {
                 stamp_codex_starter_version(doc, &pid);
+                stamp_local_codex_starter_version(doc, &pid);
             }
             let p = doc
                 .editable
@@ -3636,28 +3755,41 @@ fn local_codex_profile_needs_starter_slot_migration(
     if profile.name != LOCAL_CODEX_PROFILE_NAME || profile.layer_order.len() != 1 {
         return false;
     }
-    let Some(layer) = doc.editable.graph.layers.get(&profile.layer_order[0]) else {
+    let lid = &profile.layer_order[0];
+    let Some(layer) = doc.editable.graph.layers.get(lid) else {
         return false;
     };
     let (specs, legacy_specs) = agent_starter_specs();
-    let already_current = layer
-        .control_settings
-        .as_ref()
-        .is_some_and(|cs| cs.joystick_mode == "mouse" && cs.active_sectors == 0)
+    let already_current = layer_has_expected_starter_joystick(LOCAL_CODEX_PROFILE_NAME, layer)
         && specs
             .iter()
             .filter(|(name, _)| *name == LOCAL_CODEX_PROFILE_NAME)
             .any(|(_, assignments)| layer_matches_starter_assignments(doc, layer, assignments));
-    layer.name == "基础层"
-        && !already_current
-        && legacy_specs
+    if layer.name != "基础层" || already_current {
+        return false;
+    }
+    if local_codex_layer_needs_joystick_migration(doc, profile_id, lid) {
+        let mut pre_joystick: Vec<_> = specs
             .iter()
-            .filter(|(name, _)| *name == LOCAL_CODEX_PROFILE_NAME)
-            .any(|(_, assignments)| layer_matches_starter_assignments(doc, layer, assignments))
+            .find(|(name, _)| *name == LOCAL_CODEX_PROFILE_NAME)
+            .map(|(_, a)| a.clone())
+            .unwrap_or_default();
+        pre_joystick.retain(|(slot, ..)| *slot < 16);
+        if layer_matches_starter_assignments(doc, layer, &pre_joystick) {
+            return true;
+        }
+    }
+    legacy_specs
+        .iter()
+        .filter(|(name, _)| *name == LOCAL_CODEX_PROFILE_NAME)
+        .any(|(_, assignments)| layer_matches_starter_assignments(doc, layer, assignments))
 }
 
 fn starter_joystick_defaults(profile_name: &str) -> (&'static str, u32) {
-    if matches!(profile_name, "Antigravity" | "Cursor" | "Rex") {
+    if matches!(
+        profile_name,
+        "Antigravity" | "Cursor" | "Rex" | LOCAL_CODEX_PROFILE_NAME
+    ) {
         ("logical_sectors", 4)
     } else {
         ("mouse", 0)
@@ -3727,11 +3859,11 @@ fn starter_profile_needs_legacy_spec_migration(doc: &LocalDocumentV2, profile_id
     {
         return true;
     }
-    if profile.name == LOCAL_CODEX_PROFILE_NAME
-        && (local_codex_layer_needs_copy_deeplink_slot7_migration(doc, profile_id, lid)
-            || has_explicit_stale_codex_starter_version(doc, profile_id))
-    {
-        return true;
+    if profile.name == LOCAL_CODEX_PROFILE_NAME {
+        return local_codex_profile_needs_starter_slot_migration(doc, profile_id)
+            || local_codex_layer_needs_copy_deeplink_slot7_migration(doc, profile_id, lid)
+            || has_explicit_stale_codex_starter_version(doc, profile_id)
+            || local_codex_layer_needs_joystick_migration(doc, profile_id, lid);
     }
     let (specs, legacy_specs) = agent_starter_specs();
     let already_current = layer_has_expected_starter_joystick(&profile.name, layer)
@@ -3851,20 +3983,40 @@ fn has_explicit_stale_codex_starter_version(doc: &LocalDocumentV2, profile_id: &
         .is_some_and(|source| {
             source.get("kind").and_then(Value::as_str) == Some("starter-profile")
                 && source.get("preset").and_then(Value::as_str) == Some("codex")
-                && source.get("version").and_then(Value::as_u64).unwrap_or(0)
-                    < CODEX_STARTER_VERSION_COPY_DEEPLINK_SLOT7
+                && source
+                    .get("version")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|v| v < CODEX_STARTER_VERSION_COPY_DEEPLINK_SLOT7)
         })
 }
 
 fn stamp_codex_starter_version(doc: &mut LocalDocumentV2, profile_id: &str) {
-    doc.editable.source_refs.insert(
-        profile_id.to_owned(),
-        json!({
+    let entry = doc
+        .editable
+        .source_refs
+        .entry(profile_id.to_owned())
+        .or_insert_with(|| {
+            json!({
+                "kind": "starter-profile",
+                "preset": "codex",
+            })
+        });
+    if !entry.is_object() {
+        *entry = json!({
             "kind": "starter-profile",
             "preset": "codex",
-            "version": CODEX_STARTER_VERSION_COPY_DEEPLINK_SLOT7,
-        }),
-    );
+        });
+    }
+    if let Some(obj) = entry.as_object_mut() {
+        obj.entry("kind".to_owned())
+            .or_insert_with(|| json!("starter-profile"));
+        obj.entry("preset".to_owned())
+            .or_insert_with(|| json!("codex"));
+        obj.insert(
+            "version".to_owned(),
+            json!(CODEX_STARTER_VERSION_COPY_DEEPLINK_SLOT7),
+        );
+    }
 }
 
 fn is_unmodified_codex_focus_input_slot7(action: &crate::draft::Action) -> bool {
@@ -3897,6 +4049,85 @@ fn local_codex_layer_needs_copy_deeplink_slot7_migration(
         .and_then(|b| b.action_id.as_ref())
         .and_then(|aid| doc.editable.graph.actions.get(aid))
         .is_some_and(is_unmodified_codex_focus_input_slot7)
+}
+
+const LOCAL_CODEX_STARTER_VERSION_JOYSTICK: u64 = 1;
+
+fn local_codex_starter_version(doc: &LocalDocumentV2, profile_id: &str) -> u64 {
+    doc.editable
+        .source_refs
+        .get(profile_id)
+        .filter(|source| {
+            source.get("kind").and_then(Value::as_str) == Some("starter-profile")
+                && matches!(
+                    source.get("preset").and_then(Value::as_str),
+                    Some("codex" | "local-codex")
+                )
+        })
+        .and_then(|source| source.get("joystick_version").and_then(Value::as_u64))
+        .unwrap_or(0)
+}
+
+fn stamp_local_codex_starter_version(doc: &mut LocalDocumentV2, profile_id: &str) {
+    let entry = doc
+        .editable
+        .source_refs
+        .entry(profile_id.to_owned())
+        .or_insert_with(|| {
+            json!({
+                "kind": "starter-profile",
+                "preset": "codex",
+            })
+        });
+    if !entry.is_object() {
+        *entry = json!({
+            "kind": "starter-profile",
+            "preset": "codex",
+        });
+    }
+    if let Some(obj) = entry.as_object_mut() {
+        obj.entry("kind".to_owned())
+            .or_insert_with(|| json!("starter-profile"));
+        obj.entry("preset".to_owned())
+            .or_insert_with(|| json!("codex"));
+        obj.insert(
+            "joystick_version".to_owned(),
+            json!(LOCAL_CODEX_STARTER_VERSION_JOYSTICK),
+        );
+    }
+}
+
+fn local_codex_layer_needs_joystick_migration(
+    doc: &LocalDocumentV2,
+    profile_id: &str,
+    layer_id: &str,
+) -> bool {
+    if doc.is_protected_oai_layer(layer_id)
+        || local_codex_starter_version(doc, profile_id) >= LOCAL_CODEX_STARTER_VERSION_JOYSTICK
+    {
+        return false;
+    }
+    let Some(layer) = doc.editable.graph.layers.get(layer_id) else {
+        return false;
+    };
+    if layer.name != "基础层" || layer.lighting.is_some() {
+        return false;
+    }
+    let Some(cs) = layer.control_settings.as_ref() else {
+        return false;
+    };
+    if !(cs.joystick_mode == "mouse" && cs.active_sectors == 0) {
+        return false;
+    }
+    (16..=19u32).all(|slot| {
+        layer
+            .controls
+            .values()
+            .find(|b| b.logical_control == format!("logical-{slot}"))
+            .and_then(|b| b.action_id.as_ref())
+            .and_then(|id| doc.editable.graph.actions.get(id))
+            .is_none_or(|a| a.id.starts_with("agent-model-picker-"))
+    })
 }
 
 fn is_unmodified_antigravity_focus_input_slot7(action: &crate::draft::Action) -> bool {
@@ -4612,6 +4843,52 @@ impl crate::apply::AppliedSixLayerPlan {
                         host.actions[18] = Some(ResolvedHostAction::AgentCommand {
                             adapter: "antigravity".into(),
                             command: "sidebar-scroll-down".into(),
+                        });
+                        changed = true;
+                    }
+                }
+            } else if host.adapter == "codex"
+                && layer.control_settings.as_ref().is_some_and(|cs| {
+                    cs.joystick_mode == "logical_sectors" && cs.active_sectors == 4
+                })
+            {
+                let d16 = slot_action("logical-16");
+                let d17 = slot_action("logical-17");
+                let d18 = slot_action("logical-18");
+                let d19 = slot_action("logical-19");
+                let doc_has_canonical_joystick =
+                    is_action_cmd(d16, "codex-sidebar-activity-view", "sidebar-activity-view")
+                        && is_action_cmd(d17, "codex-open-side-panel", "open-side-panel")
+                        && is_action_cmd(d18, "codex-sidebar-project-view", "sidebar-project-view")
+                        && is_action_cmd(d19, "codex-close-side-panel", "close-side-panel");
+                if host.actions.len() >= 20 && doc_has_canonical_joystick {
+                    let baked_mouse_joystick = host.joystick_mode.as_deref() == Some("MOUSE")
+                        && host.actions[16..20].iter().all(|action| {
+                            action.as_ref().is_none_or(|a| {
+                                matches!(
+                                    a,
+                                    ResolvedHostAction::AgentCommand { command, .. }
+                                        if command.starts_with("model-picker-")
+                                )
+                            })
+                        });
+                    if baked_mouse_joystick {
+                        host.joystick_mode = None;
+                        host.actions[16] = Some(ResolvedHostAction::AgentCommand {
+                            adapter: "codex".into(),
+                            command: "sidebar-activity-view".into(),
+                        });
+                        host.actions[17] = Some(ResolvedHostAction::AgentCommand {
+                            adapter: "codex".into(),
+                            command: "open-side-panel".into(),
+                        });
+                        host.actions[18] = Some(ResolvedHostAction::AgentCommand {
+                            adapter: "codex".into(),
+                            command: "sidebar-project-view".into(),
+                        });
+                        host.actions[19] = Some(ResolvedHostAction::AgentCommand {
+                            adapter: "codex".into(),
+                            command: "close-side-panel".into(),
                         });
                         changed = true;
                     }

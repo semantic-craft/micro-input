@@ -343,9 +343,7 @@ impl WorkbenchStore {
         let _ = self.maybe_sync_v070_active_profile_layer();
         self.sync_live_session_source();
         self.refresh_four_app_lighting();
-        let canonical_name = self
-            .projection_inputs()
-            .active_profile_canonical_display_name();
+        let canonical_name = self.active_profile_canonical_display_name();
         self.status_message = format!("已切换方案 · {canonical_name}");
         if !self.overlay_controller.is_cheat_sheet_visible() {
             let profile_name = self.active_profile_display_name();

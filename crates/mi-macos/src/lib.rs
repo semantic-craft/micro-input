@@ -38,8 +38,9 @@ pub use executor::{
 pub use instance_lock::DocumentInstanceLock;
 pub use managed_controls::provider::ManagedAxProvider;
 pub use managed_controls::{
-    AntigravitySidebarGrouping, CaptureScope, CodexReasoningAction, ContainerIdentity,
-    ModelPickerConfirmResult, SidebarStepDirection, SubagentOpenResult, WindowActivationPolicy,
+    AntigravitySidebarGrouping, CaptureScope, CodexReasoningAction, CodexSidebarView,
+    ContainerIdentity, ModelPickerConfirmResult, SidebarStepDirection, SubagentOpenResult,
+    WindowActivationPolicy,
 };
 pub use native_ax::{observe_codex_live_window_signals, observe_codex_window_state};
 pub use passive_panel::{

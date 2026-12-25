@@ -4139,9 +4139,23 @@ mod macos {
                 data.enabled = bool_attribute(raw_enabled)?.unwrap_or(true);
                 if data.role == "AXPopUpButton" {
                     data.expanded = bool_attribute(raw_expanded)?;
+                } else if matches!(
+                    data.role.as_str(),
+                    "AXCheckBox" | "AXToggleButton" | "AXSwitch"
+                ) && (crate::ax_catalog::is_codex_activity_view_toggle(&data.label)
+                    || crate::ax_catalog::is_codex_side_panel_toggle(&data.label))
+                {
+                    data.expanded = element
+                        .bool_attr("AXValue")
+                        .ok()
+                        .flatten()
+                        .or_else(|| bool_attribute(raw_expanded).ok().flatten());
                 } else if data.role == "AXButton"
                     && (crate::antigravity_ax_labels::is_toggle_side_panel(&data.label)
-                        || crate::antigravity_ax_labels::is_toggle_sidebar(&data.label))
+                        || crate::antigravity_ax_labels::is_toggle_sidebar(&data.label)
+                        || crate::ax_catalog::is_codex_toggle_sidebar_button(&data.label)
+                        || crate::ax_catalog::is_codex_side_panel_toggle(&data.label)
+                        || crate::ax_catalog::is_codex_activity_view_toggle(&data.label))
                 {
                     data.expanded = bool_attribute(raw_expanded).ok().flatten();
                 }
@@ -4226,6 +4240,16 @@ mod macos {
                 .flatten();
             bool_attribute(val).ok().flatten()
         }
+        fn lazy_toggle_value_for_element(element: &Owned) -> Option<bool> {
+            let deadline = Instant::now() + Duration::from_millis(100);
+            let val = element
+                .attributes(&["AXValue"], deadline)
+                .ok()?
+                .into_iter()
+                .next()
+                .flatten();
+            bool_attribute(val).ok().flatten()
+        }
         fn is_sidebar_grouping_menu_item_candidate(control: &ManagedControl) -> bool {
             control.role == "AXMenuItem"
                 && (crate::antigravity_ax_labels::is_group_by_menu_item(&control.label)
@@ -4237,18 +4261,35 @@ mod macos {
             bundle_id: Option<&str>,
             assign_id: impl FnMut(usize, &Owned) -> Result<u64, String>,
         ) -> Result<FilteredObservation, String> {
-            Self::filter_controls_from_observation_with(
+            Self::filter_controls_from_observation_with_toggles(
                 observation,
                 bundle_id,
                 assign_id,
                 Self::lazy_expanded_for_element,
+                Self::lazy_toggle_value_for_element,
             )
         }
+        #[cfg(test)]
         fn filter_controls_from_observation_with(
+            observation: &WindowObservation,
+            bundle_id: Option<&str>,
+            assign_id: impl FnMut(usize, &Owned) -> Result<u64, String>,
+            read_lazy_expanded: impl FnMut(&Owned) -> Option<bool>,
+        ) -> Result<FilteredObservation, String> {
+            Self::filter_controls_from_observation_with_toggles(
+                observation,
+                bundle_id,
+                assign_id,
+                read_lazy_expanded,
+                |_| None,
+            )
+        }
+        fn filter_controls_from_observation_with_toggles(
             observation: &WindowObservation,
             bundle_id: Option<&str>,
             mut assign_id: impl FnMut(usize, &Owned) -> Result<u64, String>,
             mut read_lazy_expanded: impl FnMut(&Owned) -> Option<bool>,
+            mut read_lazy_toggle_value: impl FnMut(&Owned) -> Option<bool>,
         ) -> Result<FilteredObservation, String> {
             let adapter = bundle_id.and_then(ManagedAdapter::from_bundle_id);
             let mut controls = Vec::new();
@@ -4269,6 +4310,36 @@ mod macos {
                 };
                 control_paths.push((id, path));
                 controls.push(control);
+            }
+            if adapter == Some(ManagedAdapter::Codex) {
+                for control in &mut controls {
+                    if control.expanded.is_some() {
+                        continue;
+                    }
+                    if matches!(
+                        control.role.as_str(),
+                        "AXCheckBox" | "AXToggleButton" | "AXSwitch"
+                    ) && (crate::ax_catalog::is_codex_activity_view_toggle(&control.label)
+                        || crate::ax_catalog::is_codex_side_panel_toggle(&control.label))
+                    {
+                        control.expanded = node_by_id.get(&control.id).and_then(|&idx| {
+                            read_lazy_toggle_value(&observation.nodes[idx].element)
+                                .or(observation.nodes[idx].data.expanded)
+                                .or_else(|| read_lazy_expanded(&observation.nodes[idx].element))
+                        });
+                    } else if control.role == "AXButton"
+                        && (crate::ax_catalog::is_codex_toggle_sidebar_button(&control.label)
+                            || crate::ax_catalog::is_codex_side_panel_toggle(&control.label)
+                            || crate::ax_catalog::is_codex_activity_view_toggle(&control.label))
+                    {
+                        control.expanded = node_by_id.get(&control.id).and_then(|&idx| {
+                            observation.nodes[idx]
+                                .data
+                                .expanded
+                                .or_else(|| read_lazy_expanded(&observation.nodes[idx].element))
+                        });
+                    }
+                }
             }
             let is_antigravity = adapter == Some(ManagedAdapter::Antigravity);
             if is_antigravity {
@@ -11729,6 +11800,123 @@ mod macos {
 
             let path_ids: Vec<u64> = filtered.control_paths.iter().map(|(id, _)| *id).collect();
             assert_eq!(path_ids, kept_ids);
+        }
+
+        #[test]
+        fn codex_toggle_checkboxes_prefer_ax_value_over_false_ax_expanded() {
+            let observation = WindowObservation {
+                nodes: vec![
+                    ObservedNode {
+                        element: Owned::text("codex-root").unwrap(),
+                        parent: None,
+                        data: NodeData {
+                            role: "AXWindow".into(),
+                            label: "ChatGPT".into(),
+                            ..Default::default()
+                        },
+                    },
+                    ObservedNode {
+                        element: Owned::text("codex-activity-checkbox").unwrap(),
+                        parent: Some(0),
+                        data: NodeData {
+                            role: "AXCheckBox".into(),
+                            label: "Activity view".into(),
+                            enabled: true,
+                            pressable: true,
+                            expanded: None,
+                            ..Default::default()
+                        },
+                    },
+                    ObservedNode {
+                        element: Owned::text("codex-side-panel-checkbox").unwrap(),
+                        parent: Some(0),
+                        data: NodeData {
+                            role: "AXCheckBox".into(),
+                            label: "Toggle side panel".into(),
+                            enabled: true,
+                            pressable: true,
+                            expanded: None,
+                            ..Default::default()
+                        },
+                    },
+                    ObservedNode {
+                        element: Owned::text("codex-hide-sidebar-button").unwrap(),
+                        parent: Some(0),
+                        data: NodeData {
+                            role: "AXButton".into(),
+                            label: "Hide sidebar".into(),
+                            enabled: true,
+                            pressable: true,
+                            expanded: None,
+                            ..Default::default()
+                        },
+                    },
+                    ObservedNode {
+                        element: Owned::text("codex-unrelated-checkbox").unwrap(),
+                        parent: Some(0),
+                        data: NodeData {
+                            role: "AXCheckBox".into(),
+                            label: "Summary".into(),
+                            enabled: true,
+                            pressable: true,
+                            expanded: None,
+                            ..Default::default()
+                        },
+                    },
+                ],
+            };
+
+            let mut value_queries = Vec::new();
+            let mut expanded_queries = Vec::new();
+            let filtered = NativeAxProvider::filter_controls_from_observation_with_toggles(
+                &observation,
+                Some("com.openai.codex"),
+                |node_idx, _| Ok(node_idx as u64 + 1),
+                |elem| {
+                    let key = elem.string().unwrap_or_default();
+                    expanded_queries.push(key.clone());
+                    // Electron reports AXExpanded=false on AXCheckBox toggle buttons even when pressed.
+                    Some(key == "codex-hide-sidebar-button")
+                },
+                |elem| {
+                    let key = elem.string().unwrap_or_default();
+                    value_queries.push(key.clone());
+                    match key.as_str() {
+                        "codex-activity-checkbox" => Some(true),
+                        "codex-side-panel-checkbox" => Some(false),
+                        _ => None,
+                    }
+                },
+            )
+            .unwrap();
+
+            assert_eq!(
+                value_queries,
+                vec!["codex-activity-checkbox", "codex-side-panel-checkbox"]
+            );
+            assert_eq!(expanded_queries, vec!["codex-hide-sidebar-button"]);
+            assert!(
+                !filtered.controls.iter().any(|c| c.label == "Summary"),
+                "unrelated Codex checkboxes must not be admitted"
+            );
+            let activity = filtered
+                .controls
+                .iter()
+                .find(|c| c.label == "Activity view")
+                .expect("Activity view must be retained");
+            assert_eq!(activity.expanded, Some(true));
+            let side_panel = filtered
+                .controls
+                .iter()
+                .find(|c| c.label == "Toggle side panel")
+                .expect("Toggle side panel must be retained");
+            assert_eq!(side_panel.expanded, Some(false));
+            let sidebar = filtered
+                .controls
+                .iter()
+                .find(|c| c.label == "Hide sidebar")
+                .expect("Hide sidebar must be retained");
+            assert_eq!(sidebar.expanded, Some(true));
         }
 
         #[test]

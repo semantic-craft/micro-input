@@ -114,6 +114,26 @@ fn live_language_switching_system_locale_and_host_preferences_roundtrip() {
         .expect("Codex row");
     let codex_id = codex_row.profile_id.clone();
     store.select_and_activate_profile(&codex_id).unwrap();
+    assert_eq!(store.projection().canvas.joystick.mode, "logical_sectors");
+    assert_eq!(store.projection().canvas.joystick.sectors.len(), 8);
+    for sector in &store.projection().canvas.joystick.sectors {
+        assert!(
+            !contains_cjk(&sector.concise_label) && !sector.concise_label.contains('…'),
+            "English Codex joystick sector {} must fit without CJK/ellipsis: {}",
+            sector.logical_slot,
+            sector.concise_label
+        );
+    }
+    let dsh_id = store
+        .projection()
+        .sidebar
+        .rows
+        .iter()
+        .find(|r| r.display_name == "Deepseek Harness")
+        .expect("Deepseek Harness row")
+        .profile_id
+        .clone();
+    store.select_and_activate_profile(&dsh_id).unwrap();
     assert_eq!(store.projection().canvas.joystick.mode, "mouse");
     let ag_id = store
         .projection()
@@ -1589,6 +1609,13 @@ fn antigravity_sidebar_grouping_actions_project_bilingual_captions_cheat_sheet_a
                     "ag-sidebar-group-by-project",
                     "Antigravity · Group Sidebar by Project",
                 ),
+                (
+                    "codex-sidebar-activity-view",
+                    "Codex · Sidebar Activity View",
+                ),
+                ("codex-sidebar-project-view", "Codex · Sidebar Project View"),
+                ("codex-open-side-panel", "Codex · Open Right Panel"),
+                ("codex-close-side-panel", "Codex · Close Right Panel"),
             ] {
                 let row = body
                     .filtered_actions

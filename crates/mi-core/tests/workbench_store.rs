@@ -3318,12 +3318,26 @@ fn coding_agent_top_six_defaults_migrate_cockpit_slots_and_preserve_explicit_ses
                 })
             );
         }
+        for (binding, command) in [
+            ("AG15", "sidebar-activity-view"),
+            ("AG16", "open-side-panel"),
+            ("AG17", "sidebar-project-view"),
+            ("AG18", "close-side-panel"),
+        ] {
+            assert_eq!(
+                resolve_host_action(doc, Some(&codex_pid), binding, true),
+                Some(ResolvedHostAction::AgentCommand {
+                    adapter: "codex".into(),
+                    command: command.into(),
+                })
+            );
+        }
         let codex_cs = doc.editable.graph.layers[&codex_lid]
             .control_settings
             .as_ref()
             .unwrap();
-        assert_eq!(codex_cs.joystick_mode, "mouse");
-        assert_eq!(codex_cs.active_sectors, 0);
+        assert_eq!(codex_cs.joystick_mode, "logical_sectors");
+        assert_eq!(codex_cs.active_sectors, 4);
     }
     for (slot, cell) in store.projection().canvas.keycap_cells[..6]
         .iter()

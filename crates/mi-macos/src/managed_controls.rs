@@ -1,9 +1,12 @@
 use crate::antigravity_ax_labels as ag;
 use crate::ax_catalog::{
-    classify_ax_control, is_codex_explicit_effort_trigger, is_codex_fallback_reasoning_trigger,
-    is_codex_popover_menu_item, is_codex_subagent_picker_trigger, is_dsh_model_picker_trigger,
-    is_dsh_subagent_picker_trigger, is_grokbot_voice_chat_end, is_grokbot_voice_chat_start,
-    AxControlClass, ManagedAdapter,
+    classify_ax_control, codex_activity_view_state_from_label, codex_side_panel_state_from_label,
+    is_codex_activity_view_active_marker, is_codex_activity_view_toggle,
+    is_codex_explicit_effort_trigger, is_codex_fallback_reasoning_trigger,
+    is_codex_full_view_step_button, is_codex_hide_sidebar_button, is_codex_open_sidebar_button,
+    is_codex_popover_menu_item, is_codex_side_panel_toggle, is_codex_subagent_picker_trigger,
+    is_codex_toggle_sidebar_button, is_dsh_model_picker_trigger, is_dsh_subagent_picker_trigger,
+    is_grokbot_voice_chat_end, is_grokbot_voice_chat_start, AxControlClass, ManagedAdapter,
 };
 use crate::executor::DialScrollRequest;
 use std::collections::BTreeMap;
@@ -277,6 +280,12 @@ pub enum SidebarStepDirection {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AntigravitySidebarGrouping {
     Status,
+    Project,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodexSidebarView {
+    Activity,
     Project,
 }
 
@@ -1094,7 +1103,11 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
     }
 
     pub fn set_side_panel_open(&self, adapter: &str, open: bool) -> Result<(), String> {
-        if managed_adapter(adapter)? != ManagedAdapter::Antigravity {
+        let target_adapter = managed_adapter(adapter)?;
+        if !matches!(
+            target_adapter,
+            ManagedAdapter::Antigravity | ManagedAdapter::Codex
+        ) {
             return Err(blocked("unsupported_side_panel_adapter"));
         }
         let mut provider = self
@@ -1103,10 +1116,13 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
             .map_err(|_| blocked("ax_lock_poisoned"))?;
         let window = capture(
             &mut *provider,
-            ManagedAdapter::Antigravity,
+            target_adapter,
             CaptureScope::FullWindow,
             InteractiveBringToFront,
         )?;
+        if target_adapter == ManagedAdapter::Codex {
+            return self.set_codex_side_panel_open_in_window(&mut *provider, window, open);
+        }
         let btn = window
             .controls
             .iter()
@@ -1161,6 +1177,263 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
                         "side_panel_open"
                     } else {
                         "side_panel_close"
+                    }
+                ));
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            std::thread::sleep(remaining.min(Duration::from_millis(backoff_ms)));
+            backoff_ms = next_readback_backoff_ms(backoff_ms);
+        }
+    }
+
+    fn set_codex_side_panel_open_in_window(
+        &self,
+        provider: &mut P,
+        window: ManagedWindow,
+        open: bool,
+    ) -> Result<(), String> {
+        fn find_toggle(snapshot: &ManagedWindow) -> Option<&ManagedControl> {
+            snapshot.controls.iter().find(|c| {
+                matches!(
+                    c.role.as_str(),
+                    "AXCheckBox" | "AXToggleButton" | "AXSwitch" | "AXButton"
+                ) && is_codex_side_panel_toggle(&c.label)
+            })
+        }
+        fn observe_open(ctrl: &ManagedControl) -> Option<bool> {
+            codex_side_panel_state_from_label(&ctrl.label).or(ctrl.expanded)
+        }
+
+        let btn = find_toggle(&window).ok_or_else(|| blocked("side_panel_control_not_found"))?;
+        if !btn.enabled || !btn.pressable {
+            return Err(blocked("side_panel_unavailable"));
+        }
+        let current_open = observe_open(btn).ok_or_else(|| blocked("side_panel_state_unknown"))?;
+        if current_open == open {
+            return Ok(());
+        }
+        let mut active_btn_id = btn.id;
+        let mut stepped_from_full_view = !open && is_codex_full_view_step_button(&btn.label);
+        let identity = window.identity;
+        provider.press(&identity, active_btn_id)?;
+
+        let timeout = if self.readback_timeout.is_zero() {
+            Duration::from_millis(900)
+        } else {
+            self.readback_timeout
+        };
+        let deadline = Instant::now() + timeout;
+        let is_transient_removal = |err: &str| {
+            matches!(
+                err,
+                "blocked:ax_control_removed" | "blocked:ax_target_missing"
+            )
+        };
+        let mut backoff_ms = 2u64;
+        loop {
+            let latest_ctrl = match provider.read_control(&identity, active_btn_id) {
+                Ok(ctrl) if is_codex_side_panel_toggle(&ctrl.label) => Some(ctrl),
+                Ok(_) => {
+                    let refreshed =
+                        read(provider, &identity).map_err(|e| format!("unconfirmed:{e}"))?;
+                    find_toggle(&refreshed).cloned().inspect(|c| {
+                        active_btn_id = c.id;
+                    })
+                }
+                Err(err) if is_transient_removal(&err) => {
+                    let refreshed =
+                        read(provider, &identity).map_err(|e| format!("unconfirmed:{e}"))?;
+                    find_toggle(&refreshed).cloned().inspect(|c| {
+                        active_btn_id = c.id;
+                    })
+                }
+                Err(error) => return Err(format!("unconfirmed:{error}")),
+            };
+            if let Some(ctrl) = latest_ctrl.as_ref() {
+                let observed = observe_open(ctrl);
+                if observed == Some(open) {
+                    return Ok(());
+                }
+                if stepped_from_full_view
+                    && !open
+                    && observed == Some(true)
+                    && !is_codex_full_view_step_button(&ctrl.label)
+                    && ctrl.enabled
+                    && ctrl.pressable
+                {
+                    stepped_from_full_view = false;
+                    active_btn_id = ctrl.id;
+                    provider.press(&identity, active_btn_id)?;
+                    backoff_ms = 2;
+                    continue;
+                }
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(format!(
+                    "unconfirmed:{}",
+                    if open {
+                        "side_panel_open"
+                    } else {
+                        "side_panel_close"
+                    }
+                ));
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            std::thread::sleep(remaining.min(Duration::from_millis(backoff_ms)));
+            backoff_ms = next_readback_backoff_ms(backoff_ms);
+        }
+    }
+
+    pub fn set_codex_sidebar_view(
+        &self,
+        adapter: &str,
+        view: CodexSidebarView,
+    ) -> Result<(), String> {
+        if ManagedAdapter::parse(adapter) != Some(ManagedAdapter::Codex) {
+            return Err(blocked("unsupported_codex_sidebar_view_adapter"));
+        }
+        let mut provider = self
+            .provider
+            .lock()
+            .map_err(|_| blocked("ax_lock_poisoned"))?;
+        let mut current = capture(
+            &mut *provider,
+            ManagedAdapter::Codex,
+            CaptureScope::FullWindow,
+            InteractiveBringToFront,
+        )?;
+        let identity = current.identity.clone();
+        let timeout = if self.readback_timeout.is_zero() {
+            Duration::from_millis(900)
+        } else {
+            self.readback_timeout
+        };
+        fn find_activity_toggle(snapshot: &ManagedWindow) -> Option<&ManagedControl> {
+            snapshot.controls.iter().find(|c| {
+                matches!(
+                    c.role.as_str(),
+                    "AXCheckBox" | "AXToggleButton" | "AXSwitch" | "AXButton"
+                ) && is_codex_activity_view_toggle(&c.label)
+            })
+        }
+        fn find_collapsed_sidebar_toggle(snapshot: &ManagedWindow) -> Option<&ManagedControl> {
+            snapshot.controls.iter().find(|c| {
+                matches!(
+                    c.role.as_str(),
+                    "AXButton" | "AXCheckBox" | "AXToggleButton"
+                ) && (is_codex_open_sidebar_button(&c.label)
+                    || (is_codex_toggle_sidebar_button(&c.label)
+                        && !is_codex_hide_sidebar_button(&c.label)
+                        && c.expanded == Some(false)))
+            })
+        }
+        fn observe_activity_active(
+            snapshot: Option<&ManagedWindow>,
+            ctrl: &ManagedControl,
+        ) -> Option<bool> {
+            codex_activity_view_state_from_label(&ctrl.label)
+                .or(ctrl.expanded)
+                .or_else(|| {
+                    snapshot.and_then(|win| {
+                        win.controls
+                            .iter()
+                            .any(|c| is_codex_activity_view_active_marker(&c.label))
+                            .then_some(true)
+                    })
+                })
+        }
+
+        if find_activity_toggle(&current).is_none() {
+            let toggle = find_collapsed_sidebar_toggle(&current)
+                .ok_or_else(|| blocked("codex_activity_view_control_not_found"))?;
+            if !toggle.enabled || !toggle.pressable {
+                return Err(blocked("codex_activity_view_unavailable"));
+            }
+            let toggle_id = toggle.id;
+            provider.press(&identity, toggle_id)?;
+            let expand_deadline = Instant::now() + timeout;
+            let mut backoff_ms = 2u64;
+            loop {
+                let polled = read(&mut *provider, &identity).map_err(unconfirmed_error)?;
+                if find_activity_toggle(&polled).is_some() {
+                    current = polled;
+                    break;
+                }
+                let now = Instant::now();
+                if now >= expand_deadline {
+                    return Err(blocked("codex_activity_view_control_not_found"));
+                }
+                let remaining = expand_deadline.saturating_duration_since(now);
+                std::thread::sleep(remaining.min(Duration::from_millis(backoff_ms)));
+                backoff_ms = next_readback_backoff_ms(backoff_ms);
+            }
+        }
+
+        let want_active = matches!(view, CodexSidebarView::Activity);
+        let trigger = find_activity_toggle(&current)
+            .ok_or_else(|| blocked("codex_activity_view_control_not_found"))?;
+        if !trigger.enabled || !trigger.pressable {
+            return Err(blocked("codex_activity_view_unavailable"));
+        }
+        let current_active = observe_activity_active(Some(&current), trigger)
+            .ok_or_else(|| blocked("codex_activity_view_state_unknown"))?;
+        if current_active == want_active {
+            return Ok(());
+        }
+        let mut trigger_id = trigger.id;
+        provider.press(&identity, trigger_id)?;
+
+        let deadline = Instant::now() + timeout;
+        let is_transient_removal = |err: &str| {
+            matches!(
+                err,
+                "blocked:ax_control_removed" | "blocked:ax_target_missing"
+            )
+        };
+        let mut backoff_ms = 2u64;
+        loop {
+            let observed_active = match provider.read_control(&identity, trigger_id) {
+                Ok(ctrl) if is_codex_activity_view_toggle(&ctrl.label) => {
+                    match observe_activity_active(None, &ctrl) {
+                        Some(state) => Some(state),
+                        None => {
+                            let refreshed =
+                                read(&mut *provider, &identity).map_err(unconfirmed_error)?;
+                            find_activity_toggle(&refreshed).and_then(|c| {
+                                trigger_id = c.id;
+                                observe_activity_active(Some(&refreshed), c)
+                            })
+                        }
+                    }
+                }
+                Ok(_) => {
+                    let refreshed = read(&mut *provider, &identity).map_err(unconfirmed_error)?;
+                    find_activity_toggle(&refreshed).and_then(|c| {
+                        trigger_id = c.id;
+                        observe_activity_active(Some(&refreshed), c)
+                    })
+                }
+                Err(err) if is_transient_removal(&err) => {
+                    let refreshed = read(&mut *provider, &identity).map_err(unconfirmed_error)?;
+                    find_activity_toggle(&refreshed).and_then(|c| {
+                        trigger_id = c.id;
+                        observe_activity_active(Some(&refreshed), c)
+                    })
+                }
+                Err(error) => return Err(unconfirmed_error(error)),
+            };
+            if observed_active == Some(want_active) {
+                return Ok(());
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(format!(
+                    "unconfirmed:{}",
+                    if want_active {
+                        "codex_activity_view_open"
+                    } else {
+                        "codex_activity_view_close"
                     }
                 ));
             }

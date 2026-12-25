@@ -295,6 +295,128 @@ pub(crate) fn is_codex_subagent_picker_trigger(label: &str) -> bool {
         || trimmed.contains("子智能体")
 }
 
+pub fn is_codex_open_sidebar_button(label: &str) -> bool {
+    let trimmed = label.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let en = ["show sidebar", "open sidebar", "pin sidebar"];
+    if en.iter().any(|target| trimmed.eq_ignore_ascii_case(target)) {
+        return true;
+    }
+    matches!(
+        trimmed,
+        "显示侧边栏" | "顯示側邊欄" | "打开侧边栏" | "開啟側邊欄" | "固定侧边栏" | "釘選側邊欄"
+    )
+}
+
+pub fn is_codex_hide_sidebar_button(label: &str) -> bool {
+    let trimmed = label.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let en = ["hide sidebar", "close sidebar"];
+    if en.iter().any(|target| trimmed.eq_ignore_ascii_case(target)) {
+        return true;
+    }
+    matches!(
+        trimmed,
+        "隐藏侧边栏" | "隱藏側邊欄" | "关闭侧边栏" | "關閉側邊欄"
+    )
+}
+
+pub fn is_codex_toggle_sidebar_button(label: &str) -> bool {
+    if is_codex_open_sidebar_button(label) || is_codex_hide_sidebar_button(label) {
+        return true;
+    }
+    let trimmed = label.trim();
+    trimmed.eq_ignore_ascii_case("toggle sidebar")
+        || matches!(
+            trimmed,
+            "显示/隐藏侧边栏" | "顯示或隱藏側邊欄" | "切换侧边栏"
+        )
+}
+
+pub fn codex_activity_view_state_from_label(label: &str) -> Option<bool> {
+    let trimmed = label.trim();
+    if trimmed.eq_ignore_ascii_case("turn off activity view")
+        || matches!(trimmed, "关闭活动视图" | "關閉活動檢視")
+    {
+        return Some(true);
+    }
+    let inactive_en = ["view activity", "view activity, needs attention"];
+    if inactive_en
+        .iter()
+        .any(|target| trimmed.eq_ignore_ascii_case(target))
+        || matches!(
+            trimmed,
+            "查看活动" | "查看活动，有聊天需要关注" | "查看活動" | "查看活動，有事項需要注意"
+        )
+    {
+        return Some(false);
+    }
+    None
+}
+
+pub fn is_codex_activity_view_toggle(label: &str) -> bool {
+    if codex_activity_view_state_from_label(label).is_some() {
+        return true;
+    }
+    let trimmed = label.trim();
+    trimmed.eq_ignore_ascii_case("activity view") || matches!(trimmed, "活动视图" | "動態檢視")
+}
+
+pub fn is_codex_activity_view_active_marker(label: &str) -> bool {
+    let trimmed = label.trim();
+    let en = ["activity view options", "clear read chats"];
+    if en.iter().any(|target| trimmed.eq_ignore_ascii_case(target)) {
+        return true;
+    }
+    matches!(
+        trimmed,
+        "活动视图选项" | "活動查看選項" | "清除已读聊天" | "清除已讀對話"
+    )
+}
+
+pub fn is_codex_full_view_step_button(label: &str) -> bool {
+    let trimmed = label.trim();
+    let en = ["enter split view", "exit full view"];
+    if en.iter().any(|target| trimmed.eq_ignore_ascii_case(target)) {
+        return true;
+    }
+    matches!(
+        trimmed,
+        "进入分屏视图" | "進入分割檢視" | "退出全屏视图" | "結束全畫面檢視"
+    )
+}
+
+pub fn codex_side_panel_state_from_label(label: &str) -> Option<bool> {
+    let trimmed = label.trim();
+    if trimmed.eq_ignore_ascii_case("show tabs") || matches!(trimmed, "显示标签页" | "顯示分頁")
+    {
+        return Some(false);
+    }
+    let open_en = ["hide tabs", "close panel"];
+    if open_en
+        .iter()
+        .any(|target| trimmed.eq_ignore_ascii_case(target))
+        || matches!(trimmed, "隐藏标签页" | "隱藏分頁" | "关闭面板" | "關閉面板")
+        || is_codex_full_view_step_button(trimmed)
+    {
+        return Some(true);
+    }
+    None
+}
+
+pub fn is_codex_side_panel_toggle(label: &str) -> bool {
+    if codex_side_panel_state_from_label(label).is_some() {
+        return true;
+    }
+    let trimmed = label.trim();
+    trimmed.eq_ignore_ascii_case("toggle side panel")
+        || matches!(trimmed, "显示/隐藏侧边面板" | "顯示或隱藏側邊面板")
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AxControlClass {
     ModelPicker,
@@ -343,6 +465,13 @@ pub(crate) fn classify_ax_control(
     let voice_chat = is_grokbot_voice_chat_start(label) || is_grokbot_voice_chat_end(label);
     let keep_button = match (adapter, role) {
         (Some(Codex), "AXMenuItem") => is_codex_popover_menu_item(label),
+        (Some(Codex), "AXButton" | "AXCheckBox" | "AXToggleButton" | "AXSwitch") => {
+            is_codex_activity_view_toggle(label)
+                || is_codex_activity_view_active_marker(label)
+                || is_codex_toggle_sidebar_button(label)
+                || is_codex_side_panel_toggle(label)
+        }
+        (Some(Codex), "AXPopUpButton") => is_codex_activity_view_active_marker(label),
         (Some(GrokBot), "AXButton") => voice_chat,
         (Some(Antigravity), "AXButton") => {
             ag::is_side_panel_button(label)

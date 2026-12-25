@@ -1038,9 +1038,7 @@ impl WorkbenchStore {
                     self.sync_lighting_preview_after_document_change();
                 }
             }
-            let name = self
-                .projection_inputs()
-                .active_profile_canonical_display_name();
+            let name = self.active_profile_canonical_display_name();
             self.status_message = format!("已锁定方案「{name}」");
         } else {
             self.apply_routing_operation(RoutingOperation::LockProfile { profile_id: None })?;
@@ -2340,7 +2338,7 @@ impl WorkbenchStore {
     }
 
     pub(crate) fn resolved_active_profile_id(&self) -> Option<String> {
-        self.projection_inputs().resolved_active_profile_id()
+        self.effective_resolved_active_profile_id()
     }
 
     fn active_desktop_agent_adapter(&self) -> Option<String> {
@@ -2348,7 +2346,35 @@ impl WorkbenchStore {
     }
 
     pub(crate) fn active_profile_display_name(&self) -> String {
-        self.projection_inputs().active_profile_display_name()
+        self.effective_active_profile_display_name_for(self.effective_locale())
+    }
+
+    pub(super) fn active_profile_canonical_display_name(&self) -> String {
+        self.effective_active_profile_display_name_for(mi_model::ResolvedLocale::ZhHans)
+    }
+
+    fn effective_active_profile_display_name_for(
+        &self,
+        locale: mi_model::ResolvedLocale,
+    ) -> String {
+        let Some(pid) = self.effective_resolved_active_profile_id() else {
+            return crate::i18n::tr("未选择方案", locale).to_string();
+        };
+        let Some(profile) = self
+            .document_store
+            .host_store()
+            .draft
+            .document
+            .editable
+            .graph
+            .profiles
+            .get(&pid)
+        else {
+            return crate::i18n::tr("未选择方案", locale).to_string();
+        };
+        CanonicalAgent::from_profile_name(&profile.name)
+            .map(|a| a.display_name_localized(locale).to_string())
+            .unwrap_or_else(|| mi_model::i18n::localize_profile_name(&profile.name, locale))
     }
 
     fn routing_mode_summary_label(&self) -> String {

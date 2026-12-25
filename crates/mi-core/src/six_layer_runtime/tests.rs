@@ -1070,7 +1070,21 @@ fn saved_state_migrates_antigravity_v160_top_six_and_mouse_joystick_to_session_a
             })
         );
     }
-    assert_eq!(migrated_codex.joystick_mode.as_deref(), Some("MOUSE"));
+    assert_eq!(migrated_codex.joystick_mode, None);
+    for (slot, command) in [
+        (16, "sidebar-activity-view"),
+        (17, "open-side-panel"),
+        (18, "sidebar-project-view"),
+        (19, "close-side-panel"),
+    ] {
+        assert_eq!(
+            migrated_codex.actions[slot],
+            Some(ResolvedHostAction::AgentCommand {
+                adapter: "codex".into(),
+                command: command.into(),
+            })
+        );
+    }
 
     const SIX_SOURCE: &[u8] =
         include_bytes!("../../../mi-model/fixtures/device/synthetic-six-layer-source.json");

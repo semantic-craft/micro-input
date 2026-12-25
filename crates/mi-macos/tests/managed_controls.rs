@@ -12327,3 +12327,260 @@ fn live_executor_host_insert_codex_deeplink_pastes_without_enter_restores_clipbo
         vec![RecordedOsEvent::CheckAccessibilityTrusted]
     );
 }
+
+#[test]
+fn codex_sidebar_activity_and_project_view_switch_idempotently_and_expand_collapsed_sidebar() {
+    let codex = Provider::with_target("com.openai.codex", "Start voice mode");
+    {
+        let mut state = codex.0.lock().unwrap();
+        state.effect = PressEffect::NoChange;
+        state.window.controls.push(ManagedControl {
+            id: 501,
+            role: "AXCheckBox".into(),
+            label: "Activity view".into(),
+            enabled: true,
+            pressable: true,
+            editable: false,
+            focused: false,
+            expanded: Some(false),
+        });
+        state.after_press = Some(|fixture, _label, id| {
+            if let Some(ctrl) = fixture.window.controls.iter_mut().find(|c| c.id == id) {
+                ctrl.expanded = Some(!ctrl.expanded.unwrap_or(false));
+            }
+        });
+    }
+    let exec = LiveHostActionExecutor::with_managed_controls(
+        RecordingOsDriver::new(true),
+        codex.controls(),
+    );
+    let activity_cmd = ResolvedHostAction::AgentCommand {
+        adapter: "codex".into(),
+        command: "sidebar-activity-view".into(),
+    };
+    let project_cmd = ResolvedHostAction::AgentCommand {
+        adapter: "codex".into(),
+        command: "sidebar-project-view".into(),
+    };
+    let press_events = || -> Vec<String> {
+        codex
+            .events()
+            .into_iter()
+            .filter(|e| e.starts_with("press:"))
+            .collect()
+    };
+
+    let r_project_noop = exec.execute("Codex · Micro Input", "AG17", &project_cmd);
+    assert_eq!(r_project_noop.outcome, "executed", "{r_project_noop:?}");
+    assert!(press_events().is_empty());
+
+    let r_activity = exec.execute("Codex · Micro Input", "AG15", &activity_cmd);
+    assert_eq!(r_activity.outcome, "executed", "{r_activity:?}");
+    assert_eq!(press_events(), vec!["press:Activity view".to_string()]);
+
+    let r_activity_noop = exec.execute("Codex · Micro Input", "AG15", &activity_cmd);
+    assert_eq!(r_activity_noop.outcome, "executed", "{r_activity_noop:?}");
+    assert_eq!(press_events().len(), 1);
+
+    let r_project = exec.execute("Codex · Micro Input", "AG17", &project_cmd);
+    assert_eq!(r_project.outcome, "executed", "{r_project:?}");
+    assert_eq!(press_events().len(), 2);
+
+    // Collapsed left sidebar expands via "显示侧边栏" before enabling "活动视图".
+    let collapsed = Provider::with_target("com.openai.codex", "Start voice mode");
+    {
+        let mut state = collapsed.0.lock().unwrap();
+        state.effect = PressEffect::NoChange;
+        state.window.controls.push(ManagedControl {
+            id: 601,
+            role: "AXButton".into(),
+            label: "显示侧边栏".into(),
+            enabled: true,
+            pressable: true,
+            editable: false,
+            focused: false,
+            expanded: Some(false),
+        });
+        state.after_press = Some(|fixture, _label, id| {
+            if id == 601 {
+                if let Some(sidebar_btn) = fixture.window.controls.iter_mut().find(|c| c.id == 601)
+                {
+                    sidebar_btn.label = "隐藏侧边栏".into();
+                    sidebar_btn.expanded = Some(true);
+                }
+                fixture.window.controls.push(ManagedControl {
+                    id: 602,
+                    role: "AXCheckBox".into(),
+                    label: "查看活动".into(),
+                    enabled: true,
+                    pressable: true,
+                    editable: false,
+                    focused: false,
+                    expanded: None,
+                });
+            } else if id == 602 {
+                if let Some(act_btn) = fixture.window.controls.iter_mut().find(|c| c.id == 602) {
+                    act_btn.label = "关闭活动视图".into();
+                    act_btn.expanded = Some(true);
+                }
+            }
+        });
+    }
+    let collapsed_exec = LiveHostActionExecutor::with_managed_controls(
+        RecordingOsDriver::new(true),
+        collapsed.controls(),
+    );
+    let r_collapsed = collapsed_exec.execute("Codex · Micro Input", "AG15", &activity_cmd);
+    assert_eq!(r_collapsed.outcome, "executed", "{r_collapsed:?}");
+    let collapsed_presses: Vec<String> = collapsed
+        .events()
+        .into_iter()
+        .filter(|e| e.starts_with("press:"))
+        .collect();
+    assert_eq!(
+        collapsed_presses,
+        vec!["press:显示侧边栏".to_string(), "press:查看活动".to_string()]
+    );
+
+    // Unknown neutral state fails closed without toggling blindly.
+    let unknown = Provider::with_target("com.openai.codex", "Start voice mode");
+    unknown
+        .0
+        .lock()
+        .unwrap()
+        .window
+        .controls
+        .push(ManagedControl {
+            id: 701,
+            role: "AXCheckBox".into(),
+            label: "Activity view".into(),
+            enabled: true,
+            pressable: true,
+            editable: false,
+            focused: false,
+            expanded: None,
+        });
+    let unknown_exec = LiveHostActionExecutor::with_managed_controls(
+        RecordingOsDriver::new(true),
+        unknown.controls(),
+    );
+    let r_unknown = unknown_exec.execute("Codex · Micro Input", "AG15", &activity_cmd);
+    assert_eq!(r_unknown.outcome, "blocked", "{r_unknown:?}");
+    assert_eq!(
+        r_unknown.detail,
+        "blocked:codex_activity_view_state_unknown"
+    );
+    assert!(!unknown.events().iter().any(|e| e.starts_with("press:")));
+
+    // Wrong adapter is rejected.
+    let wrong_adapter = ResolvedHostAction::AgentCommand {
+        adapter: "antigravity".into(),
+        command: "sidebar-activity-view".into(),
+    };
+    let r_wrong = exec.execute("Antigravity", "AG15", &wrong_adapter);
+    assert_eq!(r_wrong.outcome, "blocked", "{r_wrong:?}");
+    assert_eq!(r_wrong.detail, "unsupported_agent_command");
+}
+
+#[test]
+fn codex_side_panel_opens_and_closes_idempotently_across_split_and_full_tab_views() {
+    let codex = Provider::with_target("com.openai.codex", "Start voice mode");
+    {
+        let mut state = codex.0.lock().unwrap();
+        state.effect = PressEffect::NoChange;
+        state.window.controls.push(ManagedControl {
+            id: 801,
+            role: "AXCheckBox".into(),
+            label: "Show tabs".into(),
+            enabled: true,
+            pressable: true,
+            editable: false,
+            focused: false,
+            expanded: Some(false),
+        });
+        state.after_press = Some(|fixture, _label, id| {
+            if let Some(ctrl) = fixture.window.controls.iter_mut().find(|c| c.id == id) {
+                match ctrl.label.as_str() {
+                    "Show tabs" => {
+                        ctrl.label = "Hide tabs".into();
+                        ctrl.expanded = Some(true);
+                    }
+                    "Hide tabs" | "Close panel" => {
+                        ctrl.label = "Show tabs".into();
+                        ctrl.expanded = Some(false);
+                    }
+                    "Enter split view" => {
+                        ctrl.label = "Hide tabs".into();
+                        ctrl.expanded = Some(true);
+                    }
+                    _ => {}
+                }
+            }
+        });
+    }
+    let exec = LiveHostActionExecutor::with_managed_controls(
+        RecordingOsDriver::new(true),
+        codex.controls(),
+    );
+    let open_cmd = ResolvedHostAction::AgentCommand {
+        adapter: "codex".into(),
+        command: "open-side-panel".into(),
+    };
+    let close_cmd = ResolvedHostAction::AgentCommand {
+        adapter: "codex".into(),
+        command: "close-side-panel".into(),
+    };
+    let press_events = || -> Vec<String> {
+        codex
+            .events()
+            .into_iter()
+            .filter(|e| e.starts_with("press:"))
+            .collect()
+    };
+
+    let r_close_noop = exec.execute("Codex · Micro Input", "AG18", &close_cmd);
+    assert_eq!(r_close_noop.outcome, "executed", "{r_close_noop:?}");
+    assert!(press_events().is_empty());
+
+    let r_open = exec.execute("Codex · Micro Input", "AG16", &open_cmd);
+    assert_eq!(r_open.outcome, "executed", "{r_open:?}");
+    assert_eq!(press_events(), vec!["press:Show tabs".to_string()]);
+
+    let r_open_noop = exec.execute("Codex · Micro Input", "AG16", &open_cmd);
+    assert_eq!(r_open_noop.outcome, "executed", "{r_open_noop:?}");
+    assert_eq!(press_events().len(), 1);
+
+    let r_close = exec.execute("Codex · Micro Input", "AG18", &close_cmd);
+    assert_eq!(r_close.outcome, "executed", "{r_close:?}");
+    assert_eq!(
+        press_events(),
+        vec!["press:Show tabs".to_string(), "press:Hide tabs".to_string()]
+    );
+
+    // Full tab view ("Enter split view") steps through split view to closed on close-side-panel.
+    {
+        let mut state = codex.0.lock().unwrap();
+        state.events.clear();
+        let ctrl = state
+            .window
+            .controls
+            .iter_mut()
+            .find(|c| c.id == 801)
+            .unwrap();
+        ctrl.label = "Enter split view".into();
+        ctrl.expanded = Some(true);
+    }
+    let r_open_full_noop = exec.execute("Codex · Micro Input", "AG16", &open_cmd);
+    assert_eq!(r_open_full_noop.outcome, "executed", "{r_open_full_noop:?}");
+    assert!(press_events().is_empty());
+
+    let r_close_full = exec.execute("Codex · Micro Input", "AG18", &close_cmd);
+    assert_eq!(r_close_full.outcome, "executed", "{r_close_full:?}");
+    assert_eq!(
+        press_events(),
+        vec![
+            "press:Enter split view".to_string(),
+            "press:Hide tabs".to_string()
+        ]
+    );
+}

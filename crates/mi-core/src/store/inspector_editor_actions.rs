@@ -2108,10 +2108,22 @@ pub(super) fn resolve_silkscreen_icon(slot: u32, action: Option<&Action>) -> Str
     {
         return "◫".to_string();
     }
-    if a.id.contains("sidebar-group-by-status") || cmd == Some("sidebar-group-by-status") {
+    if a.id.contains("sidebar-group-by-status")
+        || a.id.contains("sidebar-activity-view")
+        || matches!(
+            cmd,
+            Some("sidebar-group-by-status" | "sidebar-activity-view")
+        )
+    {
         return "☰".to_string();
     }
-    if a.id.contains("sidebar-group-by-project") || cmd == Some("sidebar-group-by-project") {
+    if a.id.contains("sidebar-group-by-project")
+        || a.id.contains("sidebar-project-view")
+        || matches!(
+            cmd,
+            Some("sidebar-group-by-project" | "sidebar-project-view")
+        )
+    {
         return "📁".to_string();
     }
     if a.id.contains("slot-open") || a.id.contains("cockpit-slot") {

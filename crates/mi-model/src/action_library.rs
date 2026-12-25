@@ -364,6 +364,10 @@ pub fn capability(action: &Action, command_execution_enabled: bool) -> ActionCap
                                     | "effort-up"
                                     | "toggle-fast-mode"
                                     | "copy-deeplink"
+                                    | "sidebar-activity-view"
+                                    | "sidebar-project-view"
+                                    | "open-side-panel"
+                                    | "close-side-panel"
                             ))
                         || (adapter == "antigravity"
                             && matches!(

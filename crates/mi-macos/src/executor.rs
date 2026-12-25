@@ -536,6 +536,7 @@ enum AgentEffect<'a> {
     Browser,
     SidePanel(bool),
     Grouping(AntigravitySidebarGrouping),
+    CodexSidebar(crate::managed_controls::CodexSidebarView),
     Archive,
     CopyId,
     CopyCodexDeeplink,
@@ -586,7 +587,7 @@ impl<'a> AgentEffect<'a> {
             (_, "new-conversation-in-project") => NewConversation,
             ("antigravity", "side-question") => SideQuestion,
             ("antigravity", "browser") => Browser,
-            ("antigravity", "open-side-panel" | "close-side-panel") => {
+            ("antigravity" | "codex", "open-side-panel" | "close-side-panel") => {
                 SidePanel(command == "open-side-panel")
             }
             ("antigravity", "sidebar-group-by-status") => {
@@ -594,6 +595,12 @@ impl<'a> AgentEffect<'a> {
             }
             ("antigravity", "sidebar-group-by-project") => {
                 Grouping(AntigravitySidebarGrouping::Project)
+            }
+            ("codex", "sidebar-activity-view") => {
+                CodexSidebar(crate::managed_controls::CodexSidebarView::Activity)
+            }
+            ("codex", "sidebar-project-view") => {
+                CodexSidebar(crate::managed_controls::CodexSidebarView::Project)
             }
             ("antigravity", "archive-conversation") => Archive,
             ("antigravity", "copy-conversation-id") => CopyId,
@@ -2836,6 +2843,7 @@ fn is_model_picker_popup_open(window: &ManagedWindow) -> bool {
         c.role == "AXPopUpButton"
             && c.expanded == Some(true)
             && !crate::antigravity_ax_labels::is_customize_sidebar(&c.label)
+            && !crate::ax_catalog::is_codex_activity_view_active_marker(&c.label)
     })
 }
 
@@ -3465,6 +3473,7 @@ impl<D: HostOsDriver, P: ManagedAxProvider + 'static> LiveHostActionExecutor<D, 
             Browser => controls.open_browser(adapter),
             SidePanel(open) => controls.set_side_panel_open(adapter, open),
             Grouping(grouping) => controls.set_sidebar_grouping(adapter, grouping),
+            CodexSidebar(view) => controls.set_codex_sidebar_view(adapter, view),
             Archive => controls.archive_conversation(adapter),
             CopyId => {
                 let id = controls.active_conversation_id(adapter)?;
