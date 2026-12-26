@@ -58,25 +58,6 @@ impl Default for CheatSheetProjection {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ModelHudRow {
-    pub id: String,
-    pub label: String,
-    pub is_current: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ModelEffortHudProjection {
-    pub agent_id: String,
-    pub agent_label: String,
-    pub models: Vec<ModelHudRow>,
-    pub selected_model_index: usize,
-    pub efforts: Vec<String>,
-    pub selected_effort_index: usize,
-    pub is_ax_fallback: bool,
-    pub hint_text: String,
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub enum HudVisibilityState {
     Hidden,
@@ -91,11 +72,6 @@ pub enum HudVisibilityState {
         projection: CheatSheetProjection,
         frame: ScreenRect,
     },
-    ModelEffortPicker {
-        projection: ModelEffortHudProjection,
-        expires_at: Instant,
-        frame: ScreenRect,
-    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -108,7 +84,6 @@ pub enum ActiveHudContent {
         mode_summary: String,
     },
     InteractiveCheatSheet(CheatSheetProjection),
-    ModelEffortPicker(ModelEffortHudProjection),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -121,7 +96,6 @@ pub struct HostOverlayProjection {
 pub enum HostOverlayAction {
     CloseCheatSheet,
     ToggleCheatSheet,
-    DismissModelEffortHud,
 }
 
 #[derive(Debug, Clone)]
@@ -156,13 +130,6 @@ impl OverlayController {
         matches!(
             self.visibility,
             HudVisibilityState::InteractiveCheatSheet { .. }
-        )
-    }
-
-    pub fn is_model_effort_hud_visible(&self) -> bool {
-        matches!(
-            self.visibility,
-            HudVisibilityState::ModelEffortPicker { .. }
         )
     }
 
@@ -246,30 +213,6 @@ impl OverlayController {
         }
     }
 
-    pub fn show_model_effort_hud(
-        &mut self,
-        projection: ModelEffortHudProjection,
-        screen: &ScreenGeometry,
-        cursor: ScreenPoint,
-        now: Instant,
-    ) {
-        let spec = PassivePanelFrameSpec::for_notice(cursor, screen);
-        self.visibility = HudVisibilityState::ModelEffortPicker {
-            projection,
-            expires_at: now + crate::encoder_model_picker::LOCAL_MODEL_HUD_IDLE_TIMEOUT,
-            frame: spec.frame,
-        };
-    }
-
-    pub fn hide_model_effort_hud(&mut self) -> bool {
-        if self.is_model_effort_hud_visible() {
-            self.visibility = HudVisibilityState::Hidden;
-            true
-        } else {
-            false
-        }
-    }
-
     pub fn hide(&mut self) {
         self.visibility = HudVisibilityState::Hidden;
     }
@@ -284,19 +227,11 @@ impl OverlayController {
     }
 
     pub fn has_expiring_notice(&self) -> bool {
-        matches!(
-            self.visibility,
-            HudVisibilityState::PassiveToast { .. } | HudVisibilityState::ModelEffortPicker { .. }
-        )
+        matches!(self.visibility, HudVisibilityState::PassiveToast { .. })
     }
 
     pub fn expire_notice_if_due(&mut self, now: Instant) -> bool {
-        let expires_at = match self.visibility {
-            HudVisibilityState::PassiveToast { expires_at, .. }
-            | HudVisibilityState::ModelEffortPicker { expires_at, .. } => Some(expires_at),
-            _ => None,
-        };
-        if let Some(expires_at) = expires_at {
+        if let HudVisibilityState::PassiveToast { expires_at, .. } = self.visibility {
             if now >= expires_at {
                 self.visibility = HudVisibilityState::Hidden;
                 return true;
@@ -353,28 +288,6 @@ impl OverlayController {
                     h.write_bool(cell.available);
                 }
             }
-            HudVisibilityState::ModelEffortPicker {
-                projection, frame, ..
-            } => {
-                h.write_u8(4);
-                h.write_rect(*frame);
-                h.write_str(&projection.agent_id);
-                h.write_str(&projection.agent_label);
-                h.write_u64(projection.models.len() as u64);
-                for row in &projection.models {
-                    h.write_str(&row.id);
-                    h.write_str(&row.label);
-                    h.write_bool(row.is_current);
-                }
-                h.write_u64(projection.selected_model_index as u64);
-                h.write_u64(projection.efforts.len() as u64);
-                for effort in &projection.efforts {
-                    h.write_str(effort);
-                }
-                h.write_u64(projection.selected_effort_index as u64);
-                h.write_bool(projection.is_ax_fallback);
-                h.write_str(&projection.hint_text);
-            }
         }
         h.finish()
     }
@@ -423,12 +336,6 @@ impl OverlayController {
             HudVisibilityState::InteractiveCheatSheet { projection, .. } => HostOverlayProjection {
                 content: ActiveHudContent::InteractiveCheatSheet(projection.clone()),
                 panel_spec: Some(PassivePanelFrameSpec::for_cheat_sheet_localized(
-                    cursor, screen, locale,
-                )),
-            },
-            HudVisibilityState::ModelEffortPicker { projection, .. } => HostOverlayProjection {
-                content: ActiveHudContent::ModelEffortPicker(projection.clone()),
-                panel_spec: Some(PassivePanelFrameSpec::for_hud_localized(
                     cursor, screen, locale,
                 )),
             },

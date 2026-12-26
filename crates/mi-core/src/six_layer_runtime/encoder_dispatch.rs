@@ -14,8 +14,8 @@ use mi_transport::UserCommandReceiver;
 use std::thread;
 use std::{
     sync::{
-        atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
-        Mutex, RwLock,
+        atomic::{AtomicBool, AtomicU8, Ordering},
+        Mutex,
     },
     time::{Duration, Instant},
 };
@@ -271,153 +271,6 @@ fn unified_inbox_dispatch_returns_source_none() {
     );
 }
 
-#[test]
-fn six_layer_hud_slot_publishes_updates_and_commits_once_without_remote_browsing() {
-    let receiver = UserCommandReceiver::bind().unwrap();
-    receiver.arm().unwrap();
-    let mut draft = mi_model::draft::Draft::default();
-    mi_model::preset::install_agent_starter_profiles(&mut draft).unwrap();
-    let id = |name: &str| {
-        draft
-            .document
-            .editable
-            .graph
-            .profiles
-            .iter()
-            .find(|(_, p)| p.name == name)
-            .unwrap()
-            .0
-            .clone()
-    };
-    let desired = mi_model::board_layers::BoardLayerPlan::recommended(
-        id("Codex"),
-        id("Antigravity"),
-        id("DeepSeek Coder (DSH)"),
-    );
-    let plan = AppliedSixLayerPlan::compile(
-        &desired,
-        &draft.document,
-        mi_model::host_router::BottomRowLayout::Split,
-        true,
-    )
-    .unwrap();
-
-    let base = Instant::now();
-    let policy = ExecutionPolicy::default();
-    policy.set(true, true, base - Duration::from_secs(1));
-    let routing = Mutex::new(RoutingContext::default());
-    let observed = AtomicU8::new(1);
-    let first = AtomicBool::new(false);
-    let stop = AtomicBool::new(false);
-    let (tx, _rx) = std::sync::mpsc::sync_channel(16);
-    let hud_slot = Mutex::new(None);
-    let cancel_gen = AtomicU64::new(0);
-    let catalog = RwLock::new(crate::encoder_model_picker::ModelCatalogCache::with_defaults());
-    let wakes = AtomicU64::new(0);
-
-    let gen: String = receiver.generation().into();
-    let mk_ev = |seq: u64, control: u8, released: bool, at: Instant| mi_transport::Activation {
-        control,
-        layer_override: None,
-        released,
-        generation: gen.clone(),
-        received_sequence: seq,
-        received_at: at,
-    };
-
-    // Layer 2 Antigravity: AG14 CW -> ENC_CLK Down -> AG14 CW (effort chord) -> ENC_CLK Up (Consumed)
-    // -> ENC_CLK Down -> ENC_CLK Up (single atomic CommitLocalModel).
-    let mut steps = std::collections::VecDeque::from([
-        Some(mk_ev(1, 14, false, base)),
-        Some(mk_ev(2, 15, false, base + Duration::from_millis(20))),
-        Some(mk_ev(3, 14, false, base + Duration::from_millis(21))),
-        Some(mk_ev(4, 15, true, base + Duration::from_millis(40))),
-        Some(mk_ev(5, 15, false, base + Duration::from_millis(60))),
-        Some(mk_ev(6, 15, true, base + Duration::from_millis(90))),
-    ]);
-
-    let mut observed_hud_snapshots = Vec::new();
-    let mut dispatched = Vec::new();
-
-    execute_clicks_with_encoder_picker_wait_hud(
-        &receiver,
-        &plan,
-        &stop,
-        &policy,
-        &observed,
-        &first,
-        &routing,
-        &tx,
-        None,
-        Some(&hud_slot),
-        Some(&cancel_gen),
-        &catalog,
-        |_, _| {
-            if let Some(update) = hud_slot.lock().unwrap().take() {
-                observed_hud_snapshots.push(update);
-            }
-            match steps.pop_front() {
-                Some(Some(ev)) => Ok(Some(ev)),
-                Some(None) => Ok(None),
-                None => {
-                    stop.store(true, Ordering::Release);
-                    Ok(None)
-                }
-            }
-        },
-        || Ok(()),
-        |profile, binding, action, _admission| {
-            let cmd = match action {
-                ResolvedHostAction::AgentCommand { adapter, command } => {
-                    format!("{adapter}:{command}")
-                }
-                other => format!("{other:?}"),
-            };
-            dispatched.push((profile.to_owned(), binding.to_owned(), cmd.clone()));
-            mi_macos::HostActionReceipt {
-                action_type: "agent_command".into(),
-                binding_id: binding.into(),
-                detail: cmd,
-                outcome: "simulated".into(),
-                profile_id: profile.into(),
-                target: "antigravity".into(),
-                text_byte_len: None,
-                timestamp_ms: 1,
-            }
-        },
-        || None,
-        || {
-            wakes.fetch_add(1, Ordering::Relaxed);
-        },
-    );
-    if let Some(update) = hud_slot.lock().unwrap().take() {
-        observed_hud_snapshots.push(update);
-    }
-
-    assert!(wakes.load(Ordering::Relaxed) >= 3);
-    assert_eq!(dispatched.len(), 1, "only 1 atomic commit must dispatch");
-    assert_eq!(
-        dispatched[0].2,
-        "antigravity:model-apply-ax:gemini-2.5-flash:medium"
-    );
-    assert!(
-        observed_hud_snapshots.iter().any(|s| s
-            .as_ref()
-            .is_some_and(|p| p.selected_model_index == 1 && p.selected_effort_index == 0)),
-        "detent 1 published initial HUD projection"
-    );
-    assert!(
-        observed_hud_snapshots.iter().any(|s| s
-            .as_ref()
-            .is_some_and(|p| p.selected_model_index == 1 && p.selected_effort_index == 1)),
-        "press+turn chord published effort update"
-    );
-    assert!(
-        matches!(observed_hud_snapshots.last(), Some(None)),
-        "confirm closed HUD projection"
-    );
-}
-
 struct PressedSwitches {
     layer: u8,
     slot: usize,
@@ -476,7 +329,6 @@ pub(super) fn execute_clicks_with_encoder_picker(
     );
 }
 
-#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn execute_clicks_with_encoder_picker_wait(
     receiver: &UserCommandReceiver,
@@ -488,54 +340,6 @@ pub(super) fn execute_clicks_with_encoder_picker_wait(
     routing: &Mutex<RoutingContext>,
     receipts: &std::sync::mpsc::SyncSender<mi_macos::HostActionReceipt>,
     navigation: Option<&NavigationDispatch>,
-    next_timeout: impl FnMut(u64, Option<Duration>) -> Result<Option<mi_transport::Activation>, String>,
-    check_connection: impl FnMut() -> Result<(), String>,
-    execute: impl FnMut(
-        &str,
-        &str,
-        &ResolvedHostAction,
-        ExecutionAdmission,
-    ) -> mi_macos::HostActionReceipt,
-    release: impl FnMut() -> Option<mi_macos::HostActionReceipt>,
-    wake: impl Fn(),
-) {
-    let default_catalog =
-        RwLock::new(crate::encoder_model_picker::ModelCatalogCache::with_defaults());
-    execute_clicks_with_encoder_picker_wait_hud(
-        receiver,
-        plan,
-        stop,
-        policy,
-        observed,
-        first,
-        routing,
-        receipts,
-        navigation,
-        None,
-        None,
-        &default_catalog,
-        next_timeout,
-        check_connection,
-        execute,
-        release,
-        wake,
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn execute_clicks_with_encoder_picker_wait_hud(
-    receiver: &UserCommandReceiver,
-    plan: &AppliedSixLayerPlan,
-    stop: &AtomicBool,
-    policy: &ExecutionPolicy,
-    observed: &AtomicU8,
-    first: &AtomicBool,
-    routing: &Mutex<RoutingContext>,
-    receipts: &std::sync::mpsc::SyncSender<mi_macos::HostActionReceipt>,
-    navigation: Option<&NavigationDispatch>,
-    hud_slot: Option<&Mutex<Option<Option<crate::overlay::ModelEffortHudProjection>>>>,
-    cancel_gen: Option<&AtomicU64>,
-    model_catalog: &RwLock<crate::encoder_model_picker::ModelCatalogCache>,
     mut next_timeout: impl FnMut(
         u64,
         Option<Duration>,
@@ -554,20 +358,7 @@ pub(super) fn execute_clicks_with_encoder_picker_wait_hud(
         EncoderModelPicker, EncoderResult, EncoderRoute, EncoderStep,
     };
 
-    let publish_hud = |value: Option<crate::overlay::ModelEffortHudProjection>| {
-        if let Some(slot) = hud_slot {
-            *slot.lock().unwrap() = Some(value);
-        }
-    };
-    let read_catalog = |f: &mut dyn FnMut(&crate::encoder_model_picker::ModelCatalogCache)| {
-        let guard = model_catalog
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        f(&guard);
-    };
-
     let mut picker = EncoderModelPicker::<PressAdmission>::default();
-    let mut last_cancel_gen = cancel_gen.map_or(0, |g| g.load(Ordering::Acquire));
     let mut switches: Option<PressedSwitches> = None;
     let mut release_switches = || {
         if let Some(receipt) = release() {
@@ -607,7 +398,6 @@ pub(super) fn execute_clicks_with_encoder_picker_wait_hud(
                     binding: &str,
                     at: Instant,
                     admission: ExecutionAdmission,
-                    needs_wake: &mut bool,
                     check: &mut dyn FnMut() -> Result<(), String>,
                     execute: &mut dyn FnMut(
         &str,
@@ -615,22 +405,10 @@ pub(super) fn execute_clicks_with_encoder_picker_wait_hud(
         &ResolvedHostAction,
         ExecutionAdmission,
     ) -> mi_macos::HostActionReceipt| {
-        let had_local_before = picker.local_hud_state().is_some();
-        if matches!(step, EncoderStep::CommitLocalModel { .. }) {
-            publish_hud(None);
-            *needs_wake = true;
-        }
         if let Some(action) = step.resolved_action() {
             if !policy.admits(admission, &action) {
-                if matches!(
-                    step,
-                    EncoderStep::Hold(..) | EncoderStep::CommitLocalModel { .. }
-                ) {
+                if matches!(step, EncoderStep::Hold(..)) {
                     picker.cancel();
-                    if had_local_before {
-                        publish_hud(None);
-                        *needs_wake = true;
-                    }
                 }
                 return Ok(false);
             }
@@ -646,16 +424,7 @@ pub(super) fn execute_clicks_with_encoder_picker_wait_hud(
             Some(execute(profile, binding, action, admission))
         }) {
             EncoderResult::Slot => Ok(true),
-            EncoderResult::LocalHud(proj) => {
-                publish_hud(Some(proj));
-                *needs_wake = true;
-                Ok(false)
-            }
             EncoderResult::Handled(receipt, _) => {
-                if had_local_before && picker.local_hud_state().is_none() {
-                    publish_hud(None);
-                    *needs_wake = true;
-                }
                 if let Some(receipt) = receipt {
                     if receipts.try_send(receipt).is_err() {
                         receiver.invalidate("执行回执积压，输入已暂停");
@@ -679,17 +448,6 @@ pub(super) fn execute_clicks_with_encoder_picker_wait_hud(
             wake();
         }
         let loop_now = Instant::now();
-        if let Some(gen_counter) = cancel_gen {
-            let current = gen_counter.load(Ordering::Acquire);
-            if current != last_cancel_gen {
-                last_cancel_gen = current;
-                if picker.local_hud_state().is_some() {
-                    publish_hud(None);
-                    needs_wake = true;
-                }
-                picker.cancel();
-            }
-        }
         if switches.as_ref().is_some_and(|hold| {
             hold_expired(hold.admission.received_at, loop_now)
                 || observed.load(Ordering::Acquire) != hold.layer
@@ -716,37 +474,21 @@ pub(super) fn execute_clicks_with_encoder_picker_wait_hud(
                     || ctx.bundle_id != route.bundle_id
             })
         {
-            if picker.local_hud_state().is_some() {
-                publish_hud(None);
-                needs_wake = true;
-            }
             picker.cancel();
-        }
-        if picker.expire_local_hud_if_idle(loop_now).is_some() {
-            publish_hud(None);
-            needs_wake = true;
         }
         picker.expire_if_idle(loop_now);
         if let Some((_, _, token)) = picker.due_hold(loop_now) {
             if token.input_generation != receiver.generation() {
-                if picker.local_hud_state().is_some() {
-                    publish_hud(None);
-                    needs_wake = true;
-                }
                 picker.cancel();
             } else {
                 let admission = token.admission;
-                let mut step = EncoderStep::Consumed;
-                read_catalog(&mut |catalog| {
-                    step = picker.timer_with_catalog(loop_now, catalog);
-                });
+                let step = picker.timer(loop_now);
                 if dispatch(
                     &mut picker,
                     step,
                     "ENC_CLK",
                     loop_now,
                     admission,
-                    &mut needs_wake,
                     &mut check_connection,
                     &mut execute,
                 )
@@ -776,9 +518,6 @@ pub(super) fn execute_clicks_with_encoder_picker_wait_hud(
             Ok(Some(event)) => event,
             Ok(None) => continue,
             Err(_) => {
-                if picker.local_hud_state().is_some() {
-                    publish_hud(None);
-                }
                 if switches.take().is_some() {
                     let _ = release_switches();
                 }
@@ -860,10 +599,6 @@ pub(super) fn execute_clicks_with_encoder_picker_wait_hud(
             .active_route()
             .is_some_and(|route| route.layer != control_layer || profile != Some(&route.profile_id))
         {
-            if picker.local_hud_state().is_some() {
-                publish_hud(None);
-                needs_wake = true;
-            }
             picker.cancel();
         }
         let route = |profile_id: String| EncoderRoute {
@@ -897,13 +632,7 @@ pub(super) fn execute_clicks_with_encoder_picker_wait_hud(
                         },
                     )
                 }
-                mi_session::InputEventKind::Released => {
-                    let mut step = EncoderStep::Consumed;
-                    read_catalog(&mut |catalog| {
-                        step = picker.release_with_catalog(0, at, catalog);
-                    });
-                    step
-                }
+                mi_session::InputEventKind::Released => picker.release(0, at),
                 _ => continue,
             }
         } else if event.released {
@@ -912,41 +641,7 @@ pub(super) fn execute_clicks_with_encoder_picker_wait_hud(
             let Some(profile) = layer_adapter.map(|(id, _)| id).or(profile) else {
                 continue;
             };
-            let slot_action = context
-                .resolve_control(plan, control_layer, control.slot as usize)
-                .map(|(_, action)| action);
-            let mut step = EncoderStep::Slot;
-            read_catalog(&mut |catalog| {
-                step = picker.turn_with_catalog(
-                    binding == "AG14",
-                    at,
-                    route(profile.into()),
-                    adapter.unwrap_or("host"),
-                    slot_action,
-                    catalog,
-                );
-            });
-            step
-        } else if matches!(binding, "AG16" | "AG18") && picker.is_local_hud_active(at) {
-            if let Some(proj) = picker.step_local_effort(binding == "AG18", at) {
-                EncoderStep::LocalHudUpdated(proj)
-            } else {
-                EncoderStep::Slot
-            }
-        } else if matches!(binding, "AG15" | "AG17") && picker.is_local_hud_active(at) {
-            let slot_action = context
-                .resolve_control(plan, control_layer, control.slot as usize)
-                .map(|(_, action)| action);
-            if slot_action.is_some_and(crate::encoder_model_picker::is_local_model_hud_turn_action)
-            {
-                if let Some(proj) = picker.step_local_model(binding == "AG17", at) {
-                    EncoderStep::LocalHudUpdated(proj)
-                } else {
-                    EncoderStep::Slot
-                }
-            } else {
-                EncoderStep::Slot
-            }
+            picker.turn(binding == "AG14", at, profile, adapter.unwrap_or("host"))
         } else {
             EncoderStep::Slot
         };
@@ -956,7 +651,6 @@ pub(super) fn execute_clicks_with_encoder_picker_wait_hud(
             binding,
             at,
             admission,
-            &mut needs_wake,
             &mut check_connection,
             &mut execute,
         ) {
@@ -971,10 +665,6 @@ pub(super) fn execute_clicks_with_encoder_picker_wait_hud(
             continue;
         };
         if picker.is_active(event.received_at) {
-            if picker.local_hud_state().is_some() {
-                publish_hud(None);
-                needs_wake = true;
-            }
             picker.cancel();
         }
         if !policy.admits(admission, action) {
@@ -1038,9 +728,6 @@ pub(super) fn execute_clicks_with_encoder_picker_wait_hud(
             wake();
             return;
         }
-    }
-    if picker.local_hud_state().is_some() {
-        publish_hud(None);
     }
     wake();
 }

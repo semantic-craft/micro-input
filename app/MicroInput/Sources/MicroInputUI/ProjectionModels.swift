@@ -844,68 +844,17 @@ public struct StatusMenuSliceModel: Equatable {
     }
 }
 
-public struct ModelHudRow: Identifiable, Equatable, Sendable {
-    public let id: String
-    public let label: String
-    public let isCurrent: Bool
-
-    public init(id: String, label: String, isCurrent: Bool = false) {
-        self.id = id
-        self.label = label
-        self.isCurrent = isCurrent
-    }
-}
-
-public struct ModelEffortHudProjection: Equatable, Sendable {
-    public let agentId: String
-    public let agentLabel: String
-    public let models: [ModelHudRow]
-    public let selectedModelIndex: Int
-    public let efforts: [String]
-    public let selectedEffortIndex: Int
-    public let isAxFallback: Bool
-    public let hintText: String
-
-    public init(
-        agentId: String,
-        agentLabel: String,
-        models: [ModelHudRow],
-        selectedModelIndex: Int = 0,
-        efforts: [String] = [],
-        selectedEffortIndex: Int = 0,
-        isAxFallback: Bool = false,
-        hintText: String = ""
-    ) {
-        self.agentId = agentId
-        self.agentLabel = agentLabel
-        self.models = models
-        self.selectedModelIndex = selectedModelIndex
-        self.efforts = efforts
-        self.selectedEffortIndex = selectedEffortIndex
-        self.isAxFallback = isAxFallback
-        self.hintText = hintText
-    }
-}
-
 public enum ActiveHudContent: Equatable, Sendable {
     case hidden
     case suppressedByActiveWorkbench
     case passiveToast(profileName: String, modeSummary: String)
     case interactiveCheatSheet(CheatSheetModel)
-    case modelEffortPicker(ModelEffortHudProjection)
 }
 
 public struct OverlaySliceModel: Equatable, Sendable {
     public var cheatSheetVisible: Bool = false
     public var cheatSheet: CheatSheetModel? = nil
     public var content: ActiveHudContent = .hidden
-
-    public var modelEffortPicker: ModelEffortHudProjection? {
-        if case .modelEffortPicker(let projection) = content {
-            return projection
-        }
-        return nil
-    }
 
     public init(
         cheatSheetVisible: Bool = false,
@@ -1916,43 +1865,9 @@ extension StatusMenuSliceModel: Decodable {
     }
 }
 
-extension ModelHudRow: Decodable {
-    private enum CodingKeys: String, CodingKey {
-        case id, label, isCurrent = "is_current"
-    }
-
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        id = c.lossy(.id, "")
-        label = c.lossy(.label, "")
-        isCurrent = c.lossy(.isCurrent, false)
-    }
-}
-
-extension ModelEffortHudProjection: Decodable {
-    private enum CodingKeys: String, CodingKey {
-        case agentId = "agent_id", agentLabel = "agent_label", models
-        case selectedModelIndex = "selected_model_index", efforts
-        case selectedEffortIndex = "selected_effort_index", isAxFallback = "is_ax_fallback"
-        case hintText = "hint_text"
-    }
-
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        agentId = c.lossy(.agentId, "")
-        agentLabel = c.lossy(.agentLabel, "")
-        models = c.lossyArray(.models)
-        selectedModelIndex = c.lossy(.selectedModelIndex, 0)
-        efforts = c.lossy(.efforts, [])
-        selectedEffortIndex = c.lossy(.selectedEffortIndex, 0)
-        isAxFallback = c.lossy(.isAxFallback, false)
-        hintText = c.lossy(.hintText, "")
-    }
-}
-
 extension ActiveHudContent: Decodable {
     private enum VariantKeys: String, CodingKey {
-        case PassiveToast, InteractiveCheatSheet, ModelEffortPicker
+        case PassiveToast, InteractiveCheatSheet
     }
     private enum PassiveToastKeys: String, CodingKey {
         case profileName = "profile_name", modeSummary = "mode_summary"
@@ -1971,10 +1886,6 @@ extension ActiveHudContent: Decodable {
             return
         }
         if let keyed = try? decoder.container(keyedBy: VariantKeys.self) {
-            if let picker: ModelEffortHudProjection = keyed.lossyOpt(.ModelEffortPicker) {
-                self = .modelEffortPicker(picker)
-                return
-            }
             if let sheet: CheatSheetModel = keyed.lossyOpt(.InteractiveCheatSheet) {
                 self = .interactiveCheatSheet(sheet)
                 return

@@ -2935,7 +2935,17 @@ fn six_layer_encoder_hold_opens_model_picker_navigates_and_confirms_without_shor
             (
                 ag_profile_id.clone(),
                 "ENC_CLK".into(),
-                "antigravity:model-apply-ax:gemini-2.5-flash:high".into(),
+                "antigravity:model-picker-open".into(),
+            ),
+            (
+                ag_profile_id.clone(),
+                "AG14".into(),
+                "antigravity:model-picker-next".into(),
+            ),
+            (
+                ag_profile_id.clone(),
+                "ENC_CLK".into(),
+                "antigravity:model-picker-confirm".into(),
             ),
             (ag_profile_id, "ENC_CLK".into(), "antigravity:submit".into(),),
         ]
@@ -3386,7 +3396,19 @@ fn six_layer_v090_holding_search_while_model_picker_active_sends_esc_then_search
 
     assert_eq!(
         dispatched,
-        vec![(ag_profile_id, "ENC_CLK".into(), "antigravity:search".into(),)]
+        vec![
+            (
+                ag_profile_id.clone(),
+                "AG14".into(),
+                "antigravity:model-picker-next".into(),
+            ),
+            (
+                ag_profile_id.clone(),
+                "ENC_CLK".into(),
+                "antigravity:model-picker-cancel".into(),
+            ),
+            (ag_profile_id, "ENC_CLK".into(), "antigravity:search".into(),),
+        ]
     );
 }
 
@@ -3553,7 +3575,19 @@ fn six_layer_due_hold_timer_fires_search_and_transitions_from_model_picker() {
 
     assert_eq!(
         dispatched,
-        vec![(ag_profile_id, "ENC_CLK".into(), "antigravity:search".into())]
+        vec![
+            (
+                ag_profile_id.clone(),
+                "AG14".into(),
+                "antigravity:model-picker-next".into(),
+            ),
+            (
+                ag_profile_id.clone(),
+                "ENC_CLK".into(),
+                "antigravity:model-picker-cancel".into(),
+            ),
+            (ag_profile_id, "ENC_CLK".into(), "antigravity:search".into()),
+        ]
     );
 }
 
@@ -3648,9 +3682,14 @@ fn six_layer_sector_press_during_search_overlay_cancels_overlay() {
                     "antigravity:search".into(),
                 ),
                 (
-                    ag_profile_id,
+                    ag_profile_id.clone(),
                     "AG18".into(),
                     "Shortcut { key: \"]\", key_code: 30, modifiers: [\"command\"], target_bundle_id: Some(\"com.google.antigravity\") }".into(),
+                ),
+                (
+                    ag_profile_id,
+                    "AG14".into(),
+                    "antigravity:model-picker-next".into(),
                 ),
             ]
         );
@@ -3658,94 +3697,10 @@ fn six_layer_sector_press_during_search_overlay_cancels_overlay() {
 
 #[test]
 fn six_layer_idle_turn_activates_model_picker_and_reopened_confirm_preserves_session() {
-    let receiver = UserCommandReceiver::bind().unwrap();
-    receiver.arm().unwrap();
-    let mut plan = test_plan();
-    plan.hosts[0].actions[13] = Some(ResolvedHostAction::AgentCommand {
-        adapter: "antigravity".into(),
-        command: "model-picker-prev".into(),
-    });
-    let ag_profile_id = plan.hosts[0].profile_id.clone();
-
-    let base = Instant::now() - Duration::from_millis(200);
-    let policy = ExecutionPolicy::default();
-    policy.set(true, true, base - Duration::from_secs(1));
-    let routing = Mutex::new(RoutingContext::default());
-    let observed = AtomicU8::new(1);
-    let first = AtomicBool::new(false);
-    let stop = AtomicBool::new(false);
-    let (tx, _rx) = std::sync::mpsc::sync_channel(16);
-
-    let gen: String = receiver.generation().into();
-    let mk_ev = |seq: u64, control: u8, released: bool, at: Instant| mi_transport::Activation {
-        control,
-        layer_override: None,
-        released,
-        generation: gen.clone(),
-        received_sequence: seq,
-        received_at: at,
-    };
-
-    let mut steps = std::collections::VecDeque::from([
-        Some(mk_ev(1, 13, false, base)),
-        Some(mk_ev(2, 14, false, base + Duration::from_millis(20))),
-        Some(mk_ev(3, 15, false, base + Duration::from_millis(60))),
-        Some(mk_ev(4, 15, true, base + Duration::from_millis(100))),
-        Some(mk_ev(5, 15, false, base + Duration::from_millis(140))),
-        Some(mk_ev(6, 15, true, base + Duration::from_millis(180))),
-    ]);
-
-    let mut dispatched = Vec::new();
-    execute_clicks_with_encoder_picker(
-        &receiver,
-        &plan,
-        &stop,
-        &policy,
-        &observed,
-        &first,
-        &routing,
-        &tx,
-        None,
-        || match steps.pop_front() {
-            Some(Some(ev)) => Ok(Some(ev)),
-            Some(None) => Ok(None),
-            None => {
-                stop.store(true, Ordering::Release);
-                Ok(None)
-            }
-        },
-        || Ok(()),
-        |profile, binding, action, _admission| {
-            let cmd = match action {
-                ResolvedHostAction::AgentCommand { adapter, command } => {
-                    format!("{adapter}:{command}")
-                }
-                other => format!("{other:?}"),
-            };
-            dispatched.push((profile.to_owned(), binding.to_owned(), cmd.clone()));
-            mi_macos::HostActionReceipt {
-                action_type: "agent_command".into(),
-                binding_id: binding.into(),
-                detail: cmd,
-                outcome: "simulated".into(),
-                profile_id: profile.into(),
-                target: "antigravity".into(),
-                text_byte_len: None,
-                timestamp_ms: 1,
-            }
-        },
-    );
-
-    assert_eq!(
-        dispatched,
-        vec![
-            (
-                ag_profile_id.clone(),
-                "ENC_CLK".into(),
-                "antigravity:model-apply-ax:gemini-2.5-flash:medium".into(),
-            ),
-            (ag_profile_id, "ENC_CLK".into(), "antigravity:search".into(),),
-        ]
+    assert_closed_picker_fallback(
+        "model-picker-prev",
+        "model-picker-confirm",
+        "model-picker-already-closed",
     );
 }
 

@@ -531,13 +531,11 @@ extension CoreCommand {
     public enum Overlay: Encodable, Sendable {
         case closeCheatSheet
         case toggleCheatSheet
-        case dismissModelEffortHud
 
         public func encode(to encoder: Encoder) throws {
             switch self {
             case .closeCheatSheet: try encoder.encodeValue("CloseCheatSheet")
             case .toggleCheatSheet: try encoder.encodeValue("ToggleCheatSheet")
-            case .dismissModelEffortHud: try encoder.encodeValue("DismissModelEffortHud")
             }
         }
     }
@@ -548,10 +546,6 @@ extension CoreCommand {
 
     public static func setIntentBoundAgent(agent: String?) -> CoreCommand {
         .sessionStrip(.setIntentBoundAgent(agent))
-    }
-
-    public static var dismissModelEffortHud: CoreCommand {
-        .overlay(.dismissModelEffortHud)
     }
 }
 

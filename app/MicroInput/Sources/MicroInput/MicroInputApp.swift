@@ -90,14 +90,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSM
     private var statusItem: NSStatusItem?
     private let popover = NSPopover()
     private let cautionHUD: HostCautionHUDController
-    private let modelPickerHUD: ModelPickerHUDController
     private var windowHost: WorkbenchWindowHost?
     private var notificationObservers: [NSObjectProtocol] = []
     private var lastRenderedLocale: ResolvedLocale = .zhHans
     private var lastRenderedHostCaution: String? = nil
     private var lastRenderedCanRetryHostCleanup: Bool = false
     private var lastRenderedHostExecutionEnabled: Bool = false
-    private var lastRenderedOverlayContent: ActiveHudContent = .hidden
     let store: CoreStore
     let navigation = WorkbenchNavigationModel()
     let launchAtLogin: LaunchAtLoginController
@@ -128,7 +126,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSM
             self.store = CoreStore()
         }
         self.cautionHUD = HostCautionHUDController()
-        self.modelPickerHUD = ModelPickerHUDController()
         self.launchAtLogin = LaunchAtLoginController(
             driver: isIsolated ? IsolatedLaunchAtLoginDriver() : SMAppServiceLaunchAtLoginDriver()
         )
@@ -153,16 +150,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSM
         lastRenderedHostCaution = store.statusMenu.hostCautionNotice
         lastRenderedCanRetryHostCleanup = store.statusMenu.canRetryHostCleanup
         lastRenderedHostExecutionEnabled = store.statusMenu.hostExecutionEnabled
-        lastRenderedOverlayContent = store.overlay.content
         cautionHUD.seedInitialNotice(store.statusMenu.hostCautionNotice)
-        modelPickerHUD.sync(content: store.overlay.content, locale: store.locale)
         setupMainMenu()
         setupStatusItem()
         updater.startIfPermitted()
         installHostObservers(isVerifyMode: isVerifyMode)
         observeStoreLocale()
         observeStoreStatusItemState()
-        observeStoreOverlayState()
         if silentBoot {
             store.setWorkbenchWindowVisible(false)
         } else {
@@ -182,7 +176,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSM
 
     func applicationWillTerminate(_ notification: Notification) {
         cautionHUD.dismiss()
-        modelPickerHUD.hide()
         popover.performClose(nil)
         popover.contentViewController = nil
         windowHost?.closeAndReleaseWindow()
@@ -337,22 +330,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSM
         }
     }
 
-    private func observeStoreOverlayState() {
-        withObservationTracking {
-            _ = store.overlay.content
-        } onChange: { [weak self] in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                let nextContent = self.store.overlay.content
-                if self.lastRenderedOverlayContent != nextContent {
-                    self.lastRenderedOverlayContent = nextContent
-                    self.modelPickerHUD.sync(content: nextContent, locale: self.store.locale)
-                }
-                self.observeStoreOverlayState()
-            }
-        }
-    }
-
     private var isMainWindowActive: Bool {
         windowHost?.isMainWindowActive == true
     }
@@ -386,9 +363,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSM
     private func refreshLocalizedAppKitChrome() {
         setupMainMenu()
         refreshStatusItemAppearance()
-        if modelPickerHUD.isVisible {
-            modelPickerHUD.sync(content: store.overlay.content, locale: store.locale)
-        }
         if popover.isShown {
             syncPopoverContentSize()
         }

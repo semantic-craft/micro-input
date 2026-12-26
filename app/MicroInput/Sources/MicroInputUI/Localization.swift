@@ -872,10 +872,5 @@ public enum L10n {
         "将 Antigravity、Codex、Rex 与 Cursor 会话按紧急度合并至顶排 6 键，并按意图锁定下排快捷键": "Merge Antigravity, Codex, Rex, and Cursor sessions by urgency on the top 6 keys with intent-bound routing",
         "等待跨代理会话接入": "Waiting for agent sessions",
         "当前按键意图锁定目标代理": "Keypad actions intent-bound to this agent",
-        "AX 确认": "AX Confirm",
-        "Enter 确认": "Enter Confirm",
-        "推理力度": "Effort",
-        "模型选择": "Model Picker",
-        "暂无可选模型": "No models available",
     ]
 }

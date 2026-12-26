@@ -450,14 +450,6 @@ pub fn parse_dial_scroll_command(adapter: &str, command: &str) -> Option<DialScr
 // Resolve before checking accessibility so unsupported commands have no OS effects.
 enum AgentEffect<'a> {
     PickerKey(&'a str, u16),
-    ModelApplyRpc {
-        model_id: &'a str,
-        effort: Option<&'a str>,
-    },
-    ModelApplyAx {
-        model_id: &'a str,
-        effort: Option<&'a str>,
-    },
     Scroll(DialScrollRequest),
     Submit(Option<&'a str>),
     Insert(&'a str),
@@ -483,26 +475,6 @@ enum AgentEffect<'a> {
 impl<'a> AgentEffect<'a> {
     fn resolve(adapter: &str, command: &'a str) -> Option<Self> {
         use AgentEffect::*;
-        if let Some(rest) = command.strip_prefix("model-apply-rpc:") {
-            let (model_id, effort) = match rest.split_once(':') {
-                Some((m, e)) => (m.trim(), (!e.trim().is_empty()).then_some(e.trim())),
-                None => (rest.trim(), None),
-            };
-            if !model_id.is_empty() {
-                return Some(ModelApplyRpc { model_id, effort });
-            }
-            return None;
-        }
-        if let Some(rest) = command.strip_prefix("model-apply-ax:") {
-            let (model_id, effort) = match rest.split_once(':') {
-                Some((m, e)) => (m.trim(), (!e.trim().is_empty()).then_some(e.trim())),
-                None => (rest.trim(), None),
-            };
-            if !model_id.is_empty() {
-                return Some(ModelApplyAx { model_id, effort });
-            }
-            return None;
-        }
         if let Some(key) = model_picker_navigation_key_code(command) {
             return Some(PickerKey(command.trim(), key));
         }
@@ -2724,266 +2696,12 @@ impl DefaultAxSource for RecordingOsDriver {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AxModelFallbackRequest<'a> {
-    pub adapter: &'a str,
-    pub bundle_id: &'a str,
-    pub model_id: &'a str,
-    pub effort: Option<&'a str>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AxItemLookup {
-    Unique(u64),
-    Missing,
-    Ambiguous,
-}
-
-fn normalize_ax_label_words(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut prev_space = true;
-    for ch in raw.chars() {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch.to_ascii_lowercase());
-            prev_space = false;
-        } else if !prev_space {
-            out.push(' ');
-            prev_space = true;
-        }
-    }
-    out.trim_end().to_string()
-}
-
-fn normalize_ax_label_compact(raw: &str) -> String {
-    raw.chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .map(|c| c.to_ascii_lowercase())
-        .collect()
-}
-
-fn is_model_picker_popup_open(window: &ManagedWindow) -> bool {
-    window.controls.iter().any(|c| {
-        if !c.enabled {
-            return false;
-        }
-        if c.role == "AXMenuItem" {
-            return !crate::antigravity_ax_labels::is_group_by_menu_item(&c.label)
-                && !crate::antigravity_ax_labels::is_group_by_status(&c.label)
-                && !crate::antigravity_ax_labels::is_group_by_project(&c.label);
-        }
-        c.role == "AXPopUpButton"
-            && c.expanded == Some(true)
-            && !crate::antigravity_ax_labels::is_customize_sidebar(&c.label)
-            && !crate::ax_catalog::is_codex_activity_view_active_marker(&c.label)
-    })
-}
-
-fn lookup_unique_picker_item(window: &ManagedWindow, query: &str) -> AxItemLookup {
-    let query_words = normalize_ax_label_words(query);
-    let query_compact = normalize_ax_label_compact(query);
-    if query_words.is_empty() || query_compact.is_empty() {
-        return AxItemLookup::Missing;
-    }
-    let candidates: Vec<&ManagedControl> = window
-        .controls
-        .iter()
-        .filter(|c| {
-            c.enabled
-                && c.pressable
-                && !c.label.trim().is_empty()
-                && matches!(
-                    c.role.as_str(),
-                    "AXMenuItem" | "AXRow" | "AXRadioButton" | "AXButton" | "AXCheckBox"
-                )
-        })
-        .collect();
-
-    let exact_matches: Vec<u64> = candidates
-        .iter()
-        .filter(|c| {
-            normalize_ax_label_words(&c.label) == query_words
-                || normalize_ax_label_compact(&c.label) == query_compact
-        })
-        .map(|c| c.id)
-        .collect();
-    match exact_matches.as_slice() {
-        [id] => return AxItemLookup::Unique(*id),
-        [_, ..] => return AxItemLookup::Ambiguous,
-        [] => {}
-    }
-
-    if query_compact.len() < 3 {
-        return AxItemLookup::Missing;
-    }
-
-    let sub_matches: Vec<u64> = candidates
-        .iter()
-        .filter(|c| {
-            let words = normalize_ax_label_words(&c.label);
-            let compact = normalize_ax_label_compact(&c.label);
-            words.contains(&query_words) || compact.contains(&query_compact)
-        })
-        .map(|c| c.id)
-        .collect();
-    match sub_matches.as_slice() {
-        [id] => AxItemLookup::Unique(*id),
-        [_, ..] => AxItemLookup::Ambiguous,
-        [] => AxItemLookup::Missing,
-    }
-}
-
-/// Single bounded atomic AX model/effort apply macro executed ONLY on `ENC_CLK` confirm.
-///
-/// Guarantees:
-/// - Verifies Accessibility trust, no Secure Event Input, and unambiguous frontmost bundle.
-/// - Opens the target app's picker AT MOST ONCE (zero blind arrow-key navigation).
-/// - Performs a bounded AX lookup for a unique matching item; fails closed with
-///   `"blocked:model_apply_ambiguous"` on missing or ambiguous items.
-/// - Confirms AT MOST ONCE with `Return` if the popup remains open, then verifies closure.
-pub fn apply_model_via_ax_fallback<D: HostOsDriver, P: ManagedAxProvider>(
-    driver: &D,
-    provider: &mut P,
-    request: &AxModelFallbackRequest<'_>,
-) -> Result<String, String> {
-    const MAX_AX_LOOKUP_POLLS: usize = 4;
-
-    let model_id = request.model_id.trim();
-    if model_id.is_empty() {
-        return Err("blocked:model_apply_ambiguous".into());
-    }
-    if !driver.is_accessibility_trusted() {
-        return Err("accessibility_untrusted".into());
-    }
-    if driver.is_secure_input_enabled() {
-        return Err("blocked:secure_input_active".into());
-    }
-    let Some(frontmost) = driver.frontmost_bundle_id() else {
-        return Err("blocked:model_apply_ambiguous".into());
-    };
-    if !frontmost.eq_ignore_ascii_case(request.bundle_id) {
-        return Err("blocked:model_apply_ambiguous".into());
-    }
-
-    let mut window = provider
-        .capture_picker_menu(request.bundle_id, WindowActivationPolicy::PreserveFocus)
-        .map_err(|_| "blocked:model_apply_ambiguous".to_string())?;
-    if !window
-        .identity
-        .bundle_id
-        .eq_ignore_ascii_case(request.bundle_id)
-    {
-        return Err("blocked:model_apply_ambiguous".into());
-    }
-
-    let mut opened_here = false;
-    if !is_model_picker_popup_open(&window)
-        && matches!(
-            lookup_unique_picker_item(&window, model_id),
-            AxItemLookup::Missing
-        )
-    {
-        let (open_key, open_mods) =
-            native_shortcut_for_agent_command(request.adapter, "model-picker-open")
-                .ok_or_else(|| "blocked:model_apply_ambiguous".to_string())?;
-        provider
-            .send_window_key(&window.identity, open_key, &open_mods)
-            .map_err(|_| "blocked:model_apply_ambiguous".to_string())?;
-        opened_here = true;
-        let retry_waits_ms = [0u64, 10, 20, 35];
-        for poll in 0..MAX_AX_LOOKUP_POLLS {
-            if let Some(&wait_ms) = retry_waits_ms.get(poll) {
-                if wait_ms > 0 {
-                    std::thread::sleep(Duration::from_millis(wait_ms));
-                }
-            }
-            if let Ok(updated) = provider.read_picker_menu(&window.identity) {
-                window = updated;
-                if is_model_picker_popup_open(&window)
-                    || !matches!(
-                        lookup_unique_picker_item(&window, model_id),
-                        AxItemLookup::Missing
-                    )
-                {
-                    break;
-                }
-            }
-        }
-    }
-
-    let model_control_id = match lookup_unique_picker_item(&window, model_id) {
-        AxItemLookup::Unique(id) => id,
-        AxItemLookup::Missing | AxItemLookup::Ambiguous => {
-            if opened_here && is_model_picker_popup_open(&window) {
-                let _ = provider.send_window_key(&window.identity, 0x35, &[]);
-            }
-            return Err("blocked:model_apply_ambiguous".into());
-        }
-    };
-    provider
-        .press(&window.identity, model_control_id)
-        .map_err(|_| "blocked:model_apply_ambiguous".to_string())?;
-
-    let mut cached_after = None;
-    let mut effort_pressed = false;
-    if let Some(effort) = request.effort.map(str::trim).filter(|e| !e.is_empty()) {
-        if let Ok(after_model) = provider.read_picker_menu(&window.identity) {
-            if is_model_picker_popup_open(&after_model) {
-                match lookup_unique_picker_item(&after_model, effort) {
-                    AxItemLookup::Unique(effort_id) => {
-                        provider
-                            .press(&window.identity, effort_id)
-                            .map_err(|_| "blocked:model_apply_ambiguous".to_string())?;
-                        effort_pressed = true;
-                    }
-                    AxItemLookup::Ambiguous => {
-                        if opened_here {
-                            let _ = provider.send_window_key(&window.identity, 0x35, &[]);
-                        }
-                        return Err("blocked:model_apply_ambiguous".into());
-                    }
-                    AxItemLookup::Missing => {
-                        cached_after = Some(after_model);
-                    }
-                }
-            } else {
-                cached_after = Some(after_model);
-            }
-        }
-    }
-
-    let mut after = match cached_after {
-        Some(snapshot) if !effort_pressed => snapshot,
-        _ => provider
-            .read_picker_menu(&window.identity)
-            .map_err(|_| "blocked:model_apply_ambiguous".to_string())?,
-    };
-    if is_model_picker_popup_open(&after) {
-        provider
-            .send_window_key(&window.identity, KEY_CODE_RETURN, &[])
-            .map_err(|_| "blocked:model_apply_ambiguous".to_string())?;
-        after = provider
-            .read_picker_menu(&window.identity)
-            .map_err(|_| "blocked:model_apply_ambiguous".to_string())?;
-        if is_model_picker_popup_open(&after) {
-            return Err("blocked:model_apply_ambiguous".into());
-        }
-    }
-
-    Ok(format!(
-        "{}/model-apply-ax:{}:{}",
-        request.adapter,
-        model_id,
-        request.effort.unwrap_or("")
-    ))
-}
-
 pub struct LiveHostActionExecutor<
     D: HostOsDriver = MacOsSystemDriver,
     P: ManagedAxProvider + 'static = NativeAxProvider,
 > {
     driver: D,
     managed_controls: ManagedAxControls<P>,
-    ax_fallback_provider: Option<Mutex<P>>,
     isolated: AtomicBool,
     #[cfg(target_os = "macos")]
     cursor_controls: Mutex<crate::native_ax::CursorControls>,
@@ -3006,32 +2724,20 @@ impl<D: HostOsDriver, P: ManagedAxProvider + 'static> Drop for LiveHostActionExe
 impl<D: DefaultAxSource> LiveHostActionExecutor<D, D::Provider> {
     pub fn new(driver: D) -> Self {
         let controls = ManagedAxControls::new(driver.default_ax_provider());
-        let fallback_provider = driver.default_ax_provider();
         let native = driver.native_host();
-        Self::build(driver, controls, Some(fallback_provider), native)
+        Self::build(driver, controls, native)
     }
 }
 
 impl<D: HostOsDriver, P: ManagedAxProvider + 'static> LiveHostActionExecutor<D, P> {
     pub fn with_managed_controls(driver: D, controls: ManagedAxControls<P>) -> Self {
-        Self::build(driver, controls, None, false)
+        Self::build(driver, controls, false)
     }
 
-    pub fn with_ax_fallback_provider(mut self, provider: P) -> Self {
-        self.ax_fallback_provider = Some(Mutex::new(provider));
-        self
-    }
-
-    fn build(
-        driver: D,
-        managed_controls: ManagedAxControls<P>,
-        ax_fallback_provider: Option<P>,
-        native: bool,
-    ) -> Self {
+    fn build(driver: D, managed_controls: ManagedAxControls<P>, native: bool) -> Self {
         Self {
             driver,
             managed_controls,
-            ax_fallback_provider: ax_fallback_provider.map(Mutex::new),
             isolated: AtomicBool::new(!native),
             #[cfg(target_os = "macos")]
             cursor_controls: Mutex::default(),
@@ -3315,36 +3021,6 @@ impl<D: HostOsDriver, P: ManagedAxProvider + 'static> LiveHostActionExecutor<D, 
         let managed = is_managed_adapter(adapter);
         match effect {
             PickerKey(_, key) if !managed => self.agent_shortcut(adapter, key, &[]),
-            ModelApplyRpc { model_id, effort } => {
-                if self.driver.is_secure_input_enabled() {
-                    return Err("blocked:secure_input_active".into());
-                }
-                *detail = format!(
-                    "{adapter}/model-apply-rpc:{model_id}:{}",
-                    effort.unwrap_or("")
-                );
-                Ok(())
-            }
-            ModelApplyAx { model_id, effort } => {
-                let Some(provider_lock) = self.ax_fallback_provider.as_ref() else {
-                    return Err("blocked:model_apply_ambiguous".into());
-                };
-                let mut provider = provider_lock
-                    .lock()
-                    .map_err(|_| "blocked:model_apply_ambiguous".to_string())?;
-                let applied = apply_model_via_ax_fallback(
-                    &self.driver,
-                    &mut *provider,
-                    &AxModelFallbackRequest {
-                        adapter,
-                        bundle_id: bundle,
-                        model_id,
-                        effort,
-                    },
-                )?;
-                *detail = applied;
-                Ok(())
-            }
             PickerKey("model-picker-prev" | "model-picker-next", key) => {
                 controls.step_model_picker(adapter, key)
             }
@@ -3984,10 +3660,7 @@ impl<D: HostOsDriver, P: ManagedAxProvider + 'static> LiveHostActionExecutor<D, 
                         Err(error) => make_receipt(managed_error_outcome(&error), error),
                     };
                 }
-                if effective_adapter == "cursor"
-                    && !command.starts_with("model-apply-rpc:")
-                    && !command.starts_with("model-apply-ax:")
-                {
+                if effective_adapter == "cursor" {
                     let result = if command == "push-to-talk" {
                         self.start_dictation_locked(
                             DictationOrigin {
@@ -4018,9 +3691,7 @@ impl<D: HostOsDriver, P: ManagedAxProvider + 'static> LiveHostActionExecutor<D, 
                 let Some(effect) = AgentEffect::resolve(adapter, command) else {
                     return make_receipt("blocked", "unsupported_agent_command".into());
                 };
-                if !matches!(effect, AgentEffect::ModelApplyRpc { .. })
-                    && !self.is_accessibility_trusted()
-                {
+                if !self.is_accessibility_trusted() {
                     return make_receipt("blocked", "accessibility_untrusted".into());
                 }
                 let mut detail = desc.detail;

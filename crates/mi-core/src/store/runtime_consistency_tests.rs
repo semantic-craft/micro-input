@@ -643,7 +643,12 @@ fn native_codex_preserves_custom_actions_unbound_slots_and_other_owners() {
     );
     assert!(plan.actions[0].is_none());
     assert!(plan.actions[12].is_none());
-    for (binding, expected) in [("ACT08", true), ("AG00", false), ("AG12", false)] {
+    for (binding, expected) in [
+        ("ACT08", true),
+        ("AG00", false),
+        ("AG12", false),
+        ("AG13", true),
+    ] {
         let mut event = input(9, InputEventKind::Pressed);
         event.binding_id = Some(binding.into());
         assert_eq!(
@@ -652,18 +657,6 @@ fn native_codex_preserves_custom_actions_unbound_slots_and_other_owners() {
             "{binding}"
         );
     }
-    let mut ag13 = input(9, InputEventKind::Pressed);
-    ag13.binding_id = Some("AG13".into());
-    assert!(
-        store.route_board_input(ag13, now).is_none(),
-        "AG13 opens local model HUD with 0 remote dispatches"
-    );
-    assert!(store.encoder_model_picker.local_hud_state().is_some());
-    assert!(matches!(
-        store.projection().overlay.content,
-        crate::ActiveHudContent::ModelEffortPicker(_)
-    ));
-    store.cancel_encoder_model_picker();
     assert_eq!(
         serde_json::to_value(&store.document_store.draft.document).unwrap(),
         before
@@ -1045,32 +1038,18 @@ fn poll_at_triggers_encoder_model_picker_hold_and_idle_expiry() {
         binding_id: Some("AG14".into()),
         ..input(11, InputEventKind::Pressed)
     };
-    assert!(store.consume_physical_input_event(turn, t_turn).is_none());
-    assert!(store.encoder_model_picker.local_hud_state().is_some());
-    assert!(matches!(
-        store.projection().overlay.content,
-        crate::ActiveHudContent::ModelEffortPicker(_)
-    ));
+    assert!(store.consume_physical_input_event(turn, t_turn).is_some());
+    assert!(store.encoder_model_picker.active_session().is_some());
 
     let mid_gen = store.projection_generation();
-    assert!(!store.poll_at(t_turn + Duration::from_secs(2)));
+    assert!(!store.poll_at(t_turn + Duration::from_secs(5)));
     assert_eq!(store.projection_generation(), mid_gen);
 
-    let _ = store.poll_at(
-        t_turn
-            + crate::encoder_model_picker::LOCAL_MODEL_HUD_IDLE_TIMEOUT
-            + Duration::from_millis(1),
-    );
-    assert!(store.encoder_model_picker.local_hud_state().is_none());
-    assert!(matches!(
-        store.projection().overlay.content,
-        crate::ActiveHudContent::Hidden
-    ));
+    let _ = store.poll_at(t_turn + crate::MODEL_PICKER_IDLE_TIMEOUT + Duration::from_millis(1));
+    assert!(store.encoder_model_picker.active_session().is_none());
 
     let post_expiry_gen = store.projection_generation();
-    assert!(!store.poll_at(
-        t_turn + crate::encoder_model_picker::LOCAL_MODEL_HUD_IDLE_TIMEOUT + Duration::from_secs(1)
-    ));
+    assert!(!store.poll_at(t_turn + crate::MODEL_PICKER_IDLE_TIMEOUT + Duration::from_secs(1)));
     assert_eq!(store.projection_generation(), post_expiry_gen);
 }
 

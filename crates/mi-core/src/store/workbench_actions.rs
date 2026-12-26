@@ -2446,11 +2446,6 @@ impl WorkbenchStore {
                 self.commit_runtime_update();
                 Ok(())
             }
-            HostOverlayAction::DismissModelEffortHud => {
-                self.cancel_encoder_model_picker();
-                self.commit_runtime_update();
-                Ok(())
-            }
         }
     }
 
