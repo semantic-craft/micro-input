@@ -1,3 +1,5 @@
+use super::state::usb::sync_hardware_lighting_to_session;
+use super::v070_hardware_store::cached_active_mode;
 use super::*;
 use crate::lighting_arbiter::HardwareLightingSyncPayload;
 
@@ -282,35 +284,6 @@ impl WorkbenchStore {
         }
     }
 
-    pub fn start_mac_usb_discovery_watcher(&mut self) {
-        self.discovery_enabled = true;
-        if self.system_lifecycle != SystemLifecycle::Awake {
-            return;
-        }
-        if self.config.isolated || self.mac_watcher_transport.is_some() {
-            return;
-        }
-        let transport = Arc::new(if self.discovery_is_descriptor_only() {
-            mi_transport::MacTransport::new()
-        } else {
-            mi_transport::MacTransport::exclusive_vendor()
-        });
-        let mut rx = mi_transport::HidTransport::subscribe(transport.as_ref());
-        let tx = self.hardware_event_tx.clone();
-        let epoch = self.lifecycle_epoch.load(Ordering::Acquire);
-        self.tokio_runtime.spawn(async move {
-            while rx.recv().await.is_ok() {
-                if tx
-                    .send(HardwareLoopEvent::DiscoveryChanged { epoch })
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        });
-        self.mac_watcher_transport = Some(transport);
-    }
-
     pub fn connect_default_usb(&mut self) -> Result<bool, WorkbenchError> {
         self.require_awake()?;
         if self.firmware_update.reserved() {
@@ -321,23 +294,6 @@ impl WorkbenchStore {
         }
         self.exclusive_usb_transport();
         self.connect_default_usb_with_execution(true)
-    }
-
-    pub(super) fn exclusive_usb_transport(&mut self) -> Arc<mi_transport::MacTransport> {
-        self.resume_requires_explicit_connect = false;
-        if self
-            .mac_watcher_transport
-            .as_ref()
-            .is_some_and(|transport| !transport.is_exclusive_vendor())
-        {
-            if let Some(transport) = self.mac_watcher_transport.take() {
-                mi_transport::HidTransport::stop_discovery(transport.as_ref());
-            }
-        }
-        self.start_mac_usb_discovery_watcher();
-        self.mac_watcher_transport
-            .get_or_insert_with(|| Arc::new(mi_transport::MacTransport::exclusive_vendor()))
-            .clone()
     }
 
     pub(super) fn connect_default_usb_with_execution(
@@ -1068,21 +1024,6 @@ fn default_acceptance_lighting_payload() -> HardwareLightingSyncPayload {
     HardwareLightingSyncPayload { preview, entries }
 }
 
-pub(super) async fn sync_hardware_lighting_to_session(
-    session: &DeviceSession,
-    payload: &HardwareLightingSyncPayload,
-) -> (bool, bool, bool) {
-    let HardwareLightingSyncPayload { preview, entries } = payload;
-    let rgbcfg_ok = session.send_oai_rgbcfg(preview).await.is_ok();
-    let preview_ok = session.send_lights_preview(preview).await.is_ok();
-    let thstatus_ok = if entries.is_empty() {
-        true
-    } else {
-        session.send_oai_thstatus(entries).await.is_ok()
-    };
-    (rgbcfg_ok, preview_ok, thstatus_ok)
-}
-
 async fn run_automatic_hardware_acceptance(
     session: &DeviceSession,
     target: &mi_transport::HidCandidate,
@@ -1143,53 +1084,164 @@ async fn run_automatic_hardware_acceptance(
     Some((receipt, synced_lighting_digest))
 }
 
-pub(super) fn parse_iso8601_utc_ms(raw: &str) -> u64 {
-    let trimmed = raw.trim().strip_suffix('Z').unwrap_or(raw.trim());
-    let Some((date_part, time_part)) = trimmed.split_once('T') else {
-        return 0;
-    };
-    let mut date_it = date_part.split('-');
-    let (Some(y_s), Some(m_s), Some(d_s)) = (date_it.next(), date_it.next(), date_it.next()) else {
-        return 0;
-    };
-    let (Ok(mut y), Ok(m), Ok(d)) = (y_s.parse::<i64>(), m_s.parse::<i64>(), d_s.parse::<i64>())
-    else {
-        return 0;
-    };
-    let (hms_part, frac_part) = time_part.split_once('.').unwrap_or((time_part, ""));
-    let mut hms_it = hms_part.split(':');
-    let (Some(hh_s), Some(mm_s), Some(ss_s)) = (hms_it.next(), hms_it.next(), hms_it.next()) else {
-        return 0;
-    };
-    let (Ok(hh), Ok(mm), Ok(ss)) = (
-        hh_s.parse::<u64>(),
-        mm_s.parse::<u64>(),
-        ss_s.parse::<u64>(),
-    ) else {
-        return 0;
-    };
-    let mut frac_ms = 0u64;
-    for (idx, ch) in frac_part.chars().take(3).enumerate() {
-        if let Some(digit) = ch.to_digit(10) {
-            let weight = match idx {
-                0 => 100,
-                1 => 10,
-                _ => 1,
-            };
-            frac_ms += u64::from(digit) * weight;
+impl WorkbenchStore {
+    pub(super) fn activate_profile_from_side_button(
+        &mut self,
+        profile_id: &str,
+    ) -> Result<(), WorkbenchError> {
+        let host_doc = &self.document_store.host_store().draft.document;
+        let profile = host_doc
+            .editable
+            .graph
+            .profiles
+            .get(profile_id)
+            .ok_or_else(|| WorkbenchError::NotFound("Profile 不存在".to_string()))?;
+        let first_layer_id = profile.layer_order.first().cloned();
+        let is_non_canonical = CanonicalAgent::from_profile_name(&profile.name).is_none();
+
+        self.apply_routing_operation(RoutingOperation::Select {
+            profile_id: profile_id.to_string(),
+        })?;
+        if self.document_store.board_preview_selection() != BoardPreviewSelection::UsbStartup {
+            self.save_usb_startup_preview();
+        }
+        self.cancel_encoder_model_picker();
+        self.v070_hardware.device_layer_override = None;
+        if !self.document_store.editing_device() {
+            if is_non_canonical {
+                self.show_other_profiles = true;
+            }
+            let context_changed = self.selected_profile_id.as_deref() != Some(profile_id)
+                || self.selected_layer_id != first_layer_id;
+            self.selected_profile_id = Some(profile_id.to_string());
+            self.selected_layer_id = first_layer_id;
+            self.normalize_surface_for_current_layer();
+            if context_changed {
+                self.sync_lighting_preview_after_document_change();
+            }
+        }
+        if self.effective_unified_inbox() {
+            let explicit_agent = self
+                .document_store
+                .host_store()
+                .draft
+                .document
+                .editable
+                .graph
+                .profiles
+                .get(profile_id)
+                .and_then(|p| CanonicalAgent::from_profile_name(&p.name))
+                .filter(|a| *a != CanonicalAgent::OtherApps);
+            self.session_navigation
+                .unified_slot_table
+                .set_intent_bound_agent(explicit_agent);
+        }
+        self.sync_six_layer_routing_context();
+        let _ = self.maybe_sync_v070_active_profile_layer();
+        self.sync_live_session_source();
+        self.refresh_four_app_lighting();
+        let canonical_name = self.active_profile_canonical_display_name();
+        self.status_message = format!("已切换方案 · {canonical_name}");
+        if !self.overlay_controller.is_cheat_sheet_visible() {
+            let profile_name = self.active_profile_display_name();
+            let mode_summary = self.routing_mode_summary_label();
+            let empty_sheet = CheatSheetProjection::default();
+            self.overlay_controller.request_profile_switch_notice(
+                profile_name,
+                mode_summary,
+                &empty_sheet,
+                &self.screen_geometry,
+                self.last_cursor_position,
+                self.update_now,
+            );
+        }
+        self.commit_runtime_update();
+        Ok(())
+    }
+
+    pub(super) fn handle_v070_profile_layer_changed(
+        &mut self,
+        session_id: u64,
+        profile_index: u8,
+        layer_index: u8,
+    ) {
+        if !self.owns_v070_session_id(session_id) {
+            return;
+        }
+        self.v070_hardware.device_layer_override = Some(layer_index);
+        let is_expected_echo = self
+            .v070_hardware
+            .consume_expected_layer_echo(layer_index, self.update_now);
+        self.v070_hardware
+            .apply_profile_layer_notification(profile_index, layer_index);
+        if let Some(session) = self.live_v070_session() {
+            if let Some(cached_mode) =
+                cached_active_mode(&session, Some(profile_index), Some(layer_index))
+            {
+                self.v070_hardware.projection.active_joystick_mode = Some(cached_mode);
+            }
+        }
+        if is_expected_echo {
+            self.v070_hardware.projection.status_message =
+                format!("方案切层联动已切至 P{profile_index} · 第 {layer_index} 层（RAM 零擦写）");
+            self.sync_v070_session_sa_rgb();
+            self.commit_runtime_update();
+            return;
+        }
+        if self.document_store.unified_profile_mode() {
+            if !self.document_store.host_execution_enabled() {
+                self.sync_v070_session_sa_rgb();
+                self.commit_runtime_update();
+                return;
+            }
+            if self.document_store.side_button_behavior()
+                == mi_model::storage::SIDE_BUTTON_BEHAVIOR_CYCLE
+            {
+                let quick_ids = self.effective_quick_switch_profile_ids();
+                let current_pid = self
+                    .document_store
+                    .locked_profile_id()
+                    .or_else(|| self.document_store.host_active_profile_id());
+                let next_pid = if quick_ids.len() >= 2 {
+                    match current_pid
+                        .as_deref()
+                        .and_then(|cur| quick_ids.iter().position(|id| id == cur))
+                    {
+                        Some(idx) => Some(quick_ids[(idx + 1) % quick_ids.len()].clone()),
+                        None => quick_ids.first().cloned(),
+                    }
+                } else {
+                    quick_ids
+                        .first()
+                        .filter(|first| current_pid.as_deref() != Some(first.as_str()))
+                        .cloned()
+                };
+                if let Some(target_pid) = next_pid {
+                    let _ = self.activate_profile_from_side_button(&target_pid);
+                    return;
+                }
+            }
+            let _ = self.maybe_sync_v070_active_profile_layer();
+            self.sync_v070_session_sa_rgb();
+            self.commit_runtime_update();
+            return;
+        }
+        let mut unpinned = false;
+        let mut source_synced = false;
+        if self.document_store.locked_profile_id().is_none() && self.six_layer_user_pinned {
+            self.six_layer_user_pinned = false;
+            self.sync_six_layer_routing_context();
+            source_synced = self.sync_live_session_source();
+            unpinned = true;
+        }
+        if unpinned {
+            if !source_synced {
+                self.refresh_four_app_lighting();
+                self.commit_runtime_update();
+            }
+        } else {
+            self.sync_v070_session_sa_rgb();
+            self.commit_runtime_update();
         }
     }
-    if m <= 2 {
-        y -= 1;
-    }
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = (y - era * 400) as u64;
-    let mp = (if m > 2 { m - 3 } else { m + 9 }) as u64;
-    let doy = (153 * mp + 2) / 5 + (d as u64) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146097 + (doe as i64) - 719468;
-    if days < 0 {
-        return 0;
-    }
-    (days as u64) * 86_400_000 + (hh * 3600 + mm * 60 + ss) * 1000 + frac_ms
 }

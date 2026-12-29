@@ -1,9 +1,7 @@
 use super::state::{ExecutionAdmission, ExecutionPolicy};
 use super::{activation_to_input_event, RoutingContext};
-use crate::store::session_navigation::{
-    NavigationCommand, NavigationDispatch, PhysicalNavigationIntent,
-};
-use crate::store::LiveSessionSource;
+use crate::runtime::navigation::{NavigationCommand, NavigationDispatch, PhysicalNavigationIntent};
+use crate::runtime::LiveSessionSource;
 use mi_model::apply::AppliedSixLayerPlan;
 use mi_model::{
     direct_controls::{CONTROL_BINDINGS, DIRECT_CONTROLS},

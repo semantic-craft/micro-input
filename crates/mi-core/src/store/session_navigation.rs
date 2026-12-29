@@ -1,362 +1,9 @@
-use super::inspector_editor_actions::bundle_id_for_place;
+use super::projection::bundle_id_for_place;
+pub(super) use super::state::sessions::*;
 use super::*;
 use mi_macos::HostOsDriver;
-use std::sync::{mpsc, Mutex};
-
-pub(super) const CODEX_CATALOG_TTL: Duration = Duration::from_secs(45);
-pub(super) const ANTIGRAVITY_CATALOG_TTL: Duration = Duration::from_secs(45);
-
-#[derive(Default)]
-struct SourceHeartbeat {
-    published: AtomicU64,
-    observed: AtomicU64,
-}
-
-pub(super) struct LiveHeartbeats {
-    origin: Instant,
-    antigravity: SourceHeartbeat,
-    codex: SourceHeartbeat,
-}
-
-impl LiveHeartbeats {
-    pub(super) fn new(origin: Instant) -> Self {
-        Self {
-            origin,
-            antigravity: SourceHeartbeat::default(),
-            codex: SourceHeartbeat::default(),
-        }
-    }
-
-    fn heartbeat(&self, source: LiveSessionSource) -> &SourceHeartbeat {
-        match source {
-            LiveSessionSource::Antigravity => &self.antigravity,
-            LiveSessionSource::Codex => &self.codex,
-        }
-    }
-
-    fn stamp(&self, at: Instant) -> u64 {
-        at.saturating_duration_since(self.origin).as_nanos() as u64 + 1
-    }
-
-    // Return true if a deduplicated observation must be republished after eviction.
-    pub(super) fn refresh(&self, source: LiveSessionSource, at: Instant, unchanged: bool) -> bool {
-        let beat = self.heartbeat(source);
-        let stamp = self.stamp(at);
-        if unchanged {
-            let old = beat.observed.load(Ordering::Acquire);
-            if old != 0
-                && beat
-                    .observed
-                    .compare_exchange(old, stamp, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-            {
-                return false;
-            }
-        }
-        beat.published.store(stamp, Ordering::Release);
-        beat.observed.store(stamp, Ordering::Release);
-        unchanged
-    }
-
-    fn ttl_for_source(source: LiveSessionSource) -> Duration {
-        match source {
-            LiveSessionSource::Antigravity => ANTIGRAVITY_CATALOG_TTL,
-            LiveSessionSource::Codex => CODEX_CATALOG_TTL,
-        }
-    }
-
-    fn expired(&self, catalog: &NavigationCatalog, evict: bool) -> bool {
-        if catalog.instance.is_disconnected_placeholder() {
-            return false;
-        }
-        let ttl = Self::ttl_for_source(catalog.instance.source());
-        if catalog.observed_at.elapsed() <= ttl {
-            return false;
-        }
-        let beat = self.heartbeat(catalog.instance.source());
-        let stamp = beat.observed.load(Ordering::Acquire);
-        // A newer publication may still be queued in the inbox.
-        if beat.published.load(Ordering::Acquire) != self.stamp(catalog.observed_at) {
-            return true;
-        }
-        if stamp != 0 && (self.origin + Duration::from_nanos(stamp - 1)).elapsed() <= ttl {
-            return false;
-        }
-        // Don't evict a catalog refreshed concurrently by the poller.
-        !evict
-            || beat
-                .observed
-                .compare_exchange(stamp, 0, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AntigravityInstance {
-    pub hub: String,
-    pub pid: i32,
-    pub ui_port: u16,
-    pub http_port: u16,
-}
-
-impl AntigravityInstance {
-    pub(crate) fn ui_ports(&self) -> mi_macos::session_navigation::AntigravityUiPorts {
-        mi_macos::session_navigation::AntigravityUiPorts::new(self.http_port, self.ui_port)
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum CatalogInstance {
-    Antigravity(AntigravityInstance),
-    Codex { codex_home: PathBuf },
-}
-
-impl CatalogInstance {
-    pub(crate) fn source(&self) -> LiveSessionSource {
-        match self {
-            Self::Antigravity(_) => LiveSessionSource::Antigravity,
-            Self::Codex { .. } => LiveSessionSource::Codex,
-        }
-    }
-
-    pub(crate) fn is_disconnected_placeholder(&self) -> bool {
-        matches!(
-            self,
-            Self::Antigravity(ag)
-                if ag.hub == "disconnected" && ag.http_port == 0 && ag.ui_port == 0
-        )
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct NavigationCatalog {
-    pub instance: CatalogInstance,
-    pub observed_at: Instant,
-    pub candidates: Vec<FourAppLiveCandidate>,
-    pub project_ids: BTreeMap<String, String>,
-    pub frontmost_acknowledged: Option<(NavigationPlace, String)>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum NavigationCommand {
-    Slot(usize),
-    Back,
-    Forward,
-}
-impl NavigationCommand {
-    pub(crate) fn from_action(action: &ResolvedHostAction) -> Option<Self> {
-        let ResolvedHostAction::AgentCommand { adapter, command } = action else {
-            return None;
-        };
-        if let Some(index) = command
-            .strip_prefix("slot-open:")
-            .and_then(|s| s.parse().ok())
-        {
-            Some(Self::Slot(index))
-        } else if adapter == "navigation" && command == "back" {
-            Some(Self::Back)
-        } else if adapter == "navigation" && command == "forward" {
-            Some(Self::Forward)
-        } else {
-            None
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct SlotRevision {
-    pub revision: u64,
-    pub antigravity_revision: u64,
-    pub codex_revision: u64,
-    pub unified_revision: u64,
-    pub changed_at: Instant,
-    targets: Vec<Option<NavigationPlace>>,
-    antigravity_targets: Vec<Option<NavigationPlace>>,
-    codex_targets: Vec<Option<NavigationPlace>>,
-    unified_targets: Vec<Option<NavigationPlace>>,
-    instance: Option<CatalogInstance>,
-    antigravity_instance: Option<CatalogInstance>,
-    codex_instance: Option<CatalogInstance>,
-}
-impl SlotRevision {
-    pub(crate) fn revision_for_source(&self, source: LiveSessionSource) -> u64 {
-        match source {
-            LiveSessionSource::Antigravity => self.antigravity_revision,
-            LiveSessionSource::Codex => self.codex_revision,
-        }
-    }
-}
-impl Default for SlotRevision {
-    fn default() -> Self {
-        Self {
-            revision: 0,
-            antigravity_revision: 0,
-            codex_revision: 0,
-            unified_revision: 0,
-            changed_at: Instant::now(),
-            targets: Vec::new(),
-            antigravity_targets: Vec::new(),
-            codex_targets: Vec::new(),
-            unified_targets: Vec::new(),
-            instance: None,
-            antigravity_instance: None,
-            codex_instance: None,
-        }
-    }
-}
-#[derive(Clone)]
-pub(crate) struct NavigationDispatch {
-    pub slots: Arc<Mutex<SlotRevision>>,
-    pub tx: mpsc::SyncSender<PhysicalNavigationIntent>,
-}
-pub(crate) struct PhysicalNavigationIntent {
-    pub command: NavigationCommand,
-    pub source: Option<LiveSessionSource>,
-    pub revision: u64,
-    pub input_generation: String,
-    pub admission: crate::six_layer_runtime::ExecutionAdmission,
-    pub received_at: Instant,
-    pub profile: String,
-    pub binding: String,
-}
-
-#[derive(Clone)]
-pub(crate) enum NavigationInputLease {
-    SixLayer(String, crate::six_layer_runtime::ExecutionAdmission),
-    Vendor(u64),
-}
-
-struct PendingNavigation {
-    place: NavigationPlace,
-    watermark: String,
-    acknowledged_at_request: Option<String>,
-    instance: Option<CatalogInstance>,
-    history: NavigationHistory,
-    history_base: NavigationHistory,
-    input_generation: Option<NavigationInputLease>,
-    cancelled: Arc<AtomicBool>,
-    result: mpsc::Receiver<Result<NavigationPlace, String>>,
-    profile: String,
-    binding: String,
-}
-
-#[cfg(test)]
-type NavigationTestWorker =
-    Box<dyn FnOnce(NavigationPlace, mpsc::SyncSender<Result<NavigationPlace, String>>)>;
-
-pub(super) struct NavigationCommandRequest {
-    pub command: NavigationCommand,
-    pub intent_source: Option<LiveSessionSource>,
-    pub revision: Option<u64>,
-    pub input_generation: Option<NavigationInputLease>,
-    pub profile: String,
-    pub binding: String,
-    pub commit: bool,
-}
-
-pub(super) struct SessionNavigation {
-    pub catalog: Option<NavigationCatalog>,
-    pub antigravity_catalog: Option<NavigationCatalog>,
-    pub codex_catalog: Option<NavigationCatalog>,
-    pub unified_slot_table: FourAppSlotTable,
-    pub extra_inbox_feeds: BTreeMap<CanonicalAgent, Vec<FourAppLiveCandidate>>,
-    pub dispatch: NavigationDispatch,
-    intents: mpsc::Receiver<PhysicalNavigationIntent>,
-    queued_intents: std::collections::VecDeque<PhysicalNavigationIntent>,
-    pending: Option<PendingNavigation>,
-    #[cfg(test)]
-    pub(super) test_worker: Option<NavigationTestWorker>,
-}
-impl SessionNavigation {
-    pub(super) fn is_pending(&self) -> bool {
-        self.pending.is_some()
-    }
-
-    pub(super) fn catalog_for_source(
-        &self,
-        source: LiveSessionSource,
-    ) -> Option<&NavigationCatalog> {
-        if let Some(mirror) = self
-            .catalog
-            .as_ref()
-            .filter(|c| c.instance.source() == source)
-        {
-            return Some(mirror);
-        }
-        match source {
-            LiveSessionSource::Antigravity => self.antigravity_catalog.as_ref(),
-            LiveSessionSource::Codex => self.codex_catalog.as_ref(),
-        }
-    }
-
-    pub(super) fn source_for_place(place: &NavigationPlace) -> Option<LiveSessionSource> {
-        match place {
-            NavigationPlace::Antigravity { .. } => Some(LiveSessionSource::Antigravity),
-            NavigationPlace::App { bundle_id } if bundle_id == "com.google.antigravity" => {
-                Some(LiveSessionSource::Antigravity)
-            }
-            NavigationPlace::Codex { .. } => Some(LiveSessionSource::Codex),
-            NavigationPlace::Session { adapter, .. } if adapter == "codex" => {
-                Some(LiveSessionSource::Codex)
-            }
-            _ => None,
-        }
-    }
-
-    pub(super) fn catalog_for_place(&self, place: &NavigationPlace) -> Option<&NavigationCatalog> {
-        Self::source_for_place(place).and_then(|src| self.catalog_for_source(src))
-    }
-}
-
-impl Default for SessionNavigation {
-    fn default() -> Self {
-        let (tx, intents) = mpsc::sync_channel(16);
-        Self {
-            catalog: None,
-            antigravity_catalog: None,
-            codex_catalog: None,
-            unified_slot_table: FourAppSlotTable::new(),
-            extra_inbox_feeds: BTreeMap::new(),
-            dispatch: NavigationDispatch {
-                slots: Arc::new(Mutex::new(SlotRevision::default())),
-                tx,
-            },
-            intents,
-            queued_intents: std::collections::VecDeque::new(),
-            pending: None,
-            #[cfg(test)]
-            test_worker: None,
-        }
-    }
-}
-impl Drop for SessionNavigation {
-    fn drop(&mut self) {
-        if let Some(pending) = &self.pending {
-            pending.cancelled.store(true, Ordering::Release);
-        }
-    }
-}
-
+use std::sync::mpsc;
 impl WorkbenchStore {
-    pub fn unified_slot_revision(&self) -> u64 {
-        self.session_navigation
-            .dispatch
-            .slots
-            .lock()
-            .unwrap()
-            .unified_revision
-    }
-
-    pub fn slot_revisions_snapshot(&self) -> (u64, u64, u64, u64) {
-        let slots = self.session_navigation.dispatch.slots.lock().unwrap();
-        (
-            slots.revision,
-            slots.antigravity_revision,
-            slots.codex_revision,
-            slots.unified_revision,
-        )
-    }
-
     pub fn activate_slot_with_revision(&mut self, slot_index: usize, revision: u64, binding: &str) {
         self.request_navigation_command(
             NavigationCommand::Slot(slot_index),
@@ -365,206 +12,6 @@ impl WorkbenchStore {
             "unified-inbox".into(),
             binding.into(),
         );
-    }
-
-    pub(super) fn rebuild_unified_inbox_table(
-        &mut self,
-    ) -> crate::agent_inbox_bus::MergedInboxFrame {
-        let acks = self.lighting_arbiter.acknowledged_watermarks.clone();
-        let pinned_slots = self
-            .session_navigation
-            .unified_slot_table
-            .slot_table()
-            .slots()
-            .to_vec();
-        let extra_slices: Vec<&[FourAppLiveCandidate]> = self
-            .session_navigation
-            .extra_inbox_feeds
-            .values()
-            .map(Vec::as_slice)
-            .collect();
-        let frame = crate::agent_inbox_bus::AgentInboxBus::merge(
-            self.slot_table.candidates(),
-            self.codex_slot_table.candidates(),
-            &extra_slices,
-            &pinned_slots,
-            &acks,
-        );
-        self.session_navigation
-            .unified_slot_table
-            .update_candidates(frame.ranked_candidates.clone(), &acks);
-        frame
-    }
-
-    pub(super) fn sync_active_navigation_catalog_mirror(&mut self) {
-        let active = self.desired_live_session_source();
-        self.session_navigation.catalog = match active {
-            LiveSessionSource::Antigravity => self.session_navigation.antigravity_catalog.clone(),
-            LiveSessionSource::Codex => self.session_navigation.codex_catalog.clone(),
-        };
-    }
-
-    pub(super) fn refresh_navigation_revision(&mut self) {
-        let ag_instance = self
-            .session_navigation
-            .antigravity_catalog
-            .as_ref()
-            .map(|c| &c.instance);
-        let codex_instance = self
-            .session_navigation
-            .codex_catalog
-            .as_ref()
-            .map(|c| &c.instance);
-        let ag_slots = self.slot_table.slot_table().slots();
-        let codex_slots = self.codex_slot_table.slot_table().slots();
-        let desired = self.desired_live_session_source();
-        let (active_instance, active_slots) = match desired {
-            LiveSessionSource::Antigravity => (ag_instance, ag_slots),
-            LiveSessionSource::Codex => (codex_instance, codex_slots),
-        };
-        let unified_active = self.effective_unified_inbox();
-        let unified_slots = self
-            .session_navigation
-            .unified_slot_table
-            .slot_table()
-            .slots();
-
-        let mut current = self.session_navigation.dispatch.slots.lock().unwrap();
-        let same_slice =
-            |targets: &[Option<NavigationPlace>],
-             slots: &[mi_model::slot_table::SlotEntry; SLOT_COUNT]| {
-                targets.len() == slots.len()
-                    && targets
-                        .iter()
-                        .zip(slots)
-                        .all(|(target, slot)| target == &slot.place)
-            };
-        if unified_active {
-            let ag_inst_changed = current.antigravity_instance.as_ref() != ag_instance;
-            let codex_inst_changed = current.codex_instance.as_ref() != codex_instance;
-            let unified_targets_changed = !same_slice(&current.unified_targets, unified_slots);
-            let mirrored = current.unified_revision > 0
-                && current.revision == current.unified_revision
-                && current.antigravity_revision == current.unified_revision
-                && current.codex_revision == current.unified_revision;
-            if !unified_targets_changed && !ag_inst_changed && !codex_inst_changed && mirrored {
-                return;
-            }
-            let next_rev = current
-                .unified_revision
-                .max(current.revision)
-                .max(current.antigravity_revision)
-                .max(current.codex_revision)
-                + 1;
-            current.unified_targets = unified_slots.iter().map(|s| s.place.clone()).collect();
-            current.targets = current.unified_targets.clone();
-            current.antigravity_targets = ag_slots.iter().map(|s| s.place.clone()).collect();
-            current.codex_targets = codex_slots.iter().map(|s| s.place.clone()).collect();
-            current.antigravity_instance = ag_instance.cloned();
-            current.codex_instance = codex_instance.cloned();
-            current.instance = active_instance.cloned();
-            current.unified_revision = next_rev;
-            current.revision = next_rev;
-            current.antigravity_revision = next_rev;
-            current.codex_revision = next_rev;
-            current.changed_at = Instant::now();
-            return;
-        }
-        let ag_changed = current.antigravity_instance.as_ref() != ag_instance
-            || !same_slice(&current.antigravity_targets, ag_slots);
-        let codex_changed = current.codex_instance.as_ref() != codex_instance
-            || !same_slice(&current.codex_targets, codex_slots);
-        let active_changed = current.instance.as_ref() != active_instance
-            || !same_slice(&current.targets, active_slots);
-        if !ag_changed && !codex_changed && !active_changed {
-            return;
-        }
-        let now = Instant::now();
-        if ag_changed {
-            current.antigravity_targets = ag_slots.iter().map(|s| s.place.clone()).collect();
-            current.antigravity_instance = ag_instance.cloned();
-            current.antigravity_revision += 1;
-        }
-        if codex_changed {
-            current.codex_targets = codex_slots.iter().map(|s| s.place.clone()).collect();
-            current.codex_instance = codex_instance.cloned();
-            current.codex_revision += 1;
-        }
-        if active_changed {
-            current.targets = active_slots.iter().map(|s| s.place.clone()).collect();
-            current.instance = active_instance.cloned();
-            current.revision += 1;
-        }
-        current.changed_at = now;
-    }
-
-    pub(super) fn cancel_session_navigation(&mut self) {
-        if let Some(pending) = &self.session_navigation.pending {
-            pending.cancelled.store(true, Ordering::Release);
-        }
-        while self.session_navigation.intents.try_recv().is_ok() {}
-        self.session_navigation.queued_intents.clear();
-        let unified_active = self.effective_unified_inbox();
-        let mut slots = self.session_navigation.dispatch.slots.lock().unwrap();
-        if unified_active {
-            let next = slots
-                .unified_revision
-                .max(slots.revision)
-                .max(slots.antigravity_revision)
-                .max(slots.codex_revision)
-                + 1;
-            slots.unified_revision = next;
-            slots.revision = next;
-            slots.antigravity_revision = next;
-            slots.codex_revision = next;
-        } else {
-            slots.revision += 1;
-            slots.antigravity_revision += 1;
-            slots.codex_revision += 1;
-            slots.unified_revision += 1;
-        }
-        slots.changed_at = Instant::now();
-    }
-
-    fn cancel_session_navigation_for_source(&mut self, source: LiveSessionSource) {
-        if let Some(pending) = &self.session_navigation.pending {
-            let pending_source = SessionNavigation::source_for_place(&pending.place)
-                .or_else(|| pending.instance.as_ref().map(CatalogInstance::source));
-            if pending_source == Some(source) {
-                pending.cancelled.store(true, Ordering::Release);
-            }
-        }
-        while let Ok(intent) = self.session_navigation.intents.try_recv() {
-            self.session_navigation.queued_intents.push_back(intent);
-        }
-        self.session_navigation
-            .queued_intents
-            .retain(|intent| intent.source != Some(source));
-        let desired = self.desired_live_session_source();
-        let unified_active = self.effective_unified_inbox();
-        let mut slots = self.session_navigation.dispatch.slots.lock().unwrap();
-        if unified_active {
-            let next = slots
-                .unified_revision
-                .max(slots.revision)
-                .max(slots.antigravity_revision)
-                .max(slots.codex_revision)
-                + 1;
-            slots.unified_revision = next;
-            slots.revision = next;
-            slots.antigravity_revision = next;
-            slots.codex_revision = next;
-        } else {
-            match source {
-                LiveSessionSource::Antigravity => slots.antigravity_revision += 1,
-                LiveSessionSource::Codex => slots.codex_revision += 1,
-            }
-            if desired == source {
-                slots.revision += 1;
-            }
-            slots.unified_revision += 1;
-        }
-        slots.changed_at = Instant::now();
     }
 
     fn navigation_input_valid(&self, lease: &NavigationInputLease) -> bool {
@@ -584,36 +31,6 @@ impl WorkbenchStore {
                 .as_ref()
                 .is_some_and(|s| s.id == *id && !s.is_disconnected()),
         }
-    }
-
-    pub(super) fn cancel_physical_session_navigation(&mut self) {
-        if let Some(pending) = &self.session_navigation.pending {
-            if pending.input_generation.is_some() {
-                pending.cancelled.store(true, Ordering::Release);
-            }
-        }
-        while self.session_navigation.intents.try_recv().is_ok() {}
-        self.session_navigation.queued_intents.clear();
-        let unified_active = self.effective_unified_inbox();
-        let mut slots = self.session_navigation.dispatch.slots.lock().unwrap();
-        if unified_active {
-            let next = slots
-                .unified_revision
-                .max(slots.revision)
-                .max(slots.antigravity_revision)
-                .max(slots.codex_revision)
-                + 1;
-            slots.unified_revision = next;
-            slots.revision = next;
-            slots.antigravity_revision = next;
-            slots.codex_revision = next;
-        } else {
-            slots.revision += 1;
-            slots.antigravity_revision += 1;
-            slots.codex_revision += 1;
-            slots.unified_revision += 1;
-        }
-        slots.changed_at = Instant::now();
     }
 
     pub(super) fn navigation_foreground_changed(&mut self, bundle: Option<&str>) {
@@ -1365,27 +782,6 @@ fn execute_navigation(
         }
         _ => Err("blocked:session_navigation_unsupported".into()),
     }
-}
-
-pub(super) fn normalize_workspace_path(raw: &str) -> Option<String> {
-    let Some(raw) = raw.strip_prefix("file://") else {
-        return (raw.starts_with('/') && !raw.contains('\0')).then(|| raw.to_string());
-    };
-    let mut decoded = Vec::new();
-    let bytes = raw.as_bytes();
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'%' {
-            let hex = std::str::from_utf8(bytes.get(index + 1..index + 3)?).ok()?;
-            decoded.push(u8::from_str_radix(hex, 16).ok()?);
-            index += 3;
-        } else {
-            decoded.push(bytes[index]);
-            index += 1;
-        }
-    }
-    let path = String::from_utf8(decoded).ok()?;
-    (path.starts_with('/') && !path.contains('\0')).then_some(path)
 }
 
 #[cfg(test)]
@@ -4239,5 +3635,120 @@ mod tests {
             store.lighting_arbiter.last_six_layer_entries().unwrap()[6].c,
             0xFFAA00
         );
+    }
+}
+
+impl WorkbenchStore {
+    pub(crate) fn sync_live_session_source(&mut self) -> bool {
+        let desired = self.desired_live_session_source();
+        let (changed, codex_waker) = {
+            let (lock, cvar) = &*self.live_session_source;
+            let mut guard = lock.lock().unwrap();
+            if guard.source == desired {
+                (false, None)
+            } else {
+                guard.source = desired;
+                guard.generation = guard.generation.wrapping_add(1);
+                cvar.notify_all();
+                (true, guard.codex_waker.clone())
+            }
+        };
+        if let Some(waker) = codex_waker {
+            let _ = waker.wake();
+        }
+        if !changed {
+            return false;
+        }
+        self.sync_active_navigation_catalog_mirror();
+        self.refresh_navigation_revision();
+        self.refresh_four_app_lighting();
+        self.commit_runtime_update();
+        true
+    }
+
+    pub fn ingest_inbox_feed(
+        &mut self,
+        agent: CanonicalAgent,
+        candidates: Vec<FourAppLiveCandidate>,
+    ) {
+        match agent {
+            CanonicalAgent::Antigravity => {
+                self.ingest_candidates_for_source(LiveSessionSource::Antigravity, candidates);
+            }
+            CanonicalAgent::Codex => {
+                self.ingest_candidates_for_source(LiveSessionSource::Codex, candidates);
+            }
+            other => {
+                if candidates.is_empty() {
+                    self.session_navigation.extra_inbox_feeds.remove(&other);
+                } else {
+                    self.session_navigation
+                        .extra_inbox_feeds
+                        .insert(other, candidates);
+                }
+                if self.effective_unified_inbox() {
+                    self.rebuild_unified_inbox_table();
+                    self.sync_six_layer_routing_context();
+                    self.refresh_navigation_revision();
+                    self.refresh_four_app_lighting();
+                    self.commit_runtime_update();
+                }
+            }
+        }
+    }
+
+    pub fn ingest_candidates_for_source(
+        &mut self,
+        source: LiveSessionSource,
+        candidates: Vec<FourAppLiveCandidate>,
+    ) {
+        let acks = self.lighting_arbiter.acknowledged_watermarks.clone();
+        self.slot_table_for_source_mut(source)
+            .update_candidates(candidates, &acks);
+        if self.effective_unified_inbox() {
+            self.rebuild_unified_inbox_table();
+            self.sync_six_layer_routing_context();
+        }
+        self.refresh_navigation_revision();
+        self.refresh_four_app_lighting();
+        self.commit_runtime_update();
+    }
+
+    pub fn ingest_four_app_candidates(&mut self, candidates: Vec<FourAppLiveCandidate>) {
+        let default_source = self.desired_live_session_source();
+        if candidates.is_empty() {
+            self.ingest_candidates_for_source(default_source, candidates);
+            return;
+        }
+        let source_for = |place: &NavigationPlace| match place {
+            NavigationPlace::Codex { .. } => LiveSessionSource::Codex,
+            NavigationPlace::Antigravity { .. } => LiveSessionSource::Antigravity,
+            _ => default_source,
+        };
+        let all_codex = candidates
+            .iter()
+            .all(|c| source_for(&c.place) == LiveSessionSource::Codex);
+        let none_codex = candidates
+            .iter()
+            .all(|c| source_for(&c.place) != LiveSessionSource::Codex);
+        if all_codex {
+            self.ingest_candidates_for_source(LiveSessionSource::Codex, candidates);
+        } else if none_codex {
+            self.ingest_candidates_for_source(LiveSessionSource::Antigravity, candidates);
+        } else {
+            let (codex_cands, ag_cands): (Vec<_>, Vec<_>) = candidates
+                .into_iter()
+                .partition(|c| source_for(&c.place) == LiveSessionSource::Codex);
+            let acks = self.lighting_arbiter.acknowledged_watermarks.clone();
+            self.codex_slot_table.update_candidates(codex_cands, &acks);
+            self.slot_table.update_candidates(ag_cands, &acks);
+            if self.effective_unified_inbox() {
+                self.rebuild_unified_inbox_table();
+                self.sync_six_layer_routing_context();
+            }
+            self.refresh_navigation_revision();
+            self.refresh_four_app_lighting();
+            self.commit_runtime_update();
+        }
     }
 }

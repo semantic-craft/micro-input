@@ -2,89 +2,6 @@ use super::*;
 use crate::six_layer_runtime::{self, InstallationStatus};
 use mi_model::apply::AppliedSixLayerPlan;
 
-#[derive(PartialEq)]
-struct SixLayerInputs {
-    editor: (String, u64),
-    host: (String, u64),
-    host_revision: u64,
-    board: Option<mi_model::board_layers::BoardLayerPlan>,
-    installed_hosts: Vec<String>,
-    locked: Option<String>,
-    active: Option<String>,
-    unified: bool,
-    unified_inbox: bool,
-    intent_bound_agent: Option<CanonicalAgent>,
-    has_urgent_inbox: bool,
-    pinned: bool,
-    layout: BottomRowLayout,
-    commands: bool,
-    connected: bool,
-    candidate: Option<mi_transport::HidCandidate>,
-    firmware: Option<String>,
-    connected_firmware: Option<String>,
-    v070: bool,
-}
-
-#[derive(Default)]
-pub(super) struct SixLayerCache {
-    inputs: Option<SixLayerInputs>,
-    pub(super) plan: Option<Result<AppliedSixLayerPlan, String>>,
-    routing: Option<six_layer_runtime::SixLayerRoutingMode>,
-}
-
-impl ProjectionInputs<'_> {
-    pub(super) fn six_layer_derivations(&self) -> std::cell::RefMut<'_, SixLayerCache> {
-        // Canonical fallback searches the editor, while action resolution uses the host.
-        let editor = &self.document_store.draft;
-        let host = &self.document_store.host_store().draft;
-        let unified_inbox = self.effective_unified_inbox();
-        let intent_bound_agent = if unified_inbox {
-            self.slot_table.intent_bound_agent()
-        } else {
-            None
-        };
-        let has_urgent_inbox = unified_inbox
-            && crate::agent_inbox_bus::AgentInboxBus::has_urgent(
-                self.slot_table.candidates(),
-                self.acknowledged_watermarks,
-            );
-        let inputs = SixLayerInputs {
-            editor: (editor.document_id.clone(), editor.revision),
-            host: (host.document_id.clone(), host.revision),
-            host_revision: self.document_store.host_revision(),
-            board: self.document_store.board_layer_plan().cloned(),
-            installed_hosts: self
-                .six_layer_state
-                .installation
-                .iter()
-                .flat_map(|inst| inst.plan.hosts.iter().map(|h| h.profile_id.clone()))
-                .collect(),
-            locked: self.document_store.locked_profile_id(),
-            active: self.document_store.host_active_profile_id(),
-            unified: self.unified_profile_mode,
-            unified_inbox,
-            intent_bound_agent,
-            has_urgent_inbox,
-            pinned: self.six_layer_user_pinned,
-            layout: self.bottom_row_layout,
-            commands: self.command_execution_enabled,
-            connected: self.device_connected,
-            candidate: self.connected_candidate.clone(),
-            firmware: self.observed_firmware.clone(),
-            connected_firmware: self.connected_firmware.clone(),
-            v070: self.v070_projection.supported,
-        };
-        let mut cache = self.six_layer_cache.borrow_mut();
-        if cache.inputs.as_ref() != Some(&inputs) {
-            *cache = SixLayerCache {
-                inputs: Some(inputs),
-                ..Default::default()
-            };
-        }
-        cache
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct BackupFileStamp {
     exists: bool,
@@ -177,7 +94,7 @@ impl ValidatedSixLayerHealth {
             health.checked_at = now;
             return;
         }
-        match WorkbenchStore::validate_six_layer_installation_health(inst, Some(firmware)) {
+        match validate_six_layer_installation_health(inst, Some(firmware)) {
             Ok(()) => {
                 *cached = Some(Self {
                     key,
@@ -215,40 +132,7 @@ pub(crate) fn six_layer_auto_resume_backoff(attempt: u8) -> Duration {
     }
 }
 
-pub(super) fn runtime_action_profile_id<'a>(
-    doc: &'a LocalDocumentV2,
-    profile_id: &'a str,
-) -> Option<&'a str> {
-    let profile = doc.editable.graph.profiles.get(profile_id)?;
-    let protected = |profile: &mi_model::document::ProfileNode| {
-        profile
-            .layer_order
-            .iter()
-            .any(|id| doc.is_protected_oai_layer(id))
-    };
-    if !protected(profile) {
-        Some(profile_id)
-    } else if mi_model::board_layers::native_owner(doc, profile_id)
-        == Some(mi_model::board_layers::NativeLayerOwner::Codex)
-    {
-        doc.editable
-            .graph
-            .profiles
-            .iter()
-            .find(|(_, profile)| {
-                profile.name == mi_model::preset::LOCAL_CODEX_PROFILE_NAME && !protected(profile)
-            })
-            .map(|(id, _)| id.as_str())
-    } else {
-        None
-    }
-}
-
 impl WorkbenchStore {
-    pub(super) fn runtime_action_profile_id<'a>(&'a self, profile_id: &'a str) -> Option<&'a str> {
-        runtime_action_profile_id(&self.document_store.host_store().draft.document, profile_id)
-    }
-
     pub(crate) fn observed_connected_firmware(&self) -> Option<String> {
         self.six_layer_running
             .as_ref()
@@ -261,230 +145,11 @@ impl WorkbenchStore {
             })
     }
 
-    pub(crate) fn validate_six_layer_installation_health(
-        inst: &six_layer_runtime::Installation,
-        firmware: Option<&str>,
-    ) -> Result<(), String> {
-        if inst.status != InstallationStatus::Applied {
-            return Err("六层恢复记录尚未处理，请先恢复原设备配置".into());
-        }
-        inst.plan.validate_for_firmware(firmware)?;
-        let planned_path = inst.backup.join("planned-keymap.json");
-        if planned_path.is_file() {
-            let planned = std::fs::read(&planned_path).map_err(|e| e.to_string())?;
-            let smart_path = inst.backup.join("smart_actions.json");
-            let smart = if smart_path.is_file() {
-                Some(std::fs::read(&smart_path).map_err(|e| e.to_string())?)
-            } else {
-                None
-            };
-            mi_model::apply::verify_active_six_layer_profile_for_firmware(
-                &planned,
-                smart.as_deref(),
-                inst.profile_index,
-                firmware,
-            )?;
-        }
-        Ok(())
-    }
-
     fn compiled_six_layer_plan(&self) -> Result<AppliedSixLayerPlan, String> {
         let plan = self.projection_inputs().compiled_six_layer_plan()?;
         let fw = self.observed_connected_firmware();
         plan.validate_for_firmware(fw.as_deref())?;
         Ok(plan)
-    }
-
-    pub(crate) fn compile_profile_twenty_slots(
-        &self,
-        profile_id: &str,
-    ) -> Option<six_layer_runtime::PinnedProfilePlan> {
-        let doc = &self.document_store.host_store().draft.document;
-        let profile = doc.editable.graph.profiles.get(profile_id)?;
-        mi_macos::perf::inc_six_layer_plan_compiles();
-        let canonical = CanonicalAgent::from_profile_name(&profile.name);
-        let bundle_id = canonical
-            .map(CanonicalAgent::bundle_id)
-            .filter(|bundle| *bundle != "*")
-            .map(str::to_owned);
-        let slots = mi_model::compile_profile_slots(
-            doc,
-            self.runtime_action_profile_id(profile_id),
-            canonical,
-            self.command_execution_enabled,
-            self.bottom_row_layout,
-            mi_model::UnsupportedActionPolicy::BestEffort,
-        )
-        .ok()?;
-        Some(six_layer_runtime::PinnedProfilePlan {
-            profile_id: profile_id.to_string(),
-            bundle_id,
-            actions: slots.actions,
-            encoder_hold_action: slots.encoder_hold_action,
-        })
-    }
-
-    pub fn current_six_layer_routing_mode(&self) -> six_layer_runtime::SixLayerRoutingMode {
-        self.build_six_layer_routing_mode()
-    }
-
-    pub(crate) fn build_six_layer_routing_mode(&self) -> six_layer_runtime::SixLayerRoutingMode {
-        let inputs = self.projection_inputs();
-        let mut cache = inputs.six_layer_derivations();
-        cache
-            .routing
-            .get_or_insert_with(|| self.derive_six_layer_routing_mode())
-            .clone()
-    }
-
-    fn derive_six_layer_routing_mode(&self) -> six_layer_runtime::SixLayerRoutingMode {
-        if self.effective_unified_inbox() {
-            let fallback_profile_id = self
-                .document_store
-                .locked_profile_id()
-                .or_else(|| self.document_store.host_active_profile_id())
-                .or_else(|| self.find_canonical_profile_id(CanonicalAgent::Antigravity));
-            let host_doc = &self.document_store.host_store().draft.document;
-            let active_profile_agent = fallback_profile_id
-                .as_deref()
-                .and_then(|pid| host_doc.editable.graph.profiles.get(pid))
-                .and_then(|p| CanonicalAgent::from_profile_name(&p.name))
-                .unwrap_or(CanonicalAgent::Antigravity);
-            let explicit_bound = self
-                .session_navigation
-                .unified_slot_table
-                .intent_bound_agent();
-            let bound_agent = explicit_bound.unwrap_or(active_profile_agent);
-            let target_profile_id = if let Some(bound) = explicit_bound {
-                self.default_host_profile_id(bound)
-                    .or_else(|| self.find_canonical_profile_id(bound))
-                    .or(fallback_profile_id)
-            } else {
-                fallback_profile_id
-                    .or_else(|| self.default_host_profile_id(bound_agent))
-                    .or_else(|| self.find_canonical_profile_id(bound_agent))
-            };
-            if let Some(mut plan) = target_profile_id
-                .as_deref()
-                .and_then(|pid| self.compile_profile_twenty_slots(pid))
-            {
-                if bound_agent != CanonicalAgent::OtherApps {
-                    plan.bundle_id = Some(bound_agent.bundle_id().to_string());
-                }
-                for idx in 0..6usize {
-                    plan.actions[idx] = Some(ResolvedHostAction::AgentCommand {
-                        adapter: "unified-inbox".to_string(),
-                        command: format!("slot-open:{idx}"),
-                    });
-                }
-                if crate::agent_inbox_bus::AgentInboxBus::has_urgent(
-                    self.session_navigation.unified_slot_table.candidates(),
-                    &self.lighting_arbiter.acknowledged_watermarks,
-                ) {
-                    plan.actions[6] = Some(ResolvedHostAction::AgentCommand {
-                        adapter: "unified-inbox".to_string(),
-                        command: "slot-open:0".to_string(),
-                    });
-                }
-                return six_layer_runtime::SixLayerRoutingMode::Locked(Box::new(plan));
-            }
-        }
-        if self.document_store.unified_profile_mode() {
-            if let Some(active_id) = self
-                .document_store
-                .locked_profile_id()
-                .or_else(|| self.document_store.host_active_profile_id())
-                .or_else(|| self.find_canonical_profile_id(CanonicalAgent::Antigravity))
-            {
-                if let Some(plan) = self.compile_profile_twenty_slots(&active_id) {
-                    return six_layer_runtime::SixLayerRoutingMode::Locked(Box::new(plan));
-                }
-            }
-        }
-        if let Some(locked_id) = self.document_store.locked_profile_id() {
-            if let Some(plan) = self.compile_profile_twenty_slots(&locked_id) {
-                return six_layer_runtime::SixLayerRoutingMode::Locked(Box::new(plan));
-            }
-        }
-        if self.six_layer_user_pinned {
-            if let Some(active_id) = self.document_store.host_active_profile_id() {
-                if let Some(plan) = self.compile_profile_twenty_slots(&active_id) {
-                    return six_layer_runtime::SixLayerRoutingMode::ManualPinned(Box::new(plan));
-                }
-            }
-        }
-        self.build_board_layers_routing_mode()
-    }
-
-    pub(crate) fn build_board_layers_routing_mode(&self) -> six_layer_runtime::SixLayerRoutingMode {
-        let doc = &self.document_store.host_store().draft.document;
-        let layer_one = doc
-            .editable
-            .graph
-            .profiles
-            .iter()
-            .find(|(_, profile)| profile.name == mi_model::preset::LOCAL_CODEX_PROFILE_NAME)
-            .and_then(|(pid, _)| self.compile_profile_twenty_slots(pid))
-            .filter(six_layer_runtime::PinnedProfilePlan::has_any_action)
-            .map(Box::new);
-        let resolve_board_host_layer =
-            |board_layer: mi_model::board_layers::BoardLayer,
-             host_idx: usize,
-             canonical: CanonicalAgent|
-             -> Option<Box<six_layer_runtime::PinnedProfilePlan>> {
-                let pid = self
-                    .document_store
-                    .board_layer_plan()
-                    .and_then(|plan| match plan.route(board_layer) {
-                        mi_model::board_layers::BoardLayerRoute::HostProfile { profile_id } => {
-                            Some(profile_id.clone())
-                        }
-                        _ => None,
-                    })
-                    .or_else(|| {
-                        self.six_layer_state
-                            .installation
-                            .as_ref()
-                            .and_then(|inst| inst.plan.hosts.get(host_idx))
-                            .map(|h| h.profile_id.clone())
-                    })
-                    .or_else(|| self.find_canonical_profile_id(canonical))?;
-                self.compile_profile_twenty_slots(&pid).map(Box::new)
-            };
-        let layer_two = resolve_board_host_layer(
-            mi_model::board_layers::BoardLayer::ALL[1],
-            0,
-            CanonicalAgent::Antigravity,
-        );
-        let layer_three = resolve_board_host_layer(
-            mi_model::board_layers::BoardLayer::ALL[2],
-            1,
-            CanonicalAgent::DeepseekHarness,
-        );
-        let layer_four = self
-            .six_layer_state
-            .installation
-            .as_ref()
-            .and_then(|installation| installation.plan.hosts.get(2))
-            .and_then(|host| self.compile_profile_twenty_slots(&host.profile_id))
-            .map(Box::new);
-        six_layer_runtime::SixLayerRoutingMode::BoardLayers {
-            layer_one,
-            layer_two,
-            layer_three,
-            layer_four,
-        }
-    }
-
-    pub(crate) fn sync_six_layer_routing_context(&mut self) {
-        if self.six_layer_running.is_none() {
-            return;
-        }
-        let mode = self.build_six_layer_routing_mode();
-        let bundle = self.foreground_bundle_id.clone();
-        if let Some(running) = &self.six_layer_running {
-            running.set_routing_context(mode, bundle.as_deref());
-        }
     }
 
     pub(super) fn take_auto_resume_six_layer_attempt(
@@ -511,7 +176,7 @@ impl WorkbenchStore {
             .installation
             .as_ref()
             .filter(|inst| {
-                Self::validate_six_layer_installation_health(inst, connected_fw.as_deref()).is_ok()
+                validate_six_layer_installation_health(inst, connected_fw.as_deref()).is_ok()
             })
             .map(|inst| inst.plan.clone())?;
         if self
@@ -603,7 +268,7 @@ impl WorkbenchStore {
                     "六层恢复记录尚未处理，请先恢复原设备配置".into(),
                 ));
             }
-            Self::validate_six_layer_installation_health(installation, connected_fw.as_deref())
+            validate_six_layer_installation_health(installation, connected_fw.as_deref())
                 .map_err(WorkbenchError::Routing)?;
         }
         plan.validate_for_firmware(connected_fw.as_deref())
@@ -701,7 +366,7 @@ impl WorkbenchStore {
                     let firmware_health = running
                         .observed_firmware_version()
                         .map(|version| {
-                            Self::validate_six_layer_installation_health(
+                            validate_six_layer_installation_health(
                                 &running.installation,
                                 Some(&version),
                             )
@@ -2565,17 +2230,12 @@ mod tests {
             store.tokio_runtime.block_on(base_session.shutdown());
 
             assert!(
-                WorkbenchStore::validate_six_layer_installation_health(&inst, None).is_ok(),
+                validate_six_layer_installation_health(&inst, None).is_ok(),
                 "{hw_mode} installation must pass pre-connect startup health check"
             );
-            assert!(WorkbenchStore::validate_six_layer_installation_health(
-                &inst,
-                Some("0.7.0-rc.16")
-            )
-            .is_ok());
+            assert!(validate_six_layer_installation_health(&inst, Some("0.7.0-rc.16")).is_ok());
             let err_v063 =
-                WorkbenchStore::validate_six_layer_installation_health(&inst, Some("0.6.3"))
-                    .unwrap_err();
+                validate_six_layer_installation_health(&inst, Some("0.6.3")).unwrap_err();
             assert!(err_v063.contains("0.7.0-rc.16"));
 
             let mut tampered_inst = inst.clone();
@@ -2589,11 +2249,8 @@ mod tests {
             fs::write(tampered_backup.join("smart_actions.json"), SMART).unwrap();
             tampered_inst.backup = tampered_backup;
             assert!(
-                WorkbenchStore::validate_six_layer_installation_health(
-                    &tampered_inst,
-                    Some("0.7.0-rc.16")
-                )
-                .is_err(),
+                validate_six_layer_installation_health(&tampered_inst, Some("0.7.0-rc.16"))
+                    .is_err(),
                 "manual key edits must still be strictly rejected on 0.7.0-rc.16"
             );
 
@@ -3325,4 +2982,31 @@ mod tests {
 
         store.tokio_runtime.block_on(session.shutdown());
     }
+}
+
+fn validate_six_layer_installation_health(
+    inst: &six_layer_runtime::Installation,
+    firmware: Option<&str>,
+) -> Result<(), String> {
+    if inst.status != InstallationStatus::Applied {
+        return Err("六层恢复记录尚未处理，请先恢复原设备配置".into());
+    }
+    inst.plan.validate_for_firmware(firmware)?;
+    let planned_path = inst.backup.join("planned-keymap.json");
+    if planned_path.is_file() {
+        let planned = std::fs::read(&planned_path).map_err(|e| e.to_string())?;
+        let smart_path = inst.backup.join("smart_actions.json");
+        let smart = if smart_path.is_file() {
+            Some(std::fs::read(&smart_path).map_err(|e| e.to_string())?)
+        } else {
+            None
+        };
+        mi_model::apply::verify_active_six_layer_profile_for_firmware(
+            &planned,
+            smart.as_deref(),
+            inst.profile_index,
+            firmware,
+        )?;
+    }
+    Ok(())
 }

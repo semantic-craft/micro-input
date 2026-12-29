@@ -1,10 +1,10 @@
-use super::inspector_editor_actions::{
-    custom_monogram, format_macro_references, resolve_merged_bottom_slot, resolve_silkscreen_icon,
-    resolve_slot_action_info, resolve_slot_graph_action_id,
-};
+mod six_layer;
+pub(super) use six_layer::SixLayerCache;
+mod bindings;
 use super::*;
 use crate::six_layer_runtime::InstallationStatus;
 use crate::{format_concise_keycap_caption_localized, ActiveHudContent};
+pub(super) use bindings::*;
 use mi_model::apply::AppliedSixLayerPlan;
 
 pub(super) struct SixLayerView {
@@ -24,7 +24,7 @@ pub(super) struct ReusableInspectorCatalogs {
 }
 
 pub(super) struct ProjectionInputs<'a> {
-    pub six_layer_cache: &'a std::cell::RefCell<six_layer_store::SixLayerCache>,
+    pub six_layer_cache: &'a std::cell::RefCell<SixLayerCache>,
     pub observed_firmware: Option<String>,
     pub connected_firmware: Option<String>,
     pub accessibility_trusted: bool,
@@ -726,7 +726,7 @@ impl ProjectionInputs<'_> {
         let pid_opt = self.resolved_active_profile_id();
         let layer = pid_opt
             .as_ref()
-            .and_then(|pid| super::six_layer_store::runtime_action_profile_id(doc, pid))
+            .and_then(|pid| runtime_action_profile_id(doc, pid))
             .and_then(|pid| graph.profiles.get(pid))
             .and_then(|p| p.layer_order.first())
             .and_then(|lid| graph.layers.get(lid));

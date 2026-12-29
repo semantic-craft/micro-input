@@ -98,7 +98,7 @@ impl RexWindowGuard for LiveAxWindowGuard {
     fn observe(&self, pid: Option<i32>) -> WindowObservation {
         let resolved_pid = pid
             .filter(|value| *value > 0)
-            .or_else(|| crate::executor::find_pid_for_bundle_id(REX_BUNDLE_ID));
+            .or_else(|| crate::platform::find_pid_for_bundle_id(REX_BUNDLE_ID));
         let Some(pid) = resolved_pid.filter(|value| *value > 0) else {
             return WindowObservation::Unavailable;
         };

@@ -241,7 +241,7 @@ impl OverlayController {
     }
 
     pub(crate) fn state_stamp_hash(&self) -> u64 {
-        let mut h = crate::store::runtime_stamp::Fnv1a::new();
+        let mut h = crate::fingerprint::Fnv1a::new();
         h.write_bool(self.main_workbench_window_active);
         match &self.visibility {
             HudVisibilityState::Hidden => h.write_u8(0),

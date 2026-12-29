@@ -641,7 +641,7 @@ pub fn resolve_active_codex_thread_deeplink(
     }
 
     let core = CodexCoreDbs::open(codex_home)?;
-    let (child_thread_ids, _) = core.state.load_parent_hierarchy()?;
+    let (child_thread_ids, _) = super::load_parent_hierarchy(&core.state)?;
 
     let mut target_titles: Vec<&str> = Vec::new();
     if use_sidebar_title {

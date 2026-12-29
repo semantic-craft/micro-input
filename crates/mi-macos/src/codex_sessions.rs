@@ -458,46 +458,43 @@ impl CodexCoreDbs {
     }
 }
 
-impl SqliteDb {
-    fn load_parent_hierarchy(
-        &self,
-    ) -> Result<(BTreeSet<String>, BTreeMap<String, String>), String> {
-        let mut child_ids = BTreeSet::new();
-        let mut parent_map = BTreeMap::new();
-        for (child, parent) in self.query_optional_text_pairs(
-            "SELECT id, attached_thread_parent_id FROM threads WHERE attached_thread_parent_id IS NOT NULL AND attached_thread_parent_id != '' LIMIT 4096",
-        )? {
-            child_ids.insert(child.clone());
-            if child != parent {
-                parent_map.insert(child, parent);
-            }
+fn load_parent_hierarchy(
+    db: &SqliteDb,
+) -> Result<(BTreeSet<String>, BTreeMap<String, String>), String> {
+    let mut child_ids = BTreeSet::new();
+    let mut parent_map = BTreeMap::new();
+    for (child, parent) in db.query_optional_text_pairs(
+        "SELECT id, attached_thread_parent_id FROM threads WHERE attached_thread_parent_id IS NOT NULL AND attached_thread_parent_id != '' LIMIT 4096",
+    )? {
+        child_ids.insert(child.clone());
+        if child != parent {
+            parent_map.insert(child, parent);
         }
-        for (child, parent) in self.query_optional_text_pairs(
-            "SELECT child_thread_id, parent_thread_id FROM thread_spawn_edges LIMIT 4096",
-        )? {
-            child_ids.insert(child.clone());
-            if child != parent {
-                parent_map.entry(child).or_insert(parent);
-            }
-        }
-        Ok((child_ids, parent_map))
     }
-
-    fn load_unread_receipts(&self) -> Result<BTreeMap<String, String>, String> {
-        let mut stmt = self.prepare(
-            "SELECT thread_id, first_unread_turn FROM thread_read_receipts WHERE first_unread_turn IS NOT NULL AND first_unread_turn != '' ORDER BY rowid DESC LIMIT 4096",
-        )?;
-        let mut map = BTreeMap::new();
-        while stmt.step()? {
-            let thread_id = stmt.col_text(0)?;
-            if let Some(turn_id) = stmt.col_opt_text(1)?.filter(|s| !s.is_empty()) {
-                map.insert(thread_id, turn_id);
-            }
+    for (child, parent) in db.query_optional_text_pairs(
+        "SELECT child_thread_id, parent_thread_id FROM thread_spawn_edges LIMIT 4096",
+    )? {
+        child_ids.insert(child.clone());
+        if child != parent {
+            parent_map.entry(child).or_insert(parent);
         }
-        Ok(map)
     }
+    Ok((child_ids, parent_map))
 }
 
+fn load_unread_receipts(db: &SqliteDb) -> Result<BTreeMap<String, String>, String> {
+    let mut stmt = db.prepare(
+        "SELECT thread_id, first_unread_turn FROM thread_read_receipts WHERE first_unread_turn IS NOT NULL AND first_unread_turn != '' ORDER BY rowid DESC LIMIT 4096",
+    )?;
+    let mut map = BTreeMap::new();
+    while stmt.step()? {
+        let thread_id = stmt.col_text(0)?;
+        if let Some(turn_id) = stmt.col_opt_text(1)?.filter(|s| !s.is_empty()) {
+            map.insert(thread_id, turn_id);
+        }
+    }
+    Ok(map)
+}
 impl CodexDbs {
     fn from_core(codex_home: &Path, core: CodexCoreDbs) -> Result<Self, String> {
         let history = HistoryDb {
@@ -517,7 +514,7 @@ impl CodexDbs {
 
     #[cfg(test)]
     fn load_priority_turn_ids(&self) -> Result<BTreeSet<String>, String> {
-        let (_, parent_map) = self.core.state.load_parent_hierarchy()?;
+        let (_, parent_map) = load_parent_hierarchy(&self.core.state)?;
         let raw = load_raw_priority_turn_ids(&self.history.db)?;
         Ok(expand_priority_ids_with_roots(&raw, &parent_map))
     }
@@ -749,12 +746,12 @@ fn load_state(db: &SqliteDb) -> Result<StateSlice, String> {
     // Use `archived = 1` without `ORDER BY rowid DESC` so SQLite serves this
     // query directly from the partial covering index `idx_threads_archive_*`.
     let archived_ids = db.query_text_set("SELECT id FROM threads WHERE archived = 1 LIMIT 4096")?;
-    let (child_thread_ids, parent_map) = db.load_parent_hierarchy()?;
+    let (child_thread_ids, parent_map) = load_parent_hierarchy(db)?;
     Ok(StateSlice {
         archived_ids,
         child_thread_ids,
         parent_map,
-        unread_receipts: db.load_unread_receipts()?,
+        unread_receipts: load_unread_receipts(db)?,
     })
 }
 

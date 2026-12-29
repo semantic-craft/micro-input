@@ -43,14 +43,7 @@ pub struct Comparison {
     merged: EditableState,
 }
 pub fn base_config(doc: &LocalDocumentV2) -> Result<DeviceConfig, String> {
-    serde_json::from_value(
-        doc.baseline
-            .as_ref()
-            .and_then(|b| b.get("comparison_config"))
-            .unwrap_or(&doc.origin["config"])
-            .clone(),
-    )
-    .map_err(|_| "基线配置不能显示".into())
+    doc.base_config()
 }
 fn source_key(value: &Value) -> Option<String> {
     let kind = value["kind"].as_str()?;

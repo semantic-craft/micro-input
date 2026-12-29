@@ -1,195 +1,6 @@
-use super::device_sync::parse_iso8601_utc_ms;
 use super::*;
 
 impl WorkbenchStore {
-    pub(super) fn effective_resolved_active_profile_id(&self) -> Option<String> {
-        let profiles = &self
-            .document_store
-            .host_store()
-            .draft
-            .document
-            .editable
-            .graph
-            .profiles;
-        if let Some(locked) = self
-            .document_store
-            .locked_profile_id()
-            .filter(|pid| profiles.contains_key(pid))
-        {
-            return Some(locked);
-        }
-        if let Some(profile) = self
-            .six_layer_running
-            .as_ref()
-            .and_then(|running| running.effective_profile_id())
-            .or_else(|| {
-                self.six_layer_view
-                    .as_ref()
-                    .and_then(|running| running.effective_profile_id.clone())
-            })
-        {
-            return Some(profile);
-        }
-        self.document_store
-            .host_active_profile_id()
-            .filter(|pid| profiles.contains_key(pid))
-    }
-
-    pub fn effective_unified_inbox(&self) -> bool {
-        self.document_store.unified_profile_mode() && self.document_store.unified_inbox_mode()
-    }
-
-    pub fn unified_slot_table(&self) -> &FourAppSlotTable {
-        &self.session_navigation.unified_slot_table
-    }
-
-    pub fn slot_table_for_source(&self, source: LiveSessionSource) -> &FourAppSlotTable {
-        match source {
-            LiveSessionSource::Antigravity => &self.slot_table,
-            LiveSessionSource::Codex => &self.codex_slot_table,
-        }
-    }
-
-    pub fn slot_table_for_source_mut(
-        &mut self,
-        source: LiveSessionSource,
-    ) -> &mut FourAppSlotTable {
-        match source {
-            LiveSessionSource::Antigravity => &mut self.slot_table,
-            LiveSessionSource::Codex => &mut self.codex_slot_table,
-        }
-    }
-
-    pub fn active_slot_table(&self) -> &FourAppSlotTable {
-        if self.effective_unified_inbox() {
-            return &self.session_navigation.unified_slot_table;
-        }
-        self.slot_table_for_source(self.desired_live_session_source())
-    }
-
-    pub fn active_slot_table_mut(&mut self) -> &mut FourAppSlotTable {
-        if self.effective_unified_inbox() {
-            return &mut self.session_navigation.unified_slot_table;
-        }
-        let source = self.desired_live_session_source();
-        self.slot_table_for_source_mut(source)
-    }
-
-    pub fn source_for_profile_id(&self, profile_id: &str) -> LiveSessionSource {
-        if profile_id == "codex" {
-            return LiveSessionSource::Codex;
-        }
-        if profile_id == "workbench" {
-            return self.desired_live_session_source();
-        }
-        let host_doc = &self.document_store.host_store().draft.document;
-        let draft_doc = &self.document_store.draft.document;
-        if let Some(resolved) = self.runtime_action_profile_id(profile_id) {
-            if host_doc
-                .editable
-                .graph
-                .profiles
-                .get(resolved)
-                .is_some_and(|p| {
-                    p.name == mi_model::preset::LOCAL_CODEX_PROFILE_NAME
-                        || CanonicalAgent::from_profile_name(&p.name) == Some(CanonicalAgent::Codex)
-                })
-            {
-                return LiveSessionSource::Codex;
-            }
-        }
-        if mi_model::board_layers::native_owner(host_doc, profile_id)
-            == Some(NativeLayerOwner::Codex)
-            || mi_model::board_layers::native_owner(draft_doc, profile_id)
-                == Some(NativeLayerOwner::Codex)
-            || draft_doc
-                .editable
-                .graph
-                .profiles
-                .get(profile_id)
-                .is_some_and(|p| {
-                    p.name == mi_model::preset::LOCAL_CODEX_PROFILE_NAME
-                        || CanonicalAgent::from_profile_name(&p.name) == Some(CanonicalAgent::Codex)
-                })
-        {
-            LiveSessionSource::Codex
-        } else {
-            LiveSessionSource::Antigravity
-        }
-    }
-
-    pub(crate) fn desired_live_session_source(&self) -> LiveSessionSource {
-        if let Some(active_id) = self
-            .effective_resolved_active_profile_id()
-            .or_else(|| self.selected_profile_id.clone())
-        {
-            return self.source_for_profile_id(&active_id);
-        }
-        if self.document_store.locked_profile_id().is_none()
-            && !self.six_layer_user_pinned
-            && self
-                .six_layer_running
-                .as_ref()
-                .is_some_and(|r| r.observed_layer.load(Ordering::Acquire) == 1)
-        {
-            return LiveSessionSource::Codex;
-        }
-        LiveSessionSource::Antigravity
-    }
-
-    pub(crate) fn sync_live_session_source(&mut self) -> bool {
-        let desired = self.desired_live_session_source();
-        let (changed, codex_waker) = {
-            let (lock, cvar) = &*self.live_session_source;
-            let mut guard = lock.lock().unwrap();
-            if guard.source == desired {
-                (false, None)
-            } else {
-                guard.source = desired;
-                guard.generation = guard.generation.wrapping_add(1);
-                cvar.notify_all();
-                (true, guard.codex_waker.clone())
-            }
-        };
-        if let Some(waker) = codex_waker {
-            let _ = waker.wake();
-        }
-        if !changed {
-            return false;
-        }
-        self.sync_active_navigation_catalog_mirror();
-        self.refresh_navigation_revision();
-        self.refresh_four_app_lighting();
-        self.commit_runtime_update();
-        true
-    }
-
-    pub(crate) fn wake_live_session_poller(&self) {
-        let codex_waker = {
-            let (lock, cvar) = &*self.live_session_source;
-            let mut guard = lock.lock().unwrap();
-            guard.generation = guard.generation.wrapping_add(1);
-            cvar.notify_all();
-            guard.codex_waker.clone()
-        };
-        if let Some(waker) = codex_waker {
-            let _ = waker.wake();
-        }
-    }
-
-    pub(crate) fn wake_codex_poller(&self) {
-        let codex_waker = {
-            let (lock, cvar) = &*self.live_session_source;
-            let mut guard = lock.lock().unwrap();
-            guard.codex_generation = guard.codex_generation.wrapping_add(1);
-            cvar.notify_all();
-            guard.codex_waker.clone()
-        };
-        if let Some(waker) = codex_waker {
-            let _ = waker.wake();
-        }
-    }
-
     pub fn start_antigravity_live_poller(&self) {
         if self.config.isolated {
             return;
@@ -612,7 +423,7 @@ impl LiveCatalogEmitter {
     pub(super) fn publish(
         &mut self,
         tx: &RuntimeInbox,
-        beats: &session_navigation::LiveHeartbeats,
+        beats: &state::sessions::LiveHeartbeats,
         source: LiveSessionSource,
         epoch: u64,
         catalog: Option<NavigationCatalog>,
@@ -1961,7 +1772,7 @@ mod typed_trajectories {
                             {
                                 had_field = true;
                                 workspaces.insert(
-                                    super::session_navigation::normalize_workspace_path(raw)?,
+                                    crate::store::state::sessions::normalize_workspace_path(raw)?,
                                 );
                             }
                             if !had_field {
@@ -1978,8 +1789,9 @@ mod typed_trajectories {
                     FieldList::Valid(uris) => {
                         for uri in uris {
                             let raw = uri.0.as_deref()?;
-                            workspaces
-                                .insert(super::session_navigation::normalize_workspace_path(raw)?);
+                            workspaces.insert(
+                                crate::store::state::sessions::normalize_workspace_path(raw)?,
+                            );
                         }
                     }
                 }
@@ -3522,7 +3334,7 @@ mod liveness_tests {
     #[test]
     fn keepalive_counter_only_counts_antigravity_republishes() {
         let tx = RuntimeInbox::default();
-        let beats = session_navigation::LiveHeartbeats::new(Instant::now());
+        let beats = state::sessions::LiveHeartbeats::new(Instant::now());
         let count = || mi_macos::perf::snapshot_counters().ag_keepalive_emits;
         for (source, expected) in [
             (LiveSessionSource::Codex, 0),
@@ -4281,7 +4093,7 @@ mod liveness_tests {
         let mut tracker = AntigravityLivenessTracker::new();
         let mut emitter = LiveCatalogEmitter::default();
         let tx = RuntimeInbox::default();
-        let beats = session_navigation::LiveHeartbeats::new(Instant::now());
+        let beats = state::sessions::LiveHeartbeats::new(Instant::now());
         let t0 = Instant::now();
         let now_ms = 1_700_000_000_000u64;
         let mut total_emitted = 0usize;
@@ -4777,4 +4589,54 @@ mod liveness_tests {
             Some("wm-keep")
         );
     }
+}
+pub(super) fn parse_iso8601_utc_ms(raw: &str) -> u64 {
+    let trimmed = raw.trim().strip_suffix('Z').unwrap_or(raw.trim());
+    let Some((date_part, time_part)) = trimmed.split_once('T') else {
+        return 0;
+    };
+    let mut date_it = date_part.split('-');
+    let (Some(y_s), Some(m_s), Some(d_s)) = (date_it.next(), date_it.next(), date_it.next()) else {
+        return 0;
+    };
+    let (Ok(mut y), Ok(m), Ok(d)) = (y_s.parse::<i64>(), m_s.parse::<i64>(), d_s.parse::<i64>())
+    else {
+        return 0;
+    };
+    let (hms_part, frac_part) = time_part.split_once('.').unwrap_or((time_part, ""));
+    let mut hms_it = hms_part.split(':');
+    let (Some(hh_s), Some(mm_s), Some(ss_s)) = (hms_it.next(), hms_it.next(), hms_it.next()) else {
+        return 0;
+    };
+    let (Ok(hh), Ok(mm), Ok(ss)) = (
+        hh_s.parse::<u64>(),
+        mm_s.parse::<u64>(),
+        ss_s.parse::<u64>(),
+    ) else {
+        return 0;
+    };
+    let mut frac_ms = 0u64;
+    for (idx, ch) in frac_part.chars().take(3).enumerate() {
+        if let Some(digit) = ch.to_digit(10) {
+            let weight = match idx {
+                0 => 100,
+                1 => 10,
+                _ => 1,
+            };
+            frac_ms += u64::from(digit) * weight;
+        }
+    }
+    if m <= 2 {
+        y -= 1;
+    }
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let mp = (if m > 2 { m - 3 } else { m + 9 }) as u64;
+    let doy = (153 * mp + 2) / 5 + (d as u64) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + (doe as i64) - 719468;
+    if days < 0 {
+        return 0;
+    }
+    (days as u64) * 86_400_000 + (hh * 3600 + mm * 60 + ss) * 1000 + frac_ms
 }

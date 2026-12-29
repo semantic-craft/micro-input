@@ -1,3 +1,5 @@
+mod document_file;
+mod schema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 

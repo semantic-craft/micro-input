@@ -1,4 +1,4 @@
-use super::lifecycle::connect;
+use super::connection::connect;
 use super::RoutingContext;
 use mi_model::direct_controls::{CONTROL_BINDINGS, DIRECT_CONTROLS};
 use mi_proto::lighting_candidate::OaiKeyStatusEntry;
@@ -97,16 +97,15 @@ async fn send_thstatus_bounded(
 
 async fn run_v070_bridge_command(
     session: &DeviceSession,
-    cmd: crate::store::v070_hardware_store::V070BridgeCommand,
+    cmd: crate::runtime::device::V070BridgeCommand,
     receiver: &UserCommandReceiver,
     observed_layer: &AtomicU8,
     v070_observed_profile_layer: &Mutex<Option<(u8, u8)>>,
-    v070_inbox: &Mutex<Option<crate::store::runtime_inbox::RuntimeInbox>>,
+    v070_inbox: &Mutex<Option<crate::runtime_inbox::RuntimeInbox>>,
     session_ok: &mut bool,
 ) {
     let seq = cmd.seq;
-    let result =
-        crate::store::v070_hardware_store::execute_v070_command_on_session(session, &cmd).await;
+    let result = crate::runtime::device::execute_v070_command_on_session(session, &cmd).await;
     if let Ok(ref bridge_outcome) = result {
         if record_v070_bridge_observation(
             bridge_outcome,
@@ -120,7 +119,7 @@ async fn run_v070_bridge_command(
         *session_ok = false;
     }
     if let Some(inbox) = v070_inbox.lock().unwrap().as_ref().cloned() {
-        let _ = inbox.send(crate::store::HardwareLoopEvent::V070CapabilityOutcome {
+        let _ = inbox.send(crate::runtime::HardwareLoopEvent::V070CapabilityOutcome {
             session_id: session.id,
             seq,
             result,
@@ -237,7 +236,7 @@ pub fn activation_to_input_event(
 fn forward_vendor_cheat_sheet_notification(
     received: &mi_session::ReceivedNotification,
     session_id: u64,
-    v070_inbox: &Mutex<Option<crate::store::runtime_inbox::RuntimeInbox>>,
+    v070_inbox: &Mutex<Option<crate::runtime_inbox::RuntimeInbox>>,
 ) {
     let kind = match received.notification {
         mi_proto::HostNotification::CheatSheetShow(_) => crate::CheatSheetNotificationKind::Show,
@@ -248,7 +247,7 @@ fn forward_vendor_cheat_sheet_notification(
         _ => return,
     };
     if let Some(inbox) = v070_inbox.lock().unwrap().as_ref().cloned() {
-        let _ = inbox.send(crate::store::HardwareLoopEvent::CheatSheetNotification {
+        let _ = inbox.send(crate::runtime::HardwareLoopEvent::CheatSheetNotification {
             session_id,
             ingress_sequence: received.ingress_sequence,
             kind,
@@ -262,7 +261,7 @@ fn forward_v070_profile_layer_notification(
     receiver: &UserCommandReceiver,
     observed_layer: &AtomicU8,
     v070_observed_profile_layer: &Mutex<Option<(u8, u8)>>,
-    v070_inbox: &Mutex<Option<crate::store::runtime_inbox::RuntimeInbox>>,
+    v070_inbox: &Mutex<Option<crate::runtime_inbox::RuntimeInbox>>,
 ) {
     if let mi_proto::HostNotification::ProfileLayer(ref raw) = received.notification {
         if let Some((profile_index, layer_index)) =
@@ -275,7 +274,7 @@ fn forward_v070_profile_layer_notification(
             }
             *v070_observed_profile_layer.lock().unwrap() = Some((profile_index, layer_index));
             if let Some(inbox) = v070_inbox.lock().unwrap().as_ref().cloned() {
-                let _ = inbox.send(crate::store::HardwareLoopEvent::V070ProfileLayerChanged {
+                let _ = inbox.send(crate::runtime::HardwareLoopEvent::V070ProfileLayerChanged {
                     session_id,
                     profile_index,
                     layer_index,
@@ -342,12 +341,9 @@ pub(crate) struct VendorBridge {
     pub(super) active_session: Arc<Mutex<Option<Arc<DeviceSession>>>>,
     pub(super) retired_session: Mutex<Option<Arc<DeviceSession>>>,
     pub(super) observed_layer: Arc<AtomicU8>,
-    pub(super) v070_cmd_tx: Arc<
-        Mutex<
-            Option<tokio::sync::mpsc::Sender<crate::store::v070_hardware_store::V070BridgeCommand>>,
-        >,
-    >,
-    pub(super) v070_inbox: Arc<Mutex<Option<crate::store::runtime_inbox::RuntimeInbox>>>,
+    pub(super) v070_cmd_tx:
+        Arc<Mutex<Option<tokio::sync::mpsc::Sender<crate::runtime::device::V070BridgeCommand>>>>,
+    pub(super) v070_inbox: Arc<Mutex<Option<crate::runtime_inbox::RuntimeInbox>>>,
     pub(super) v070_observed_profile_layer: Arc<Mutex<Option<(u8, u8)>>>,
     task: Option<tokio::task::JoinHandle<()>>,
 }
@@ -571,7 +567,7 @@ impl VendorBridge {
         let v070_inbox = Arc::clone(&self.v070_inbox);
         let v070_observed_profile_layer = Arc::clone(&self.v070_observed_profile_layer);
         let (v070_cmd_tx, mut v070_cmd_rx) =
-            tokio::sync::mpsc::channel::<crate::store::v070_hardware_store::V070BridgeCommand>(16);
+            tokio::sync::mpsc::channel::<crate::runtime::device::V070BridgeCommand>(16);
         *self.v070_cmd_tx.lock().unwrap() = Some(v070_cmd_tx);
         let v070_cmd_tx_slot = Arc::clone(&self.v070_cmd_tx);
         self.task = Some(runtime.spawn(async move {
@@ -586,7 +582,7 @@ impl VendorBridge {
             let mut pressed_mask: u64 = 0;
             let mut rotated_from_live = false;
             let mut last_v070_snapshot_session: Option<u64> = None;
-            let mut pending_v070_cmd: Option<crate::store::v070_hardware_store::V070BridgeCommand> =
+            let mut pending_v070_cmd: Option<crate::runtime::device::V070BridgeCommand> =
                 None;
             while !*stop_rx.borrow() {
                 if current_session.is_none() {
@@ -673,7 +669,7 @@ impl VendorBridge {
                     let snap_inbox = Arc::clone(&v070_inbox);
                     tokio::spawn(async move {
                         let outcome =
-                            crate::store::v070_hardware_store::fetch_v070_snapshot_on_session(
+                            crate::runtime::device::fetch_v070_snapshot_on_session(
                                 &snap_session,
                                 false,
                             )
@@ -691,7 +687,7 @@ impl VendorBridge {
                         }
                         if let Some(inbox) = snap_inbox.lock().unwrap().as_ref().cloned() {
                             let _ = inbox.send(
-                                crate::store::HardwareLoopEvent::V070CapabilityOutcome {
+                                crate::runtime::HardwareLoopEvent::V070CapabilityOutcome {
                                     session_id: snap_session.id,
                                     seq: 0,
                                     result: outcome,
@@ -884,7 +880,7 @@ impl VendorBridge {
                 *v070_cmd_tx_slot.lock().unwrap() = None;
                 if let Some(cmd) = pending_v070_cmd.take() {
                     if let Some(inbox) = v070_inbox.lock().unwrap().as_ref().cloned() {
-                        let _ = inbox.send(crate::store::HardwareLoopEvent::V070CapabilityOutcome {
+                        let _ = inbox.send(crate::runtime::HardwareLoopEvent::V070CapabilityOutcome {
                             session_id: session.id,
                             seq: cmd.seq,
                             result: Err("USB 会话已断开".into()),
@@ -893,7 +889,7 @@ impl VendorBridge {
                 }
                 while let Ok(cmd) = v070_cmd_rx.try_recv() {
                     if let Some(inbox) = v070_inbox.lock().unwrap().as_ref().cloned() {
-                        let _ = inbox.send(crate::store::HardwareLoopEvent::V070CapabilityOutcome {
+                        let _ = inbox.send(crate::runtime::HardwareLoopEvent::V070CapabilityOutcome {
                             session_id: session.id,
                             seq: cmd.seq,
                             result: Err("USB 会话已断开".into()),

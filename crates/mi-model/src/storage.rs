@@ -2,16 +2,14 @@ pub mod routing;
 use crate::board_layers::{
     BoardLayer, BoardLayerPlan, BoardLayerRoute, BoardPreviewSelection, LegacyThreeBindings,
 };
+pub(crate) use crate::document_file::{read, Lock, LIMIT, NOT_REGULAR, TOO_LARGE};
 use crate::draft::Draft;
 use std::os::unix::fs::OpenOptionsExt;
 use std::{
     fs::{self, OpenOptions},
-    io::{Read, Write},
+    io::Write,
     path::PathBuf,
 };
-const LIMIT: u64 = 4 * 1024 * 1024;
-const NOT_REGULAR: &str = "本地文档不是常规文件；原文件保留";
-const TOO_LARGE: &str = "本地文档超过 4 MiB；原文件保留";
 const CORRUPT_POINTER: &str = "所选文档记录损坏；原文件保留";
 const INVALID_POINTER: &str = "所选文档路径无效";
 
@@ -21,33 +19,6 @@ enum OpenMode {
     Snapshot,
 }
 
-#[cfg(unix)]
-const O_NONBLOCK_FLAG: i32 = {
-    #[cfg(target_os = "macos")]
-    {
-        0x0004
-    }
-    #[cfg(target_os = "linux")]
-    {
-        0o4000
-    }
-};
-
-#[cfg(unix)]
-const O_NOFOLLOW_FLAG: i32 = {
-    #[cfg(target_os = "macos")]
-    {
-        0x0100
-    }
-    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
-    {
-        0o400000
-    }
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    {
-        0o100000
-    }
-};
 #[derive(Default)]
 pub struct DocumentStore {
     pub draft: Draft,
@@ -62,29 +33,6 @@ pub struct DocumentStore {
     recovery_preview: Option<recovery::InspectedRecovery>,
     agent_preview: Option<agent::Pending>,
     apply_preview: Option<crate::apply::Pending>,
-}
-pub(crate) fn read(path: &std::path::Path) -> Result<Option<Vec<u8>>, String> {
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    options.custom_flags(O_NOFOLLOW_FLAG | O_NONBLOCK_FLAG);
-    let f = match options.open(path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.to_string()),
-    };
-    let meta = f.metadata().map_err(|e| e.to_string())?;
-    if !meta.file_type().is_file() {
-        return Err(NOT_REGULAR.into());
-    }
-    let mut b = Vec::new();
-    f.take(LIMIT + 1)
-        .read_to_end(&mut b)
-        .map_err(|e| e.to_string())?;
-    if b.len() as u64 > LIMIT {
-        return Err(TOO_LARGE.into());
-    }
-    Ok(Some(b))
 }
 impl DocumentStore {
     pub fn editing_device(&self) -> bool {
@@ -1397,25 +1345,6 @@ impl HostPreferencesStore {
         Ok(true)
     }
 }
-pub(crate) struct Lock(PathBuf);
-impl Lock {
-    pub(crate) fn acquire(path: PathBuf) -> Result<Self, String> {
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        options.mode(0o600).custom_flags(O_NOFOLLOW_FLAG);
-        options
-            .open(&path)
-            .map_err(|_| "文档正在保存或上次保存中断；请检查 .lock 文件")?;
-        Ok(Self(path))
-    }
-}
-impl Drop for Lock {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
-}
-
 mod recovery;
 pub use recovery::RecoveryPreview;
 

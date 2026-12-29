@@ -1042,7 +1042,7 @@ fn key_event(key: u16, modifiers: &[String], down: bool) -> Result<Owned, String
     unsafe {
         CGEventSetFlags(
             event.0.cast_mut(),
-            crate::executor::modifiers_to_cg_flags(modifiers),
+            crate::platform::modifiers_to_cg_flags(modifiers),
         )
     };
     Ok(event)
@@ -1137,7 +1137,7 @@ impl CursorControls {
             self.pending_submission = self.dictation.take();
             return Ok(());
         }
-        if crate::executor::find_pid_for_bundle_id(CURSOR_BUNDLE_ID) != Some(window.pid) {
+        if crate::platform::find_pid_for_bundle_id(CURSOR_BUNDLE_ID) != Some(window.pid) {
             return Err("unconfirmed:cursor_dictation_process_identity".into());
         }
         let idle = |snapshot: &CursorWindow| {

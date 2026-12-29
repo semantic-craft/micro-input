@@ -1,7 +1,13 @@
+mod lighting;
+mod references;
 use crate::{
-    draft::{binding_key, Action, LegacyDocumentV1},
+    schema::{
+        actions::Action,
+        legacy::{binding_key, LegacyDocumentV1},
+    },
     *,
 };
+pub use references::{parent_references, validate_references, MacroReference};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -66,31 +72,25 @@ fn exact_order(order: &[String], keys: impl Iterator<Item = String>) -> bool {
 }
 impl LocalDocumentV2 {
     pub fn from_legacy(legacy: &LegacyDocumentV1, digest: Option<String>) -> Result<Self, String> {
-        let config = &legacy.config;
+        let (config, edits) = legacy.migration_inputs();
         let mut doc = Self::from_config(config, None, "legacy-local")?;
         doc.revision = legacy.revision;
         doc.origin["legacy_revision"] = json!(legacy.revision);
         doc.origin["legacy_document_sha256"] = json!(digest);
-        for (pi, p) in config.profiles.iter().enumerate() {
-            let pid = doc.editable.graph.profile_order[pi].clone();
-            for (li, l) in p.layers.iter().enumerate() {
-                let lid = doc.editable.graph.profiles[&pid].layer_order[li].clone();
-                let layer = doc.editable.graph.layers.get_mut(&lid).unwrap();
-                for (slot, bid) in layer.control_order.clone().iter().enumerate() {
-                    let key = binding_key(&p.id, &l.id, slot as u32);
-                    if let Some(action) = legacy.edits.get(&key) {
-                        let aid = new_id();
-                        doc.editable
-                            .graph
-                            .actions
-                            .insert(aid.clone(), action.clone());
-                        layer.controls.get_mut(bid).unwrap().action_id = Some(aid.clone());
-                        doc.editable
-                            .source_refs
-                            .insert(aid, json!({"kind":"legacy-edit","binding_key":key}));
-                    }
-                }
-            }
+        for (pi, li, slot, key, action) in edits {
+            let pid = &doc.editable.graph.profile_order[pi];
+            let lid = &doc.editable.graph.profiles[pid].layer_order[li];
+            let layer = doc.editable.graph.layers.get_mut(lid).unwrap();
+            let bid = &layer.control_order[slot];
+            let aid = new_id();
+            doc.editable
+                .graph
+                .actions
+                .insert(aid.clone(), action.clone());
+            layer.controls.get_mut(bid).unwrap().action_id = Some(aid.clone());
+            doc.editable
+                .source_refs
+                .insert(aid, json!({"kind":"legacy-edit","binding_key":key}));
         }
         doc.validate()?;
         Ok(doc)
@@ -228,7 +228,7 @@ impl LocalDocumentV2 {
         for id in g.actions.keys() {
             add(id)?;
         }
-        crate::multi::validate_references(g)?;
+        validate_references(g)?;
         if self
             .editable
             .source_refs
@@ -450,7 +450,8 @@ impl LocalDocumentV2 {
         if let Some(settings) = &mut layer.control_settings {
             if let Some(aid) = settings.encoder_hold_action_id.clone() {
                 let is_shared = self.editable.graph.actions.get(&aid).is_some_and(|a| {
-                    crate::macro_library::is_local_macro(a) || crate::multi::is_local_multi(a)
+                    crate::schema::actions::is_local_macro(a)
+                        || crate::schema::actions::is_local_multi(a)
                 });
                 if !is_shared {
                     let mapped = if let Some(id) = action_map.get(&aid) {
@@ -662,7 +663,7 @@ impl LocalDocumentV2 {
             })
             .collect();
         for a in self.editable.graph.actions.values() {
-            if let Some(m) = crate::multi::local_multi(a) {
+            if let Some(m) = crate::schema::actions::local_multi(a) {
                 for (_, r) in m.branches() {
                     if let Some(r) = r {
                         used.insert(r.id().to_owned());
@@ -672,8 +673,8 @@ impl LocalDocumentV2 {
         }
         self.editable.graph.actions.retain(|id, a| {
             used.contains(id)
-                || crate::macro_library::is_local_macro(a)
-                || crate::multi::is_local_multi(a)
+                || crate::schema::actions::is_local_macro(a)
+                || crate::schema::actions::is_local_multi(a)
         });
         let valid: BTreeSet<_> = self
             .editable
@@ -694,8 +695,7 @@ impl LocalDocumentV2 {
         self.editable.source_refs.retain(|id, _| valid.contains(id));
     }
     pub fn view(&self) -> Result<(DeviceConfig, BTreeMap<String, Action>), String> {
-        let mut config: DeviceConfig =
-            crate::comparison::base_config(self).map_err(|_| "来源配置不能显示")?;
+        let mut config: DeviceConfig = self.base_config().map_err(|_| "来源配置不能显示")?;
         let source = config.clone();
         if self.baseline.is_some()
             || self.origin["local_recovery"].is_object()
@@ -805,12 +805,12 @@ impl LocalDocumentV2 {
         Ok((config, edits))
     }
     pub fn structure_changes(&self) -> Vec<String> {
-        let Ok(source) = crate::comparison::base_config(self) else {
+        let Ok(source) = self.base_config() else {
             return vec![];
         };
         let mut changes = vec![];
         for (id, action) in &self.editable.graph.actions {
-            if crate::macro_library::is_local_macro(action) {
+            if crate::schema::actions::is_local_macro(action) {
                 let count = self
                     .editable
                     .graph
@@ -954,4 +954,17 @@ fn move_item(order: &mut Vec<String>, id: &str, index: usize) -> Result<(), Stri
     let value = order.remove(from);
     order.insert(index, value);
     Ok(())
+}
+
+impl LocalDocumentV2 {
+    pub(crate) fn base_config(&self) -> Result<DeviceConfig, String> {
+        serde_json::from_value(
+            self.baseline
+                .as_ref()
+                .and_then(|b| b.get("comparison_config"))
+                .unwrap_or(&self.origin["config"])
+                .clone(),
+        )
+        .map_err(|_| "基线配置不能显示".into())
+    }
 }

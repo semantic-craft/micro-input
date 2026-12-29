@@ -1,3 +1,5 @@
+mod localization;
+pub use localization::{localize_apply_modal, localize_comparison_modal};
 use mi_model::{
     comparison::Choice as ComparisonChoice,
     lighting::{Effect as LightingEffect, Zone as LightingZone},

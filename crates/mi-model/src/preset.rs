@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const LIMIT: usize = 4 * 1024 * 1024;
+pub use crate::schema::LIMIT;
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Preset {
@@ -721,7 +721,7 @@ fn legacy_agent_specs() -> Vec<AgentProfileSpec> {
     ]
 }
 
-pub const LOCAL_CODEX_PROFILE_NAME: &str = "Codex · Micro Input";
+pub use crate::host_router::LOCAL_CODEX_PROFILE_NAME;
 pub const CODEX_STARTER_VERSION_COPY_DEEPLINK_SLOT7: u64 = 1;
 pub const ANTIGRAVITY_STARTER_VERSION_COPY_CID_SLOT7: u64 = 2;
 pub const ANTIGRAVITY_STARTER_VERSION_SIDEBAR_GROUPING_JOYSTICK: u64 = 3;

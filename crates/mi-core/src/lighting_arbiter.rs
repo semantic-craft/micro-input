@@ -27,41 +27,7 @@ const SIX_LAYER_SESSION_KEYS: [&str; 18] = [
     "AG12", "AG13", "AG14", "AG15", "AG16", "AG17",
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FourAppAgentPhase {
-    Idle,
-    Thinking,
-    AwaitingInput,
-    Completed,
-    Error,
-    BackgroundActive,
-}
-
-impl FourAppAgentPhase {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Idle => "空闲/就绪",
-            Self::Thinking => "生成中/思考中",
-            Self::AwaitingInput => "待输入/待审批",
-            Self::Completed => "会话已完成",
-            Self::Error => "异常/失败",
-            Self::BackgroundActive => "后台任务运行中",
-        }
-    }
-
-    pub fn symbol(self) -> &'static str {
-        match self {
-            Self::Idle => "checkmark.circle",
-            Self::Thinking => "ellipsis.circle",
-            Self::AwaitingInput => "exclamationmark.circle",
-            Self::Completed => "sparkles",
-            Self::Error => "xmark.octagon",
-            Self::BackgroundActive => "arrow.triangle.2.circlepath",
-        }
-    }
-}
-
+pub use crate::session_strip::{FourAppAgentPhase, FourAppSlotSnapshot};
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DualZoneLightingFeedback {
     pub backlight_color: String,
@@ -80,15 +46,6 @@ pub struct PerKeyLightingFeedback {
     pub color: String,
     pub phase: FourAppAgentPhase,
     pub label: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FourAppSlotSnapshot {
-    pub app: String,
-    pub title: String,
-    pub status: String,
-    pub place: Option<NavigationPlace>,
-    pub watermark: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

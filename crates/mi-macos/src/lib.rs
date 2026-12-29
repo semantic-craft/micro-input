@@ -8,8 +8,10 @@ pub mod executor;
 pub mod instance_lock;
 pub mod managed_controls;
 pub mod native_ax;
+mod navigation;
 pub mod passive_panel;
 pub mod perf;
+mod platform;
 pub mod private_fs;
 #[cfg(target_os = "macos")]
 pub(crate) mod rex;

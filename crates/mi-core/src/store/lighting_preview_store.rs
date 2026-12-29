@@ -1,33 +1,10 @@
 use super::*;
-use crate::six_layer_runtime::VendorBridgePreviewLease;
+
 use std::{future::Future, pin::Pin};
 
-const LIGHTING_PREVIEW_BLOCKING_STOP_TIMEOUT: Duration = Duration::from_millis(1500);
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum LightingPreviewPhase {
-    Starting,
-    Active,
-    Stopped,
-    Unknown(String),
-}
-
-pub type LightingPreviewEndFuture =
-    Pin<Box<dyn Future<Output = LightingPreviewPhase> + Send + 'static>>;
+pub use crate::runtime::{LightingPreviewEndFuture, LightingPreviewHandle, LightingPreviewPhase};
 pub type LightingPreviewBeginFuture =
     Pin<Box<dyn Future<Output = Result<Box<dyn LightingPreviewHandle>, String>> + Send + 'static>>;
-
-pub trait LightingPreviewHandle: Send + Sync + std::fmt::Debug {
-    fn update(
-        &self,
-        zone: mi_model::lighting::Zone,
-        edit: mi_model::lighting::Edit,
-    ) -> Result<(), String>;
-    fn replace(&self, lights: mi_model::lighting::Lighting) -> Result<(), String>;
-    fn phase(&self) -> LightingPreviewPhase;
-    fn end_future(&self) -> LightingPreviewEndFuture;
-    fn detach_on_drop(&self);
-}
 
 pub trait LightingPreviewStarter: Send + Sync {
     fn requires_verified_session(&self) -> bool {
@@ -142,48 +119,7 @@ impl LightingPreviewStarter for NativeLightingPreviewStarter {
     }
 }
 
-#[derive(Default)]
-pub(crate) enum LightingPreviewState {
-    #[default]
-    Idle,
-    Starting {
-        generation: u64,
-        profile_id: String,
-        layer_id: String,
-        abort_handle: tokio::task::AbortHandle,
-        lease: Option<VendorBridgePreviewLease>,
-        latest_lights: Lighting,
-        lights_dirty: bool,
-    },
-    Active {
-        generation: u64,
-        profile_id: String,
-        layer_id: String,
-        handle: Box<dyn LightingPreviewHandle>,
-        lease: Option<VendorBridgePreviewLease>,
-        deadline: Instant,
-    },
-    Stopping {
-        layer_id: String,
-        generation: u64,
-        join_handle: tokio::task::JoinHandle<()>,
-    },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LightingPreviewStopReason {
-    UserRequested,
-    Expired,
-    ModalClosed,
-    ContextChanged,
-    LayerProtected,
-    LightingRemoved,
-    DeviceDisconnected,
-    ExclusiveDeviceTransition,
-    SystemSleep,
-    SystemTerminate,
-}
-
+pub(crate) use super::state::preview::{LightingPreviewState, LightingPreviewStopReason};
 pub(crate) fn validate_lighting_for_preview(lights: &Lighting) -> Result<(), String> {
     let params: mi_proto::lighting_candidate::LightingPreviewCandidate =
         serde_json::from_value(serde_json::to_value(lights).map_err(|e| e.to_string())?)
@@ -242,16 +178,18 @@ fn normalize_preview_unknown_error(raw: &str) -> String {
 }
 
 impl WorkbenchStore {
-    pub(crate) fn is_lighting_preview_busy(&self) -> bool {
-        !matches!(self.lighting_preview_state, LightingPreviewState::Idle)
-    }
-
-    pub(super) fn preview_layer_id(&self) -> Option<&str> {
-        match &self.lighting_preview_state {
-            LightingPreviewState::Starting { layer_id, .. }
-            | LightingPreviewState::Active { layer_id, .. }
-            | LightingPreviewState::Stopping { layer_id, .. } => Some(layer_id),
-            LightingPreviewState::Idle => None,
+    pub(super) fn sync_modal_for_layer_protection(&mut self) {
+        if self.is_selected_layer_protected() {
+            if self
+                .active_modal
+                .as_ref()
+                .is_some_and(EditorModalProjection::is_mutating_layer_editor)
+            {
+                self.active_modal = None;
+            }
+            self.shortcut_recorder.is_recording = false;
+            self.end_lighting_preview(LightingPreviewStopReason::LayerProtected);
+            self.lighting_arbiter.settings_mut().manual_preview_phase = None;
         }
     }
 
@@ -267,28 +205,6 @@ impl WorkbenchStore {
                 .contains_key(lid)
         }) {
             self.end_lighting_preview(LightingPreviewStopReason::LightingRemoved);
-        }
-    }
-
-    fn refresh_preview_modal(&mut self, layer_id: &str, error: Option<String>) {
-        if self.selected_layer_id() == Some(layer_id) {
-            self.refresh_open_lighting_modal(error);
-        }
-    }
-
-    fn refresh_open_lighting_modal(&mut self, validation_error: Option<String>) {
-        if matches!(
-            self.active_modal,
-            Some(EditorModalProjection::LightingEditor(_))
-        ) {
-            match self.build_lighting_modal_projection(validation_error) {
-                Ok(proj) => {
-                    self.active_modal = Some(EditorModalProjection::LightingEditor(proj));
-                }
-                Err(_) => {
-                    self.active_modal = None;
-                }
-            }
         }
     }
 
@@ -532,35 +448,6 @@ impl WorkbenchStore {
         }
     }
 
-    fn apply_preview_stop_copy(&mut self, reason: LightingPreviewStopReason, layer_id: &str) {
-        match reason {
-            LightingPreviewStopReason::UserRequested
-            | LightingPreviewStopReason::LightingRemoved => {
-                self.status_message = "硬件灯光预览已停止（未自动恢复设备运行态灯效）".to_string();
-                self.refresh_preview_modal(layer_id, None);
-            }
-            LightingPreviewStopReason::Expired => {
-                self.status_message =
-                    "30 秒硬件灯光预览已自动停止（未自动恢复设备运行态灯效）".to_string();
-                self.refresh_preview_modal(layer_id, None);
-            }
-            LightingPreviewStopReason::DeviceDisconnected => {
-                self.refresh_preview_modal(
-                    layer_id,
-                    Some("设备连接已断开，灯光预览已停止（未自动恢复原灯效）".to_string()),
-                );
-            }
-            LightingPreviewStopReason::ModalClosed
-            | LightingPreviewStopReason::ContextChanged
-            | LightingPreviewStopReason::LayerProtected
-            | LightingPreviewStopReason::ExclusiveDeviceTransition
-            | LightingPreviewStopReason::SystemSleep
-            | LightingPreviewStopReason::SystemTerminate => {
-                self.refresh_preview_modal(layer_id, None);
-            }
-        }
-    }
-
     fn should_resume_background_leds_after_stop(&self, reason: LightingPreviewStopReason) -> bool {
         self.system_lifecycle == SystemLifecycle::Awake
             && matches!(
@@ -571,93 +458,6 @@ impl WorkbenchStore {
                     | LightingPreviewStopReason::ContextChanged
                     | LightingPreviewStopReason::LightingRemoved
             )
-    }
-
-    fn block_on_preview_teardown(&self, fut: impl Future<Output = ()> + Send + 'static) {
-        if tokio::runtime::Handle::try_current().is_ok() {
-            let rt = Arc::clone(&self.tokio_runtime);
-            let _ = std::thread::spawn(move || rt.block_on(fut)).join();
-        } else {
-            self.tokio_runtime.block_on(fut);
-        }
-    }
-
-    pub(crate) fn end_lighting_preview_blocking(&mut self, reason: LightingPreviewStopReason) {
-        let target = self.preview_layer_id().map(str::to_owned);
-        let state = std::mem::replace(&mut self.lighting_preview_state, LightingPreviewState::Idle);
-
-        match state {
-            LightingPreviewState::Idle => {}
-            LightingPreviewState::Starting {
-                abort_handle,
-                lease,
-                ..
-            } => {
-                abort_handle.abort();
-                drop(lease);
-            }
-            LightingPreviewState::Active { handle, lease, .. } => {
-                let fut = async move {
-                    let _ = tokio::time::timeout(
-                        LIGHTING_PREVIEW_BLOCKING_STOP_TIMEOUT,
-                        handle.end_future(),
-                    )
-                    .await;
-                    handle.detach_on_drop();
-                    drop(handle);
-                    drop(lease);
-                };
-                self.block_on_preview_teardown(fut);
-            }
-            LightingPreviewState::Stopping {
-                mut join_handle, ..
-            } => {
-                let fut = async move {
-                    let abort = join_handle.abort_handle();
-                    if tokio::time::timeout(
-                        LIGHTING_PREVIEW_BLOCKING_STOP_TIMEOUT,
-                        &mut join_handle,
-                    )
-                    .await
-                    .is_err()
-                    {
-                        abort.abort();
-                        let _ = tokio::time::timeout(Duration::from_millis(50), join_handle).await;
-                    }
-                };
-                self.block_on_preview_teardown(fut);
-            }
-        }
-        self.lighting_preview_active = false;
-        self.lighting_preview_remaining_secs = 0;
-        if let Some(lid) = target {
-            self.apply_preview_stop_copy(reason, &lid);
-        }
-    }
-
-    pub(crate) fn detach_lighting_preview_on_drop(&mut self) {
-        let state = std::mem::replace(&mut self.lighting_preview_state, LightingPreviewState::Idle);
-        match state {
-            LightingPreviewState::Idle => {}
-            LightingPreviewState::Starting {
-                abort_handle,
-                lease,
-                ..
-            } => {
-                abort_handle.abort();
-                drop(lease);
-            }
-            LightingPreviewState::Active { handle, lease, .. } => {
-                handle.detach_on_drop();
-                drop(handle);
-                drop(lease);
-            }
-            LightingPreviewState::Stopping { join_handle, .. } => {
-                join_handle.abort();
-            }
-        }
-        self.lighting_preview_active = false;
-        self.lighting_preview_remaining_secs = 0;
     }
 
     fn teardown_active_preview_on_unknown(&mut self, detail: String) -> String {

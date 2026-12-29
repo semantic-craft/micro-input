@@ -1,21 +1,8 @@
+mod canvas;
+use super::projection::*;
 use super::*;
 
 impl WorkbenchStore {
-    pub(super) fn sync_modal_for_layer_protection(&mut self) {
-        if self.is_selected_layer_protected() {
-            if self
-                .active_modal
-                .as_ref()
-                .is_some_and(EditorModalProjection::is_mutating_layer_editor)
-            {
-                self.active_modal = None;
-            }
-            self.shortcut_recorder.is_recording = false;
-            self.end_lighting_preview(LightingPreviewStopReason::LayerProtected);
-            self.lighting_arbiter.settings_mut().manual_preview_phase = None;
-        }
-    }
-
     fn current_selected_slot(&self) -> u32 {
         self.projection_inputs().current_selected_slot()
     }
@@ -498,7 +485,7 @@ impl WorkbenchStore {
             )));
         }
         self.document_store.ensure_writable()?;
-        Self::validate_document_name(name)?;
+        validate_document_name(name)?;
         let mut created = String::new();
         self.document_store
             .update(|draft| {
@@ -521,7 +508,7 @@ impl WorkbenchStore {
         name: &str,
     ) -> Result<(), WorkbenchError> {
         self.ensure_editable_target(pid, lid)?;
-        Self::validate_document_name(name)?;
+        validate_document_name(name)?;
         self.document_store
             .update(|draft| draft.rename_layer(lid, name))
             .map_err(WorkbenchError::Storage)?;
@@ -545,7 +532,7 @@ impl WorkbenchStore {
         } else {
             name.to_owned()
         };
-        Self::validate_document_name(&name)?;
+        validate_document_name(&name)?;
         let mut created = String::new();
         self.document_store
             .update(|draft| {
@@ -1468,56 +1455,6 @@ impl WorkbenchStore {
         }
     }
 
-    pub(super) fn build_lighting_modal_projection(
-        &self,
-        validation_error: Option<String>,
-    ) -> Result<LightingEditorModalProjection, WorkbenchError> {
-        let (pid, lid) = self.require_selected_profile_and_layer()?;
-        let doc = &self.document_store.draft.document;
-        let layer_name = doc
-            .editable
-            .graph
-            .layers
-            .get(&lid)
-            .map(|l| l.name.clone())
-            .unwrap_or_else(|| "默认层".to_string());
-        let lighting_opt = doc.lighting(&lid).ok();
-        let has_lighting = lighting_opt.is_some();
-        let backlight = lighting_opt.as_ref().map(|l| {
-            build_zone_projection(
-                LightingZone::Backlight,
-                "按键背光 (Backlight)",
-                &l.backlight,
-            )
-        });
-        let underglow = lighting_opt.as_ref().map(|l| {
-            build_zone_projection(
-                LightingZone::Underglow,
-                "底灯环绕 (Underglow)",
-                &l.underglow,
-            )
-        });
-        let preview_active =
-            self.lighting_preview_active && self.preview_layer_id() == Some(lid.as_str());
-        Ok(LightingEditorModalProjection {
-            profile_id: pid,
-            layer_id: lid.clone(),
-            layer_name,
-            apply_to_all_layers: self.lighting_apply_to_all_layers,
-            can_add_lighting: !doc.is_protected_oai_layer(&lid) && !has_lighting,
-            has_lighting,
-            backlight,
-            underglow,
-            preview_active,
-            preview_remaining_secs: if preview_active {
-                self.lighting_preview_remaining_secs
-            } else {
-                0
-            },
-            validation_error,
-        })
-    }
-
     fn build_multi_modal_projection(
         &self,
         multi_id: Option<String>,
@@ -1718,43 +1655,6 @@ impl WorkbenchStore {
     }
 }
 
-fn matches_logical_slot(logical_control: &str, slot: u32) -> bool {
-    logical_control
-        .strip_prefix("logical-")
-        .and_then(|s| s.parse::<u32>().ok())
-        == Some(slot)
-}
-
-pub(super) fn resolve_slot_graph_action_id(layer: Option<&LayerNode>, slot: u32) -> Option<String> {
-    let layer = layer?;
-    layer
-        .controls
-        .values()
-        .find(|b| matches_logical_slot(&b.logical_control, slot))
-        .and_then(|b| b.action_id.clone())
-}
-
-pub(crate) fn format_macro_references(
-    refs: &[mi_model::macro_library::MacroReference],
-    locale: mi_model::ResolvedLocale,
-) -> String {
-    if refs.is_empty() {
-        return locale.select("未绑定", "Unbound").to_string();
-    }
-    let sep = locale.select("、", ", ");
-    refs.iter()
-        .map(|r| {
-            format!(
-                "{} / {} · {}",
-                mi_model::i18n::localize_profile_name(&r.profile_name, locale),
-                mi_model::i18n::localize_layer_name(&r.layer_name, locale),
-                r.logical_control
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(sep)
-}
-
 fn is_supported_macro_key(key: &str) -> bool {
     let trimmed = key.trim();
     !trimmed.is_empty() && trimmed.len() <= 256
@@ -1863,59 +1763,6 @@ fn ensure_layer_has_base_lighting(
     Ok(())
 }
 
-fn build_zone_projection(
-    zone: LightingZone,
-    zone_title: &str,
-    raw: &Value,
-) -> LightingZoneProjection {
-    let effect: Option<LightingEffect> = raw
-        .get("effect")
-        .and_then(|v| serde_json::from_value(v.clone()).ok());
-    let brightness_percent = raw
-        .get("brightness")
-        .and_then(|v| v.as_f64())
-        .map(|f| (f.clamp(0.0, 1.0) * 100.0).round() as u8)
-        .unwrap_or(100);
-    let speed_percent = raw
-        .get("speed")
-        .and_then(|v| v.as_f64())
-        .map(|f| (f.clamp(0.0, 1.0) * 100.0).round() as u8)
-        .unwrap_or(50);
-    let magic_percent = raw
-        .get("magic")
-        .and_then(|v| v.as_f64())
-        .map(|f| (f.clamp(0.0, 1.0) * 100.0).round() as u8)
-        .unwrap_or(50);
-    let color_u32 = raw
-        .get("color")
-        .and_then(|v| v.as_u64())
-        .map(|n| (n as u32) & 0x00FF_FFFF)
-        .unwrap_or(0x00FF_FFFF);
-    let color_hex = format!("#{color_u32:06X}");
-    let (can_edit_color, can_edit_brightness, can_edit_speed, can_edit_magic) = match effect {
-        Some(LightingEffect::Off) => (false, false, false, false),
-        Some(LightingEffect::Solid) => (true, true, false, false),
-        Some(LightingEffect::Gradient) => (true, true, false, true),
-        Some(LightingEffect::Snake) => (true, true, true, false),
-        Some(LightingEffect::Rainbow) => (false, true, true, true),
-        Some(LightingEffect::Breath) => (true, true, true, true),
-        None => (false, false, false, false),
-    };
-    LightingZoneProjection {
-        zone,
-        zone_title: zone_title.to_string(),
-        effect,
-        brightness_percent,
-        speed_percent,
-        magic_percent,
-        color_hex,
-        can_edit_color,
-        can_edit_brightness,
-        can_edit_speed,
-        can_edit_magic,
-    }
-}
-
 fn parse_hex_color(input: &str) -> Result<u32, String> {
     let trimmed = input.trim();
     let hex = trimmed.strip_prefix('#').unwrap_or(trimmed);
@@ -2007,227 +1854,5 @@ fn build_apply_modal_projection(
         candidate_operation_id: None,
         unavailable_reason: preview.unavailable_reason.clone(),
         error_message: None,
-    }
-}
-
-pub(super) fn resolve_slot_action_info<'a>(
-    doc: &'a LocalDocumentV2,
-    layer: Option<&'a LayerNode>,
-    slot: u32,
-) -> (String, Option<&'a Action>) {
-    let Some(layer) = layer else {
-        return ("未绑定".to_string(), None);
-    };
-    let Some(binding) = layer
-        .controls
-        .values()
-        .find(|b| matches_logical_slot(&b.logical_control, slot))
-    else {
-        return ("未绑定".to_string(), None);
-    };
-    if let Some(aid) = &binding.action_id {
-        if let Some(action) = doc.editable.graph.actions.get(aid) {
-            return (action.name.clone(), Some(action));
-        }
-    }
-    if let Some(raw_token) = binding.original.as_str() {
-        if raw_token != "Empty" && !raw_token.is_empty() {
-            return (raw_token.to_string(), None);
-        }
-    }
-    ("未绑定".to_string(), None)
-}
-
-pub(super) fn resolve_merged_bottom_slot(doc: &LocalDocumentV2, layer: Option<&LayerNode>) -> u32 {
-    let (_, act10) = resolve_slot_action_info(doc, layer, 10);
-    let (_, act11) = resolve_slot_action_info(doc, layer, 11);
-    let cmd10 = act10.and_then(|a| a.payload.get("command").and_then(|v| v.as_str()));
-    let cmd11 = act11.and_then(|a| a.payload.get("command").and_then(|v| v.as_str()));
-    if matches!(cmd10, Some("focus-input" | "new-conversation-in-project"))
-        && matches!(cmd11, Some("push-to-talk" | "dictation"))
-    {
-        return 11;
-    }
-    if act10.is_some() {
-        return 10;
-    }
-    if act11.is_some() {
-        return 11;
-    }
-    10
-}
-
-pub(super) fn resolve_silkscreen_icon(slot: u32, action: Option<&Action>) -> String {
-    let Some(a) = action else {
-        return "□".to_string();
-    };
-    let cmd = a.payload.get("command").and_then(|v| v.as_str());
-    if a.id == "agent-subagent"
-        || a.id.contains("subagent")
-        || matches!(cmd, Some("subagent" | "subagent-open"))
-    {
-        return "⑃".to_string();
-    }
-    if a.id.starts_with("host-mouse-click") || cmd.is_some_and(|c| c.starts_with("mouse-click:")) {
-        return "🖱".to_string();
-    }
-    if a.id == "ag-live-voice" || a.id == "desktop-live-voice" || cmd == Some("live-voice") {
-        return "🎙".to_string();
-    }
-    if cmd == Some("new-conversation-in-project") {
-        return "＋".to_string();
-    }
-    if a.id.contains("dictation")
-        || a.id.contains("ptt")
-        || a.id == "apple-fn-key"
-        || cmd == Some("push-to-talk")
-    {
-        return "🎤".to_string();
-    }
-    if a.id.contains("submit") {
-        return "⏎".to_string();
-    }
-    if a.id.contains("copy-conversation-id") || cmd == Some("copy-conversation-id") {
-        return "📋".to_string();
-    }
-    if a.id.contains("copy-deeplink")
-        || a.id.contains("insert-codex-deeplink")
-        || matches!(cmd, Some("copy-deeplink" | "insert-codex-deeplink"))
-    {
-        return "🔗".to_string();
-    }
-    if a.id.contains("archive") || cmd == Some("archive-conversation") {
-        return "🗄".to_string();
-    }
-    if a.id.contains("side-panel")
-        || a.id.contains("side-chat")
-        || matches!(
-            cmd,
-            Some("open-side-panel" | "close-side-panel" | "side-chat")
-        )
-    {
-        return "◫".to_string();
-    }
-    if a.id.contains("sidebar-group-by-status")
-        || a.id.contains("sidebar-activity-view")
-        || matches!(
-            cmd,
-            Some("sidebar-group-by-status" | "sidebar-activity-view")
-        )
-    {
-        return "☰".to_string();
-    }
-    if a.id.contains("sidebar-group-by-project")
-        || a.id.contains("sidebar-project-view")
-        || matches!(
-            cmd,
-            Some("sidebar-group-by-project" | "sidebar-project-view")
-        )
-    {
-        return "📁".to_string();
-    }
-    if a.id.contains("slot-open") || a.id.contains("cockpit-slot") {
-        return "💬".to_string();
-    }
-    match slot {
-        0..=5 => "💬".to_string(),
-        10 | 11 => "🎤".to_string(),
-        12 => "⏎".to_string(),
-        _ => "⌘".to_string(),
-    }
-}
-
-pub(super) fn custom_monogram(name: &str) -> String {
-    let trimmed = name.trim();
-    let mut chars = trimmed.chars();
-    match (chars.next(), chars.next()) {
-        (Some(a), Some(b)) => format!("{}{}", a.to_uppercase(), b.to_uppercase()),
-        (Some(a), None) => a.to_uppercase().to_string(),
-        _ => "方案".to_string(),
-    }
-}
-
-pub(super) fn bundle_id_for_place(place: &NavigationPlace) -> &str {
-    match place {
-        NavigationPlace::App { bundle_id } => bundle_id.as_str(),
-        other => agent_for_place(other).bundle_id(),
-    }
-}
-
-pub(super) fn fallback_unbridged_oai_action(
-    profile_name: &str,
-    binding_id: &str,
-    layout: BottomRowLayout,
-) -> Option<ResolvedHostAction> {
-    let normalized = binding_id.trim().to_ascii_uppercase();
-    let effective = if layout == BottomRowLayout::Merged && normalized == "AG11" {
-        "AG10"
-    } else {
-        normalized.as_str()
-    };
-    let (adapter, bundle_id) = if profile_name.eq_ignore_ascii_case("Codex") {
-        ("codex", "com.openai.codex")
-    } else if profile_name.eq_ignore_ascii_case("ChatGPT") {
-        ("chatgpt", "com.openai.atlas")
-    } else {
-        return None;
-    };
-    match effective {
-        "AG00" => Some(ResolvedHostAction::OpenApp {
-            bundle_id: bundle_id.to_string(),
-        }),
-        "AG01" => Some(ResolvedHostAction::AgentCommand {
-            adapter: adapter.to_string(),
-            command: "new-chat".to_string(),
-        }),
-        "AG02" => Some(ResolvedHostAction::AgentCommand {
-            adapter: adapter.to_string(),
-            command: "search".to_string(),
-        }),
-        "AG03" => Some(ResolvedHostAction::AgentCommand {
-            adapter: adapter.to_string(),
-            command: if adapter == "codex" {
-                "effort".to_string()
-            } else {
-                "model".to_string()
-            },
-        }),
-        "AG05" if adapter == "codex" => Some(ResolvedHostAction::AgentCommand {
-            adapter: "codex".to_string(),
-            command: "terminal".to_string(),
-        }),
-        "AG10" => Some(ResolvedHostAction::AgentCommand {
-            adapter: adapter.to_string(),
-            command: if layout == BottomRowLayout::Merged {
-                "push-to-talk".to_string()
-            } else {
-                "focus-input".to_string()
-            },
-        }),
-        "AG11" => Some(ResolvedHostAction::AgentCommand {
-            adapter: adapter.to_string(),
-            command: "push-to-talk".to_string(),
-        }),
-        "AG12" | "JS_CLK" => Some(ResolvedHostAction::AgentCommand {
-            adapter: adapter.to_string(),
-            command: "submit".to_string(),
-        }),
-        "AG13" | "ENC_CCW" => Some(ResolvedHostAction::AgentCommand {
-            adapter: adapter.to_string(),
-            command: "scroll-up".to_string(),
-        }),
-        "AG14" | "ENC_CW" => Some(ResolvedHostAction::AgentCommand {
-            adapter: adapter.to_string(),
-            command: "scroll-down".to_string(),
-        }),
-        "ENC_CLK" => Some(ResolvedHostAction::AgentCommand {
-            adapter: adapter.to_string(),
-            command: if adapter == "codex" {
-                "model-picker-open".to_string()
-            } else {
-                "scroll-to-bottom".to_string()
-            },
-        }),
-        _ => None,
     }
 }

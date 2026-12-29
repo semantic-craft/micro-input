@@ -38,11 +38,11 @@ use crate::encoder_model_picker::{
     ModelPickerCommand, MODEL_PICKER_IDLE_TIMEOUT,
 };
 use crate::lighting_arbiter::{FourAppAgentPhase, FourAppLightingArbiter, LightingUpdateResult};
+use crate::runtime::navigation::{AntigravityInstance, CatalogInstance, NavigationCommand};
 use crate::session_strip::{
     agent_for_place, FourAppLiveCandidate, FourAppSessionKind, FourAppSlotTable, SessionStripAction,
 };
 use crate::sidebar::CanonicalAgent;
-use crate::store::session_navigation::{AntigravityInstance, CatalogInstance, NavigationCommand};
 use crate::store::{LiveSessionSource, WorkbenchStore};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

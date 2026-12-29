@@ -255,9 +255,10 @@ pub struct OperationRecord {
 impl OperationRecord {
     pub fn begin(plan: &PreparedCandidate) -> Result<Self, String> {
         validate_plan(plan)?;
-        let _lock = crate::storage::Lock::acquire(plan.document_path.with_extension("lock"))?;
+        let _lock = crate::document_file::Lock::acquire(plan.document_path.with_extension("lock"))?;
         ensure_available(&plan.document_path, plan.restores.as_deref())?;
-        if crate::storage::read(&plan.document_path)?.ok_or("文档缺失")? != plan.document_bytes
+        if crate::document_file::read(&plan.document_path)?.ok_or("文档缺失")?
+            != plan.document_bytes
         {
             return Err("文档已变化".into());
         }
@@ -457,8 +458,8 @@ impl OperationRecord {
         self.save()?;
         let plan = self.plan()?;
         let target = self.target()?;
-        let _lock = crate::storage::Lock::acquire(plan.document_path.with_extension("lock"))?;
-        let current = crate::storage::read(&plan.document_path)?.ok_or("文档缺失")?;
+        let _lock = crate::document_file::Lock::acquire(plan.document_path.with_extension("lock"))?;
+        let current = crate::document_file::read(&plan.document_path)?.ok_or("文档缺失")?;
         if current != target && current != plan.document_bytes {
             return Err("文档修订或原字节已变化；拒绝覆盖".into());
         }
@@ -508,7 +509,9 @@ impl OperationRecord {
         Ok(())
     }
     pub fn prepare_restore(&self, current: Value) -> Result<PreparedCandidate, String> {
-        PreparedCandidate::restore(self, current)
+        let prior = self.plan()?;
+        same_device(&prior.baseline, &current)?;
+        crate::apply::prepare_restore(prior, current)
     }
     pub fn classify(&self, current: &Value) -> Result<&'static str, String> {
         let p = self.plan()?;

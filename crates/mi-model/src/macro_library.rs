@@ -5,24 +5,12 @@ use crate::{
 use serde::Serialize;
 use serde_json::Value;
 
-pub fn is_local_macro(action: &Action) -> bool {
-    action.payload["type"] == "local_macro"
-}
+pub use crate::{document::MacroReference, schema::actions::is_local_macro};
 #[derive(Serialize)]
 pub struct MacroSummary {
     pub id: String,
     pub action: Action,
     pub references: Vec<MacroReference>,
-}
-#[derive(Serialize)]
-pub struct MacroReference {
-    pub profile_id: String,
-    pub profile_name: String,
-    pub layer_id: String,
-    pub layer_name: String,
-    pub logical_control: String,
-    pub parent_action_name: Option<String>,
-    pub branch: Option<String>,
 }
 pub(crate) fn references(doc: &LocalDocumentV2, action_id: &str) -> Vec<MacroReference> {
     let graph = &doc.editable.graph;
@@ -66,7 +54,7 @@ pub(crate) fn references(doc: &LocalDocumentV2, action_id: &str) -> Vec<MacroRef
             })
         })
         .collect();
-    result.extend(crate::multi::parent_references(doc, action_id));
+    result.extend(crate::document::parent_references(doc, action_id));
     result
 }
 pub(crate) fn binding<'a>(
@@ -194,18 +182,5 @@ impl Draft {
             d.editable.source_refs.remove(id);
             Ok(())
         })
-    }
-}
-
-impl MacroReference {
-    pub fn display_name(&self) -> String {
-        if let (Some(parent), Some(branch)) = (&self.parent_action_name, &self.branch) {
-            format!("{parent} / {branch}")
-        } else {
-            format!(
-                "{} / {} / {}",
-                self.profile_name, self.layer_name, self.logical_control
-            )
-        }
     }
 }

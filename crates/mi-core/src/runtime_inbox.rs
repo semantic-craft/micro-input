@@ -1,4 +1,5 @@
-use super::HardwareLoopEvent;
+//! Bounded work queues and wakeups for the workbench event loop.
+use crate::runtime::{HardwareLoopEvent, LiveSessionSource};
 use mi_session::InputEventKind;
 use std::{
     collections::VecDeque,
@@ -9,11 +10,11 @@ use std::{
 };
 use tokio::sync::Notify;
 
-pub(super) const INPUT_CAPACITY: usize = 256;
-pub(super) const INPUT_BATCH: usize = 32;
-pub(super) const CONTROL_BATCH: usize = 10;
-pub(super) const V070_PROFILE_LAYER_CAPACITY: usize = 16;
-pub(super) const CHEAT_SHEET_NOTIF_CAPACITY: usize = 16;
+pub(crate) const INPUT_CAPACITY: usize = 256;
+pub(crate) const INPUT_BATCH: usize = 32;
+pub(crate) const CONTROL_BATCH: usize = 10;
+pub(crate) const V070_PROFILE_LAYER_CAPACITY: usize = 16;
+pub(crate) const CHEAT_SHEET_NOTIF_CAPACITY: usize = 16;
 pub(crate) const AGENT_RPC_CAPACITY: usize = 16;
 
 pub(crate) struct AgentReplySender(
@@ -158,7 +159,13 @@ pub(crate) struct RuntimeInbox {
 
 impl RuntimeInbox {
     pub(crate) fn set_wake_callback(&self, hook: Option<WakeHook>) {
-        *self.wake_hook.lock().unwrap() = hook;
+        let measured = hook.map(|callback| {
+            Arc::new(move || {
+                mi_macos::perf::inc_main_wake_signals();
+                callback();
+            }) as WakeHook
+        });
+        *self.wake_hook.lock().unwrap() = measured;
     }
 
     pub(crate) fn notify_wake(&self) {
@@ -198,12 +205,12 @@ impl RuntimeInbox {
         Ok(())
     }
 
-    pub(super) fn take_agent_rpcs(&self) -> Vec<PendingAgentRpc> {
+    pub(crate) fn take_agent_rpcs(&self) -> Vec<PendingAgentRpc> {
         self.wake_signaled.store(false, Ordering::SeqCst);
         let mut pending = self.pending.lock().unwrap();
         pending.agent_rpc.drain(..).collect()
     }
-    pub(super) fn open_source(&self, session_id: u64) {
+    pub(crate) fn open_source(&self, session_id: u64) {
         let mut pending = self.pending.lock().unwrap();
         pending.session = Some(session_id);
         pending.input.clear();
@@ -217,12 +224,12 @@ impl RuntimeInbox {
         pending.source_closed = false;
     }
 
-    pub(super) fn source_closed(&self, session_id: u64) -> bool {
+    pub(crate) fn source_closed(&self, session_id: u64) -> bool {
         let pending = self.pending.lock().unwrap();
         pending.closed || (pending.session == Some(session_id) && pending.source_closed)
     }
 
-    pub(super) fn close(&self) {
+    pub(crate) fn close(&self) {
         let stale_started = {
             let mut pending = self.pending.lock().unwrap();
             let stale = pending.lighting_preview_started.take();
@@ -293,8 +300,8 @@ impl RuntimeInbox {
             }
             event @ HardwareLoopEvent::LiveCandidatesUpdated { epoch, source, .. } => {
                 let target = match source {
-                    super::LiveSessionSource::Antigravity => &mut pending.antigravity_candidates,
-                    super::LiveSessionSource::Codex => &mut pending.codex_candidates,
+                    LiveSessionSource::Antigravity => &mut pending.antigravity_candidates,
+                    LiveSessionSource::Codex => &mut pending.codex_candidates,
                 };
                 if !matches!(target, Some(HardwareLoopEvent::LiveCandidatesUpdated { epoch: old, .. }) if *old > epoch)
                 {
@@ -369,7 +376,7 @@ impl RuntimeInbox {
         Ok(())
     }
 
-    pub(super) fn take_batch(&self) -> Vec<HardwareLoopEvent> {
+    pub(crate) fn take_batch(&self) -> Vec<HardwareLoopEvent> {
         self.wake_signaled.store(false, Ordering::SeqCst);
         let mut pending = self.pending.lock().unwrap();
         let mut batch = Vec::with_capacity(
@@ -413,7 +420,7 @@ impl RuntimeInbox {
         batch
     }
 
-    pub(super) async fn recv(&self) -> HardwareLoopEvent {
+    pub(crate) async fn recv(&self) -> HardwareLoopEvent {
         loop {
             let ready = self.ready.notified();
             {
@@ -532,14 +539,14 @@ mod tests {
             inbox
                 .send(HardwareLoopEvent::LiveCandidatesUpdated {
                     epoch,
-                    source: super::super::LiveSessionSource::Antigravity,
+                    source: LiveSessionSource::Antigravity,
                     catalog: None,
                 })
                 .unwrap();
             inbox
                 .send(HardwareLoopEvent::LiveCandidatesUpdated {
                     epoch,
-                    source: super::super::LiveSessionSource::Codex,
+                    source: LiveSessionSource::Codex,
                     catalog: None,
                 })
                 .unwrap();
@@ -557,7 +564,7 @@ mod tests {
             batch[1],
             HardwareLoopEvent::LiveCandidatesUpdated {
                 epoch: 999,
-                source: super::super::LiveSessionSource::Antigravity,
+                source: LiveSessionSource::Antigravity,
                 ..
             }
         ));
@@ -565,7 +572,7 @@ mod tests {
             batch[2],
             HardwareLoopEvent::LiveCandidatesUpdated {
                 epoch: 999,
-                source: super::super::LiveSessionSource::Codex,
+                source: LiveSessionSource::Codex,
                 ..
             }
         ));

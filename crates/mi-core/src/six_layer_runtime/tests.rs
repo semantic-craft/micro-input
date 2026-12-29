@@ -1,7 +1,7 @@
+use super::connection::connect;
 use super::encoder_dispatch::{execute_clicks, execute_clicks_with_encoder_picker};
 use super::lifecycle::{
-    connect, merge_previous_original_into_backup, prepare_apply_karabiner_patch,
-    with_verification_session,
+    merge_previous_original_into_backup, prepare_apply_karabiner_patch, with_verification_session,
 };
 use super::vendor_bridge::{handle_vendor_slot_notification, record_v070_bridge_observation};
 use super::*;

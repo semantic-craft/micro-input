@@ -1,3 +1,4 @@
+mod connection;
 mod encoder_dispatch;
 mod lifecycle;
 mod state;
@@ -24,7 +25,7 @@ pub(crate) use vendor_bridge::{VendorBridge, VendorBridgePreviewLease, WireSyncS
 #[cfg(test)]
 use crate::karabiner::ConfigPatch;
 use crate::karabiner::Readiness;
-use crate::store::session_navigation::NavigationDispatch;
+use crate::runtime::navigation::NavigationDispatch;
 use encoder_dispatch::execute_clicks_with_encoder_picker_wait;
 #[cfg(test)]
 use lifecycle::new_running;
@@ -590,7 +591,7 @@ impl RunningSixLayer {
         self.vendor_bridge.acquire_preview_lease()
     }
 
-    pub(crate) fn set_v070_inbox(&self, inbox: crate::store::runtime_inbox::RuntimeInbox) {
+    pub(crate) fn set_v070_inbox(&self, inbox: crate::runtime_inbox::RuntimeInbox) {
         *self.vendor_bridge.v070_inbox.lock().unwrap() = Some(inbox);
     }
 
@@ -615,7 +616,7 @@ impl RunningSixLayer {
 
     pub(crate) fn send_v070_command(
         &self,
-        cmd: crate::store::v070_hardware_store::V070BridgeCommand,
+        cmd: crate::runtime::device::V070BridgeCommand,
     ) -> Result<(), String> {
         let tx = self
             .vendor_bridge

@@ -145,14 +145,23 @@ impl Drop for PendingLease {
         }
     }
 }
-struct Sending<'a> {
-    session: &'a DeviceSession,
-    complete: bool,
+/// Runs the cancellation action unless a write reaches its completion boundary.
+struct IncompleteWrite<F: FnOnce()>(Option<F>);
+
+impl<F: FnOnce()> IncompleteWrite<F> {
+    fn new(on_abort: F) -> Self {
+        Self(Some(on_abort))
+    }
+
+    fn complete(&mut self) {
+        self.0 = None;
+    }
 }
-impl Drop for Sending<'_> {
+
+impl<F: FnOnce()> Drop for IncompleteWrite<F> {
     fn drop(&mut self) {
-        if !self.complete {
-            self.session.disconnect();
+        if let Some(on_abort) = self.0.take() {
+            on_abort();
         }
     }
 }
@@ -751,17 +760,14 @@ impl DeviceSession {
             id,
         };
         let deadline = tokio::time::Instant::now() + self.config.timeout;
-        let mut sending = Sending {
-            session: self,
-            complete: false,
-        };
+        let mut sending = IncompleteWrite::new(|| self.disconnect());
         let result = tokio::time::timeout_at(deadline, async {
             self.link.write_batch(&reports).await?;
             Ok::<_, TransportError>(())
         })
         .await;
         match result {
-            Ok(Ok(())) => sending.complete = true,
+            Ok(Ok(())) => sending.complete(),
             error => {
                 let error = match error {
                     Ok(Err(error)) => SessionError::Transport(error),

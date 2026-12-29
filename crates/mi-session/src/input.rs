@@ -266,8 +266,28 @@ struct PressState {
     wide_switches: BTreeSet<String>,
 }
 
+/// Retain the connection for the lifetime of a subscription. The decoder
+/// only needs the session identity and the disconnect signal.
+trait InputSource: Send + Sync {
+    fn id(&self) -> u64;
+    fn disconnected(&self) -> bool;
+    fn changed(&self) -> &tokio::sync::Notify;
+}
+
+impl InputSource for DeviceSession {
+    fn id(&self) -> u64 {
+        self.id
+    }
+    fn disconnected(&self) -> bool {
+        self.invalid.load(Ordering::SeqCst)
+    }
+    fn changed(&self) -> &tokio::sync::Notify {
+        &self.changed
+    }
+}
+
 pub struct InputMonitor {
-    session: Arc<DeviceSession>,
+    session: Arc<dyn InputSource>,
     receiver: broadcast::Receiver<crate::ReceivedNotification>,
     decoder: Box<dyn InputDecoder>,
     sequence: u64,
@@ -347,7 +367,7 @@ impl InputMonitor {
     ) -> InputEvent {
         self.sequence += 1;
         InputEvent {
-            session_id: self.session.id,
+            session_id: self.session.id(),
             sequence: self.sequence,
             ingress_sequence,
             board_layer: None,
@@ -389,20 +409,20 @@ impl InputMonitor {
     }
     pub async fn next(&mut self) -> Option<InputEvent> {
         loop {
-            if self.stopped || self.session.invalid.load(Ordering::SeqCst) {
+            if self.stopped || self.session.disconnected() {
                 self.close();
                 return None;
             }
             let session = self.session.clone();
-            let changed = session.changed.notified();
+            let changed = session.changed().notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            if self.session.invalid.load(Ordering::SeqCst) {
+            if self.session.disconnected() {
                 self.close();
                 return None;
             }
             let result = tokio::select! { biased; _ = changed => None, value = self.receiver.recv() => Some(value) };
-            if self.session.invalid.load(Ordering::SeqCst) || result.is_none() {
+            if self.session.disconnected() || result.is_none() {
                 self.close();
                 return None;
             }
@@ -654,7 +674,7 @@ impl InputMonitor {
                 }
             };
             return Some(InputEvent {
-                session_id: self.session.id,
+                session_id: self.session.id(),
                 sequence: self.sequence,
                 ingress_sequence,
                 board_layer,
