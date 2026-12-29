@@ -86,7 +86,7 @@ impl WorkbenchStore {
                 }
                 if crate::agent_inbox_bus::AgentInboxBus::has_urgent(
                     self.session_navigation.unified_slot_table.candidates(),
-                    &self.lighting_arbiter.acknowledged_watermarks,
+                    self.lighting_arbiter.view().acknowledged_watermarks,
                 ) {
                     plan.actions[6] = Some(ResolvedHostAction::AgentCommand {
                         adapter: "unified-inbox".to_string(),

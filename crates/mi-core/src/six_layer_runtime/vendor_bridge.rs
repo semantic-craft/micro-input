@@ -330,21 +330,21 @@ impl Drop for VendorBridgePreviewLease {
 }
 
 pub(crate) struct VendorBridge {
-    pub(super) led_tx: tokio::sync::watch::Sender<Option<(String, Vec<OaiKeyStatusEntry>)>>,
+    led_tx: tokio::sync::watch::Sender<Option<(String, Vec<OaiKeyStatusEntry>)>>,
     stop_tx: tokio::sync::watch::Sender<bool>,
     pub(super) connected: Arc<AtomicBool>,
     pub(super) preview_lease_active: Arc<AtomicBool>,
     pub(super) preview_lease_epoch: Arc<AtomicU64>,
     pub(super) preview_lease_tx: tokio::sync::watch::Sender<bool>,
-    pub(super) sync_state: Arc<Mutex<WireSyncState>>,
+    sync_state: Arc<Mutex<WireSyncState>>,
     pub(super) retry_not_before: Arc<Mutex<Option<Instant>>>,
-    pub(super) active_session: Arc<Mutex<Option<Arc<DeviceSession>>>>,
-    pub(super) retired_session: Mutex<Option<Arc<DeviceSession>>>,
-    pub(super) observed_layer: Arc<AtomicU8>,
-    pub(super) v070_cmd_tx:
+    active_session: Arc<Mutex<Option<Arc<DeviceSession>>>>,
+    retired_session: Mutex<Option<Arc<DeviceSession>>>,
+    observed_layer: Arc<AtomicU8>,
+    v070_cmd_tx:
         Arc<Mutex<Option<tokio::sync::mpsc::Sender<crate::runtime::device::V070BridgeCommand>>>>,
-    pub(super) v070_inbox: Arc<Mutex<Option<crate::runtime_inbox::RuntimeInbox>>>,
-    pub(super) v070_observed_profile_layer: Arc<Mutex<Option<(u8, u8)>>>,
+    v070_inbox: Arc<Mutex<Option<crate::runtime_inbox::RuntimeInbox>>>,
+    v070_observed_profile_layer: Arc<Mutex<Option<(u8, u8)>>>,
     task: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -360,7 +360,107 @@ pub(super) struct VendorBridgeSpawnConfig {
 }
 
 impl VendorBridge {
+    pub(super) fn vendor_session_id(&self) -> Option<u64> {
+        if let Some(id) = self
+            .active_session
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|session| session.id)
+        {
+            return Some(id);
+        }
+        self.retired_session
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|session| session.id)
+    }
+
+    pub(super) fn send_v070_command(
+        &self,
+        cmd: crate::runtime::device::V070BridgeCommand,
+    ) -> Result<(), String> {
+        let tx = self
+            .v070_cmd_tx
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| "USB 专用桥接尚未就绪".to_string())?;
+        tx.try_send(cmd)
+            .map_err(|_| "USB 专用桥接指令队列繁忙或已关闭".to_string())
+    }
+
+    pub(super) fn observed_v070_profile_layer(&self) -> Option<(u8, u8)> {
+        *self.v070_observed_profile_layer.lock().unwrap()
+    }
+
+    pub(super) fn queue_session_lighting(
+        &self,
+        digest: &str,
+        entries: &[OaiKeyStatusEntry],
+    ) -> Option<String> {
+        let connected = self.connected.load(Ordering::Acquire);
+        let sync_state = self.sync_state.lock().unwrap().clone();
+        let retry_ready = self.retry_ready();
+        let confirmed = match &sync_state {
+            WireSyncState::Confirmed(d) => Some(d.clone()),
+            WireSyncState::Unsynced | WireSyncState::InFlight(_) => None,
+        };
+        self.led_tx.send_if_modified(|current| {
+            if current.as_ref().map(|(d, _)| d.as_str()) != Some(digest) {
+                *current = Some((digest.to_owned(), entries.to_vec()));
+                true
+            } else {
+                connected && sync_state == WireSyncState::Unsynced && retry_ready
+            }
+        });
+        confirmed
+    }
+
+    pub(super) fn current_firmware(&self) -> Option<String> {
+        self.active_session
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|session| session.observed_firmware_version())
+    }
+
+    pub(super) fn live_session(&self) -> Option<Arc<DeviceSession>> {
+        self.active_session
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|session| !session.is_disconnected() && session.has_exclusive_vendor_link())
+            .cloned()
+    }
+
+    pub(super) fn take_initial_session(&self) -> Option<Arc<DeviceSession>> {
+        self.active_session.lock().unwrap().take()
+    }
+
+    #[cfg(test)]
+    pub(super) fn session_snapshot(&self) -> Option<Arc<DeviceSession>> {
+        self.active_session.lock().unwrap().clone()
+    }
+    #[cfg(test)]
+    pub(super) fn is_unsynced(&self) -> bool {
+        *self.sync_state.lock().unwrap() == WireSyncState::Unsynced
+    }
+
+    #[cfg(test)]
     pub(super) fn new(initial_session: Option<Arc<DeviceSession>>) -> Self {
+        Self::with_runtime(
+            initial_session,
+            Arc::new(AtomicU8::new(1)),
+            Default::default(),
+        )
+    }
+    pub(super) fn with_runtime(
+        initial_session: Option<Arc<DeviceSession>>,
+        observed_layer: Arc<AtomicU8>,
+        v070_inbox: Arc<Mutex<Option<crate::runtime_inbox::RuntimeInbox>>>,
+    ) -> Self {
         let (led_tx, _) = tokio::sync::watch::channel(None);
         let (stop_tx, _) = tokio::sync::watch::channel(false);
         let (preview_lease_tx, _) = tokio::sync::watch::channel(false);
@@ -375,9 +475,9 @@ impl VendorBridge {
             retry_not_before: Arc::new(Mutex::new(None)),
             active_session: Arc::new(Mutex::new(initial_session)),
             retired_session: Mutex::new(None),
-            observed_layer: Arc::new(AtomicU8::new(1)),
+            observed_layer,
             v070_cmd_tx: Arc::new(Mutex::new(None)),
-            v070_inbox: Arc::new(Mutex::new(None)),
+            v070_inbox,
             v070_observed_profile_layer: Arc::new(Mutex::new(None)),
             task: None,
         }

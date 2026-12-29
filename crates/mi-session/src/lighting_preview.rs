@@ -41,7 +41,7 @@ impl Preview {
         let (state_tx, state) =
             watch::channel(json!({"phase":"Starting","physical_visual":"NOT_RUN"}));
         tokio::spawn(async move {
-            let mut q = session.queue.lock().await;
+            let mut q = session.begin_exchange().await;
             if q.next_id > 995 {
                 let _ = ready_tx.send(Err("request budget insufficient".to_string()));
                 return;
@@ -188,7 +188,7 @@ impl Preview {
                         changed = rx.changed() => {
                             if changed.is_err() || rx.borrow().is_none() { break 'preview; }
                         }
-                        q = session.queue.lock() => break q,
+                        q = session.begin_exchange() => break q,
                     }
                 };
                 if rx.has_changed().is_err()
@@ -416,7 +416,7 @@ mod tests {
     #[tokio::test]
     async fn reserved_ids_survive_competing_read_and_exhaustion_ends_preview() {
         let (device, session) = setup().await;
-        session.queue.lock().await.next_id = 995;
+        session.begin_exchange().await.next_id = 995;
         let preview = Preview::begin(session.clone()).await.unwrap();
         let other = session.clone();
         let read =
@@ -445,10 +445,10 @@ mod tests {
     #[tokio::test]
     async fn insufficient_budget_and_unverified_target_send_no_mutations() {
         let (device, session) = setup().await;
-        session.queue.lock().await.next_id = 996;
+        session.begin_exchange().await.next_id = 996;
         assert!(Preview::begin(session.clone()).await.is_err());
         assert!(device.synthetic_requests().is_empty());
-        session.queue.lock().await.next_id = 1;
+        session.begin_exchange().await.next_id = 1;
         let mut files = device.files().unwrap();
         files.preview_target = 7;
         device.set_files(files);
@@ -607,7 +607,7 @@ mod native_tests {
         let preview = Preview::begin_native(session.clone(), Lighting::creator_micro_2_defaults())
             .await
             .unwrap();
-        let queue = session.queue.lock().await;
+        let queue = session.begin_exchange().await;
         preview.update(Zone::Backlight, Edit::Color(42)).unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(
@@ -623,7 +623,7 @@ mod native_tests {
     #[tokio::test]
     async fn cancelling_begin_while_queued_never_sends_an_unowned_preview() {
         let (session, requests, _) = setup().await;
-        let queue = session.queue.lock().await;
+        let queue = session.begin_exchange().await;
         let other = session.clone();
         let begin = tokio::spawn(async move {
             Preview::begin_native_task(

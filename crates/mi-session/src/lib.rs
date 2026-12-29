@@ -369,6 +369,19 @@ impl DeviceSession {
         })
     }
 
+    fn uses_backend(&self, expected: mi_transport::LinkBackend) -> bool {
+        self.link.backend() == expected
+    }
+
+    // Keep the request sequence exclusive through readback, including slow writes.
+    async fn begin_exchange(&self) -> tokio::sync::MutexGuard<'_, Queue> {
+        self.queue.lock().await
+    }
+
+    pub fn next_write_at(&self, now: Instant, priority: WritePriority) -> Option<Instant> {
+        self.write_budget.next_ready_at(now, priority)
+    }
+
     pub fn write_budget(&self) -> &Arc<DeviceWriteBudget> {
         &self.write_budget
     }

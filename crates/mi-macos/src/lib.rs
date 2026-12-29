@@ -1,24 +1,30 @@
-pub mod accessibility_trust;
+mod system {
+    pub mod accessibility_trust;
+    pub mod app_cache;
+    pub mod diagnostics;
+    pub mod instance_lock;
+    pub mod private_fs;
+}
+pub use system::{accessibility_trust, app_cache, diagnostics, instance_lock, private_fs};
+mod ui {
+    pub mod passive_panel;
+    pub mod status_item;
+}
+pub use ui::{passive_panel, status_item};
 pub mod antigravity_ax_labels;
-pub mod app_cache;
 pub mod ax_catalog;
 pub mod codex_sessions;
-pub mod diagnostics;
 pub mod executor;
-pub mod instance_lock;
 pub mod managed_controls;
 pub mod native_ax;
 mod navigation;
-pub mod passive_panel;
 pub mod perf;
 mod platform;
-pub mod private_fs;
 #[cfg(target_os = "macos")]
 pub(crate) mod rex;
 #[cfg(feature = "qa-runner")]
 pub mod scenarios;
 pub mod session_navigation;
-pub mod status_item;
 
 pub use accessibility_trust::{
     collect_macos_perm_probe_report, current_accessibility_trust_state,

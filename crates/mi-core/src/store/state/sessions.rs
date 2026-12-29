@@ -262,7 +262,7 @@ impl WorkbenchStore {
     pub(in crate::store) fn rebuild_unified_inbox_table(
         &mut self,
     ) -> crate::agent_inbox_bus::MergedInboxFrame {
-        let acks = self.lighting_arbiter.acknowledged_watermarks.clone();
+        let acks = self.lighting_arbiter.view().acknowledged_watermarks.clone();
         let pinned_slots = self
             .session_navigation
             .unified_slot_table

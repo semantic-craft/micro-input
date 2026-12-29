@@ -32,7 +32,7 @@ impl Drop for MutationGuard<'_> {
 impl ConfigWriter {
     #[cfg(feature = "synthetic-backend")]
     pub fn new(session: Arc<DeviceSession>) -> Result<Self, SessionError> {
-        if session.link.backend() != mi_transport::LinkBackend::SyntheticNumbered {
+        if !session.uses_backend(mi_transport::LinkBackend::SyntheticNumbered) {
             return Err(
                 ProtoError::Unverified("native configuration writing remains disabled").into(),
             );
@@ -46,7 +46,7 @@ impl ConfigWriter {
     }
     pub fn native(session: Arc<DeviceSession>, interface: String) -> Result<Self, SessionError> {
         if interface.is_empty()
-            || session.link.backend() != mi_transport::LinkBackend::MacHidapi267Numbered
+            || !session.uses_backend(mi_transport::LinkBackend::MacHidapi267Numbered)
         {
             return Err(ProtoError::Unverified("native numbered backend required").into());
         }
@@ -86,7 +86,7 @@ impl ConfigWriter {
         };
         self.session
             .guarded(async {
-                let mut q = self.session.queue.lock().await;
+                let mut q = self.session.begin_exchange().await;
                 let files = self.session.read_files_locked(&mut q).await?;
                 let mut base = self.baseline(&firmware, &files);
                 base["active_indices"] =
@@ -169,7 +169,7 @@ impl ConfigWriter {
                 self.session
                     .wait_for_write_capacity("fs.writebin", WritePriority::Normal)
                     .await?;
-                let mut q = self.session.queue.lock().await;
+                let mut q = self.session.begin_exchange().await;
                 failure = Failure::Transport;
                 let current = self.session.read_files_locked(&mut q).await?;
                 failure = Failure::Baseline;

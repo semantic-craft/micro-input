@@ -44,7 +44,7 @@ impl ProjectionInputs<'_> {
         let has_urgent_inbox = unified_inbox
             && crate::agent_inbox_bus::AgentInboxBus::has_urgent(
                 self.slot_table.candidates(),
-                self.acknowledged_watermarks,
+                self.lighting.acknowledged_watermarks,
             );
         let inputs = SixLayerInputs {
             editor: (editor.document_id.clone(), editor.revision),

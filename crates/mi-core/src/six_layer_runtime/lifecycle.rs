@@ -297,8 +297,12 @@ pub(super) fn new_running(
         .as_ref()
         .and_then(|s| s.observed_firmware_version());
     let observed_layer = Arc::new(AtomicU8::new(layer));
-    let mut vendor_bridge = VendorBridge::new(initial_session);
-    vendor_bridge.observed_layer = Arc::clone(&observed_layer);
+    let event_destination = Arc::new(Mutex::new(None));
+    let vendor_bridge = VendorBridge::with_runtime(
+        initial_session,
+        Arc::clone(&observed_layer),
+        Arc::clone(&event_destination),
+    );
     RunningSixLayer {
         receiver,
         readiness,
@@ -312,6 +316,7 @@ pub(super) fn new_running(
         routing: Arc::new(Mutex::new(RoutingContext::default())),
         navigation: None,
         vendor_bridge,
+        event_destination,
         firmware_version,
         transport: None,
         budget_registry: Arc::new(DeviceBudgetRegistry::new()),

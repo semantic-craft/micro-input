@@ -142,6 +142,13 @@ struct RollingWindow {
 }
 
 impl RollingWindow {
+    // A policy update must retain charges made under the previous limits.
+    fn reconfigure(&mut self, policy: WriteBudgetPolicy) {
+        if self.policy != policy {
+            self.policy = policy;
+        }
+    }
+
     fn new(policy: WriteBudgetPolicy) -> Self {
         Self {
             policy,
@@ -283,7 +290,7 @@ impl DeviceWriteBudget {
     }
 
     pub fn update_policy(&self, policy: WriteBudgetPolicy) {
-        self.inner.lock().unwrap().policy = policy;
+        self.inner.lock().unwrap().reconfigure(policy);
     }
 
     pub fn next_ready_at(&self, now: Instant, priority: WritePriority) -> Option<Instant> {

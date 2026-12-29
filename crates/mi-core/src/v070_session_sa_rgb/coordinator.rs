@@ -53,7 +53,7 @@ impl SaRgbRuntimeCoordinator {
 
     #[cfg(test)]
     pub fn is_in_flight(&self) -> bool {
-        self.inner.lock().unwrap().reconciler.in_flight.is_some()
+        self.inner.lock().unwrap().reconciler.has_pending_batch()
     }
 
     pub fn note_manual_sa_rgb_write(
@@ -108,7 +108,7 @@ impl SaRgbRuntimeCoordinator {
             DesiredTarget::UrgentClear(_) => WritePriority::UrgentClear,
             DesiredTarget::Active(_) | DesiredTarget::Inactive => WritePriority::BackgroundSync,
         };
-        let budget_ready_at = session.write_budget().next_ready_at(now, priority);
+        let budget_ready_at = session.next_write_at(now, priority);
         let action = guard.reconciler.reconcile_with_budget(
             now,
             target,
@@ -190,7 +190,7 @@ impl SaRgbRuntimeCoordinator {
     ) {
         match action {
             ReconcileAction::NoOp => {
-                if guard.reconciler.in_flight.is_none() {
+                if !guard.reconciler.has_pending_batch() {
                     guard.cancel_wake();
                 }
             }
@@ -239,7 +239,7 @@ impl SaRgbRuntimeCoordinator {
             g.scheduled_wake = None;
             let now = Instant::now();
             let priority = g.reconciler.pending_write_priority();
-            let budget_ready_at = session.write_budget().next_ready_at(now, priority);
+            let budget_ready_at = session.next_write_at(now, priority);
             let next_action =
                 g.reconciler
                     .flush_due_with_budget(now, session.request_count(), budget_ready_at);
@@ -306,7 +306,7 @@ impl SaRgbRuntimeCoordinator {
             }
             let now = Instant::now();
             let next_priority = guard.reconciler.pending_write_priority();
-            let budget_ready_at = session.write_budget().next_ready_at(now, next_priority);
+            let budget_ready_at = session.next_write_at(now, next_priority);
             let follow_up = guard.reconciler.finish_batch_with_budget(
                 now,
                 batch.batch_id,

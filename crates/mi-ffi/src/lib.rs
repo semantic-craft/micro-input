@@ -190,7 +190,7 @@ pub unsafe extern "C" fn mi_core_project_json(ptr: *mut WorkbenchStore) -> *mut 
         }
         // SAFETY: Caller guarantees `ptr` is live and not concurrently mutated.
         let store = &*ptr;
-        match serde_json::to_string(store.projection()) {
+        match store.projection_json() {
             Ok(json) => {
                 mi_macos::perf::inc_ffi_projection_serializes();
                 string_to_c_char(json)
@@ -242,7 +242,7 @@ pub unsafe extern "C" fn mi_core_dispatch_json(
         if store.projection_generation() == before_gen {
             return ptr::null_mut();
         }
-        match serde_json::to_string(store.projection()) {
+        match store.projection_json() {
             Ok(json) => {
                 mi_macos::perf::inc_ffi_projection_serializes();
                 string_to_c_char(json)
@@ -261,7 +261,7 @@ pub unsafe extern "C" fn mi_core_poll_json(ptr: *mut WorkbenchStore) -> *mut c_c
         // SAFETY: Caller guarantees `ptr` is live and exclusively accessed by this thread.
         let store = &mut *ptr;
         if store.poll_hardware_events() {
-            match serde_json::to_string(store.projection()) {
+            match store.projection_json() {
                 Ok(json) => {
                     mi_macos::perf::inc_ffi_projection_serializes();
                     string_to_c_char(json)

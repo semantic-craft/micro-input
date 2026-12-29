@@ -28,11 +28,12 @@ fn canonical_display_name(name: &str) -> &str {
 }
 
 fn profile_display_name(state: &ReadOnlySnapshot, pid: &str) -> Option<String> {
-    let profile = state.draft()?.document.editable.graph.profiles.get(pid)?;
+    let profile = state.draft()?.profile(pid)?;
     Some(sanitize_external_text(canonical_display_name(&profile.name)).0)
 }
 
 fn build_offline_status_value(state: &ReadOnlySnapshot) -> Value {
+    let preferences = state.preferences();
     let active_pid = state.active_profile_id();
     let active_name = active_pid
         .as_deref()
@@ -50,11 +51,11 @@ fn build_offline_status_value(state: &ReadOnlySnapshot) -> Value {
         "selected_layer_id": selected_lid,
         "device_connected": false,
         "accessibility_trusted": Value::Null,
-        "host_execution_enabled": state.store().host_execution_enabled(),
+        "host_execution_enabled": preferences.host_execution_enabled,
         "competing_input_app_running": mi_macos::is_bundle_running("com.worklouder.input"),
-        "unified_profile_mode": state.store().unified_profile_mode(),
+        "unified_profile_mode": preferences.unified_profile_mode,
         "is_profile_locked": locked_valid,
-        "ui_language": state.store().ui_language(),
+        "ui_language": preferences.ui_language,
         "can_undo": false,
         "can_redo": false,
         "busy": false,
@@ -67,10 +68,10 @@ fn build_offline_status_value(state: &ReadOnlySnapshot) -> Value {
 }
 
 fn build_offline_profiles_section(state: &ReadOnlySnapshot) -> Value {
+    let preferences = state.preferences();
     let active_id = state.active_profile_id();
-    let quick_ids: BTreeSet<&str> = state
-        .store()
-        .quick_switch_profile_ids()
+    let quick_ids: BTreeSet<&str> = preferences
+        .quick_switch_profile_ids
         .iter()
         .map(String::as_str)
         .collect();
@@ -79,14 +80,11 @@ fn build_offline_profiles_section(state: &ReadOnlySnapshot) -> Value {
     let profiles: Vec<Value> = state
         .draft()
         .map(|draft| {
-            let graph = &draft.document.editable.graph;
-            graph
-                .profile_order
-                .iter()
-                .filter_map(|pid| {
-                    let profile = graph.profiles.get(pid)?;
+            draft
+                .ordered_profiles()
+                .map(|(pid, profile)| {
                     let display_name = canonical_display_name(&profile.name);
-                    Some(json!({
+                    json!({
                         "profile_id": pid,
                         "name": sanitize_external_text(&profile.name).0,
                         "display_name": sanitize_external_text(display_name).0,
@@ -96,7 +94,7 @@ fn build_offline_profiles_section(state: &ReadOnlySnapshot) -> Value {
                         "is_quick_switch": quick_ids.contains(pid.as_str()),
                         "layer_count": profile.layer_order.len(),
                         "layer_ids": profile.layer_order,
-                    }))
+                    })
                 })
                 .collect()
         })
@@ -105,21 +103,21 @@ fn build_offline_profiles_section(state: &ReadOnlySnapshot) -> Value {
     json!({
         "selected_profile_id": active_id,
         "active_host_profile_id": active_id,
-        "unified_profile_mode": state.store().unified_profile_mode(),
+        "unified_profile_mode": preferences.unified_profile_mode,
         "is_profile_locked": locked_id.is_some(),
         "locked_profile_id": locked_id,
-        "quick_switch_profile_ids": state.store().quick_switch_profile_ids(),
+        "quick_switch_profile_ids": preferences.quick_switch_profile_ids,
         "profiles": profiles,
     })
 }
 
 fn build_offline_board_section(state: &ReadOnlySnapshot) -> Value {
+    let preferences = state.preferences();
     let active_pid = state.active_profile_id();
     let selected_lid = state.selected_layer_id();
 
-    let board_layers: Vec<Value> = state
-        .store()
-        .board_layer_plan()
+    let board_layers: Vec<Value> = preferences
+        .board_layer_plan
         .map(|plan| {
             BoardLayer::ALL
                 .into_iter()
@@ -140,32 +138,27 @@ fn build_offline_board_section(state: &ReadOnlySnapshot) -> Value {
 
     let (layer_tabs, slots) = match (state.draft(), active_pid.as_deref(), selected_lid) {
         (Some(draft), Some(pid), Some(lid)) => {
-            let graph = &draft.document.editable.graph;
-            let tabs = graph
-                .profiles
-                .get(pid)
+            let tabs = draft
+                .profile(pid)
                 .map(|profile| {
                     profile
                         .layer_order
                         .iter()
                         .filter_map(|layer_id| {
-                            let layer = graph.layers.get(layer_id)?;
+                            let layer = draft.layer(layer_id)?;
                             Some(json!({
                                 "layer_id": layer_id,
                                 "name": sanitize_external_text(&layer.name).0,
                                 "is_selected": layer_id == lid,
-                                "is_protected_oai": draft.document.is_protected_oai_layer(layer_id),
+                                "is_protected_oai": draft.is_protected_layer(layer_id),
                             }))
                         })
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default();
-            let slot_rows = graph
-                .layers
-                .get(lid)
-                .map(|layer| {
-                    PROJECTION.slots(draft, layer, state.store().command_execution_enabled())
-                })
+            let slot_rows = draft
+                .layer(lid)
+                .map(|layer| PROJECTION.slots(draft, layer, preferences.command_execution_enabled))
                 .unwrap_or_default();
             (tabs, slot_rows)
         }
@@ -175,8 +168,8 @@ fn build_offline_board_section(state: &ReadOnlySnapshot) -> Value {
     json!({
         "selected_profile_id": active_pid,
         "selected_layer_id": selected_lid,
-        "bottom_row_layout": state.store().bottom_row_layout(),
-        "usb_startup_profile_id": state.store().usb_startup_profile_id(),
+        "bottom_row_layout": preferences.bottom_row_layout,
+        "usb_startup_profile_id": preferences.usb_startup_profile_id,
         "runtime_ready": false,
         "can_apply": false,
         "board_layers": board_layers,
@@ -197,12 +190,13 @@ fn build_offline_sessions_section() -> Value {
 }
 
 fn build_offline_lighting_section(state: &ReadOnlySnapshot) -> Value {
+    let preferences = state.preferences();
     let selected_layer_lighting = state
         .draft()
         .and_then(|draft| summarize_layer_lighting(draft, state.selected_layer_id()?));
     json!({
         "mode": "offline",
-        "session_sa_rgb_sync_enabled": state.store().v070_session_sa_rgb_sync_enabled(),
+        "session_sa_rgb_sync_enabled": preferences.v070_session_sa_rgb_sync_enabled,
         "selected_layer_lighting": selected_layer_lighting,
     })
 }
@@ -272,6 +266,7 @@ fn offline_result(mut value: Value) -> AgentRpcResponse {
 
 pub fn offline_query(doc_dir: &Path, query: AgentQuery) -> AgentRpcResponse {
     let state = ReadOnlySnapshot::load(doc_dir);
+    let preferences = state.preferences();
     let (limit, filter_lower) = query_options(query.limit, query.filter.as_deref());
 
     match query.target {
@@ -332,7 +327,7 @@ pub fn offline_query(doc_dir: &Path, query: AgentQuery) -> AgentRpcResponse {
                 Ok(resolved) => resolved,
                 Err(err) => return AgentRpcResponse::err(AgentErrorCode::NotFound, err, None),
             };
-            let enabled = state.store().command_execution_enabled();
+            let enabled = preferences.command_execution_enabled;
             offline_result(if matches!(query.target, AgentQueryTarget::Slot) {
                 PROJECTION.slot(&resolved, slot, enabled)
             } else {
@@ -343,7 +338,7 @@ pub fn offline_query(doc_dir: &Path, query: AgentQuery) -> AgentRpcResponse {
             state.draft(),
             filter_lower.as_deref(),
             limit,
-            state.store().command_execution_enabled(),
+            preferences.command_execution_enabled,
         )),
         AgentQueryTarget::Sessions => AgentRpcResponse::ok(json!({
             "mode": "offline",
@@ -362,8 +357,8 @@ pub fn offline_query(doc_dir: &Path, query: AgentQuery) -> AgentRpcResponse {
             "device_connected": false,
             "hardware_rpc_verified": false,
             "accessibility_trusted": Value::Null,
-            "host_execution_enabled": state.store().host_execution_enabled(),
-            "command_execution_enabled": state.store().command_execution_enabled(),
+            "host_execution_enabled": preferences.host_execution_enabled,
+            "command_execution_enabled": preferences.command_execution_enabled,
             "competing_input_app_running": mi_macos::is_bundle_running("com.worklouder.input"),
             "document_error": state.document_error().map(|err| sanitize_external_text(err).0),
         })),
