@@ -242,13 +242,12 @@ fn antigravity_submit_while_recording_or_finalizing_presses_send_directly_and_re
 
 #[test]
 fn submit_extends_readback_while_dictation_is_finishing_and_skips_redundant_focus_read() {
-    use std::time::Instant;
-
     #[derive(Clone)]
     struct FinishingState {
         identity: ManagedWindowIdentity,
         controls: Vec<ManagedControl>,
-        finishing_until: Option<Instant>,
+        elapsed: Duration,
+        finishing_until: Option<Duration>,
         read_controls: usize,
         submits: usize,
         presses: Vec<u64>,
@@ -256,6 +255,13 @@ fn submit_extends_readback_while_dictation_is_finishing_and_skips_redundant_focu
     #[derive(Clone)]
     struct FinishingProvider(Arc<Mutex<FinishingState>>);
     impl ManagedAxProvider for FinishingProvider {
+        fn readback_now(&self) -> std::time::Instant {
+            mi_test_support::epoch() + self.0.lock().unwrap().elapsed
+        }
+        fn wait_for_readback(&mut self, delay: Duration) {
+            self.0.lock().unwrap().elapsed += delay;
+        }
+
         fn capture(
             &mut self,
             _: &str,
@@ -280,7 +286,7 @@ fn submit_extends_readback_while_dictation_is_finishing_and_skips_redundant_focu
         fn read_composer(&mut self, _: &ManagedWindowIdentity) -> Result<ManagedWindow, String> {
             let mut st = self.0.lock().unwrap();
             if let Some(until) = st.finishing_until {
-                if Instant::now() >= until {
+                if st.elapsed >= until {
                     st.finishing_until = None;
                     if let Some(c) = st.controls.iter_mut().find(|c| c.id == 2) {
                         c.label = "Record voice memo".into();
@@ -328,7 +334,7 @@ fn submit_extends_readback_while_dictation_is_finishing_and_skips_redundant_focu
                     c.label = "Finalizing...".into();
                     c.pressable = false;
                 }
-                st.finishing_until = Some(Instant::now() + Duration::from_millis(140));
+                st.finishing_until = Some(st.elapsed + Duration::from_millis(140));
             }
             Ok(())
         }
@@ -400,6 +406,7 @@ fn submit_extends_readback_while_dictation_is_finishing_and_skips_redundant_focu
             title: "Antigravity".into(),
         },
         controls: base_controls("Record voice memo", true),
+        elapsed: Duration::ZERO,
         finishing_until: None,
         read_controls: 0,
         submits: 0,
@@ -629,12 +636,12 @@ fn submit_still_reads_composer_when_dictation_lease_is_active() {
 #[test]
 fn antigravity_disabled_idle_dictation_control_does_not_block_unowned_submit_and_waits_when_owned()
 {
-    use std::time::Instant;
     #[derive(Clone)]
     struct State {
         identity: ManagedWindowIdentity,
         controls: Vec<ManagedControl>,
-        finishing_until: Option<Instant>,
+        elapsed: Duration,
+        finishing_until: Option<Duration>,
         submits: usize,
         composer_reads: usize,
         retained: Vec<ManagedWindowIdentity>,
@@ -642,6 +649,13 @@ fn antigravity_disabled_idle_dictation_control_does_not_block_unowned_submit_and
     #[derive(Clone)]
     struct Provider(Arc<Mutex<State>>);
     impl ManagedAxProvider for Provider {
+        fn readback_now(&self) -> std::time::Instant {
+            mi_test_support::epoch() + self.0.lock().unwrap().elapsed
+        }
+        fn wait_for_readback(&mut self, delay: Duration) {
+            self.0.lock().unwrap().elapsed += delay;
+        }
+
         fn capture(
             &mut self,
             _: &str,
@@ -661,7 +675,7 @@ fn antigravity_disabled_idle_dictation_control_does_not_block_unowned_submit_and
             let mut st = self.0.lock().unwrap();
             st.composer_reads += 1;
             if let Some(until) = st.finishing_until {
-                if Instant::now() >= until {
+                if st.elapsed >= until {
                     st.finishing_until = None;
                     if let Some(c) = st.controls.iter_mut().find(|c| c.id == 2) {
                         c.label = "Record voice memo".into();
@@ -784,6 +798,7 @@ fn antigravity_disabled_idle_dictation_control_does_not_block_unowned_submit_and
                 expanded: None,
             },
         ],
+        elapsed: Duration::ZERO,
         finishing_until: None,
         submits: 0,
         composer_reads: 0,
@@ -818,7 +833,7 @@ fn antigravity_disabled_idle_dictation_control_does_not_block_unowned_submit_and
         st.controls[1].label = "Record voice memo".into();
         st.controls[1].enabled = false;
         st.controls[1].pressable = false;
-        st.finishing_until = Some(Instant::now() + Duration::from_millis(140));
+        st.finishing_until = Some(st.elapsed + Duration::from_millis(140));
     }
     controls
         .submit("antigravity", None)
@@ -836,17 +851,24 @@ fn antigravity_disabled_idle_dictation_control_does_not_block_unowned_submit_and
 
 #[test]
 fn antigravity_direct_voice_send_waits_through_finishing_before_releasing_lease() {
-    use std::time::Instant;
     #[derive(Clone)]
     struct State {
         identity: ManagedWindowIdentity,
         controls: Vec<ManagedControl>,
-        finishing_until: Option<Instant>,
+        elapsed: Duration,
+        finishing_until: Option<Duration>,
         retained: Vec<ManagedWindowIdentity>,
     }
     #[derive(Clone)]
     struct Provider(Arc<Mutex<State>>);
     impl ManagedAxProvider for Provider {
+        fn readback_now(&self) -> std::time::Instant {
+            mi_test_support::epoch() + self.0.lock().unwrap().elapsed
+        }
+        fn wait_for_readback(&mut self, delay: Duration) {
+            self.0.lock().unwrap().elapsed += delay;
+        }
+
         fn capture(
             &mut self,
             _: &str,
@@ -865,7 +887,7 @@ fn antigravity_direct_voice_send_waits_through_finishing_before_releasing_lease(
         fn read_composer(&mut self, _: &ManagedWindowIdentity) -> Result<ManagedWindow, String> {
             let mut st = self.0.lock().unwrap();
             if let Some(until) = st.finishing_until {
-                if Instant::now() >= until {
+                if st.elapsed >= until {
                     st.finishing_until = None;
                     if let Some(c) = st.controls.iter_mut().find(|c| c.id == 2) {
                         c.label = "Record voice memo".into();
@@ -897,7 +919,7 @@ fn antigravity_direct_voice_send_waits_through_finishing_before_releasing_lease(
                     c.enabled = false;
                     c.pressable = false;
                 }
-                st.finishing_until = Some(Instant::now() + Duration::from_millis(140));
+                st.finishing_until = Some(st.elapsed + Duration::from_millis(140));
             }
             Ok(())
         }
@@ -980,6 +1002,7 @@ fn antigravity_direct_voice_send_waits_through_finishing_before_releasing_lease(
                 expanded: None,
             },
         ],
+        elapsed: Duration::ZERO,
         finishing_until: None,
         retained: Vec::new(),
     })));

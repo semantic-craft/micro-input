@@ -83,6 +83,17 @@ impl LightingPreviewHandle for NativeLightingPreviewHandle {
         }
     }
 
+    #[cfg(test)]
+    fn wait_finished(&self) -> LightingPreviewEndFuture {
+        let preview = self
+            .preview
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("attached preview");
+        Box::pin(async move { preview_status_to_phase(&preview.wait_finished().await) })
+    }
+
     fn end_future(&self) -> LightingPreviewEndFuture {
         let preview = self.preview.lock().unwrap().clone();
         Box::pin(async move {
@@ -849,7 +860,7 @@ mod tests {
 
     struct NativeMockSession {
         session: Arc<DeviceSession>,
-        requests: Arc<Mutex<Vec<Value>>>,
+        requests: Arc<RequestLog>,
         fail_preview: Arc<AtomicBool>,
         responder: tokio::task::JoinHandle<()>,
     }
@@ -859,7 +870,7 @@ mod tests {
         firmware_version: &'static str,
     ) -> NativeMockSession {
         let (link, mut outgoing) = MockLink::new();
-        let requests = Arc::new(Mutex::new(Vec::new()));
+        let requests = Arc::new(RequestLog::default());
         let recorded = Arc::clone(&requests);
         let fail_preview = Arc::new(AtomicBool::new(false));
         let fault = Arc::clone(&fail_preview);
@@ -870,6 +881,7 @@ mod tests {
                 for line in framer.feed(&report).unwrap() {
                     let request: Value = serde_json::from_slice(&line).unwrap();
                     recorded.lock().unwrap().push(request.clone());
+                    recorded.progress.signal();
                     let method = request["method"].as_str().unwrap_or("");
                     let reply = if method == "sys.version" || method == "device.status" {
                         json!({"id": request["id"], "result": {"version": firmware_version}})
@@ -906,16 +918,19 @@ mod tests {
         }
     }
 
-    fn wait_for_condition(mut pred: impl FnMut() -> bool) {
-        let limit = Instant::now() + Duration::from_secs(3);
-        while !pred() {
-            assert!(Instant::now() < limit, "timed out waiting for condition");
-            std::thread::sleep(Duration::from_millis(5));
+    #[derive(Default)]
+    struct RequestLog {
+        frames: Mutex<Vec<Value>>,
+        progress: mi_test_support::Progress,
+    }
+    impl std::ops::Deref for RequestLog {
+        type Target = Mutex<Vec<Value>>;
+        fn deref(&self) -> &Self::Target {
+            &self.frames
         }
     }
-
-    fn wait_for_preview_frames(requests: &Mutex<Vec<Value>>, min_preview_count: usize) {
-        wait_for_condition(|| {
+    fn wait_for_preview_frames(requests: &RequestLog, min_preview_count: usize) {
+        requests.progress.until(Duration::from_secs(3), || {
             requests
                 .lock()
                 .unwrap()
@@ -1015,8 +1030,9 @@ mod tests {
         store
             .dispatch_editor_action(EditorAction::LightingBeginPreview)
             .unwrap();
-        wait_for_condition(|| {
-            store.poll_at(Instant::now());
+        let wake = mi_test_support::Wake::register(|hook| store.set_wake_callback(Some(hook)));
+        wake.until(Duration::from_secs(3), || {
+            store.poll_at(mi_test_support::epoch());
             matches!(
                 store.active_modal(),
                 Some(EditorModalProjection::LightingEditor(m)) if m.preview_active
@@ -1061,11 +1077,12 @@ mod tests {
         store
             .dispatch_editor_action(EditorAction::LightingEndPreview)
             .unwrap();
-        wait_for_condition(|| {
-            store.poll_at(Instant::now());
+        let wake = mi_test_support::Wake::register(|hook| store.set_wake_callback(Some(hook)));
+        wake.until(Duration::from_secs(3), || {
+            store.poll_at(mi_test_support::epoch());
             !store.is_lighting_preview_busy()
         });
-        std::thread::sleep(Duration::from_millis(100));
+        store.poll_at(mi_test_support::epoch() + Duration::from_millis(100));
         {
             let recorded = requests.lock().unwrap();
             assert_eq!(
@@ -1110,8 +1127,9 @@ mod tests {
         store
             .dispatch_editor_action(EditorAction::LightingBeginPreview)
             .unwrap();
-        wait_for_condition(|| {
-            store.poll_at(Instant::now());
+        let wake = mi_test_support::Wake::register(|hook| store.set_wake_callback(Some(hook)));
+        wake.until(Duration::from_secs(3), || {
+            store.poll_at(mi_test_support::epoch());
             matches!(
                 store.active_modal(),
                 Some(EditorModalProjection::LightingEditor(m)) if m.preview_active
@@ -1126,10 +1144,19 @@ mod tests {
             })
             .unwrap();
         wait_for_preview_frames(&requests1, 2);
-        wait_for_condition(|| {
-            store.poll_at(Instant::now());
-            !store.is_lighting_preview_busy()
+        // The mock logs the request before replying. Only the preview worker
+        // publishes the terminal phase, and it does not post a store inbox event.
+        let LightingPreviewState::Active { handle, .. } = &store.lighting_preview_state else {
+            panic!("expected an active preview before the next store poll");
+        };
+        let terminal = store.tokio_runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(3), handle.wait_finished())
+                .await
+                .unwrap()
         });
+        assert!(matches!(terminal, LightingPreviewPhase::Unknown(_)));
+        store.poll_at(mi_test_support::epoch());
+        assert!(!store.is_lighting_preview_busy());
         assert!(session1.is_disconnected());
         if let Some(EditorModalProjection::LightingEditor(modal)) = store.active_modal() {
             assert!(!modal.preview_active);
@@ -1146,7 +1173,7 @@ mod tests {
             .iter()
             .filter(|r| r["method"] == "lights.preview")
             .count();
-        std::thread::sleep(Duration::from_millis(120));
+        store.tokio_runtime.block_on(session1.shutdown());
         assert_eq!(
             requests1
                 .lock()
@@ -1175,8 +1202,9 @@ mod tests {
         store
             .dispatch_editor_action(EditorAction::LightingBeginPreview)
             .unwrap();
-        wait_for_condition(|| {
-            store.poll_at(Instant::now());
+        let wake = mi_test_support::Wake::register(|hook| store.set_wake_callback(Some(hook)));
+        wake.until(Duration::from_secs(3), || {
+            store.poll_at(mi_test_support::epoch());
             matches!(
                 store.active_modal(),
                 Some(EditorModalProjection::LightingEditor(m)) if m.preview_active
@@ -1303,8 +1331,9 @@ mod tests {
         store
             .dispatch_editor_action(EditorAction::LightingBeginPreview)
             .unwrap();
-        wait_for_condition(|| {
-            store.poll_at(Instant::now());
+        let wake = mi_test_support::Wake::register(|hook| store.set_wake_callback(Some(hook)));
+        wake.until(Duration::from_secs(3), || {
+            store.poll_at(mi_test_support::epoch());
             matches!(
                 store.active_modal(),
                 Some(EditorModalProjection::LightingEditor(m)) if m.preview_active
@@ -1328,8 +1357,9 @@ mod tests {
         store
             .dispatch_editor_action(EditorAction::LightingEndPreview)
             .unwrap();
-        wait_for_condition(|| {
-            store.poll_at(Instant::now());
+        let wake = mi_test_support::Wake::register(|hook| store.set_wake_callback(Some(hook)));
+        wake.until(Duration::from_secs(3), || {
+            store.poll_at(mi_test_support::epoch());
             !store.is_lighting_preview_busy()
                 && requests
                     .lock()
@@ -1337,16 +1367,18 @@ mod tests {
                     .iter()
                     .any(|r| r["method"] == "kb.pl.set")
         });
-        wait_for_condition(|| {
-            store.poll_at(Instant::now());
+        let wake = mi_test_support::Wake::register(|hook| store.set_wake_callback(Some(hook)));
+        wake.until(Duration::from_secs(3), || {
+            store.poll_at(mi_test_support::epoch());
             !store.v070_hardware.projection.busy
         });
 
         store
             .dispatch_editor_action(EditorAction::LightingBeginPreview)
             .unwrap();
-        wait_for_condition(|| {
-            store.poll_at(Instant::now());
+        let wake = mi_test_support::Wake::register(|hook| store.set_wake_callback(Some(hook)));
+        wake.until(Duration::from_secs(3), || {
+            store.poll_at(mi_test_support::epoch());
             matches!(
                 store.active_modal(),
                 Some(EditorModalProjection::LightingEditor(m)) if m.preview_active
@@ -1366,8 +1398,9 @@ mod tests {
             !store.is_lighting_preview_busy(),
             "explicit v070 device command must end preview synchronously before wire dispatch"
         );
-        wait_for_condition(|| {
-            store.poll_at(Instant::now());
+        let wake = mi_test_support::Wake::register(|hook| store.set_wake_callback(Some(hook)));
+        wake.until(Duration::from_secs(3), || {
+            store.poll_at(mi_test_support::epoch());
             requests
                 .lock()
                 .unwrap()
@@ -1479,15 +1512,17 @@ mod tests {
             )
             .unwrap();
         store.start_layer_preview(&pid, &lid, false).unwrap();
-        wait_for_condition(|| {
-            store.poll_at(Instant::now());
+        let wake = mi_test_support::Wake::register(|hook| store.set_wake_callback(Some(hook)));
+        wake.until(Duration::from_secs(3), || {
+            store.poll_at(mi_test_support::epoch());
             store.lighting_preview_active
         });
         assert_eq!(store.active_modal(), Some(&before));
         store.delete_layer(&pid, &lid).unwrap();
         assert!(!store.lighting_preview_active);
-        wait_for_condition(|| {
-            store.poll_at(Instant::now());
+        let wake = mi_test_support::Wake::register(|hook| store.set_wake_callback(Some(hook)));
+        wake.until(Duration::from_secs(3), || {
+            store.poll_at(mi_test_support::epoch());
             !store.is_lighting_preview_busy()
         });
         assert_eq!(store.active_modal(), Some(&before));
@@ -1518,8 +1553,9 @@ mod tests {
         store
             .dispatch_editor_action(EditorAction::LightingBeginPreview)
             .unwrap();
-        wait_for_condition(|| {
-            store.poll_at(Instant::now());
+        let wake = mi_test_support::Wake::register(|hook| store.set_wake_callback(Some(hook)));
+        wake.until(Duration::from_secs(3), || {
+            store.poll_at(mi_test_support::epoch());
             matches!(
                 store.active_modal(),
                 Some(EditorModalProjection::LightingEditor(m)) if m.preview_active
@@ -1543,8 +1579,9 @@ mod tests {
         }
 
         end_gate.notify_one();
-        wait_for_condition(|| {
-            store.poll_at(Instant::now());
+        let wake = mi_test_support::Wake::register(|hook| store.set_wake_callback(Some(hook)));
+        wake.until(Duration::from_secs(3), || {
+            store.poll_at(mi_test_support::epoch());
             !store.is_lighting_preview_busy()
         });
         if let Some(EditorModalProjection::LightingEditor(modal)) = store.active_modal() {
@@ -1598,8 +1635,9 @@ mod tests {
             })
             .unwrap();
         start_gate.notify_one();
-        wait_for_condition(|| {
-            store.poll_at(Instant::now());
+        let wake = mi_test_support::Wake::register(|hook| store.set_wake_callback(Some(hook)));
+        wake.until(Duration::from_secs(3), || {
+            store.poll_at(mi_test_support::epoch());
             !store.is_lighting_preview_busy()
         });
         assert_eq!(
@@ -1636,8 +1674,9 @@ mod tests {
         store
             .dispatch_editor_action(EditorAction::LightingBeginPreview)
             .unwrap();
-        wait_for_condition(|| {
-            store.poll_at(Instant::now());
+        let wake = mi_test_support::Wake::register(|hook| store.set_wake_callback(Some(hook)));
+        wake.until(Duration::from_secs(3), || {
+            store.poll_at(mi_test_support::epoch());
             matches!(
                 store.active_modal(),
                 Some(EditorModalProjection::LightingEditor(m)) if m.preview_active

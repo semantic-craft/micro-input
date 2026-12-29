@@ -510,7 +510,7 @@ fn incremental_history_watermark_15000_row_wal_updates_stay_fast_and_exact() {
     );
     assert_eq!(cache.history_full_scans(), 1);
 
-    let started = std::time::Instant::now();
+    let started = mi_test_support::Latency::start();
     for step in 1..=20 {
         let ordinal = step + 1;
         if step % 3 == 0 {

@@ -121,7 +121,7 @@ fn six_layer_preview_cannot_activate_an_unassigned_or_missing_host() {
             action_eligible: true,
         };
         assert!(store
-            .consume_physical_input_event(event, Instant::now())
+            .consume_physical_input_event(event, mi_test_support::epoch())
             .is_none());
         let mut radial = board_test_event("AG00", mi_session::InputEventKind::UnknownNotification);
         radial.binding_id = None;
@@ -130,7 +130,7 @@ fn six_layer_preview_cannot_activate_an_unassigned_or_missing_host() {
             distance: 0.8,
         });
         assert!(store
-            .consume_physical_input_event(radial, Instant::now())
+            .consume_physical_input_event(radial, mi_test_support::epoch())
             .is_none());
         assert!(!store.live_executor.dictation_active());
         assert!(store.dispatched_receipts().is_empty());
@@ -153,7 +153,7 @@ fn desired_board_edits_leave_held_ptt_for_the_original_release() {
     let active = store.active_host_profile_id();
     store.consume_physical_input_event(
         board_test_event("AG11", mi_session::InputEventKind::Pressed),
-        Instant::now(),
+        mi_test_support::epoch(),
     );
     assert!(store.live_executor.dictation_active());
     let receipts = store.dispatched_receipts().len();
@@ -170,7 +170,7 @@ fn desired_board_edits_leave_held_ptt_for_the_original_release() {
     assert_eq!(store.dispatched_receipts().len(), receipts);
     store.consume_physical_input_event(
         board_test_event("AG11", mi_session::InputEventKind::Released),
-        Instant::now(),
+        mi_test_support::epoch(),
     );
     assert!(!store.live_executor.dictation_active());
 }
@@ -214,7 +214,7 @@ fn a_forged_host_route_does_not_grant_execution_to_unknown_protected_owners() {
     assert!(store
         .consume_physical_input_event(
             board_test_event("AG00", mi_session::InputEventKind::Pressed),
-            Instant::now()
+            mi_test_support::epoch()
         )
         .is_none());
     assert!(!store.live_executor.dictation_active());
@@ -296,10 +296,9 @@ fn live_six_layer_hardware_and_karabiner_acceptance() {
                         .restore_three_layer_backup(&entry.path())
                         .await
                         .unwrap();
-                    session.disconnect();
+                    session.shutdown().await;
                 });
                 drop(transport);
-                std::thread::sleep(Duration::from_millis(300));
             }
         }
     }
@@ -313,24 +312,17 @@ fn live_six_layer_hardware_and_karabiner_acceptance() {
 
     let wait_for =
         |store: &mut WorkbenchStore, pred: &dyn Fn(&WorkbenchStore) -> bool, label: &str| {
-            let deadline = Instant::now() + Duration::from_secs(25);
-            while Instant::now() < deadline {
+            let wake = mi_test_support::Wake::register(|hook| store.set_wake_callback(Some(hook)));
+            wake.until(Duration::from_secs(25), || {
                 store.poll_hardware_events();
-                if pred(store) {
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            panic!(
-                "timed out waiting for {label}; status_message={}",
-                store.status_message()
-            );
+                pred(store)
+            });
+            assert!(pred(store), "{label}: {}", store.status_message());
         };
 
     let mut store = WorkbenchStore::open(make_config()).unwrap();
     store.poll_hardware_events();
-    std::thread::sleep(Duration::from_millis(50));
-    store.poll_hardware_events();
+
     store
         .dispatch_sidebar_action(SidebarAction::ResetBoardLayerPlan)
         .unwrap();
@@ -357,7 +349,6 @@ fn live_six_layer_hardware_and_karabiner_acceptance() {
     let first_installed_karabiner = first_state["installation"]["config"]["installed"].clone();
 
     drop(store);
-    std::thread::sleep(Duration::from_millis(300));
 
     let mut reconnect_store = WorkbenchStore::open(make_config()).unwrap();
     reconnect_store.connect_default_usb().unwrap();
@@ -430,7 +421,7 @@ fn workspace_sleep_command_retires_a_held_dictation_without_editing_the_draft() 
     let mut store = legacy_store(&temp);
     store.consume_physical_input_event(
         board_test_event("AG11", mi_session::InputEventKind::Pressed),
-        Instant::now(),
+        mi_test_support::epoch(),
     );
     assert!(store.live_executor.dictation_active());
     let original = store.document_store.draft.document.editable.clone();
@@ -456,12 +447,11 @@ fn workspace_sleep_command_retires_a_held_dictation_without_editing_the_draft() 
         serde_json::to_value(&store.document_store.draft.document).unwrap()
     );
     store.system_did_wake();
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while store.status_message().contains("等待旧会话") {
-        assert!(Instant::now() < deadline);
+    let wake = mi_test_support::Wake::register(|hook| store.set_wake_callback(Some(hook)));
+    wake.until(Duration::from_secs(3), || {
         store.poll_hardware_events();
-        std::thread::sleep(Duration::from_millis(2));
-    }
+        !store.status_message().contains("等待旧会话")
+    });
     store
         .document_store
         .update(|draft| draft.undo(false))

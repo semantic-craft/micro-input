@@ -188,7 +188,7 @@ fn api_error_enriches_matching_error_candidate_and_falls_back_when_stale() {
 #[test]
 fn liveness_tracker_keeps_existing_during_grace_resets_on_pid_restart_and_bumps_episodes() {
     let mut tracker = AntigravityLivenessTracker::new();
-    let t0 = Instant::now();
+    let t0 = mi_test_support::epoch();
     let now_ms = 1_700_000_000_000u64;
 
     assert!(matches!(
@@ -340,7 +340,7 @@ fn activating_disconnect_slot_acknowledges_episode_and_second_episode_relights_r
             ui_port: 0,
             http_port: 0,
         }),
-        observed_at: Instant::now(),
+        observed_at: mi_test_support::epoch(),
         candidates: vec![FourAppLiveCandidate {
             place: place.clone(),
             title: "Antigravity 后台断连".into(),
@@ -415,7 +415,7 @@ fn status_detail_updates_projection_without_churning_slot_revision_or_hardware_l
             ui_port: 8443,
             http_port: 8080,
         }),
-        observed_at: Instant::now(),
+        observed_at: mi_test_support::epoch(),
         candidates: vec![FourAppLiveCandidate {
             place: place.clone(),
             title: title.into(),

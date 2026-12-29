@@ -117,19 +117,14 @@ fn standard_device_session_connect_forwards_kb_cs_notifications_with_dedup() {
         }
     };
     let wait_visible = |store: &mut WorkbenchStore, expected: bool| {
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while matches!(
-            store.projection().overlay.content,
-            mi_core::ActiveHudContent::InteractiveCheatSheet(_)
-        ) != expected
-        {
-            assert!(
-                Instant::now() < deadline,
-                "timed out waiting for cheat_sheet_visible={expected}"
-            );
-            store.poll_at(Instant::now());
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        let wake = mi_test_support::Wake::register(|hook| store.set_wake_callback(Some(hook)));
+        wake.until(Duration::from_secs(3), || {
+            store.poll_at(mi_test_support::epoch());
+            matches!(
+                store.projection().overlay.content,
+                mi_core::ActiveHudContent::InteractiveCheatSheet(_)
+            ) == expected
+        });
     };
 
     send_wire(br#"{"method":"kb.cs.show","params":{}}"#);

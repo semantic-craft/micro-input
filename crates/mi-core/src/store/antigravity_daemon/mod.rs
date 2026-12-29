@@ -176,6 +176,8 @@ enum CodexWaitOutcome {
 }
 
 struct CodexWalWaiter {
+    #[cfg(test)]
+    wait_ready: Option<std::sync::mpsc::Sender<()>>,
     live_source: Arc<(Mutex<LiveSessionSourceState>, Condvar)>,
     codex_home: Option<PathBuf>,
     watcher: Option<mi_macos::CodexWalWatcher>,
@@ -190,6 +192,8 @@ impl CodexWalWaiter {
             live_source,
             codex_home,
             watcher: None,
+            #[cfg(test)]
+            wait_ready: None,
         };
         waiter.ensure_attached();
         waiter
@@ -252,6 +256,10 @@ impl CodexWalWaiter {
             if !should_wait {
                 return CodexWaitOutcome::AlreadyWoken;
             }
+            #[cfg(test)]
+            if let Some(ready) = &self.wait_ready {
+                ready.send(()).unwrap();
+            }
             let wait_result = self.watcher.as_mut().unwrap().wait(wait_duration);
             match wait_result {
                 Ok(mi_macos::CodexWalEvent::Changed) => {
@@ -312,6 +320,10 @@ impl CodexWalWaiter {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 break;
+            }
+            #[cfg(test)]
+            if let Some(ready) = &self.wait_ready {
+                let _ = ready.send(());
             }
             let (next_guard, result) = cvar.wait_timeout(guard, remaining).unwrap();
             guard = next_guard;

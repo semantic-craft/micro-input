@@ -2,7 +2,7 @@ use mi_core::{
     BackupCommand, CanonicalAgent, HeaderAction, ProfileCommand, SidebarAction, WorkbenchStore,
 };
 use mi_model::board_layers::{BoardLayer, BoardLayerRoute, BoardPreviewSelection};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tempfile::TempDir;
 
 fn legacy_store(temp: &TempDir) -> WorkbenchStore {

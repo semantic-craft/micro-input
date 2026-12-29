@@ -345,7 +345,7 @@ fn codex_ax_traversal_enforces_depth_and_node_caps() {
     let leaf = Owned::text("leaf").unwrap();
     assert!(collect_codex_nodes(
         Owned::text("wide").unwrap(),
-        Instant::now() + Duration::from_secs(1),
+        mi_test_support::epoch() + Duration::from_secs(1),
         |_| Ok(Some(CodexAxNodeData {
             role: "AXGroup".into(),
             children: vec![leaf.clone(); MAX_NODES],

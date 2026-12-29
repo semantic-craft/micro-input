@@ -462,7 +462,7 @@ fn confirm_dictation_state<P: provider::ManagedAxProvider>(
     desired: ObservedDictationState,
     timeout: Duration,
 ) -> Result<(), String> {
-    let start = Instant::now();
+    let start = provider.readback_now();
     let mut deadline = start + timeout;
     let finishing_deadline = if timeout >= Duration::from_millis(100) {
         start + timeout.max(Duration::from_millis(3500))
@@ -486,12 +486,12 @@ fn confirm_dictation_state<P: provider::ManagedAxProvider>(
         {
             deadline = finishing_deadline;
         }
-        let now = Instant::now();
+        let now = provider.readback_now();
         if now >= deadline {
             return Err("unconfirmed:dictation_readback".into());
         }
         let remaining = deadline.saturating_duration_since(now);
-        std::thread::sleep(remaining.min(Duration::from_millis(backoff_ms)));
+        provider.wait_for_readback(remaining.min(Duration::from_millis(backoff_ms)));
         backoff_ms = next_readback_backoff_ms(backoff_ms);
     }
 }

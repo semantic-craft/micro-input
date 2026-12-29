@@ -92,7 +92,7 @@ fn poll_at_detects_app_cache_invalidate_and_overlay_expiry() {
         }
     })));
     let mut store = WorkbenchStore::open(cfg).unwrap();
-    let t0 = Instant::now() + Duration::from_secs(3600);
+    let t0 = mi_test_support::epoch() + Duration::from_secs(3600);
     let profile = store
         .find_canonical_profile_id(CanonicalAgent::Antigravity)
         .unwrap();
@@ -247,7 +247,7 @@ fn poll_at_detects_session_navigation_and_slot_table_mutations() {
             ui_port: 12,
             http_port: 13,
         }),
-        observed_at: Instant::now(),
+        observed_at: mi_test_support::epoch(),
         candidates: vec![cand.clone()],
         project_ids: BTreeMap::new(),
         frontmost_acknowledged: None,

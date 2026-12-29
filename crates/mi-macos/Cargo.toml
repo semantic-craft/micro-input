@@ -32,4 +32,5 @@ tokio = { workspace = true, optional = true }
 mi-ipc = { path = "../mi-ipc" }
 
 [dev-dependencies]
+mi-test-support = { path = "../mi-test-support" }
 tempfile = "3"

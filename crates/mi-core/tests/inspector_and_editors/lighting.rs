@@ -213,6 +213,7 @@ struct FakeHandleRecord {
     phase: Mutex<LightingPreviewPhase>,
     end_calls: AtomicUsize,
     detach_calls: AtomicUsize,
+    ending: Arc<std::sync::Barrier>,
     end_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
 }
 
@@ -224,6 +225,7 @@ impl FakeHandleRecord {
             phase: Mutex::new(LightingPreviewPhase::Active),
             end_calls: AtomicUsize::new(0),
             detach_calls: AtomicUsize::new(0),
+            ending: Arc::new(std::sync::Barrier::new(2)),
             end_gate: Mutex::new(None),
         })
     }
@@ -274,6 +276,7 @@ impl LightingPreviewHandle for FakePreviewHandle {
         Box::pin(async move {
             let gate = record.end_gate.lock().unwrap().clone();
             if let Some(gate) = gate {
+                record.ending.wait();
                 gate.notified().await;
             }
             record.end_calls.fetch_add(1, Ordering::AcqRel);
@@ -365,14 +368,6 @@ impl LightingPreviewStarter for FakePreviewStarter {
     }
 }
 
-fn wait_until(mut predicate: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while !predicate() {
-        assert!(Instant::now() < deadline, "condition timed out");
-        std::thread::sleep(Duration::from_millis(5));
-    }
-}
-
 fn lighting_modal(store: &WorkbenchStore) -> mi_core::LightingEditorModalProjection {
     match store.active_modal() {
         Some(EditorModalProjection::LightingEditor(modal)) => modal.clone(),
@@ -404,7 +399,7 @@ fn lighting_preview_fake_starter_lifecycle_edits_countdown_errors_and_teardowns(
         .expect("add default lighting");
 
     let gate = starter.arm_gate();
-    let t0 = Instant::now();
+    let t0 = mi_test_support::epoch();
     store
         .dispatch_at(
             WorkbenchCommand::Editor(EditorAction::LightingBeginPreview),
@@ -429,7 +424,8 @@ fn lighting_preview_fake_starter_lifecycle_edits_countdown_errors_and_teardowns(
         })
         .expect("edit arriving during Starting must be retained");
     gate.notify_one();
-    wait_until(|| {
+    let wake = mi_test_support::Wake::register(|hook| store.set_wake_callback(Some(hook)));
+    wake.until(Duration::from_secs(3), || {
         store.poll_at(t0);
         lighting_modal(&store).preview_active
     });
@@ -470,11 +466,13 @@ fn lighting_preview_fake_starter_lifecycle_edits_countdown_errors_and_teardowns(
         store.status_message().contains("未自动恢复"),
         "expiry status must remain honest about no automatic restoration"
     );
-    wait_until(|| {
+    let wake = mi_test_support::Wake::register(|hook| store.set_wake_callback(Some(hook)));
+    wake.until(Duration::from_secs(3), || {
         store.poll_at(t0 + Duration::from_secs(30));
         h1.end_calls.load(Ordering::Acquire) == 1
     });
-    wait_until(|| {
+    let wake = mi_test_support::Wake::register(|hook| store.set_wake_callback(Some(hook)));
+    wake.until(Duration::from_secs(3), || {
         store.poll_at(t0 + Duration::from_secs(30));
         store.refresh_four_app_lighting();
         store.lighting_arbiter.last_update_result == LightingUpdateResult::Applied
@@ -488,8 +486,12 @@ fn lighting_preview_fake_starter_lifecycle_edits_countdown_errors_and_teardowns(
             t1,
         )
         .expect("start second preview to test early cancel during Starting");
+    let (arrived, inbox) = std::sync::mpsc::channel();
+    store.set_wake_callback(Some(Arc::new(move || {
+        let _ = arrived.send(());
+    })));
     cancel_gate.notify_one();
-    std::thread::sleep(Duration::from_millis(40));
+    inbox.recv_timeout(Duration::from_secs(3)).unwrap();
     let h_stale = starter.last_handle();
     store
         .dispatch_editor_action(EditorAction::LightingEndPreview)
@@ -509,7 +511,8 @@ fn lighting_preview_fake_starter_lifecycle_edits_countdown_errors_and_teardowns(
             t2,
         )
         .expect("start preview for Unknown error test");
-    wait_until(|| {
+    let wake = mi_test_support::Wake::register(|hook| store.set_wake_callback(Some(hook)));
+    wake.until(Duration::from_secs(3), || {
         store.poll_at(t2);
         lighting_modal(&store).preview_active
     });
@@ -538,7 +541,8 @@ fn lighting_preview_fake_starter_lifecycle_edits_countdown_errors_and_teardowns(
             t3,
         )
         .expect("start preview before CloseModal");
-    wait_until(|| {
+    let wake = mi_test_support::Wake::register(|hook| store.set_wake_callback(Some(hook)));
+    wake.until(Duration::from_secs(3), || {
         store.poll_at(t3);
         lighting_modal(&store).preview_active
     });
@@ -546,11 +550,13 @@ fn lighting_preview_fake_starter_lifecycle_edits_countdown_errors_and_teardowns(
     store
         .dispatch_editor_action(EditorAction::CloseModal)
         .expect("close modal stops preview");
-    wait_until(|| {
+    let wake = mi_test_support::Wake::register(|hook| store.set_wake_callback(Some(hook)));
+    wake.until(Duration::from_secs(3), || {
         store.poll_at(t3);
         h_close.end_calls.load(Ordering::Acquire) == 1
     });
-    wait_until(|| {
+    let wake = mi_test_support::Wake::register(|hook| store.set_wake_callback(Some(hook)));
+    wake.until(Duration::from_secs(3), || {
         store.poll_at(t3);
         store.refresh_four_app_lighting();
         store.lighting_arbiter.last_update_result == LightingUpdateResult::Applied
@@ -565,7 +571,8 @@ fn lighting_preview_fake_starter_lifecycle_edits_countdown_errors_and_teardowns(
             t3,
         )
         .expect("start preview before SelectLayer");
-    wait_until(|| {
+    let wake = mi_test_support::Wake::register(|hook| store.set_wake_callback(Some(hook)));
+    wake.until(Duration::from_secs(3), || {
         store.poll_at(t3);
         lighting_modal(&store).preview_active
     });
@@ -573,11 +580,13 @@ fn lighting_preview_fake_starter_lifecycle_edits_countdown_errors_and_teardowns(
     store
         .dispatch_canvas_action(CanvasAction::SelectLayer(first_layer_id))
         .expect("switching layers must stop active preview");
-    wait_until(|| {
+    let wake = mi_test_support::Wake::register(|hook| store.set_wake_callback(Some(hook)));
+    wake.until(Duration::from_secs(3), || {
         store.poll_at(t3);
         h_layer.end_calls.load(Ordering::Acquire) == 1
     });
-    wait_until(|| {
+    let wake = mi_test_support::Wake::register(|hook| store.set_wake_callback(Some(hook)));
+    wake.until(Duration::from_secs(3), || {
         store.poll_at(t3);
         store.refresh_four_app_lighting();
         store.lighting_arbiter.last_update_result == LightingUpdateResult::Applied
@@ -592,7 +601,8 @@ fn lighting_preview_fake_starter_lifecycle_edits_countdown_errors_and_teardowns(
             t3,
         )
         .expect("start preview before SelectProfile");
-    wait_until(|| {
+    let wake = mi_test_support::Wake::register(|hook| store.set_wake_callback(Some(hook)));
+    wake.until(Duration::from_secs(3), || {
         store.poll_at(t3);
         lighting_modal(&store).preview_active
     });
@@ -603,11 +613,13 @@ fn lighting_preview_fake_starter_lifecycle_edits_countdown_errors_and_teardowns(
     store
         .dispatch_sidebar_action(SidebarAction::SelectProfile(dsh_id))
         .expect("switching profile must stop active preview");
-    wait_until(|| {
+    let wake = mi_test_support::Wake::register(|hook| store.set_wake_callback(Some(hook)));
+    wake.until(Duration::from_secs(3), || {
         store.poll_at(t3);
         h_profile.end_calls.load(Ordering::Acquire) == 1
     });
-    wait_until(|| {
+    let wake = mi_test_support::Wake::register(|hook| store.set_wake_callback(Some(hook)));
+    wake.until(Duration::from_secs(3), || {
         store.poll_at(t3);
         store.refresh_four_app_lighting();
         store.lighting_arbiter.last_update_result == LightingUpdateResult::Applied
@@ -625,7 +637,8 @@ fn lighting_preview_fake_starter_lifecycle_edits_countdown_errors_and_teardowns(
             t3,
         )
         .expect("start preview before LightingResetLayer removes lighting");
-    wait_until(|| {
+    let wake = mi_test_support::Wake::register(|hook| store.set_wake_callback(Some(hook)));
+    wake.until(Duration::from_secs(3), || {
         store.poll_at(t3);
         lighting_modal(&store).preview_active
     });
@@ -635,11 +648,13 @@ fn lighting_preview_fake_starter_lifecycle_edits_countdown_errors_and_teardowns(
         .expect("resetting unsourced layer removes lighting and stops preview");
     assert!(!lighting_modal(&store).has_lighting);
     assert!(!lighting_modal(&store).preview_active);
-    wait_until(|| {
+    let wake = mi_test_support::Wake::register(|hook| store.set_wake_callback(Some(hook)));
+    wake.until(Duration::from_secs(3), || {
         store.poll_at(t3);
         h_reset.end_calls.load(Ordering::Acquire) == 1
     });
-    wait_until(|| {
+    let wake = mi_test_support::Wake::register(|hook| store.set_wake_callback(Some(hook)));
+    wake.until(Duration::from_secs(3), || {
         store.poll_at(t3);
         store.refresh_four_app_lighting();
         store.lighting_arbiter.last_update_result == LightingUpdateResult::Applied
@@ -654,7 +669,8 @@ fn lighting_preview_fake_starter_lifecycle_edits_countdown_errors_and_teardowns(
             t3,
         )
         .expect("start preview before sleep");
-    wait_until(|| {
+    let wake = mi_test_support::Wake::register(|hook| store.set_wake_callback(Some(hook)));
+    wake.until(Duration::from_secs(3), || {
         store.poll_at(t3);
         lighting_modal(&store).preview_active
     });
@@ -662,8 +678,9 @@ fn lighting_preview_fake_starter_lifecycle_edits_countdown_errors_and_teardowns(
     let end_gate = Arc::new(tokio::sync::Notify::new());
     h_sleep.set_end_gate(Some(Arc::clone(&end_gate)));
     let releaser = Arc::clone(&end_gate);
+    let entered = h_sleep.ending.clone();
     std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(30));
+        entered.wait();
         releaser.notify_one();
     });
     store.system_will_sleep();
@@ -682,7 +699,7 @@ fn lighting_preview_context_switches_refresh_open_modal_or_close_on_protected_la
     let mut cfg = WorkbenchStoreConfig::isolated(&ws.dir);
     cfg.lighting_preview_starter = Arc::clone(&starter) as Arc<dyn LightingPreviewStarter>;
     let mut store = WorkbenchStore::open(cfg).expect("open store with fake preview starter");
-    let t0 = Instant::now();
+    let t0 = mi_test_support::epoch();
 
     let ag_id = store
         .find_canonical_profile_id(CanonicalAgent::Antigravity)
@@ -738,7 +755,8 @@ fn lighting_preview_context_switches_refresh_open_modal_or_close_on_protected_la
             t0,
         )
         .unwrap();
-    wait_until(|| {
+    let wake = mi_test_support::Wake::register(|hook| store.set_wake_callback(Some(hook)));
+    wake.until(Duration::from_secs(3), || {
         store.poll_at(t0);
         lighting_modal(&store).preview_active
     });
@@ -758,11 +776,13 @@ fn lighting_preview_context_switches_refresh_open_modal_or_close_on_protected_la
             .map(|z| z.color_hex.as_str()),
         Some("#112233")
     );
-    wait_until(|| {
+    let wake = mi_test_support::Wake::register(|hook| store.set_wake_callback(Some(hook)));
+    wake.until(Duration::from_secs(3), || {
         store.poll_at(t0);
         h_select_layer.end_calls.load(Ordering::Acquire) == 1
     });
-    wait_until(|| {
+    let wake = mi_test_support::Wake::register(|hook| store.set_wake_callback(Some(hook)));
+    wake.until(Duration::from_secs(3), || {
         store.poll_at(t0);
         store.refresh_four_app_lighting();
         store.lighting_arbiter.last_update_result == LightingUpdateResult::Applied
@@ -778,7 +798,8 @@ fn lighting_preview_context_switches_refresh_open_modal_or_close_on_protected_la
             t0,
         )
         .unwrap();
-    wait_until(|| {
+    let wake = mi_test_support::Wake::register(|hook| store.set_wake_callback(Some(hook)));
+    wake.until(Duration::from_secs(3), || {
         store.poll_at(t0);
         lighting_modal(&store).preview_active
     });
@@ -790,11 +811,13 @@ fn lighting_preview_context_switches_refresh_open_modal_or_close_on_protected_la
     let modal_after_delete = lighting_modal(&store);
     assert_eq!(modal_after_delete.layer_id, layer1_id);
     assert!(!modal_after_delete.preview_active);
-    wait_until(|| {
+    let wake = mi_test_support::Wake::register(|hook| store.set_wake_callback(Some(hook)));
+    wake.until(Duration::from_secs(3), || {
         store.poll_at(t0);
         h_delete_layer.end_calls.load(Ordering::Acquire) == 1
     });
-    wait_until(|| {
+    let wake = mi_test_support::Wake::register(|hook| store.set_wake_callback(Some(hook)));
+    wake.until(Duration::from_secs(3), || {
         store.poll_at(t0);
         store.refresh_four_app_lighting();
         store.lighting_arbiter.last_update_result == LightingUpdateResult::Applied
@@ -806,7 +829,8 @@ fn lighting_preview_context_switches_refresh_open_modal_or_close_on_protected_la
             t0,
         )
         .unwrap();
-    wait_until(|| {
+    let wake = mi_test_support::Wake::register(|hook| store.set_wake_callback(Some(hook)));
+    wake.until(Duration::from_secs(3), || {
         store.poll_at(t0);
         lighting_modal(&store).preview_active
     });
@@ -822,11 +846,13 @@ fn lighting_preview_context_switches_refresh_open_modal_or_close_on_protected_la
         store.selected_layer_id()
     );
     assert!(!modal_after_dsh.preview_active);
-    wait_until(|| {
+    let wake = mi_test_support::Wake::register(|hook| store.set_wake_callback(Some(hook)));
+    wake.until(Duration::from_secs(3), || {
         store.poll_at(t0);
         h_switch_editable.end_calls.load(Ordering::Acquire) == 1
     });
-    wait_until(|| {
+    let wake = mi_test_support::Wake::register(|hook| store.set_wake_callback(Some(hook)));
+    wake.until(Duration::from_secs(3), || {
         store.poll_at(t0);
         store.refresh_four_app_lighting();
         store.lighting_arbiter.last_update_result == LightingUpdateResult::Applied
@@ -841,7 +867,8 @@ fn lighting_preview_context_switches_refresh_open_modal_or_close_on_protected_la
             t0,
         )
         .unwrap();
-    wait_until(|| {
+    let wake = mi_test_support::Wake::register(|hook| store.set_wake_callback(Some(hook)));
+    wake.until(Duration::from_secs(3), || {
         store.poll_at(t0);
         lighting_modal(&store).preview_active
     });
@@ -855,7 +882,8 @@ fn lighting_preview_context_switches_refresh_open_modal_or_close_on_protected_la
         store.active_modal().is_none(),
         "switching to protected profile must close open LightingEditor"
     );
-    wait_until(|| {
+    let wake = mi_test_support::Wake::register(|hook| store.set_wake_callback(Some(hook)));
+    wake.until(Duration::from_secs(3), || {
         store.poll_at(t0);
         h_switch_protected.end_calls.load(Ordering::Acquire) == 1
     });
@@ -872,7 +900,8 @@ fn lighting_preview_context_switches_refresh_open_modal_or_close_on_protected_la
             t0,
         )
         .unwrap();
-    wait_until(|| {
+    let wake = mi_test_support::Wake::register(|hook| store.set_wake_callback(Some(hook)));
+    wake.until(Duration::from_secs(3), || {
         store.poll_at(t0);
         lighting_modal(&store).preview_active
     });
@@ -880,7 +909,8 @@ fn lighting_preview_context_switches_refresh_open_modal_or_close_on_protected_la
     store
         .dispatch_device_workflow_action(mi_core::DeviceWorkflowAction::ReadSnapshot)
         .unwrap();
-    wait_until(|| {
+    let wake = mi_test_support::Wake::register(|hook| store.set_wake_callback(Some(hook)));
+    wake.until(Duration::from_secs(3), || {
         store.poll_at(t0);
         h_snapshot.end_calls.load(Ordering::Acquire) == 1
     });
@@ -898,7 +928,7 @@ fn lighting_preview_hiding_other_profiles_ends_preview_and_refreshes_open_modal(
     let mut cfg = WorkbenchStoreConfig::isolated(&ws.dir);
     cfg.lighting_preview_starter = Arc::clone(&starter) as Arc<dyn LightingPreviewStarter>;
     let mut store = WorkbenchStore::open(cfg).expect("open store with fake preview starter");
-    let t0 = Instant::now();
+    let t0 = mi_test_support::epoch();
 
     store
         .dispatch_sidebar_action(SidebarAction::Profile(mi_core::ProfileCommand::Create {
@@ -919,7 +949,8 @@ fn lighting_preview_hiding_other_profiles_ends_preview_and_refreshes_open_modal(
             t0,
         )
         .unwrap();
-    wait_until(|| {
+    let wake = mi_test_support::Wake::register(|hook| store.set_wake_callback(Some(hook)));
+    wake.until(Duration::from_secs(3), || {
         store.poll_at(t0);
         lighting_modal(&store).preview_active
     });
@@ -930,7 +961,8 @@ fn lighting_preview_hiding_other_profiles_ends_preview_and_refreshes_open_modal(
         .dispatch_sidebar_action(SidebarAction::SetShowOtherProfiles(false))
         .unwrap();
     assert_ne!(store.selected_profile_id(), Some(custom_pid.as_str()));
-    wait_until(|| {
+    let wake = mi_test_support::Wake::register(|hook| store.set_wake_callback(Some(hook)));
+    wake.until(Duration::from_secs(3), || {
         store.poll_at(t0);
         handle.end_calls.load(Ordering::Acquire) == 1
     });

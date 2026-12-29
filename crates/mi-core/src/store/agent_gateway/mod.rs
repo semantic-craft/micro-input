@@ -1207,7 +1207,7 @@ mod tests {
     #[test]
     fn confirm_token_store_enforces_ttl_single_use_revision_binding_and_capacity() {
         let mut store = ConfirmTokenStore::default();
-        let t0 = Instant::now();
+        let t0 = mi_test_support::epoch();
         let binding = ConfirmBinding {
             intent: "delete_profile".into(),
             target_fingerprint: "delete_profile:p1".into(),

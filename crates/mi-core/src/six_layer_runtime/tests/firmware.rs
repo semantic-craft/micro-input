@@ -52,17 +52,13 @@ fn observed_firmware_version_survives_vendor_bridge_clear_and_rotation() {
         },
     );
 
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while (!reopened.load(Ordering::Acquire)
-        || !running
+    running.bridge_observer().until(|| {
+        running
             .vendor_bridge
             .session_snapshot()
             .as_ref()
-            .is_some_and(|s| Arc::ptr_eq(s, &session2)))
-        && Instant::now() < deadline
-    {
-        thread::sleep(Duration::from_millis(5));
-    }
+            .is_some_and(|s| Arc::ptr_eq(s, &session2))
+    });
     assert!(reopened.load(Ordering::Acquire));
     assert!(session1.is_disconnected());
     assert_eq!(session2.observed_firmware_version(), None);

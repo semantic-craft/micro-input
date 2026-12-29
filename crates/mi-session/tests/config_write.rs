@@ -326,7 +326,7 @@ async fn exhausted_budget_is_rejected_before_the_first_mutation() {
         .any(|m| m == "fs.writebin"));
     session.shutdown().await;
 }
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn cancelling_after_send_closes_session_and_never_replays() {
     let mut files = SyntheticFiles::new(RAW.to_vec(), None);
     files.lose_ack_offset = Some(0);
@@ -338,7 +338,7 @@ async fn cancelling_after_send_closes_session_and_never_replays() {
         loop {
             tokio::select! {
                 result = &mut pending => panic!("completed before cancellation: {result:?}"),
-                _ = tokio::time::sleep(Duration::from_millis(1)) => {
+                _ = tokio::time::advance(Duration::from_millis(1)) => {
                     if device.synthetic_requests().iter().any(|m| m == "fs.writebin") { break; }
                 }
             }

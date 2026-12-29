@@ -1,5 +1,5 @@
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use mi_proto::v070_capabilities::{MouseConfig, PmConfig};
 use mi_session::test_support::{send_frames, NativeRequests};
@@ -42,6 +42,7 @@ pub(super) struct MockV070Link {
     requests: NativeRequests,
     out_tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
     closed: std::sync::atomic::AtomicBool,
+    pub(super) progress: mi_test_support::Progress,
     pub(super) wire_events: Arc<Mutex<Vec<MockWireEvent>>>,
 }
 
@@ -56,6 +57,7 @@ impl MockV070Link {
                 requests: NativeRequests::default(),
                 out_tx,
                 closed: std::sync::atomic::AtomicBool::new(false),
+                progress: Default::default(),
                 wire_events: Arc::new(Mutex::new(Vec::new())),
             }),
             out_rx,
@@ -112,6 +114,7 @@ impl HidLink for MockV070Link {
                         .lock()
                         .unwrap()
                         .push(MockWireEvent::SaRgb(req["params"].clone()));
+                    self.progress.signal();
                 }
                 let _ = self.out_tx.send(line);
             }
@@ -248,16 +251,11 @@ pub(super) fn spawn_mock_v070_session(
 }
 
 pub(super) fn poll_until(store: &mut WorkbenchStore, pred: impl Fn(&WorkbenchStore) -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while !pred(store) {
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for store condition; v070={:?}",
-            store.projection().v070_hardware
-        );
-        store.poll_at(Instant::now());
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    let wake = mi_test_support::Wake::register(|hook| store.set_wake_callback(Some(hook)));
+    wake.until(Duration::from_secs(3), || {
+        store.poll_at(mi_test_support::epoch());
+        pred(store)
+    });
 }
 
 mod capabilities;

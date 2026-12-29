@@ -340,7 +340,7 @@ fn auto_resume_retries_past_three_attempts_respects_cleanup_and_spaces_after_err
     store.six_layer_state.installation = Some(dummy_running.installation.clone());
     drop(dummy_running);
 
-    let mut now = Instant::now();
+    let mut now = mi_test_support::epoch();
     store
         .live_executor
         .finish_retirement(&Err("cleanup failed".into()));

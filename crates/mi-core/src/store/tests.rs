@@ -422,7 +422,7 @@ mod store_unit_tests {
             action_eligible: true,
         };
 
-        let t0 = Instant::now();
+        let t0 = mi_test_support::epoch();
         assert!(store
             .consume_physical_input_event(mk_ev(1, "ENC_CLK", InputEventKind::Pressed), t0)
             .is_none());
@@ -529,7 +529,7 @@ mod store_unit_tests {
             action_eligible: true,
         };
 
-        let t0 = Instant::now();
+        let t0 = mi_test_support::epoch();
         assert!(store
             .consume_physical_input_event(mk_ev(1, "ENC_CLK", InputEventKind::Pressed), t0)
             .is_none());
@@ -642,7 +642,7 @@ mod store_unit_tests {
                 .dispatch_header_action(HeaderAction::SetExecutionEnabled(true))
                 .unwrap();
 
-            let t0 = Instant::now();
+            let t0 = mi_test_support::epoch();
             assert!(store
                 .consume_physical_input_event(mk_ev(1, "ENC_CLK", InputEventKind::Pressed), t0)
                 .is_none());

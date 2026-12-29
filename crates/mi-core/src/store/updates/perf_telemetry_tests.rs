@@ -84,7 +84,7 @@ fn foreground_and_competitor_events_sync_without_duplicate_commits() {
         Some(&false)
     );
     let generation = store.projection_generation();
-    let now = Instant::now();
+    let now = mi_test_support::epoch();
     store.dispatch_at(event, now).unwrap();
     assert_eq!(store.last_competing_app_check_at, now);
     assert_eq!(store.projection_generation(), generation);
@@ -96,7 +96,7 @@ fn foreground_and_competitor_events_sync_without_duplicate_commits() {
         .status_menu
         .competing_host_notice
         .is_none());
-    store.poll_at(Instant::now());
+    store.poll_at(mi_test_support::epoch());
     let delta = store
         .runtime_perf_report()
         .counters

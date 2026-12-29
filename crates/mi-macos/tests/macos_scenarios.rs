@@ -806,8 +806,10 @@ fn open_url_sink_rejects_disallowed_schemes_and_leading_dashes() {
 
 #[test]
 fn shell_command_redacts_home_target_and_releases_execution_lock_during_wait() {
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
     use std::sync::Arc;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     let driver = RecordingOsDriver::new(true);
     let executor = Arc::new(LiveHostActionExecutor::new(driver.clone()));
@@ -826,20 +828,46 @@ fn shell_command_redacts_home_target_and_releases_execution_lock_during_wait() {
         }
     }
 
+    // Two private FIFOs keep the shell alive until the concurrent action has
+    // completed. Open both ends here so a failed child cannot block setup.
+    let dir = tempfile::tempdir().unwrap();
+    assert!(std::process::Command::new("mkfifo")
+        .current_dir(dir.path())
+        .args(["ready", "release"])
+        .status()
+        .unwrap()
+        .success());
+    let fifo = |name| {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(dir.path().join(name))
+            .unwrap()
+    };
+    let ready = fifo("ready");
+    let mut release = fifo("release");
+    let cwd = dir.path().to_string_lossy().into_owned();
     let exec_bg = Arc::clone(&executor);
     let handle = std::thread::spawn(move || {
         exec_bg.execute(
             "Antigravity",
             "AG00",
             &ResolvedHostAction::ShellCommand {
-                command: "sleep 0.35".to_string(),
-                working_directory: "/tmp".to_string(),
+                command: "echo ready > ready && read -r done < release".into(),
+                working_directory: cwd,
             },
         )
     });
 
-    std::thread::sleep(Duration::from_millis(60));
-    let t0 = Instant::now();
+    let mut fd = libc::pollfd {
+        fd: ready.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: fd describes one open FIFO for the duration of poll.
+    assert_eq!(unsafe { libc::poll(&mut fd, 1, 2000) }, 1);
+    assert_ne!(fd.revents & libc::POLLIN, 0);
+    let t0 = mi_test_support::Latency::start();
     let app_receipt = executor.execute(
         "Antigravity",
         "AG01",
@@ -848,6 +876,8 @@ fn shell_command_redacts_home_target_and_releases_execution_lock_during_wait() {
         },
     );
     let concurrent_elapsed = t0.elapsed();
+    assert!(!handle.is_finished());
+    writeln!(release, "done").unwrap();
     assert_eq!(app_receipt.outcome, "executed");
     assert!(
         concurrent_elapsed < Duration::from_millis(120),

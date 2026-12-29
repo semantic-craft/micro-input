@@ -16,9 +16,9 @@ fn failed_observation_expires_and_recovery_republishes_identical_rows() {
         .publish(&tx, &beats, source, 0, Some(ag.clone()), true)
         .unwrap();
     for event in tx.take_batch() {
-        store.handle_hardware_loop_event(event, Instant::now());
+        store.handle_hardware_loop_event(event, mi_test_support::epoch());
     }
-    ag.observed_at = Instant::now();
+    ag.observed_at = mi_test_support::epoch();
     emitter
         .publish(&tx, &beats, source, 0, Some(ag.clone()), false)
         .unwrap();
@@ -34,7 +34,7 @@ fn failed_observation_expires_and_recovery_republishes_identical_rows() {
         CatalogEmission::Republish
     );
     for event in tx.take_batch() {
-        store.handle_hardware_loop_event(event, Instant::now());
+        store.handle_hardware_loop_event(event, mi_test_support::epoch());
     }
     assert!(store.navigation_available(&row.place));
 }
@@ -53,7 +53,7 @@ fn live_heartbeats_cannot_revive_expired_rows_while_replacement_is_queued() {
     store.update_navigation_catalog_for_source(source, Some(old));
     let mut new = catalog(vec![], "hub");
     for _ in 0..2 {
-        new.observed_at = Instant::now();
+        new.observed_at = mi_test_support::epoch();
         emitter
             .publish(&tx, &beats, source, 0, Some(new.clone()), true)
             .unwrap();
@@ -72,7 +72,7 @@ fn live_heartbeats_keep_only_successfully_observed_sources_fresh_without_wakes()
     })));
     let tx = store.hardware_event_tx.clone();
     store.live_heartbeats = Arc::new(LiveHeartbeats::new(
-        Instant::now() - ANTIGRAVITY_CATALOG_TTL - Duration::from_secs(5),
+        mi_test_support::epoch() - ANTIGRAVITY_CATALOG_TTL - Duration::from_secs(5),
     ));
     let beats = store.live_heartbeats.clone();
     let mut emitter = LiveCatalogEmitter::default();
@@ -85,13 +85,13 @@ fn live_heartbeats_keep_only_successfully_observed_sources_fresh_without_wakes()
         .unwrap();
     assert_eq!(wakes.swap(0, Ordering::Relaxed), 1);
     for event in tx.take_batch() {
-        store.handle_hardware_loop_event(event, Instant::now());
+        store.handle_hardware_loop_event(event, mi_test_support::epoch());
     }
     let mut codex = catalog(vec![], "unused");
     codex.instance = CatalogInstance::Codex {
         codex_home: "/tmp/codex".into(),
     };
-    codex.observed_at = Instant::now() - CODEX_CATALOG_TTL - Duration::from_secs(2);
+    codex.observed_at = mi_test_support::epoch() - CODEX_CATALOG_TTL - Duration::from_secs(2);
     store.update_navigation_catalog_for_source(LiveSessionSource::Codex, Some(codex));
     assert!(!store.navigation_available(&row.place));
     for _ in 0..3 {
@@ -110,12 +110,12 @@ fn live_heartbeats_keep_only_successfully_observed_sources_fresh_without_wakes()
     store.system_will_sleep();
     assert!(!store.navigation_available(&row.place));
     store.system_did_wake();
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while store.system_lifecycle != SystemLifecycle::Awake {
-        assert!(Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(2));
+    let wake = mi_test_support::Wake::register(|hook| store.set_wake_callback(Some(hook)));
+    wake.until(Duration::from_secs(3), || {
+        store.hardware_event_tx.reset_wake_signal();
         store.poll_workspace_lifecycle();
-    }
+        store.system_lifecycle == SystemLifecycle::Awake
+    });
     assert!(!store.navigation_available(&row.place));
     let epoch = store.lifecycle_epoch.load(Ordering::Acquire);
     emitter
@@ -124,7 +124,7 @@ fn live_heartbeats_keep_only_successfully_observed_sources_fresh_without_wakes()
     let events = tx.take_batch();
     assert_eq!(events.len(), 1);
     for event in events {
-        store.handle_hardware_loop_event(event, Instant::now());
+        store.handle_hardware_loop_event(event, mi_test_support::epoch());
     }
     assert!(store.navigation_available(&row.place));
 }
@@ -155,7 +155,7 @@ fn empty_stale_pinned_and_expired_catalog_never_acknowledge_or_visit() {
         .catalog
         .as_mut()
         .unwrap()
-        .observed_at = Instant::now() - ANTIGRAVITY_CATALOG_TTL - Duration::from_secs(1);
+        .observed_at = mi_test_support::epoch() - ANTIGRAVITY_CATALOG_TTL - Duration::from_secs(1);
     store
         .dispatch_session_strip_action(SessionStripAction::ActivateSlot(0))
         .unwrap();
@@ -448,7 +448,7 @@ fn vendor_navigation_retires_on_pause_disconnect_and_input_release() {
         match change {
             0 => store.set_host_execution_enabled(false).unwrap(),
             1 => session.disconnect(),
-            _ => store.release_board_inputs(Instant::now()),
+            _ => store.release_board_inputs(mi_test_support::epoch()),
         }
         tx.send(Ok(row.place)).unwrap();
         store.poll_session_navigation();
@@ -512,7 +512,11 @@ fn six_layer_receiver_and_workbench_resolve_the_same_dynamic_target() {
     });
     running.navigation = Some(store.session_navigation.dispatch.clone());
     running.receiver.arm().unwrap();
-    running.set_execution_policy(true, true, Instant::now() - Duration::from_secs(1));
+    running.set_execution_policy(
+        true,
+        true,
+        mi_test_support::epoch() - Duration::from_secs(1),
+    );
     let receiver = running.receiver.clone();
     running.start_executor(Arc::clone(&store.live_executor));
     store.six_layer_running = Some(running);
@@ -522,12 +526,9 @@ fn six_layer_receiver_and_workbench_resolve_the_same_dynamic_target() {
         .unwrap()
         .send_to(&payload, receiver.path())
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while store.session_navigation.pending.is_none() {
-        assert!(Instant::now() < deadline);
-        store.poll_session_navigation();
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    receive_intent(&mut store);
+    store.poll_session_navigation();
+    assert!(store.session_navigation.pending.is_some());
     let (physical, reply) = rx.recv().unwrap();
     assert_eq!(physical, row.place);
     reply.send(Ok(physical.clone())).unwrap();

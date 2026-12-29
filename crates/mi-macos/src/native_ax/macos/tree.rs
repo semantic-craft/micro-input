@@ -95,7 +95,45 @@ fn observe_tree_with_bounds(
     deadline: Instant,
     max_empty_web_area_depth: Option<usize>,
     max_nodes: usize,
+    read_node: impl FnMut(&Owned) -> Result<Option<NodeData>, String>,
+) -> Result<WindowObservation, String> {
+    observe_tree_with_clock(
+        root,
+        deadline,
+        max_empty_web_area_depth,
+        max_nodes,
+        read_node,
+        Instant::now,
+        std::thread::sleep,
+    )
+}
+
+#[cfg(test)]
+pub(super) fn observe_fixture_tree(
+    root: Owned,
+    deadline: Instant,
+    read_node: impl FnMut(&Owned) -> Result<Option<NodeData>, String>,
+) -> Result<WindowObservation, String> {
+    let clock = std::cell::Cell::new(mi_test_support::epoch());
+    observe_tree_with_clock(
+        root,
+        deadline,
+        None,
+        MAX_NODES,
+        read_node,
+        || clock.get(),
+        |delay| clock.set(clock.get() + delay),
+    )
+}
+
+fn observe_tree_with_clock(
+    root: Owned,
+    deadline: Instant,
+    max_empty_web_area_depth: Option<usize>,
+    max_nodes: usize,
     mut read_node: impl FnMut(&Owned) -> Result<Option<NodeData>, String>,
+    now: impl Fn() -> Instant,
+    wait: impl Fn(Duration),
 ) -> Result<WindowObservation, String> {
     loop {
         match observe_tree_once_with_bounds(
@@ -104,12 +142,13 @@ fn observe_tree_with_bounds(
             max_empty_web_area_depth,
             max_nodes,
             &mut read_node,
+            &now,
         ) {
             Err(error) if invalid_ax_observation(&error) => {
                 let remaining = deadline
-                    .checked_duration_since(Instant::now())
+                    .checked_duration_since(now())
                     .ok_or_else(|| blocked("ax_snapshot_timeout"))?;
-                std::thread::sleep(remaining.min(Duration::from_millis(10)));
+                wait(remaining.min(Duration::from_millis(10)));
             }
             result => return result,
         }
@@ -129,7 +168,14 @@ pub(super) fn observe_tree_once(
     deadline: Instant,
     read_node: impl FnMut(&Owned) -> Result<Option<NodeData>, String>,
 ) -> Result<WindowObservation, String> {
-    observe_tree_once_with_bounds(root, deadline, None, MAX_NODES, read_node)
+    observe_tree_once_with_bounds(
+        root,
+        deadline,
+        None,
+        MAX_NODES,
+        read_node,
+        mi_test_support::epoch,
+    )
 }
 
 #[cfg(test)]
@@ -145,6 +191,7 @@ pub(super) fn observe_tree_once_with_limit(
         max_empty_web_area_depth,
         MAX_NODES,
         read_node,
+        mi_test_support::epoch,
     )
 }
 
@@ -154,6 +201,7 @@ fn observe_tree_once_with_bounds(
     max_empty_web_area_depth: Option<usize>,
     max_nodes: usize,
     mut read_node: impl FnMut(&Owned) -> Result<Option<NodeData>, String>,
+    now: impl Fn() -> Instant,
 ) -> Result<WindowObservation, String> {
     let mut nodes = Vec::new();
     let mut pending = vec![(root, None, 0usize, 0usize)];
@@ -163,13 +211,13 @@ fn observe_tree_once_with_bounds(
         if visited > max_nodes || depth > MAX_DEPTH {
             return Err(blocked("ax_tree_limit"));
         }
-        if Instant::now() >= deadline {
+        if now() >= deadline {
             return Err(blocked("ax_snapshot_timeout"));
         }
         let Some(mut data) = read_node(&element)? else {
             continue;
         };
-        if Instant::now() >= deadline {
+        if now() >= deadline {
             return Err(blocked("ax_snapshot_timeout"));
         }
         let next_empty_web_area_depth = if let Some(limit) = max_empty_web_area_depth {

@@ -550,7 +550,7 @@ mod tests {
     use crate::codex_sessions::{sqlite3, sqlite3_exec, sqlite3_free, sqlite3_open_v2, SQLITE_OK};
     use std::ffi::{c_char, CStr, CString};
     use std::path::Path;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
     use tempfile::TempDir;
 
     struct RawSqlite(*mut sqlite3);
@@ -642,7 +642,7 @@ mod tests {
         );
 
         // 1. WAL commit detection (sub-millisecond kernel notification).
-        let started = Instant::now();
+        let started = mi_test_support::Latency::start();
         writer.exec("INSERT INTO t VALUES (2, 'commit-1');");
         assert_eq!(
             watcher.wait(Duration::from_millis(250)).unwrap(),
@@ -721,7 +721,7 @@ mod tests {
         // latches pre-wait wake() calls without lost wakeups.
         let waker = watcher.waker();
         waker.wake().unwrap();
-        let latched_started = Instant::now();
+        let latched_started = mi_test_support::Latency::start();
         assert_eq!(
             watcher.wait(Duration::from_secs(2)).unwrap(),
             CodexWalEvent::Woken
@@ -731,11 +731,13 @@ mod tests {
             "pre-wait EVFILT_USER wake() must be latched and return immediately"
         );
 
+        let (ready, wait) = std::sync::mpsc::sync_channel(0);
         let wake_thread = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(15));
+            wait.recv().unwrap();
             waker.wake().unwrap();
         });
-        let wake_started = Instant::now();
+        let wake_started = mi_test_support::Latency::start();
+        ready.send(()).unwrap();
         assert_eq!(
             watcher.wait(Duration::from_secs(2)).unwrap(),
             CodexWalEvent::Woken
@@ -855,11 +857,10 @@ mod tests {
                 let _ = std::fs::remove_file(&logs_wal);
                 let _ = std::fs::remove_file(&models_cache);
                 let _ = std::fs::remove_file(&sqlite_noise);
-                std::thread::sleep(Duration::from_millis(2));
             }
         });
 
-        let wait_started = Instant::now();
+        let wait_started = mi_test_support::Latency::start();
         barrier.wait();
         let mut false_wakeups = 0usize;
         match watcher.wait(Duration::from_millis(90)).unwrap() {
@@ -884,7 +885,7 @@ mod tests {
         );
 
         // 3. Real target -wal write must wake in < 5 ms.
-        let started = Instant::now();
+        let started = mi_test_support::Latency::start();
         writer.exec("INSERT INTO t VALUES (2, 'target-write');");
         assert_eq!(
             watcher.wait(Duration::from_millis(250)).unwrap(),
@@ -910,7 +911,7 @@ mod tests {
         );
 
         // 5. Real target -wal TRUNCATE checkpoint must wake in < 5 ms.
-        let started = Instant::now();
+        let started = mi_test_support::Latency::start();
         writer.exec("PRAGMA wal_checkpoint(TRUNCATE);");
         assert_eq!(
             watcher.wait(Duration::from_millis(250)).unwrap(),
@@ -937,7 +938,7 @@ mod tests {
 
         let writer2 = RawSqlite::open(&db_path);
         writer2.exec("PRAGMA synchronous=OFF; PRAGMA wal_autocheckpoint=0;");
-        let started = Instant::now();
+        let started = mi_test_support::Latency::start();
         writer2.exec("INSERT INTO t VALUES (3, 'recreated-target');");
         assert_eq!(
             watcher.wait(Duration::from_millis(250)).unwrap(),

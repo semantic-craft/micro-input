@@ -447,31 +447,18 @@ fn antigravity_browser_clears_new_tab_search_and_does_not_click_new_tab_during_m
             }
         });
     }
-    let race_bg = race.clone();
-    std::thread::spawn(move || loop {
-        let pressed = race_bg.events().iter().any(|e| e == "press:Browser");
-        if pressed {
-            std::thread::sleep(Duration::from_millis(60));
-            race_bg
-                .0
-                .lock()
-                .unwrap()
-                .window
-                .controls
-                .push(ManagedControl {
-                    id: 30,
-                    role: "AXComboBox".into(),
-                    label: "Address bar".into(),
-                    enabled: true,
-                    pressable: false,
-                    editable: true,
-                    focused: false,
-                    expanded: None,
-                });
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    });
+    race.0.lock().unwrap().mount = Some(("press:Browser", Duration::from_millis(60), |st| {
+        st.window.controls.push(ManagedControl {
+            id: 30,
+            role: "AXComboBox".into(),
+            label: "Address bar".into(),
+            enabled: true,
+            pressable: false,
+            editable: true,
+            focused: false,
+            expanded: None,
+        });
+    }));
     race.controls().open_browser("antigravity").unwrap();
     let race_presses: Vec<String> = race
         .events()
@@ -1024,11 +1011,11 @@ fn antigravity_browser_post_mutation_unavailable_controls_report_unconfirmed_not
 #[test]
 fn antigravity_browser_pre_mutation_fails_fast_while_preserving_post_mutation_deadline() {
     let home_page = Provider::with_target("com.google.antigravity", "Record voice memo");
-    let started = std::time::Instant::now();
+
     let err = ManagedAxControls::new(home_page.clone())
         .open_browser("antigravity")
         .unwrap_err();
-    let elapsed = started.elapsed();
+    let elapsed = home_page.0.lock().unwrap().elapsed;
     assert_eq!(err, "blocked:browser_control_not_found");
     assert!(
         !home_page.events().iter().any(|e| e.starts_with("press:")),
@@ -1071,11 +1058,9 @@ fn antigravity_browser_pre_mutation_fails_fast_while_preserving_post_mutation_de
             }
         });
     }
-    let bg = delayed_mount.clone();
-    let mount_thread = std::thread::spawn(move || loop {
-        if bg.events().iter().any(|e| e == "press:Browser") {
-            std::thread::sleep(Duration::from_millis(400));
-            bg.0.lock().unwrap().window.controls.push(ManagedControl {
+    delayed_mount.0.lock().unwrap().mount =
+        Some(("press:Browser", Duration::from_millis(400), |st| {
+            st.window.controls.push(ManagedControl {
                 id: 30,
                 role: "AXComboBox".into(),
                 label: "Address bar".into(),
@@ -1085,14 +1070,10 @@ fn antigravity_browser_pre_mutation_fails_fast_while_preserving_post_mutation_de
                 focused: false,
                 expanded: None,
             });
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    });
+        }));
     ManagedAxControls::new(delayed_mount.clone())
         .open_browser("antigravity")
         .expect("post-mutation readback must exceed the 250ms pre-mutation discovery window");
-    mount_thread.join().unwrap();
     let presses: Vec<String> = delayed_mount
         .events()
         .into_iter()
@@ -1135,36 +1116,27 @@ fn antigravity_browser_waits_through_transient_mid_animation_disable_on_already_
             }
         });
     }
-    let bg_panel = animating_panel.clone();
-    let panel_thread = std::thread::spawn(move || loop {
-        if bg_panel
-            .events()
-            .iter()
-            .any(|e| e == "press:Toggle Side Panel")
-        {
-            std::thread::sleep(Duration::from_millis(60));
-            let mut st = bg_panel.0.lock().unwrap();
-            st.window.controls[0].enabled = true;
-            st.window.controls[0].expanded = Some(true);
-            st.window.controls.push(ManagedControl {
-                id: 21,
-                role: "AXButton".into(),
-                label: "Browser".into(),
-                enabled: true,
-                pressable: true,
-                editable: false,
-                focused: false,
-                expanded: None,
-            });
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    });
+    animating_panel.0.lock().unwrap().mount =
+        Some(
+            ("press:Toggle Side Panel", Duration::from_millis(60), |st| {
+                st.window.controls[0].enabled = true;
+                st.window.controls[0].expanded = Some(true);
+                st.window.controls.push(ManagedControl {
+                    id: 21,
+                    role: "AXButton".into(),
+                    label: "Browser".into(),
+                    enabled: true,
+                    pressable: true,
+                    editable: false,
+                    focused: false,
+                    expanded: None,
+                });
+            }),
+        );
     animating_panel
         .controls()
         .open_browser("antigravity")
         .expect("already-pressed Toggle Side Panel disabling mid-animation must recover");
-    panel_thread.join().unwrap();
     let panel_presses: Vec<String> = animating_panel
         .events()
         .into_iter()
@@ -1224,11 +1196,8 @@ fn antigravity_browser_waits_through_transient_mid_animation_disable_on_already_
             }
         });
     }
-    let bg_new_tab = animating_new_tab.clone();
-    let new_tab_thread = std::thread::spawn(move || loop {
-        if bg_new_tab.events().iter().any(|e| e == "press:New tab") {
-            std::thread::sleep(Duration::from_millis(60));
-            let mut st = bg_new_tab.0.lock().unwrap();
+    animating_new_tab.0.lock().unwrap().mount =
+        Some(("press:New tab", Duration::from_millis(60), |st| {
             st.window.controls.push(ManagedControl {
                 id: 21,
                 role: "AXButton".into(),
@@ -1239,15 +1208,11 @@ fn antigravity_browser_waits_through_transient_mid_animation_disable_on_already_
                 focused: false,
                 expanded: None,
             });
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    });
+        }));
     animating_new_tab
         .controls()
         .open_browser("antigravity")
         .expect("already-pressed New tab disabling while mounting must recover");
-    new_tab_thread.join().unwrap();
     let new_tab_presses: Vec<String> = animating_new_tab
         .events()
         .into_iter()

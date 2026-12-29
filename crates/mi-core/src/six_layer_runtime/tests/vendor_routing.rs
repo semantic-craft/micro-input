@@ -40,15 +40,7 @@ fn disjoint_pressed_mask_ignores_other_layer_releases_and_codex_layer_never_emit
     }
 
     let mut controls = Vec::new();
-    let start = Instant::now();
-    while controls.len() < 2 && start.elapsed() < Duration::from_secs(2) {
-        if let Some(ev) = running.receiver.next().unwrap() {
-            controls.push(ev.control);
-        } else {
-            thread::sleep(Duration::from_millis(5));
-        }
-    }
-    thread::sleep(Duration::from_millis(25));
+    running.bridge_observer().received(9);
     while let Some(ev) = running.receiver.next().unwrap() {
         controls.push(ev.control);
     }
@@ -132,7 +124,7 @@ fn shared_vendor_bridge_rotates_after_shutting_down_seized_session_without_sleep
     let reopen_session = session2.clone();
     let reopened_flag = Arc::new(AtomicBool::new(false));
     let reopened_flag_inner = Arc::clone(&reopened_flag);
-    let rotation_started = Instant::now();
+    let rotation_started = mi_test_support::Latency::start();
 
     let routing = Arc::new(Mutex::new(RoutingContext::default()));
     bridge.spawn_with_reopen(
@@ -149,11 +141,11 @@ fn shared_vendor_bridge_rotates_after_shutting_down_seized_session_without_sleep
         },
     );
 
-    while !reopened_flag.load(Ordering::Acquire)
-        && rotation_started.elapsed() < Duration::from_secs(2)
-    {
-        thread::sleep(Duration::from_millis(5));
-    }
+    bridge.observer.until(|| {
+        bridge
+            .session_snapshot()
+            .is_some_and(|s| s.id == session2.id)
+    });
     assert!(reopened_flag.load(Ordering::Acquire));
     assert!(rotation_started.elapsed() < Duration::from_millis(500));
     assert!(session1.is_disconnected());
@@ -162,26 +154,19 @@ fn shared_vendor_bridge_rotates_after_shutting_down_seized_session_without_sleep
     for frame in framer.encode(press_line.as_bytes()).unwrap() {
         link2.inject.send(frame).unwrap();
     }
-    let wait_press = Instant::now();
-    let mut observed = Vec::new();
-    while observed.is_empty() && wait_press.elapsed() < Duration::from_secs(1) {
-        while let Some(ev) = receiver.next().unwrap() {
-            observed.push(ev.control);
-        }
-        if observed.is_empty() {
-            thread::sleep(Duration::from_millis(5));
-        }
-    }
-    assert!(!observed.is_empty());
-
+    assert_eq!(
+        receiver
+            .next_timeout(Duration::from_secs(1))
+            .unwrap()
+            .unwrap()
+            .control,
+        0
+    );
     let entries = vec![OaiKeyStatusEntry::new("AG06", 0x22c55e)];
     bridge.queue_session_lighting("digest-backoff", &entries);
-    let wait_backoff = Instant::now();
-    while bridge.retry_not_before.lock().unwrap().is_none()
-        && wait_backoff.elapsed() < Duration::from_secs(1)
-    {
-        thread::sleep(Duration::from_millis(5));
-    }
+    bridge
+        .observer
+        .until(|| bridge.retry_not_before.lock().unwrap().is_some());
     assert!(bridge.retry_not_before.lock().unwrap().is_some());
     assert!(!bridge.needs_lighting_sync());
 
@@ -232,17 +217,30 @@ fn locked_and_manual_pinned_modes_route_layers_two_to_four_and_layer_one_vendor_
     send(&receiver, 0);
     send(&receiver, 27);
     send(&receiver, 55);
-    thread::sleep(Duration::from_millis(30));
+    let mut pending = (0..3)
+        .map(|_| {
+            receiver
+                .next_timeout(Duration::from_secs(1))
+                .unwrap()
+                .unwrap()
+        })
+        .collect::<Vec<_>>()
+        .into_iter();
 
     let stop = AtomicBool::new(false);
     let policy = ExecutionPolicy::default();
-    policy.set(true, true, Instant::now() - Duration::from_secs(1));
+    policy.set(
+        true,
+        true,
+        mi_test_support::epoch() - Duration::from_secs(1),
+    );
     let observed = AtomicU8::new(1);
     let first = AtomicBool::new(false);
     let (tx, rx) = std::sync::mpsc::sync_channel(8);
     let mut dispatched = Vec::new();
 
     execute_clicks(
+        mi_test_support::epoch,
         &receiver,
         &plan,
         &stop,
@@ -253,7 +251,7 @@ fn locked_and_manual_pinned_modes_route_layers_two_to_four_and_layer_one_vendor_
         &tx,
         None,
         || {
-            let next = receiver.next();
+            let next = Ok(pending.next());
             if matches!(&next, Ok(None)) {
                 stop.store(true, Ordering::Release);
             }
@@ -314,16 +312,14 @@ fn locked_and_manual_pinned_modes_route_layers_two_to_four_and_layer_one_vendor_
     for frame in framer.encode(oai_press.as_bytes()).unwrap() {
         link.inject.send(frame).unwrap();
     }
-    let wait = Instant::now();
-    let mut vendor_controls = Vec::new();
-    while vendor_controls.is_empty() && wait.elapsed() < Duration::from_secs(1) {
-        while let Some(ev) = receiver.next().unwrap() {
-            vendor_controls.push(ev.control);
-        }
-        if vendor_controls.is_empty() {
-            thread::sleep(Duration::from_millis(5));
-        }
-    }
+    let mut vendor_controls = vec![
+        receiver
+            .next_timeout(Duration::from_secs(1))
+            .unwrap()
+            .unwrap()
+            .control,
+    ];
+    vendor_controls.extend(receiver.take().unwrap().into_iter().map(|e| e.control));
     assert_eq!(vendor_controls, vec![0]);
     bridge.retire();
     bridge.shutdown(&runtime);
@@ -333,10 +329,19 @@ fn locked_and_manual_pinned_modes_route_layers_two_to_four_and_layer_one_vendor_
         Some("com.deepseek.dsh"),
     );
     send(&receiver, 20);
-    thread::sleep(Duration::from_millis(30));
+    let mut pending = (0..1)
+        .map(|_| {
+            receiver
+                .next_timeout(Duration::from_secs(1))
+                .unwrap()
+                .unwrap()
+        })
+        .collect::<Vec<_>>()
+        .into_iter();
     stop.store(false, Ordering::Release);
     let mut manual_dispatched = Vec::new();
     execute_clicks(
+        mi_test_support::epoch,
         &receiver,
         &plan,
         &stop,
@@ -347,7 +352,7 @@ fn locked_and_manual_pinned_modes_route_layers_two_to_four_and_layer_one_vendor_
         &tx,
         None,
         || {
-            let next = receiver.next();
+            let next = Ok(pending.next());
             if matches!(&next, Ok(None)) {
                 stop.store(true, Ordering::Release);
             }

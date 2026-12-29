@@ -7,7 +7,7 @@ use std::sync::{
     Arc, Condvar, Mutex,
 };
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use mi_core::agent_gateway::{
     handle_request_at, CONFIRM_TOKEN_TTL, DENIED_INTENTS, EXTERNAL_TEXT_MAX_CHARS,

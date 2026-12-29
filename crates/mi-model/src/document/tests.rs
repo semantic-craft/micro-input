@@ -1,33 +1,13 @@
 use crate::{draft::*, storage::DocumentStore};
 use serde_json::json;
-use std::{
-    fs,
-    path::PathBuf,
-    sync::atomic::{AtomicU64, Ordering},
-};
-static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
-struct Temp(PathBuf);
+use std::{fs, path::PathBuf};
+struct Temp(tempfile::TempDir);
 impl Temp {
     fn new() -> Self {
-        let p = std::env::temp_dir().join(format!(
-            "mi-document-{}-{}-{}",
-            std::process::id(),
-            NEXT_TEMP.fetch_add(1, Ordering::Relaxed),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir(&p).unwrap();
-        Self(p)
+        Self(tempfile::tempdir().unwrap())
     }
     fn file(&self) -> PathBuf {
-        self.0.join("workbench.json")
-    }
-}
-impl Drop for Temp {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        self.0.path().join("workbench.json")
     }
 }
 fn assign(d: &mut Draft) -> Result<(), String> {
@@ -364,7 +344,7 @@ fn failed_selection_and_migration_backup_preserve_files_and_memory() {
     use sha2::{Digest, Sha256};
     let hash = format!("{:x}", Sha256::digest(&bytes));
     fs::write(
-        t.0.join(format!("workbench.json.v1.{hash}.backup")),
+        t.0.path().join(format!("workbench.json.v1.{hash}.backup")),
         b"different",
     )
     .unwrap();

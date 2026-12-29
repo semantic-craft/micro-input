@@ -115,5 +115,9 @@ pub trait LightingPreviewHandle: Send + Sync + std::fmt::Debug {
     fn replace(&self, lights: mi_model::lighting::Lighting) -> Result<(), String>;
     fn phase(&self) -> LightingPreviewPhase;
     fn end_future(&self) -> LightingPreviewEndFuture;
+    #[cfg(test)]
+    fn wait_finished(&self) -> LightingPreviewEndFuture {
+        panic!("preview fixture has no terminal-state observer")
+    }
     fn detach_on_drop(&self);
 }

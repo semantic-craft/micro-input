@@ -409,17 +409,22 @@ impl DeviceSession {
         Ok(())
     }
 
+    // Budget admission and sleep_until must agree on the same Tokio clock.
+    fn budget_now() -> Instant {
+        tokio::time::Instant::now().into_std()
+    }
+
     pub(crate) async fn acquire_write_budget(
         &self,
         method: &'static str,
         priority: WritePriority,
     ) -> Result<(), SessionError> {
-        let deadline = Instant::now() + self.config.timeout;
+        let deadline = Self::budget_now() + self.config.timeout;
         loop {
             if self.is_disconnected() {
                 return Err(self.disconnection_error());
             }
-            let now = Instant::now();
+            let now = Self::budget_now();
             match self.write_budget.try_acquire(now, priority) {
                 Ok(_) => return Ok(()),
                 Err(BudgetAcquireError::SpacingWait { ready_at }) => {
@@ -456,12 +461,12 @@ impl DeviceSession {
         method: &'static str,
         priority: WritePriority,
     ) -> Result<(), SessionError> {
-        let deadline = Instant::now() + self.config.timeout;
+        let deadline = Self::budget_now() + self.config.timeout;
         loop {
             if self.is_disconnected() {
                 return Err(self.disconnection_error());
             }
-            let now = Instant::now();
+            let now = Self::budget_now();
             match self.write_budget.check_batch_capacity(now, 1, priority) {
                 Ok(()) => return Ok(()),
                 Err(BudgetAcquireError::SpacingWait { ready_at }) => {
@@ -497,7 +502,7 @@ impl DeviceSession {
         &self,
         method: &'static str,
     ) -> Result<(), SessionError> {
-        let now = Instant::now();
+        let now = Self::budget_now();
         self.write_budget
             .try_acquire(now, WritePriority::Normal)
             .map(|_| ())

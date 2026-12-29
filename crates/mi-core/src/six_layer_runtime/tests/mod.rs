@@ -55,7 +55,11 @@ fn executor_runs_after_verification_rpc_closes_and_stops_on_input_loss() {
         .unwrap();
     assert!(session.is_disconnected());
     running.receiver.arm().unwrap();
-    running.set_execution_policy(true, true, Instant::now() - Duration::from_secs(1));
+    running.set_execution_policy(
+        true,
+        true,
+        mi_test_support::epoch() - Duration::from_secs(1),
+    );
     running.foreground_changed(Some("com.google.antigravity"));
     let driver = mi_macos::RecordingOsDriver::default();
     running.start_executor(Arc::new(mi_macos::LiveHostActionExecutor::new(

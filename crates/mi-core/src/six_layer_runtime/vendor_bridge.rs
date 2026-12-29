@@ -42,7 +42,7 @@ async fn open_vendor_session(
     Some(session)
 }
 
-const THSTATUS_RETRY_BACKOFF: Duration = Duration::from_secs(2);
+pub(super) const THSTATUS_RETRY_BACKOFF: Duration = Duration::from_secs(2);
 
 struct ThstatusSync<'a> {
     sync_state: &'a Mutex<WireSyncState>,
@@ -329,7 +329,26 @@ impl Drop for VendorBridgePreviewLease {
     }
 }
 
+#[cfg(test)]
+#[derive(Clone, Default)]
+pub(crate) struct BridgeObserver {
+    progress: mi_test_support::Progress,
+    notifications: Arc<AtomicU64>,
+    idle: Arc<AtomicBool>,
+}
+#[cfg(test)]
+impl BridgeObserver {
+    pub(crate) fn until(&self, done: impl FnMut() -> bool) {
+        self.progress.until(Duration::from_secs(2), done);
+    }
+    pub(crate) fn received(&self, count: u64) {
+        self.until(|| self.notifications.load(Ordering::Acquire) >= count);
+    }
+}
+
 pub(crate) struct VendorBridge {
+    #[cfg(test)]
+    pub(crate) observer: BridgeObserver,
     led_tx: tokio::sync::watch::Sender<Option<(String, Vec<OaiKeyStatusEntry>)>>,
     stop_tx: tokio::sync::watch::Sender<bool>,
     pub(super) connected: Arc<AtomicBool>,
@@ -360,6 +379,14 @@ pub(super) struct VendorBridgeSpawnConfig {
 }
 
 impl VendorBridge {
+    #[cfg(test)]
+    pub(crate) fn wait_for_idle(&self) {
+        self.observer.idle.store(false, Ordering::Release);
+        self.preview_lease_tx.send_modify(|_| {});
+        self.observer
+            .until(|| self.observer.idle.load(Ordering::Acquire));
+    }
+
     pub(super) fn vendor_session_id(&self) -> Option<u64> {
         if let Some(id) = self
             .active_session
@@ -473,6 +500,8 @@ impl VendorBridge {
             preview_lease_tx,
             sync_state: Arc::new(Mutex::new(WireSyncState::Unsynced)),
             retry_not_before: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            observer: Default::default(),
             active_session: Arc::new(Mutex::new(initial_session)),
             retired_session: Mutex::new(None),
             observed_layer,
@@ -670,6 +699,8 @@ impl VendorBridge {
             tokio::sync::mpsc::channel::<crate::runtime::device::V070BridgeCommand>(16);
         *self.v070_cmd_tx.lock().unwrap() = Some(v070_cmd_tx);
         let v070_cmd_tx_slot = Arc::clone(&self.v070_cmd_tx);
+        #[cfg(test)]
+        let observer = self.observer.clone();
         self.task = Some(runtime.spawn(async move {
             let thstatus_sync = ThstatusSync {
                 sync_state: &sync_state,
@@ -881,6 +912,11 @@ impl VendorBridge {
                             continue;
                         }
                     }
+                    #[cfg(test)]
+                    {
+                        observer.idle.store(true, Ordering::Release);
+                        observer.progress.signal();
+                    }
                     tokio::select! {
                         biased;
                         _ = stop_rx.changed() => break,
@@ -916,6 +952,8 @@ impl VendorBridge {
                                         session.id,
                                         &v070_inbox,
                                     );
+                                    #[cfg(test)]
+                                    observer.notifications.fetch_add(1,Ordering::Release);
                                 }
                                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                                     pressed_mask = 0;
@@ -975,6 +1013,7 @@ impl VendorBridge {
                     continue;
                 }
                 connected.store(false, Ordering::Release);
+                #[cfg(test)] observer.progress.signal();
                 *sync_state.lock().unwrap() = WireSyncState::Unsynced;
                 *retry_not_before.lock().unwrap() = None;
                 *v070_cmd_tx_slot.lock().unwrap() = None;

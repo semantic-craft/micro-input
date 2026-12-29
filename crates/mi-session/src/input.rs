@@ -10,6 +10,15 @@ use std::{
 };
 use tokio::sync::broadcast;
 
+/// Unix time for correlating input events and operator-initiated device journals.
+/// Durations and deadlines use monotonic clocks instead.
+pub fn observation_timestamp_ms() -> Result<u64, std::time::SystemTimeError> {
+    Ok(SystemTime::now()
+        .duration_since(UNIX_EPOCH)?
+        .as_millis()
+        .min(u64::MAX as u128) as u64)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InputEventKind {
     UnknownNotification,
@@ -680,11 +689,7 @@ impl InputMonitor {
                 board_layer,
                 radial_center,
                 radial_position,
-                timestamp_ms: SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis()
-                    .min(u64::MAX as u128) as u64,
+                timestamp_ms: observation_timestamp_ms().unwrap_or_default(),
                 kind,
                 logical_switch,
                 binding_id,

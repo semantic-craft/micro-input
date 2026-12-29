@@ -157,7 +157,32 @@ struct ActivePickerTarget {
     trigger_id: Option<u64>,
 }
 
+/// A caller-driven timer for environments with a virtual event loop.
+/// Advancing past a deadline waits for the actual AX worker to finish the turn.
+pub struct ManualDismissTimer(Arc<DismissState>);
+impl ManualDismissTimer {
+    pub fn advance(&self, by: Duration) {
+        let mut state = self.0.lock.lock().unwrap();
+        let now = state.manual_time.unwrap() + by;
+        state.manual_time = Some(now);
+        self.0.cvar.notify_all();
+        let (_guard, result) = self
+            .0
+            .cvar
+            .wait_timeout_while(state, Duration::from_secs(2), |s| {
+                !s.shutdown && (s.processing || s.deadline.is_some_and(|d| d <= now))
+            })
+            .unwrap();
+        assert!(
+            !result.timed_out(),
+            "dismiss worker failed to acknowledge timer"
+        );
+    }
+}
+
 struct DismissRequest {
+    manual_time: Option<Instant>,
+    processing: bool,
     target: Option<ManagedWindowIdentity>,
     popover_item_id: Option<u64>,
     generation: u64,
@@ -225,9 +250,30 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
         readback_timeout: Duration,
         auto_dismiss_delay: Duration,
     ) -> Self {
+        Self::with_timer(provider, readback_timeout, auto_dismiss_delay, None)
+    }
+
+    pub fn with_manual_dismiss_timer(
+        provider: P,
+        delay: Duration,
+        start: Instant,
+    ) -> (Self, ManualDismissTimer) {
+        let controls = Self::with_timer(provider, Duration::ZERO, delay, Some(start));
+        let timer = ManualDismissTimer(controls.dismiss_state.clone());
+        (controls, timer)
+    }
+
+    fn with_timer(
+        provider: P,
+        readback_timeout: Duration,
+        auto_dismiss_delay: Duration,
+        manual_time: Option<Instant>,
+    ) -> Self {
         let provider = Arc::new(Mutex::new(provider));
         let dismiss_state = Arc::new(DismissState {
             lock: Mutex::new(DismissRequest {
+                manual_time,
+                processing: false,
                 target: None,
                 popover_item_id: None,
                 generation: 0,
@@ -249,13 +295,17 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
                     state = worker_state.cvar.wait(state).unwrap();
                 }
                 Some(deadline) => {
-                    let now = Instant::now();
-                    if now < deadline {
+                    let now = state.manual_time.unwrap_or_else(Instant::now);
+                    if now < deadline && state.manual_time.is_some() {
+                        drop(worker_state.cvar.wait(state).unwrap());
+                    } else if now < deadline {
                         let wait_time = deadline - now;
                         let (next_state, _) =
                             worker_state.cvar.wait_timeout(state, wait_time).unwrap();
                         state = next_state;
                     } else {
+                        let manual = state.manual_time.is_some();
+                        state.processing = manual;
                         let gen = state.generation;
                         let target = state.target.clone();
                         state.deadline = None;
@@ -307,6 +357,10 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
                                     }
                                 }
                             }
+                        }
+                        if manual {
+                            worker_state.lock.lock().unwrap().processing = false;
+                            worker_state.cvar.notify_all();
                         }
                     }
                 }
@@ -365,7 +419,8 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
         state.generation = state.generation.wrapping_add(1);
         state.target = Some(target.clone());
         state.owned_by_us = true;
-        state.deadline = Some(Instant::now() + self.auto_dismiss_delay);
+        state.deadline =
+            Some(state.manual_time.unwrap_or_else(Instant::now) + self.auto_dismiss_delay);
         self.dismiss_state.cvar.notify_all();
     }
 }

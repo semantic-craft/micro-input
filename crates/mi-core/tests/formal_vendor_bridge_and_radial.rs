@@ -5,7 +5,6 @@ use mi_core::radial::{
 };
 use mi_macos::ScreenRect;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ExploreStats {
@@ -864,7 +863,7 @@ fn real_radial_menu_state_confirms_captures_confirm_and_settling_center_return()
         })
     };
 
-    let now = Instant::now();
+    let now = mi_test_support::epoch();
     assert!(radial
         .update(RadialPositionSample::new(0.0, 0.8), now, make_session)
         .is_none());

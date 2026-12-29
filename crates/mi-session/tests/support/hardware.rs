@@ -367,13 +367,11 @@ fn sync_record(record: &Record) -> Result<()> {
         .map_err(|_| "directory_sync_failed")
 }
 fn journal(record: &mut Record, stage: &'static str, mut detail: Value) -> Result<()> {
-    let time = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|_| "invalid_clock")?;
+    let time = mi_session::observation_timestamp_ms().map_err(|_| "invalid_clock")?;
     detail
         .as_object_mut()
         .ok_or("invalid_record")?
-        .insert("unix_ms".into(), json!(time.as_millis()));
+        .insert("unix_ms".into(), json!(time));
     record.stage(stage, detail)?;
     sync_record(record)
 }

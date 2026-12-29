@@ -735,7 +735,7 @@ fn confirm_required_two_step_token_replay_stale_revision_and_ttl_expiry() {
     );
 
     let mut store = harness.into_store();
-    let t0 = Instant::now();
+    let t0 = mi_test_support::epoch();
     let exp_preview = handle_request_at(
         &mut store,
         AgentRpcRequest::new(act_req(

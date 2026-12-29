@@ -455,7 +455,11 @@ fn native_codex_top_six_receiver_controls_navigate_our_catalog_with_native_ident
         );
         running.navigation = Some(store.session_navigation.dispatch.clone());
         running.receiver.arm().unwrap();
-        running.set_execution_policy(true, true, Instant::now() - Duration::from_secs(1));
+        running.set_execution_policy(
+            true,
+            true,
+            mi_test_support::epoch() - Duration::from_secs(1),
+        );
         let receiver = running.receiver.clone();
         running.start_executor(Arc::clone(&store.live_executor));
         store.six_layer_running = Some(running);
@@ -467,15 +471,9 @@ fn native_codex_top_six_receiver_controls_navigate_our_catalog_with_native_ident
                 .unwrap()
                 .send_to(&payload, receiver.path())
                 .unwrap();
-            let deadline = Instant::now() + Duration::from_secs(2);
-            while store.session_navigation.pending.is_none() {
-                assert!(
-                    Instant::now() < deadline,
-                    "slot {slot} navigation was not delivered"
-                );
-                store.poll_session_navigation();
-                std::thread::sleep(Duration::from_millis(5));
-            }
+            receive_intent(&mut store);
+            store.poll_session_navigation();
+            assert!(store.session_navigation.pending.is_some());
             let pending = store.session_navigation.pending.as_ref().unwrap();
             assert_eq!(pending.profile, native);
             assert_eq!(pending.binding, format!("AG{slot:02}"));

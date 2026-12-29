@@ -1,6 +1,14 @@
 use super::*;
 
 pub trait ManagedAxProvider: Send {
+    /// Use the same monotonic clock for a readback deadline and its retry delays.
+    fn readback_now(&self) -> Instant {
+        Instant::now()
+    }
+    fn wait_for_readback(&mut self, delay: Duration) {
+        std::thread::sleep(delay);
+    }
+
     fn retain_target(&mut self, _target: &ManagedWindowIdentity) -> Result<(), String> {
         Ok(())
     }

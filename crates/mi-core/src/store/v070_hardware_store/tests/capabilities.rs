@@ -207,8 +207,8 @@ fn v063_device_never_triggers_snapshot_and_rejects_v070_actions() {
     running.attach_test_vendor_session(&store.tokio_runtime, session.clone());
     store.six_layer_running = Some(running);
 
-    std::thread::sleep(Duration::from_millis(80));
-    store.poll_at(Instant::now());
+    store.six_layer_running.as_ref().unwrap().wait_bridge_idle();
+    store.poll_at(mi_test_support::epoch());
     assert!(!store.projection().v070_hardware.supported);
     assert!(!store.projection().v070_hardware.synced);
     assert!(store
@@ -396,7 +396,7 @@ fn six_layer_vendor_bridge_forwards_kb_cs_notifications_on_v063_and_v070_with_de
             &crate::CheatSheetProjection::default(),
             &store.screen_geometry,
             store.last_cursor_position,
-            Instant::now(),
+            mi_test_support::epoch(),
         );
         assert!(matches!(
             store.overlay_controller.visibility(),
@@ -404,8 +404,13 @@ fn six_layer_vendor_bridge_forwards_kb_cs_notifications_on_v063_and_v070_with_de
         ));
 
         link.push_wire(json!({ "method": "kb.cs.hide", "params": {} }));
-        std::thread::sleep(Duration::from_millis(60));
-        store.poll_at(Instant::now());
+        store
+            .six_layer_running
+            .as_ref()
+            .unwrap()
+            .bridge_observer()
+            .received(1);
+        store.poll_at(mi_test_support::epoch());
         assert!(
             matches!(
                 store.overlay_controller.visibility(),
@@ -447,7 +452,7 @@ fn six_layer_vendor_bridge_forwards_kb_cs_notifications_on_v063_and_v070_with_de
             kind: crate::CheatSheetNotificationKind::Toggle,
         };
         store.hardware_event_tx.send(duplicate_toggle).unwrap();
-        store.poll_at(Instant::now());
+        store.poll_at(mi_test_support::epoch());
         assert!(
             is_cs_visible(&store),
             "duplicate (session_id, ingress_sequence) must be ignored on firmware {version}"

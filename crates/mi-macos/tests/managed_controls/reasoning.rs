@@ -1,18 +1,11 @@
 use super::*;
 
-fn wait_for_escape_count(provider: &Provider, expected: usize) -> usize {
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
-    loop {
-        let count = provider
-            .events()
-            .iter()
-            .filter(|e| *e == "window_key:escape")
-            .count();
-        if count >= expected || std::time::Instant::now() >= deadline {
-            return count;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
+fn escape_count(provider: &Provider) -> usize {
+    provider
+        .events()
+        .iter()
+        .filter(|e| *e == "window_key:escape")
+        .count()
 }
 
 #[test]
@@ -34,8 +27,12 @@ fn codex_reasoning_effort_opens_popover_sends_arrow_and_auto_dismisses() {
             focused: false,
             expanded: None,
         });
-    let controls = provider.controls_with_delay(Duration::from_millis(60));
-    let started = std::time::Instant::now();
+    let (controls, timer) = ManagedAxControls::with_manual_dismiss_timer(
+        provider.clone(),
+        Duration::from_millis(60),
+        mi_test_support::epoch(),
+    );
+
     controls
         .codex_reasoning(mi_macos::managed_controls::CodexReasoningAction::DecreaseEffort)
         .unwrap();
@@ -43,11 +40,12 @@ fn codex_reasoning_effort_opens_popover_sends_arrow_and_auto_dismisses() {
     let events = provider.events();
     assert!(events.contains(&"press:o3-mini Medium".to_string()));
     assert!(events.contains(&"window_key:arrow_left".to_string()));
-    if started.elapsed() < Duration::from_millis(45) {
+    {
         assert!(!events.contains(&"window_key:escape".to_string()));
     }
 
-    assert_eq!(wait_for_escape_count(&provider, 1), 1);
+    timer.advance(Duration::from_millis(60));
+    assert_eq!(escape_count(&provider), 1);
 }
 
 #[test]
@@ -69,19 +67,22 @@ fn codex_reasoning_effort_repeat_turn_cancels_previous_auto_dismiss() {
             focused: false,
             expanded: None,
         });
-    let controls = provider.controls_with_delay(Duration::from_millis(160));
+    let (controls, timer) = ManagedAxControls::with_manual_dismiss_timer(
+        provider.clone(),
+        Duration::from_millis(160),
+        mi_test_support::epoch(),
+    );
     controls
         .codex_reasoning(mi_macos::managed_controls::CodexReasoningAction::IncreaseEffort)
         .unwrap();
 
-    std::thread::sleep(Duration::from_millis(50));
-    let turn2_started = std::time::Instant::now();
+    timer.advance(Duration::from_millis(50));
     controls
         .codex_reasoning(mi_macos::managed_controls::CodexReasoningAction::IncreaseEffort)
         .unwrap();
 
-    std::thread::sleep(Duration::from_millis(130));
-    if turn2_started.elapsed() < Duration::from_millis(145) {
+    timer.advance(Duration::from_millis(130));
+    {
         let escape_count = provider
             .events()
             .iter()
@@ -93,8 +94,9 @@ fn codex_reasoning_effort_repeat_turn_cancels_previous_auto_dismiss() {
         );
     }
 
+    timer.advance(Duration::from_millis(30));
     assert_eq!(
-        wait_for_escape_count(&provider, 1),
+        escape_count(&provider),
         1,
         "turn 2 auto-dismiss must fire once"
     );
@@ -119,7 +121,11 @@ fn codex_reasoning_effort_no_op_when_popover_already_closed() {
             focused: false,
             expanded: None,
         });
-    let controls = provider.controls_with_delay(Duration::from_millis(60));
+    let (controls, timer) = ManagedAxControls::with_manual_dismiss_timer(
+        provider.clone(),
+        Duration::from_millis(60),
+        mi_test_support::epoch(),
+    );
     controls
         .codex_reasoning(mi_macos::managed_controls::CodexReasoningAction::DecreaseEffort)
         .unwrap();
@@ -132,7 +138,7 @@ fn codex_reasoning_effort_no_op_when_popover_already_closed() {
         .controls
         .retain(|c| c.role != "AXMenuItem");
 
-    std::thread::sleep(Duration::from_millis(100));
+    timer.advance(Duration::from_millis(100));
     assert!(
         !provider.events().contains(&"window_key:escape".to_string()),
         "auto-dismiss must not send Escape if popover was already closed"
@@ -205,7 +211,11 @@ fn codex_toggle_fast_mode_flips_label_and_schedules_auto_dismiss() {
             focused: false,
             expanded: None,
         });
-    let controls = provider.controls_with_delay(Duration::from_millis(60));
+    let (controls, timer) = ManagedAxControls::with_manual_dismiss_timer(
+        provider.clone(),
+        Duration::from_millis(60),
+        mi_test_support::epoch(),
+    );
     controls
         .codex_reasoning(mi_macos::managed_controls::CodexReasoningAction::ToggleFastMode)
         .unwrap();
@@ -214,7 +224,8 @@ fn codex_toggle_fast_mode_flips_label_and_schedules_auto_dismiss() {
     assert!(events.contains(&"press:GPT-4o Standard".to_string()));
     assert!(events.contains(&"press:Enable fast mode".to_string()));
 
-    assert_eq!(wait_for_escape_count(&provider, 1), 1);
+    timer.advance(Duration::from_millis(60));
+    assert_eq!(escape_count(&provider), 1);
 }
 
 #[test]
@@ -290,7 +301,11 @@ fn codex_reasoning_prefers_explicit_effort_over_fallback_and_ignores_non_effort_
             expanded: None,
         },
     ]);
-    let controls = provider.controls_with_delay(Duration::from_millis(60));
+    let (controls, _timer) = ManagedAxControls::with_manual_dismiss_timer(
+        provider.clone(),
+        Duration::from_millis(60),
+        mi_test_support::epoch(),
+    );
     controls
         .codex_reasoning(mi_macos::managed_controls::CodexReasoningAction::IncreaseEffort)
         .unwrap();
@@ -327,7 +342,11 @@ fn codex_reasoning_manually_opened_popover_does_not_schedule_auto_dismiss() {
             expanded: None,
         },
     ]);
-    let controls = provider.controls_with_delay(Duration::from_millis(60));
+    let (controls, timer) = ManagedAxControls::with_manual_dismiss_timer(
+        provider.clone(),
+        Duration::from_millis(60),
+        mi_test_support::epoch(),
+    );
     controls
         .codex_reasoning(mi_macos::managed_controls::CodexReasoningAction::DecreaseEffort)
         .unwrap();
@@ -335,7 +354,7 @@ fn codex_reasoning_manually_opened_popover_does_not_schedule_auto_dismiss() {
     let events = provider.events();
     assert!(events.contains(&"window_key:arrow_left".to_string()));
 
-    std::thread::sleep(Duration::from_millis(100));
+    timer.advance(Duration::from_millis(100));
     let events = provider.events();
     assert!(
         !events.contains(&"window_key:escape".to_string()),

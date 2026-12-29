@@ -21,7 +21,7 @@ fn catalog(candidates: Vec<FourAppLiveCandidate>, hub: &str) -> NavigationCatalo
             ui_port: 12,
             http_port: 13,
         }),
-        observed_at: Instant::now(),
+        observed_at: mi_test_support::epoch(),
         candidates,
         project_ids: BTreeMap::new(),
         frontmost_acknowledged: None,
@@ -32,6 +32,17 @@ fn store() -> (tempfile::TempDir, WorkbenchStore) {
     let store = WorkbenchStore::open_isolated(dir.path()).unwrap();
     (dir, store)
 }
+// Observe delivery before mutating a catalog. Leave dispatch and revision checks
+// to the real session-navigation poll, including the queued-intent invalidation path.
+fn receive_intent(store: &mut WorkbenchStore) {
+    let nav = &mut store.session_navigation;
+    let intent = nav
+        .intents
+        .recv_timeout(Duration::from_secs(2))
+        .expect("physical navigation intent");
+    nav.queued_intents.push_back(intent);
+}
+
 fn worker(
     store: &mut WorkbenchStore,
 ) -> mpsc::Receiver<(

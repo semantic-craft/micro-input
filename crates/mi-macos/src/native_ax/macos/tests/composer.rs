@@ -1,7 +1,7 @@
 use super::*;
 #[test]
 fn resolve_focused_input_path_validates_scope_window_and_antigravity_hub_web_area() {
-    let deadline = Instant::now() + Duration::from_secs(1);
+    let deadline = mi_test_support::epoch() + Duration::from_secs(1);
     let same = |a: &&str, b: &&str| a == b;
 
     // 1. Valid focused AXTextArea inside Antigravity hub AXWebArea and narrowed scope.
@@ -155,7 +155,7 @@ fn resolve_focused_input_path_validates_scope_window_and_antigravity_hub_web_are
 
 #[test]
 fn chromium_parent_only_scroll_area_bridge_collapses_and_passes_membership_validation() {
-    let deadline = Instant::now() + Duration::from_secs(1);
+    let deadline = mi_test_support::epoch() + Duration::from_secs(1);
     let same = |a: &&str, b: &&str| a == b;
 
     // Live Chromium/Electron structure:

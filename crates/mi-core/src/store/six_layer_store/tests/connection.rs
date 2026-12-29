@@ -19,7 +19,7 @@ fn six_layer_connection_outlives_the_verification_rpc_session() {
         HardwareLoopEvent::Disconnected {
             session_id: session.id,
         },
-        Instant::now(),
+        mi_test_support::epoch(),
     );
     assert!(store
         .six_layer_running

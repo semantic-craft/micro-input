@@ -228,7 +228,7 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
         } else {
             self.readback_timeout.max(Duration::from_millis(3500))
         };
-        let started = Instant::now();
+        let started = provider.readback_now();
         let deadline = started + timeout;
         let discovery_deadline = started + timeout.min(BROWSER_PRE_MUTATION_DISCOVERY_TIMEOUT);
         let mut initial_window = Some(window);
@@ -265,7 +265,9 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
                     Ok(true)
                 }
                 Err(err)
-                    if pressed_any && is_transient_removal(&err) && Instant::now() < deadline =>
+                    if pressed_any
+                        && is_transient_removal(&err)
+                        && provider.readback_now() < deadline =>
                 {
                     Ok(false)
                 }
@@ -282,7 +284,7 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
                 discovery_deadline
             };
 
-            if initial_window.is_none() && Instant::now() >= active_deadline {
+            if initial_window.is_none() && provider.readback_now() >= active_deadline {
                 if pressed_any {
                     return Err("unconfirmed:browser_open".into());
                 } else {
@@ -322,8 +324,8 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
                         backoff_ms = 2;
                     }
                 }
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                std::thread::sleep(remaining.min(Duration::from_millis(backoff_ms)));
+                let remaining = deadline.saturating_duration_since(provider.readback_now());
+                provider.wait_for_readback(remaining.min(Duration::from_millis(backoff_ms)));
                 backoff_ms = next_readback_backoff_ms(backoff_ms);
                 continue;
             }
@@ -333,8 +335,8 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
             }
 
             if pressed_browser {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                std::thread::sleep(remaining.min(Duration::from_millis(backoff_ms)));
+                let remaining = deadline.saturating_duration_since(provider.readback_now());
+                provider.wait_for_readback(remaining.min(Duration::from_millis(backoff_ms)));
                 backoff_ms = next_readback_backoff_ms(backoff_ms);
                 continue;
             }
@@ -427,8 +429,8 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
             } else {
                 discovery_deadline
             };
-            let remaining = next_deadline.saturating_duration_since(Instant::now());
-            std::thread::sleep(remaining.min(Duration::from_millis(backoff_ms)));
+            let remaining = next_deadline.saturating_duration_since(provider.readback_now());
+            provider.wait_for_readback(remaining.min(Duration::from_millis(backoff_ms)));
             backoff_ms = next_readback_backoff_ms(backoff_ms);
         }
     }

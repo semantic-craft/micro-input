@@ -3,7 +3,7 @@ use super::*;
 fn project_sidebar_reads_help_and_hub_title_and_skips_transcript_and_guest() {
     let observation = observe_tree_once(
         Owned::text("hub").unwrap(),
-        Instant::now() + Duration::from_secs(1),
+        mi_test_support::epoch() + Duration::from_secs(1),
         |element| {
             let id = element.string().unwrap();
             read_observed_node(
@@ -46,7 +46,7 @@ fn session_documents_prunes_non_empty_web_areas_after_traversing_wrappers() {
     let mut container_batches = 0;
     let observation = observe_tree_once(
         Owned::text("window").unwrap(),
-        Instant::now() + Duration::from_secs(1),
+        mi_test_support::epoch() + Duration::from_secs(1),
         |element| {
             let id = element.string().unwrap();
             read_observed_node(
@@ -131,7 +131,7 @@ fn sessions_purpose_batches_links_buttons_and_timestamps_without_extra_action_ip
     let mut action_queries = Vec::new();
     let observation = observe_tree_once(
         Owned::text("window").unwrap(),
-        Instant::now() + Duration::from_secs(1),
+        mi_test_support::epoch() + Duration::from_secs(1),
         |element| {
             let id = element.string().unwrap();
             read_observed_node(

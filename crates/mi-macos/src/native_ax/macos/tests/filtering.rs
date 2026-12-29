@@ -368,7 +368,7 @@ fn antigravity_controls_observation_prunes_guest_browser_and_catcher_web_areas()
     let mut visited_forbidden = Vec::new();
     let observation = observe_tree_once(
         Owned::text("window").unwrap(),
-        Instant::now() + Duration::from_secs(1),
+        mi_test_support::epoch() + Duration::from_secs(1),
         |element| {
             let id = element.string().unwrap();
             if id.ends_with("-child") {

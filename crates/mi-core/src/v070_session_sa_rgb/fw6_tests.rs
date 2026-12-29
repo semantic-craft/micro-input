@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use mi_model::slot_table::SLOT_COUNT;
 use mi_model::{Binding, Joystick, Layer, Lights, SaId, Token};
@@ -268,7 +268,7 @@ fn all_five_session_kinds_and_protected_layer_guard_map_deterministically() {
 
 #[test]
 fn same_color_dedup_rapid_burst_coalescing_and_roundtrip_elimination() {
-    let t0 = Instant::now();
+    let t0 = mi_test_support::epoch();
     let mut rec = SessionSaRgbReconciler::new();
     let mut target = BTreeMap::new();
     target.insert(sa(1), working_style());
@@ -387,7 +387,7 @@ fn same_color_dedup_rapid_burst_coalescing_and_roundtrip_elimination() {
 
 #[test]
 fn inflight_error_retries_dirty_ids_and_urgent_clear_bypasses_cooldown() {
-    let t0 = Instant::now();
+    let t0 = mi_test_support::epoch();
     let mut rec = SessionSaRgbReconciler::new();
     let target = BTreeMap::from([(sa(7), working_style()), (sa(8), error_style())]);
 
@@ -459,7 +459,7 @@ fn inflight_error_retries_dirty_ids_and_urgent_clear_bypasses_cooldown() {
 
 #[test]
 fn manual_sa_rgb_writes_reconcile_without_losing_dirty_teardown_tracking() {
-    let t0 = Instant::now();
+    let t0 = mi_test_support::epoch();
     let mut rec = SessionSaRgbReconciler::new();
     let manual_style = SaRgbLitStyle::from_manual_apply(0x33AAFF, 0.75, 0.5, 4).unwrap();
 
@@ -548,7 +548,7 @@ fn urgent_protected_clear_while_initial_batch_in_flight_bypasses_cooldown_on_com
         &rt,
     );
 
-    let release_at = Instant::now();
+    let release_at = mi_test_support::Latency::start();
     link.reply_ok(&first_req);
 
     let second_req = rt
@@ -571,10 +571,12 @@ fn urgent_protected_clear_while_initial_batch_in_flight_bypasses_cooldown_on_com
     assert_eq!(reset_sa, (1..=16).collect::<Vec<u64>>());
 
     link.reply_ok(&second_req);
-    let extra =
-        rt.block_on(async { tokio::time::timeout(Duration::from_millis(60), out_rx.recv()).await });
+    coord.wait_idle();
     assert!(
-        extra.is_err(),
+        matches!(
+            out_rx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ),
         "unsent Set chunk 1 (17..=20) must never be emitted or reset"
     );
     assert!(!coord.has_dirty_keys());
@@ -602,6 +604,7 @@ fn session_none_parks_without_orphaning_in_flight_and_session_id_change_resets_c
     });
 
     let coord = SaRgbRuntimeCoordinator::new();
+    coord.freeze(mi_test_support::epoch());
     coord.sync(DesiredTarget::Inactive, None, &rt);
     assert!(!coord.is_in_flight());
 
@@ -612,15 +615,8 @@ fn session_none_parks_without_orphaning_in_flight_and_session_id_change_resets_c
         &rt,
     );
 
-    let deadline = Instant::now() + Duration::from_secs(1);
-    while link1.frames().len() < 2 {
-        assert!(Instant::now() < deadline, "session1 did not emit 2 frames");
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    while coord.is_in_flight() {
-        assert!(Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    coord.wait_idle();
+    assert_eq!(link1.frames().len(), 2);
     assert!(coord.has_dirty_keys());
 
     coord.sync(DesiredTarget::Inactive, None, &rt);
@@ -630,14 +626,14 @@ fn session_none_parks_without_orphaning_in_flight_and_session_id_change_resets_c
     );
     assert!(coord.has_dirty_keys());
 
-    std::thread::sleep(SESSION_SA_RGB_MIN_INTERVAL + Duration::from_millis(15));
+    coord.advance(SESSION_SA_RGB_MIN_INTERVAL);
     let frames_before_resume = link1.frames().len();
     coord.sync(
         DesiredTarget::Active(target.clone()),
         Some(session1.clone()),
         &rt,
     );
-    std::thread::sleep(Duration::from_millis(30));
+    coord.wait_idle();
     assert_eq!(
         link1.frames().len(),
         frames_before_resume,
@@ -657,15 +653,8 @@ fn session_none_parks_without_orphaning_in_flight_and_session_id_change_resets_c
     });
 
     coord.sync(DesiredTarget::Active(target), Some(session2), &rt);
-    let deadline2 = Instant::now() + Duration::from_secs(1);
-    while link2.frames().len() < 2 {
-        assert!(
-            Instant::now() < deadline2,
-            "new session2 must reset confirmed state and emit fresh kb.sa.rgb frames"
-        );
-        std::thread::sleep(Duration::from_millis(5));
-    }
-
+    coord.wait_idle();
+    assert_eq!(link2.frames().len(), 2);
     responder1.abort();
     responder2.abort();
 }
@@ -673,7 +662,7 @@ fn session_none_parks_without_orphaning_in_flight_and_session_id_change_resets_c
 #[test]
 fn partial_chunk_failure_commits_earlier_chunks_backs_off_halts_at_3_failures_and_caps_reset_budget(
 ) {
-    let t0 = Instant::now();
+    let t0 = mi_test_support::epoch();
     let mut rec = SessionSaRgbReconciler::new();
     let mut twenty_ids = BTreeMap::new();
     for raw in 1..=20 {

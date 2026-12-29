@@ -307,13 +307,11 @@ fn spawn_thstatus_mock_session(
 }
 
 fn wait_lighting_synced(store: &mut WorkbenchStore, expected: bool) {
-    let wait = Instant::now();
-    while store.lighting_arbiter.hardware_synced != expected
-        && wait.elapsed() < Duration::from_secs(4)
-    {
+    let observer = store.six_layer_running.as_ref().unwrap().bridge_observer();
+    observer.until(|| {
         store.poll_six_layer_runtime();
-        std::thread::sleep(Duration::from_millis(5));
-    }
+        store.lighting_arbiter.hardware_synced == expected
+    });
     assert_eq!(store.lighting_arbiter.hardware_synced, expected);
 }
 

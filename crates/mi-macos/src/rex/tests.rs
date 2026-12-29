@@ -1,7 +1,7 @@
 use super::*;
 use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
@@ -110,7 +110,7 @@ struct MockRexServer {
     _dir: tempfile::TempDir,
     path: PathBuf,
     state: Arc<Mutex<MockRexState>>,
-    stop_flag: Arc<AtomicBool>,
+    stop: UnixStream,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -119,32 +119,44 @@ impl MockRexServer {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("server.sock");
         let listener = UnixListener::bind(&path).unwrap();
-        listener.set_nonblocking(true).unwrap();
+
         let state = Arc::new(Mutex::new(initial));
-        let stop_flag = Arc::new(AtomicBool::new(false));
+        let (stop, shutdown) = UnixStream::pair().unwrap();
         let thread_state = Arc::clone(&state);
-        let thread_stop = Arc::clone(&stop_flag);
         let handle = std::thread::spawn(move || {
-            while !thread_stop.load(AtomicOrdering::Relaxed) {
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        let _ = stream.set_nonblocking(false);
-                        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-                        let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
-                        handle_mock_connection(&mut stream, &thread_state);
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
-                    Err(_) => break,
+            let readable = |fd| libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let mut sources = [
+                readable(listener.as_raw_fd()),
+                readable(shutdown.as_raw_fd()),
+            ];
+            loop {
+                // SAFETY: both descriptors are owned by this thread until the loop exits.
+                let rc = unsafe { libc::poll(sources.as_mut_ptr(), sources.len() as _, -1) };
+                if rc < 0
+                    && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+                {
+                    continue;
                 }
+                if rc < 0 || sources[1].revents != 0 {
+                    break;
+                }
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+                handle_mock_connection(&mut stream, &thread_state);
             }
         });
         Self {
             _dir: dir,
             path,
             state,
-            stop_flag,
+            stop,
             handle: Some(handle),
         }
     }
@@ -152,7 +164,7 @@ impl MockRexServer {
 
 impl Drop for MockRexServer {
     fn drop(&mut self) {
-        self.stop_flag.store(true, AtomicOrdering::Relaxed);
+        let _ = self.stop.shutdown(std::net::Shutdown::Write);
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }

@@ -1118,10 +1118,14 @@ mod tests {
 
     #[cfg(unix)]
     fn wait_until_not_busy(updater: &mut FirmwareUpdater, timeout: Duration) {
-        let deadline = Instant::now() + timeout;
-        while updater.projection.busy && Instant::now() < deadline {
-            updater.poll();
-            std::thread::sleep(Duration::from_millis(10));
+        while updater.projection.busy {
+            let event = updater
+                .events
+                .as_ref()
+                .unwrap()
+                .recv_timeout(timeout)
+                .unwrap();
+            updater.accept(event);
         }
         updater.poll();
     }
@@ -1375,10 +1379,14 @@ exec sleep 60
         });
 
         updater.install_with_helper(dir.path(), helper).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while updater.projection.phase != "backing_up" && Instant::now() < deadline {
-            updater.poll();
-            std::thread::sleep(Duration::from_millis(10));
+        while updater.projection.phase != "backing_up" {
+            let event = updater
+                .events
+                .as_ref()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap();
+            updater.accept(event);
         }
         assert_eq!(updater.projection.phase, "backing_up");
 
@@ -1392,10 +1400,6 @@ exec sleep 60
         // Dropping updater must kill AND reap the child process immediately.
         drop(updater);
 
-        let reap_deadline = Instant::now() + Duration::from_secs(2);
-        while mi_macos::is_process_alive(pid) && Instant::now() < reap_deadline {
-            std::thread::sleep(Duration::from_millis(10));
-        }
         assert!(
             !mi_macos::is_process_alive(pid),
             "helper child pid {pid} still alive after FirmwareUpdater drop"

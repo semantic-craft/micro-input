@@ -481,7 +481,7 @@ fn direct_sidebar_link_verification_rejects_spoofed_urls_and_window_changes() {
             &link,
             crate::session_navigation::AntigravityUiPorts::single(4321),
             "target-id",
-            Instant::now() + Duration::from_millis(400),
+            mi_test_support::epoch() + Duration::from_millis(400),
             |_, names, _| {
                 Ok(names
                     .iter()
@@ -576,9 +576,9 @@ fn successful_write_with_failed_observation_is_unconfirmed_and_never_retried() {
 #[test]
 fn a_partial_tree_never_publishes_a_unique_candidate() {
     let mut visited = 0;
-    let observation = observe_tree(
+    let observation = observe_fixture_tree(
         Owned::text("root").unwrap(),
-        Instant::now() + Duration::from_secs(1),
+        mi_test_support::epoch() + Duration::from_secs(1),
         |element| {
             visited += 1;
             match element.string().as_deref() {
@@ -602,9 +602,9 @@ fn a_partial_tree_never_publishes_a_unique_candidate() {
     );
     assert_eq!(visited, 3);
     assert!(observation.is_err());
-    let complete = observe_tree(
+    let complete = observe_fixture_tree(
         Owned::text("leaf").unwrap(),
-        Instant::now() + Duration::from_secs(1),
+        mi_test_support::epoch() + Duration::from_secs(1),
         |_| Ok(Some(NodeData::default())),
     )
     .unwrap();
@@ -614,9 +614,9 @@ fn a_partial_tree_never_publishes_a_unique_candidate() {
 #[test]
 fn transient_rebuild_discards_the_entire_incomplete_attempt() {
     let mut attempt = 0;
-    let observation = observe_tree(
+    let observation = observe_fixture_tree(
         Owned::text("window").unwrap(),
-        Instant::now() + Duration::from_millis(300),
+        mi_test_support::epoch() + Duration::from_millis(300),
         |element| match element.string().as_deref() {
             Some("window") => {
                 attempt += 1;
@@ -647,9 +647,9 @@ fn transient_rebuild_discards_the_entire_incomplete_attempt() {
         observation.nodes[1].element.string().as_deref(),
         Some("new-candidate")
     );
-    assert!(observe_tree(
+    assert!(observe_fixture_tree(
         Owned::text("retired-window").unwrap(),
-        Instant::now() + Duration::from_millis(20),
+        mi_test_support::epoch() + Duration::from_millis(20),
         |_| Err("blocked:ax_batch_-25202".into())
     )
     .is_err());
@@ -657,25 +657,25 @@ fn transient_rebuild_discards_the_entire_incomplete_attempt() {
 
 #[test]
 fn traversal_refuses_cycles_deadlines_and_oversized_frontiers() {
-    assert!(observe_tree(
+    assert!(observe_fixture_tree(
         Owned::text("cycle").unwrap(),
-        Instant::now() + Duration::from_secs(1),
+        mi_test_support::epoch() + Duration::from_secs(1),
         |element| Ok(Some(NodeData {
             children: vec![element.clone()],
             ..Default::default()
         }))
     )
     .is_err());
-    assert!(observe_tree(
+    assert!(observe_fixture_tree(
         Owned::text("expired").unwrap(),
-        Instant::now() - Duration::from_millis(1),
+        mi_test_support::epoch() - Duration::from_millis(1),
         |_| panic!("expired reads must not start")
     )
     .is_err());
     let leaf = Owned::text("leaf").unwrap();
-    assert!(observe_tree(
+    assert!(observe_fixture_tree(
         Owned::text("wide").unwrap(),
-        Instant::now() + Duration::from_secs(1),
+        mi_test_support::epoch() + Duration::from_secs(1),
         |_| Ok(Some(NodeData {
             children: vec![leaf.clone(); MAX_NODES],
             ..Default::default()

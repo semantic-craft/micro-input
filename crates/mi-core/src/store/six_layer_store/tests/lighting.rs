@@ -99,7 +99,8 @@ fn six_layer_v2_green_and_blue_per_key_sync_without_preview_or_rgbcfg_and_exting
     assert!(off_keys
         .iter()
         .all(|entry| entry["c"] == 0 && entry["b"] == 0.0 && entry["e"] == 0));
-    assert!(rpc_rx.recv_timeout(Duration::from_millis(50)).is_err());
+    store.six_layer_running.as_ref().unwrap().wait_bridge_idle();
+    assert!(rpc_rx.try_recv().is_err());
 
     store
         .six_layer_running
@@ -123,8 +124,15 @@ fn six_layer_v2_vendor_hid_slot_press_routes_through_executor_and_preserves_r21_
     running.readiness.keyboard_grabbed = true;
     running.receiver.arm().unwrap();
     running.armed = true;
-    running.set_execution_policy(true, true, Instant::now() - Duration::from_secs(1));
+    running.set_execution_policy(
+        true,
+        true,
+        mi_test_support::epoch() - Duration::from_secs(1),
+    );
     running.navigation = Some(store.session_navigation.dispatch.clone());
+    running.set_v070_inbox(store.hardware_event_tx.clone());
+    let wake =
+        mi_test_support::Wake::register(|cb| store.hardware_event_tx.set_wake_callback(Some(cb)));
     running.start_executor(Arc::clone(&store.live_executor));
     running.attach_test_vendor_session(&store.tokio_runtime, session.clone());
 
@@ -141,21 +149,17 @@ fn six_layer_v2_vendor_hid_slot_press_routes_through_executor_and_preserves_r21_
         }
     }
 
-    let start = Instant::now();
-    while !running.first_event_verified.load(Ordering::Acquire)
-        && start.elapsed() < Duration::from_secs(2)
-    {
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    wake.until(Duration::from_secs(2), || {
+        running.first_event_verified.load(Ordering::Acquire)
+    });
     assert!(running.first_event_verified.load(Ordering::Acquire));
     assert_eq!(running.observed_layer.load(Ordering::Acquire), 2);
     assert!(running.receiver.failure().is_none());
 
     store.tokio_runtime.block_on(session.shutdown());
-    let disconnect_wait = Instant::now();
-    while running.vendor_bridge_connected() && disconnect_wait.elapsed() < Duration::from_secs(2) {
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    running
+        .bridge_observer()
+        .until(|| !running.vendor_bridge_connected());
     assert!(!running.vendor_bridge_connected());
     assert!(running.receiver.failure().is_none());
 
@@ -211,13 +215,19 @@ fn six_layer_disconnected_and_faulty_bridge_report_truthful_unsynced_lighting_un
     assert_eq!(failed_rpc["method"], "v.oai.thstatus");
     assert!(!store.lighting_arbiter.hardware_synced);
     store.poll_six_layer_runtime();
+    store.six_layer_running.as_ref().unwrap().wait_bridge_idle();
     let gen_after_failure = store.projection_generation();
     for _ in 0..5 {
         store.poll_six_layer_runtime();
-        assert!(rpc_rx.recv_timeout(Duration::from_millis(30)).is_err());
+        assert!(rpc_rx.try_recv().is_err());
     }
     assert_eq!(store.projection_generation(), gen_after_failure);
 
+    store
+        .six_layer_running
+        .as_ref()
+        .unwrap()
+        .advance_lighting_retry();
     wait_lighting_synced(&mut store, true);
     let synced_rpc = rpc_rx.recv_timeout(Duration::from_secs(2)).unwrap();
     assert_eq!(synced_rpc["method"], "v.oai.thstatus");

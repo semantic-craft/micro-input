@@ -182,7 +182,7 @@ mod tests {
     use std::{future::Future, pin::Pin, sync::atomic::AtomicUsize};
 
     struct DelayedReader {
-        entered: AtomicBool,
+        entered: tokio::sync::Notify,
         closes: AtomicUsize,
         release: tokio::sync::Notify,
     }
@@ -199,7 +199,7 @@ mod tests {
             Self: 'b,
         {
             Box::pin(async move {
-                self.entered.store(true, Ordering::Release);
+                self.entered.notify_one();
                 self.release.notified().await;
                 Err(TransportError::Disconnected)
             })
@@ -220,21 +220,13 @@ mod tests {
         }
     }
 
-    fn until(mut condition: impl FnMut() -> bool) {
-        let limit = Instant::now() + Duration::from_secs(3);
-        while !condition() {
-            assert!(Instant::now() < limit, "lifecycle completion timed out");
-            std::thread::sleep(Duration::from_millis(2));
-        }
-    }
-
     #[test]
     fn wake_waits_for_old_reader_and_rejects_late_callbacks_without_reconnecting() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = WorkbenchStore::open_isolated(dir.path()).unwrap();
         store.start_mac_usb_discovery_watcher();
         let link = Arc::new(DelayedReader {
-            entered: AtomicBool::new(false),
+            entered: tokio::sync::Notify::new(),
             closes: AtomicUsize::new(0),
             release: tokio::sync::Notify::new(),
         });
@@ -247,7 +239,11 @@ mod tests {
                 mi_session::SessionConfig::default(),
             )
         };
-        until(|| link.entered.load(Ordering::Acquire));
+        store.tokio_runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(3), link.entered.notified())
+                .await
+                .unwrap()
+        });
         store.device_session = Some(old.clone());
         store.hardware_rpc_verified = true;
         let old_epoch = store.lifecycle_epoch.load(Ordering::Acquire);
@@ -262,7 +258,8 @@ mod tests {
         assert_eq!(store.discovery_refresh_count, 0);
         assert!(store.require_awake().is_err());
         link.release.notify_one();
-        until(|| {
+        let wake = mi_test_support::Wake::register(|hook| store.set_wake_callback(Some(hook)));
+        wake.until(Duration::from_secs(3), || {
             store.poll_hardware_events();
             store.system_lifecycle == SystemLifecycle::Awake
         });
@@ -277,12 +274,12 @@ mod tests {
         for epoch in [old_epoch, old_epoch + 1, awake_epoch] {
             store.handle_hardware_loop_event(
                 HardwareLoopEvent::DiscoveryChanged { epoch },
-                Instant::now(),
+                mi_test_support::epoch(),
             );
         }
         store.handle_hardware_loop_event(
             HardwareLoopEvent::Disconnected { session_id: old.id },
-            Instant::now(),
+            mi_test_support::epoch(),
         );
         assert!(store.device_session.is_none());
         assert!(!store.hardware_rpc_verified);
@@ -296,12 +293,13 @@ mod tests {
         let old_epoch = store.lifecycle_epoch.load(Ordering::Acquire);
         store.system_will_sleep();
         store.system_did_wake();
-        until(|| {
+        let wake = mi_test_support::Wake::register(|hook| store.set_wake_callback(Some(hook)));
+        wake.until(Duration::from_secs(3), || {
             store.poll_hardware_events();
             store.system_lifecycle == SystemLifecycle::Awake
         });
         let link = Arc::new(DelayedReader {
-            entered: AtomicBool::new(false),
+            entered: tokio::sync::Notify::new(),
             closes: AtomicUsize::new(0),
             release: tokio::sync::Notify::new(),
         });
@@ -314,7 +312,11 @@ mod tests {
                 mi_session::SessionConfig::default(),
             )
         };
-        until(|| link.entered.load(Ordering::Acquire));
+        store.tokio_runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(3), link.entered.notified())
+                .await
+                .unwrap()
+        });
         store.device_session = Some(current.clone());
         let receipt = HardwareAutoAcceptanceReceipt {
             schema_version: 1,
@@ -345,7 +347,7 @@ mod tests {
                 receipt: receipt.clone(),
                 synced_lighting_digest: None,
             },
-            Instant::now(),
+            mi_test_support::epoch(),
         );
         let path = dir.path().join("hardware-auto-acceptance.json");
         let saved = fs::read(&path).unwrap();
@@ -384,7 +386,7 @@ mod tests {
             HardwareLoopEvent::DiscoveryChanged { epoch: old_epoch },
         ] {
             assert!(store
-                .handle_hardware_loop_event(event, Instant::now())
+                .handle_hardware_loop_event(event, mi_test_support::epoch())
                 .is_none());
         }
         assert_eq!(store.device_session.as_ref().unwrap().id, current.id);
@@ -410,7 +412,7 @@ mod tests {
         assert_eq!(store.system_lifecycle, SystemLifecycle::Waking);
         assert!(store.six_layer_job.is_none());
         let link = Arc::new(DelayedReader {
-            entered: AtomicBool::new(false),
+            entered: tokio::sync::Notify::new(),
             closes: AtomicUsize::new(0),
             release: tokio::sync::Notify::new(),
         });
@@ -423,17 +425,26 @@ mod tests {
                 mi_session::SessionConfig::default(),
             )
         };
-        until(|| link.entered.load(Ordering::Acquire));
+        store.tokio_runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(3), link.entered.notified())
+                .await
+                .unwrap()
+        });
         let running =
             crate::six_layer_runtime::RunningSixLayer::isolated(session.clone(), dir.path());
         let receiver = running.receiver.clone();
         tx.send(Ok(Some(running))).unwrap();
-        until(|| session.is_disconnected());
+        store.tokio_runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(3), session.wait_disconnected())
+                .await
+                .unwrap()
+        });
         store.poll_hardware_events();
         assert_eq!(store.system_lifecycle, SystemLifecycle::Waking);
         assert!(receiver.failure().is_some());
         link.release.notify_one();
-        until(|| {
+        let wake = mi_test_support::Wake::register(|hook| store.set_wake_callback(Some(hook)));
+        wake.until(Duration::from_secs(3), || {
             store.poll_hardware_events();
             store.system_lifecycle == SystemLifecycle::Awake
         });
@@ -453,7 +464,8 @@ mod tests {
         store.system_did_wake();
         store.system_will_sleep();
         tx.send(Ok(None)).unwrap();
-        until(|| {
+        let wake = mi_test_support::Wake::register(|hook| store.set_wake_callback(Some(hook)));
+        wake.until(Duration::from_secs(3), || {
             store.poll_hardware_events();
             store.lifecycle_cleanup.is_none()
         });
@@ -463,7 +475,8 @@ mod tests {
         store.six_layer_job = Some(std::sync::mpsc::channel().1);
         store.system_will_sleep();
         store.system_did_wake();
-        until(|| {
+        let wake = mi_test_support::Wake::register(|hook| store.set_wake_callback(Some(hook)));
+        wake.until(Duration::from_secs(3), || {
             store.poll_hardware_events();
             store.lifecycle_cleanup.is_none()
         });
@@ -488,7 +501,8 @@ mod tests {
         store.six_layer_job = Some(std::sync::mpsc::channel().1);
         store.system_will_sleep();
         store.system_did_wake();
-        until(|| {
+        let wake = mi_test_support::Wake::register(|hook| store.set_wake_callback(Some(hook)));
+        wake.until(Duration::from_secs(3), || {
             store.poll_hardware_events();
             store.lifecycle_cleanup.is_none()
         });

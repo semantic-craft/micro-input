@@ -150,7 +150,7 @@ fn usb_connect_and_verified_input_pump_dispatches_host_actions_and_handles_disco
         .block_on(async {
             tokio::time::timeout(
                 Duration::from_secs(2),
-                store.recv_next_hardware_event(Instant::now()),
+                store.recv_next_hardware_event(mi_test_support::epoch()),
             )
             .await
             .expect("timed out waiting for AG12 press")
@@ -169,7 +169,7 @@ fn usb_connect_and_verified_input_pump_dispatches_host_actions_and_handles_disco
         .block_on(async {
             tokio::time::timeout(
                 Duration::from_secs(2),
-                store.recv_next_hardware_event(Instant::now()),
+                store.recv_next_hardware_event(mi_test_support::epoch()),
             )
             .await
             .expect("timed out waiting for AG12 release")
@@ -182,7 +182,7 @@ fn usb_connect_and_verified_input_pump_dispatches_host_actions_and_handles_disco
         .block_on(async {
             tokio::time::timeout(
                 Duration::from_secs(2),
-                store.recv_next_hardware_event(Instant::now()),
+                store.recv_next_hardware_event(mi_test_support::epoch()),
             )
             .await
             .expect("timed out waiting for disconnect event")
@@ -520,12 +520,11 @@ fn check_usb_host_routing(managed: bool, initial_layer: u32, case: UsbRoutingCas
         .connect_with_transport(&transport, !preserve_saved_host)
         .unwrap());
 
-    let wait_start = Instant::now();
-    while !store.hardware_rpc_verified && wait_start.elapsed() < Duration::from_secs(5) {
-        let _ = store.poll_hardware_events();
-        std::thread::sleep(Duration::from_millis(10));
-    }
-
+    let wake = mi_test_support::Wake::register(|hook| store.set_wake_callback(Some(hook)));
+    wake.until(Duration::from_secs(5), || {
+        store.poll_hardware_events();
+        store.hardware_rpc_verified
+    });
     assert!(
         store.hardware_rpc_verified,
         "connecting a responsive USB 303A:8298 device must automatically complete hardware acceptance"
@@ -570,7 +569,14 @@ fn check_usb_host_routing(managed: bool, initial_layer: u32, case: UsbRoutingCas
     assert!(seen.contains(&"v.oai.rgbcfg".to_string()));
     assert!(seen.contains(&"lights.preview".to_string()));
     assert!(seen.contains(&"v.oai.thstatus".to_string()));
-    std::thread::sleep(Duration::from_millis(120));
+    // Advance past the lighting coalescing window and fence any queued exchanges.
+    store.poll_at(mi_test_support::epoch() + Duration::from_millis(120));
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(store.device_session.as_ref().unwrap().read_identity_info())
+        .unwrap();
     let seen_after_settle = methods_seen.lock().unwrap().clone();
     for lighting_rpc in ["v.oai.rgbcfg", "lights.preview", "v.oai.thstatus"] {
         assert_eq!(
@@ -626,7 +632,10 @@ fn check_usb_host_routing(managed: bool, initial_layer: u32, case: UsbRoutingCas
         event.board_layer = Some(1);
         let active = store.active_host_profile_id();
         assert!(store
-            .handle_hardware_loop_event(mi_core::HardwareLoopEvent::Input(event), Instant::now())
+            .handle_hardware_loop_event(
+                mi_core::HardwareLoopEvent::Input(event),
+                mi_test_support::epoch()
+            )
             .is_none());
         assert_eq!(store.active_host_profile_id(), active);
         assert!(store.dispatched_receipts().is_empty());
@@ -643,7 +652,10 @@ fn check_usb_host_routing(managed: bool, initial_layer: u32, case: UsbRoutingCas
         event.ingress_sequence = ingress_sequence;
         event.board_layer = Some(2);
         assert!(store
-            .handle_hardware_loop_event(mi_core::HardwareLoopEvent::Input(event), Instant::now())
+            .handle_hardware_loop_event(
+                mi_core::HardwareLoopEvent::Input(event),
+                mi_test_support::epoch()
+            )
             .is_none());
         assert_eq!(store.active_host_profile_id(), active);
         assert!(store.dispatched_receipts().is_empty());
@@ -668,7 +680,10 @@ fn check_usb_host_routing(managed: bool, initial_layer: u32, case: UsbRoutingCas
         event.ingress_sequence = ingress_sequence + 1;
         event.board_layer = Some(1);
         let receipt = store
-            .handle_hardware_loop_event(mi_core::HardwareLoopEvent::Input(event), Instant::now())
+            .handle_hardware_loop_event(
+                mi_core::HardwareLoopEvent::Input(event),
+                mi_test_support::epoch(),
+            )
             .unwrap();
         assert!(receipt.succeeded());
         assert_eq!(receipt.target, "antigravity");
@@ -723,12 +738,10 @@ fn check_usb_host_routing(managed: bool, initial_layer: u32, case: UsbRoutingCas
         } else {
             unmanaged_token
         });
-        let start = Instant::now();
-        while store.dispatched_receipts().len() == count && start.elapsed() < Duration::from_secs(2)
-        {
+        wake.until(Duration::from_secs(2), || {
             store.poll_hardware_events();
-            std::thread::sleep(Duration::from_millis(5));
-        }
+            store.dispatched_receipts().len() != count
+        });
         assert_eq!(store.dispatched_receipts().len(), count + 1);
         let routed = store.last_host_action_receipt().unwrap().clone();
         assert_eq!(routed.target, target);
@@ -752,7 +765,7 @@ fn check_usb_host_routing(managed: bool, initial_layer: u32, case: UsbRoutingCas
     let session_id = store.device_session.as_ref().unwrap().id;
     store.handle_hardware_loop_event(
         mi_core::HardwareLoopEvent::Disconnected { session_id },
-        Instant::now(),
+        mi_test_support::epoch(),
     );
     assert_eq!(store.projection().sidebar.board_layers.observed_layer, None);
     assert_eq!(

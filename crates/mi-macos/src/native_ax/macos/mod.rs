@@ -147,27 +147,47 @@ impl NativeAxProvider {
     }
 }
 fn activate_window_with<T>(
+    validate_container: impl FnMut() -> Result<T, String>,
+    is_focused: impl FnMut(&T) -> Result<bool, String>,
+    request_activation: impl FnOnce(&T) -> Result<(), String>,
+    timeout: Duration,
+    poll_interval: Duration,
+) -> Result<T, String> {
+    activate_window_on_clock(
+        validate_container,
+        is_focused,
+        request_activation,
+        timeout,
+        poll_interval,
+        Instant::now,
+        std::thread::sleep,
+    )
+}
+
+fn activate_window_on_clock<T>(
     mut validate_container: impl FnMut() -> Result<T, String>,
     mut is_focused: impl FnMut(&T) -> Result<bool, String>,
     request_activation: impl FnOnce(&T) -> Result<(), String>,
     timeout: Duration,
     poll_interval: Duration,
+    now: impl Fn() -> Instant,
+    wait: impl Fn(Duration),
 ) -> Result<T, String> {
     let container = validate_container()?;
     if is_focused(&container)? {
         return Ok(container);
     }
     request_activation(&container)?;
-    let deadline = Instant::now() + timeout;
+    let deadline = now() + timeout;
     loop {
         let container = validate_container()?;
         if is_focused(&container)? {
             return Ok(container);
         }
-        if Instant::now() >= deadline {
+        if now() >= deadline {
             return Err(blocked("target_window_not_focused"));
         }
-        std::thread::sleep(poll_interval);
+        wait(poll_interval);
     }
 }
 

@@ -134,7 +134,12 @@ fn unified_mode_auto_sync_side_button_cycling_skip_if_equal_fifo_echo_busy_coale
     assert_eq!(pl_set_count(), before_back + 1);
 
     link.push_wire(json!({"m": "kb.pl", "p": {"p": 3, "l": 2}}));
-    std::thread::sleep(Duration::from_millis(30));
+    store
+        .six_layer_running
+        .as_ref()
+        .unwrap()
+        .bridge_observer()
+        .received(3);
     store.poll_hardware_events();
     assert_eq!(
         store.projection().sidebar.active_host_profile_id.as_deref(),

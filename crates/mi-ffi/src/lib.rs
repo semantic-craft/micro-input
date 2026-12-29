@@ -356,16 +356,11 @@ pub unsafe extern "C" fn mi_core_string_free(s: *mut c_char) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
     fn ffi_roundtrip_projects_and_dispatches_commands() {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let temp_dir = std::env::temp_dir().join(format!("mi-ffi-test-{nanos}"));
-        let dir_cstr = CString::new(temp_dir.to_string_lossy().to_string()).unwrap();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let dir_cstr = CString::new(temp_dir.path().to_string_lossy().to_string()).unwrap();
 
         unsafe {
             let lock = mi_core_acquire_instance_lock(dir_cstr.as_ptr());
@@ -425,7 +420,6 @@ mod tests {
             mi_core_free(store);
             mi_core_release_instance_lock(lock);
         }
-        let _ = std::fs::remove_dir_all(&temp_dir);
     }
     #[test]
     fn ffi_board_intent_never_activates_a_host() {

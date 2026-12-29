@@ -38,6 +38,8 @@ enum PressEffect {
     LoseScope,
 }
 struct Fixture {
+    elapsed: Duration,
+    mount: Option<(&'static str, Duration, fn(&mut Fixture))>,
     window: ManagedWindow,
     effect: PressEffect,
     last_shortcut: Option<(u16, Vec<String>)>,
@@ -62,6 +64,8 @@ struct Provider(Arc<Mutex<Fixture>>);
 impl Provider {
     fn with_target(bundle_id: &str, start_label: &str) -> Self {
         Self(Arc::new(Mutex::new(Fixture {
+            elapsed: Duration::ZERO,
+            mount: None,
             window: ManagedWindow {
                 identity: ManagedWindowIdentity {
                     bundle_id: bundle_id.into(),
@@ -124,14 +128,28 @@ impl Provider {
     fn controls(&self) -> ManagedAxControls<Self> {
         ManagedAxControls::with_readback_timeout(self.clone(), Duration::ZERO)
     }
-    fn controls_with_delay(&self, delay: Duration) -> ManagedAxControls<Self> {
-        ManagedAxControls::with_timeouts(self.clone(), Duration::ZERO, delay)
-    }
     fn events(&self) -> Vec<String> {
         self.0.lock().unwrap().events.clone()
     }
 }
 impl ManagedAxProvider for Provider {
+    fn readback_now(&self) -> std::time::Instant {
+        mi_test_support::epoch() + self.0.lock().unwrap().elapsed
+    }
+    fn wait_for_readback(&mut self, delay: Duration) {
+        let mut st = self.0.lock().unwrap();
+        st.elapsed += delay;
+        if let Some((trigger, remaining, mount)) = st.mount {
+            if st.events.iter().any(|e| e == trigger) {
+                if delay >= remaining {
+                    st.mount = None;
+                    mount(&mut st);
+                } else {
+                    st.mount = Some((trigger, remaining - delay, mount));
+                }
+            }
+        }
+    }
     fn retain_target(&mut self, target: &ManagedWindowIdentity) -> Result<(), String> {
         self.0.lock().unwrap().retained_targets.push(target.clone());
         Ok(())
@@ -235,7 +253,6 @@ impl ManagedAxProvider for Provider {
         Ok(window)
     }
     fn press(&mut self, target: &ManagedWindowIdentity, control: u64) -> Result<(), String> {
-        std::thread::sleep(Duration::from_millis(2));
         let mut state = self.0.lock().unwrap();
         assert_eq!(*target, state.window.identity);
         let effect = state.effect;
@@ -473,7 +490,7 @@ fn manual_managed_ax_control() {
                 .expect("inspect target")
         ),
         "focus" => {
-            let started = std::time::Instant::now();
+            let started = mi_test_support::Latency::start();
             let result = driver.focus_input(&adapter);
             let elapsed = started.elapsed();
             if std::env::var("MI_LIVE_AX_TIMING").as_deref() == Ok("1") {
@@ -492,7 +509,7 @@ fn manual_managed_ax_control() {
             result.expect("focus target input");
         }
         "browser" => {
-            let started = std::time::Instant::now();
+            let started = mi_test_support::Latency::start();
             let result = driver.open_browser(&adapter);
             let elapsed = started.elapsed();
             let outcome = match &result {
@@ -525,7 +542,7 @@ fn manual_managed_ax_control() {
             })
             .expect("scroll target"),
         "copy-conversation-id" => {
-            let started = std::time::Instant::now();
+            let started = mi_test_support::Latency::start();
             let result = driver.active_conversation_id(&adapter);
             let elapsed = started.elapsed();
             let outcome = match &result {

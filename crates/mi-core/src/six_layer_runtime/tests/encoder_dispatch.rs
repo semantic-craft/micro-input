@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn cursor_merged_vendor_dictation_releases_after_both_switches_or_pause() {
     let receiver = UserCommandReceiver::bind().unwrap();
-    let base = Instant::now();
+    let base = mi_test_support::epoch();
     let policy = ExecutionPolicy::default();
     policy.set(true, true, base);
     let mut plan = test_plan();
@@ -28,6 +28,7 @@ fn cursor_merged_vendor_dictation_releases_after_both_switches_or_pause() {
     let mut sequence = 0;
     let dispatched = std::cell::RefCell::new(Vec::new());
     execute_clicks_with_encoder_picker_wait(
+        mi_test_support::epoch,
         &receiver,
         &plan,
         &stop,
@@ -53,7 +54,7 @@ fn cursor_merged_vendor_dictation_releases_after_both_switches_or_pause() {
                 8 => {
                     let outcomes: Vec<_> = rx.try_iter().map(|r| r.outcome).collect();
                     assert_eq!(outcomes, ["executed", "blocked", "executed"]);
-                    policy.set(false, false, Instant::now());
+                    policy.set(false, false, mi_test_support::epoch());
                     return Ok(None);
                 }
                 _ => {
@@ -67,7 +68,7 @@ fn cursor_merged_vendor_dictation_releases_after_both_switches_or_pause() {
                 layer_override: Some(1),
                 generation: receiver.generation().into(),
                 received_sequence: sequence,
-                received_at: Instant::now(),
+                received_at: mi_test_support::epoch(),
             }))
         },
         || Ok(()),
@@ -132,7 +133,11 @@ fn encoder_dispatch_uses_exact_deadlines_without_5ms_spin() {
     let receiver = UserCommandReceiver::bind().unwrap();
     let stop = AtomicBool::new(false);
     let policy = ExecutionPolicy::default();
-    policy.set(true, true, Instant::now() - Duration::from_secs(1));
+    policy.set(
+        true,
+        true,
+        mi_test_support::epoch() - Duration::from_secs(1),
+    );
     let observed = AtomicU8::new(1);
     let first = AtomicBool::new(false);
     let mut actions: [Option<ResolvedHostAction>; 20] = std::array::from_fn(|_| None);
@@ -161,6 +166,7 @@ fn encoder_dispatch_uses_exact_deadlines_without_5ms_spin() {
     let mut step = 0usize;
 
     execute_clicks_with_encoder_picker_wait(
+        mi_test_support::epoch,
         &receiver,
         &plan,
         &stop,
@@ -194,7 +200,7 @@ fn encoder_dispatch_uses_exact_deadlines_without_5ms_spin() {
                 layer_override: Some(1),
                 generation: receiver.generation().into(),
                 received_sequence: step as u64,
-                received_at: Instant::now(),
+                received_at: mi_test_support::epoch(),
             }))
         },
         || Ok(()),
@@ -266,7 +272,11 @@ fn encoder_dispatch_cancels_active_dictation_immediately_on_policy_disable_and_d
         receiver.arm().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let policy = Arc::new(ExecutionPolicy::default());
-        policy.set(true, true, Instant::now() - Duration::from_secs(1));
+        policy.set(
+            true,
+            true,
+            mi_test_support::epoch() - Duration::from_secs(1),
+        );
         let observed = Arc::new(AtomicU8::new(1));
         let first = Arc::new(AtomicBool::new(false));
         let mut actions: [Option<ResolvedHostAction>; 20] = std::array::from_fn(|_| None);
@@ -292,8 +302,10 @@ fn encoder_dispatch_cancels_active_dictation_immediately_on_policy_disable_and_d
         let t_observed = Arc::clone(&observed);
         let t_first = Arc::clone(&first);
         let t_routing = Arc::clone(&routing);
+        let (waiting, armed) = std::sync::mpsc::channel();
         let handle = thread::spawn(move || {
             execute_clicks_with_encoder_picker_wait(
+                mi_test_support::epoch,
                 &t_receiver,
                 &t_plan,
                 &t_stop,
@@ -303,7 +315,12 @@ fn encoder_dispatch_cancels_active_dictation_immediately_on_policy_disable_and_d
                 &t_routing,
                 &tx,
                 None,
-                |wake_epoch, timeout| t_receiver.next_wait_since(wake_epoch, timeout),
+                |wake_epoch, timeout| {
+                    if timeout.is_some() {
+                        waiting.send(()).unwrap();
+                    }
+                    t_receiver.next_wait_since(wake_epoch, timeout)
+                },
                 || t_receiver.failure().map_or(Ok(()), Err),
                 |profile, binding, action, _| mi_macos::HostActionReceipt {
                     action_type: "agent_command".into(),
@@ -334,13 +351,13 @@ fn encoder_dispatch_cancels_active_dictation_immediately_on_policy_disable_and_d
         assert!(receiver.push_layer1_vendor_activation(10));
         let start_receipt = rx.recv_timeout(Duration::from_secs(1)).unwrap();
         assert_eq!(start_receipt.outcome, "executed");
-        thread::sleep(Duration::from_millis(20));
+        armed.recv_timeout(Duration::from_secs(1)).unwrap();
 
-        let cancel_started = Instant::now();
+        let cancel_started = mi_test_support::Latency::start();
         if trigger_disconnect {
             receiver.invalidate("usb disconnected");
         } else {
-            policy.set(false, false, Instant::now());
+            policy.set(false, false, mi_test_support::epoch());
             receiver.wake_waiters();
         }
         let release_receipt = rx.recv_timeout(Duration::from_millis(250)).unwrap();
@@ -380,7 +397,11 @@ fn encoder_dispatch_never_loses_wakeup_between_state_check_and_wait() {
     receiver.arm().unwrap();
     let stop = AtomicBool::new(false);
     let policy = ExecutionPolicy::default();
-    policy.set(true, true, Instant::now() - Duration::from_secs(1));
+    policy.set(
+        true,
+        true,
+        mi_test_support::epoch() - Duration::from_secs(1),
+    );
     let observed = AtomicU8::new(1);
     let first = AtomicBool::new(false);
     let mut actions: [Option<ResolvedHostAction>; 20] = std::array::from_fn(|_| None);
@@ -403,6 +424,7 @@ fn encoder_dispatch_never_loses_wakeup_between_state_check_and_wait() {
     let race_elapsed = std::cell::Cell::new(Duration::ZERO);
 
     execute_clicks_with_encoder_picker_wait(
+        mi_test_support::epoch,
         &receiver,
         &plan,
         &stop,
@@ -421,7 +443,7 @@ fn encoder_dispatch_never_loses_wakeup_between_state_check_and_wait() {
                     layer_override: Some(1),
                     generation: receiver.generation().into(),
                     received_sequence: 1,
-                    received_at: Instant::now(),
+                    received_at: mi_test_support::epoch(),
                 })),
                 2 => {
                     // Simulate policy disable + wake_waiters firing AFTER the loop's
@@ -430,9 +452,9 @@ fn encoder_dispatch_never_loses_wakeup_between_state_check_and_wait() {
                         timeout.is_some_and(|d| d > Duration::from_secs(100)),
                         "expected ~120s PTT wait timeout, got {timeout:?}"
                     );
-                    policy.set(false, false, Instant::now());
+                    policy.set(false, false, mi_test_support::epoch());
                     receiver.wake_waiters();
-                    let started = Instant::now();
+                    let started = mi_test_support::Latency::start();
                     let next = receiver.next_wait_since(wake_epoch, timeout);
                     race_elapsed.set(started.elapsed());
                     next

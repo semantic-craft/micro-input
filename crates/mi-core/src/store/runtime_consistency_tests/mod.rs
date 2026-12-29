@@ -24,7 +24,7 @@ fn input(session_id: u64, kind: InputEventKind) -> InputEvent {
 fn active_store() -> (tempfile::TempDir, WorkbenchStore, Instant) {
     let dir = tempfile::tempdir().unwrap();
     let mut store = WorkbenchStore::open_isolated(dir.path()).unwrap();
-    let now = Instant::now() + Duration::from_secs(3600);
+    let now = mi_test_support::epoch() + Duration::from_secs(3600);
     let profile = store
         .find_canonical_profile_id(CanonicalAgent::Antigravity)
         .unwrap();
@@ -212,7 +212,7 @@ fn disabling_execution_cancels_original_dictation() {
 #[test]
 fn identical_consumption_times_replay_commands_ownership_and_overlay_expiry() {
     let dir = tempfile::tempdir().unwrap();
-    let now = Instant::now() - Duration::from_secs(60);
+    let now = mi_test_support::epoch() - Duration::from_secs(60);
     let first = WorkbenchStore::open_isolated(dir.path()).unwrap();
     let profile = first
         .find_canonical_profile_id(CanonicalAgent::Antigravity)

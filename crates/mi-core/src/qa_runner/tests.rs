@@ -188,7 +188,7 @@ fn agent_gateway_path_leak_detector_catches_raw_user_segments() {
 
 #[test]
 fn run_command_bounded_kills_and_reaps_timed_out_child() {
-    let started = Instant::now();
+    let started = mi_test_support::Latency::start();
     let err = run_command_bounded(
         Path::new("/bin/sleep"),
         &["30"],

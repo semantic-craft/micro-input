@@ -228,7 +228,7 @@ fn focus_input_fast_path_skips_full_crawls_when_focused_textarea_is_already_vali
         st.read_control_unfocused_remaining = 1;
         st.read_controls = 0;
     }
-    let started = std::time::Instant::now();
+    let started = mi_test_support::Latency::start();
     controls.focus_input("antigravity").unwrap();
     let elapsed = started.elapsed();
     assert_eq!(provider.0.lock().unwrap().read_controls, 2);
@@ -505,14 +505,13 @@ fn focused_composer_fast_path_bypasses_full_capture_and_read_for_submit_dictatio
 #[test]
 fn submit_rediscovers_remounted_input_after_stop_and_avoids_full_read_in_unfocused_focus_in_window()
 {
-    use std::time::Instant;
-
     #[derive(Clone)]
     struct State {
         identity: ManagedWindowIdentity,
         controls: Vec<ManagedControl>,
         composer_capture_enabled: bool,
-        finishing_until: Option<Instant>,
+        elapsed: Duration,
+        finishing_until: Option<Duration>,
         remount_on_idle: bool,
         full_captures: usize,
         full_reads: usize,
@@ -522,6 +521,13 @@ fn submit_rediscovers_remounted_input_after_stop_and_avoids_full_read_in_unfocus
     #[derive(Clone)]
     struct Provider(Arc<Mutex<State>>);
     impl ManagedAxProvider for Provider {
+        fn readback_now(&self) -> std::time::Instant {
+            mi_test_support::epoch() + self.0.lock().unwrap().elapsed
+        }
+        fn wait_for_readback(&mut self, delay: Duration) {
+            self.0.lock().unwrap().elapsed += delay;
+        }
+
         fn capture(
             &mut self,
             _: &str,
@@ -547,7 +553,7 @@ fn submit_rediscovers_remounted_input_after_stop_and_avoids_full_read_in_unfocus
             let mut st = self.0.lock().unwrap();
             st.composer_reads += 1;
             if let Some(until) = st.finishing_until {
-                if Instant::now() >= until {
+                if st.elapsed >= until {
                     st.finishing_until = None;
                     if let Some(c) = st.controls.iter_mut().find(|c| c.id == 2) {
                         c.label = "Record voice memo".into();
@@ -621,7 +627,7 @@ fn submit_rediscovers_remounted_input_after_stop_and_avoids_full_read_in_unfocus
                         c.label = "Record voice memo".into();
                         c.enabled = false;
                         c.pressable = false;
-                        st.finishing_until = Some(Instant::now() + Duration::from_millis(140));
+                        st.finishing_until = Some(st.elapsed + Duration::from_millis(140));
                     }
                     "Record voice memo" => {
                         c.label = "Stop recording".into();
@@ -707,6 +713,7 @@ fn submit_rediscovers_remounted_input_after_stop_and_avoids_full_read_in_unfocus
         },
         controls: make_controls("Stop recording", true),
         composer_capture_enabled: true,
+        elapsed: Duration::ZERO,
         finishing_until: None,
         remount_on_idle: true,
         full_captures: 0,

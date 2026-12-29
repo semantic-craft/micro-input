@@ -654,6 +654,30 @@ impl RunningSixLayer {
         );
     }
 
+    #[cfg(test)]
+    pub(crate) fn bridge_observer(&self) -> vendor_bridge::BridgeObserver {
+        self.vendor_bridge.observer.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_bridge_idle(&self) {
+        self.vendor_bridge.wait_for_idle();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn advance_lighting_retry(&self) {
+        self.vendor_bridge.observer.until(|| {
+            self.vendor_bridge
+                .retry_not_before
+                .lock()
+                .unwrap()
+                .is_some()
+        });
+        let mut deadline = self.vendor_bridge.retry_not_before.lock().unwrap();
+        let at = deadline.as_mut().unwrap();
+        *at -= vendor_bridge::THSTATUS_RETRY_BACKOFF;
+    }
+
     pub fn attach_test_vendor_session(
         &mut self,
         runtime: &tokio::runtime::Runtime,
@@ -725,6 +749,7 @@ impl RunningSixLayer {
             };
             let notify_wake = || wake_runtime();
             execute_clicks_with_encoder_picker_wait(
+                Instant::now,
                 &receiver,
                 &plan,
                 &stop,

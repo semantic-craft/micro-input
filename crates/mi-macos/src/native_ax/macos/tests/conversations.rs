@@ -178,7 +178,7 @@ fn antigravity_http_loopback_hub_controls_sessions_and_security_rejections() {
     let mut visited_forbidden = Vec::new();
     let controls_obs = observe_tree_once(
         Owned::text("window").unwrap(),
-        Instant::now() + Duration::from_secs(1),
+        mi_test_support::epoch() + Duration::from_secs(1),
         |element| {
             let id = element.string().unwrap();
             if id.ends_with("-child") {
@@ -262,7 +262,7 @@ fn antigravity_http_loopback_hub_controls_sessions_and_security_rejections() {
 
     let sessions_obs = observe_tree_once(
         Owned::text("window").unwrap(),
-        Instant::now() + Duration::from_secs(1),
+        mi_test_support::epoch() + Duration::from_secs(1),
         |element| {
             let id = element.string().unwrap();
             read_observed_node(

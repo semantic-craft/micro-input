@@ -387,7 +387,11 @@ mod tests {
                     if let Some(reply) = reply {
                         stream.write_all(reply).unwrap();
                     } else {
-                        std::thread::sleep(Duration::from_millis(80));
+                        // Hold the reply until the timed-out client releases the connection.
+                        stream
+                            .set_read_timeout(Some(Duration::from_secs(2)))
+                            .unwrap();
+                        assert_eq!(stream.read(&mut request).unwrap(), 0);
                     }
                 });
                 assert_eq!(transport(path).exchange_blocking(b"{}"), expected);

@@ -12,3 +12,11 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
+
+# Exercise the real profile switch (projection and persisted preferences) with
+# optimized code while keeping test assertions and overflow checks enabled.
+[profile.test.package.mi-core]
+opt-level = 1
+
+[profile.test.package.mi-model]
+opt-level = 1

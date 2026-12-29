@@ -13,7 +13,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Condvar, Mutex,
 };
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 fn make_closed_isolated_store(dir: &std::path::Path) -> WorkbenchStore {
     let mut cfg = WorkbenchStoreConfig::isolated(dir);
@@ -124,7 +124,7 @@ fn production_config_defaults_hidden_and_closed_window_skips_heavy_editor_slices
     assert!(!store.projection().status_menu.host_execution_enabled);
 
     // Closed-window idle poll interval is 0ms (zero timer polling; wake-callback driven).
-    let now = Instant::now();
+    let now = mi_test_support::epoch();
     assert_eq!(
         store.next_poll_interval_ms_at(now),
         0,
@@ -186,7 +186,7 @@ fn production_config_defaults_hidden_and_closed_window_skips_heavy_editor_slices
         .unwrap()
         .filtered_keycaps
         .is_empty());
-    assert_eq!(store.next_poll_interval_ms_at(Instant::now()), 0);
+    assert_eq!(store.next_poll_interval_ms_at(mi_test_support::epoch()), 0);
 
     // Repeating false is a no-op.
     let gen_after_close = store.projection_generation();
@@ -213,7 +213,7 @@ fn closed_window_keeps_fast_poll_for_expiring_notice_then_returns_to_zero() {
         .dispatch_command(WorkbenchCommand::MainWindowActiveChanged { active: false })
         .unwrap();
 
-    let now = Instant::now();
+    let now = mi_test_support::epoch();
     assert_eq!(store.next_poll_interval_ms_at(now), 0);
 
     let ag_pid = store.selected_profile_id().unwrap().to_owned();

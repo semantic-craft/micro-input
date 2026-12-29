@@ -27,11 +27,30 @@ fn select_target_window_index_resolves_priority_and_strict_mode() {
     assert_eq!(select_target_window_index(3, None, None, false), None);
 }
 
+fn activate_fixture<T>(
+    validate_container: impl FnMut() -> Result<T, String>,
+    is_focused: impl FnMut(&T) -> Result<bool, String>,
+    request_activation: impl FnOnce(&T) -> Result<(), String>,
+    timeout: Duration,
+    poll_interval: Duration,
+) -> Result<T, String> {
+    let clock = std::cell::Cell::new(mi_test_support::epoch());
+    activate_window_on_clock(
+        validate_container,
+        is_focused,
+        request_activation,
+        timeout,
+        poll_interval,
+        || clock.get(),
+        |step| clock.set(clock.get() + step),
+    )
+}
+
 #[test]
 fn activate_window_with_covers_fast_path_convergence_timeout_and_invalidation() {
     let mut validations = 0usize;
     let mut activation_calls = 0usize;
-    let fast = activate_window_with(
+    let fast = activate_fixture(
         || {
             validations += 1;
             Ok("Already Frontmost".to_string())
@@ -50,7 +69,7 @@ fn activate_window_with_covers_fast_path_convergence_timeout_and_invalidation() 
 
     let mut poll_count = 0usize;
     let mut bg_activations = 0usize;
-    let converged = activate_window_with(
+    let converged = activate_fixture(
         || {
             poll_count += 1;
             Ok((poll_count, format!("Title #{poll_count}")))
@@ -69,7 +88,7 @@ fn activate_window_with_covers_fast_path_convergence_timeout_and_invalidation() 
 
     let mut timeout_validations = 0usize;
     let mut timeout_activations = 0usize;
-    let timed_out = activate_window_with(
+    let timed_out = activate_fixture(
         || {
             timeout_validations += 1;
             Ok(())
@@ -84,10 +103,10 @@ fn activate_window_with_covers_fast_path_convergence_timeout_and_invalidation() 
     );
     assert_eq!(timed_out, Err(blocked("target_window_not_focused")));
     assert_eq!(timeout_activations, 1);
-    assert!(timeout_validations >= 2);
+    assert_eq!(timeout_validations, 12);
 
     let mut invalid_polls = 0usize;
-    let invalidated = activate_window_with(
+    let invalidated = activate_fixture(
         || {
             invalid_polls += 1;
             if invalid_polls == 1 {
@@ -344,7 +363,7 @@ fn live_antigravity_sidebar_grouping_roundtrip() {
 
     let detect_current_grouping = || -> Option<AntigravitySidebarGrouping> {
         let mut probe = NativeAxProvider::default();
-        let mut window = probe
+        let window = probe
             .capture(
                 "com.google.antigravity",
                 CaptureScope::FullWindow,
@@ -361,44 +380,52 @@ fn live_antigravity_sidebar_grouping_roundtrip() {
         if !was_open {
             probe.press(&identity, trigger_id).ok()?;
         }
-        let deadline = Instant::now() + Duration::from_millis(800);
-        let mut detected = None;
-        while Instant::now() < deadline {
-            if let Ok(polled) = probe.read(&identity) {
-                window = polled;
-                if let Some(item) = window.controls.iter().find(|c| {
+        let detected = activate_window_with(
+            || Ok(probe.read(&identity).ok()),
+            |observed| {
+                let Some(w) = observed else { return Ok(false) };
+                Ok(w.controls.iter().any(|c| {
                     c.role == "AXMenuItem"
                         && crate::antigravity_ax_labels::is_group_by_menu_item(&c.label)
-                }) {
-                    if crate::antigravity_ax_labels::group_by_menu_item_matches_status(&item.label)
-                    {
-                        detected = Some(AntigravitySidebarGrouping::Status);
-                    } else if crate::antigravity_ax_labels::group_by_menu_item_matches_project(
-                        &item.label,
-                    ) {
-                        detected = Some(AntigravitySidebarGrouping::Project);
-                    }
-                    break;
-                }
+                }))
+            },
+            |_| Ok(()),
+            Duration::from_millis(800),
+            Duration::from_millis(20),
+        )
+        .ok()
+        .flatten()
+        .and_then(|window| {
+            let item = window.controls.iter().find(|c| {
+                c.role == "AXMenuItem"
+                    && crate::antigravity_ax_labels::is_group_by_menu_item(&c.label)
+            })?;
+            if crate::antigravity_ax_labels::group_by_menu_item_matches_status(&item.label) {
+                Some(AntigravitySidebarGrouping::Status)
+            } else if crate::antigravity_ax_labels::group_by_menu_item_matches_project(&item.label)
+            {
+                Some(AntigravitySidebarGrouping::Project)
+            } else {
+                None
             }
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        });
         if !was_open {
-            let _ = probe.press(&identity, trigger_id);
-            let close_deadline = Instant::now() + Duration::from_millis(400);
-            while Instant::now() < close_deadline {
-                if let Ok(polled) = probe.read(&identity) {
-                    let expanded = polled.controls.iter().any(|c| {
+            probe.press(&identity, trigger_id).ok()?;
+            activate_window_with(
+                || Ok(probe.read(&identity).ok()),
+                |observed| {
+                    let Some(w) = observed else { return Ok(false) };
+                    Ok(!w.controls.iter().any(|c| {
                         c.role == "AXPopUpButton"
                             && crate::antigravity_ax_labels::is_customize_sidebar(&c.label)
                             && c.expanded == Some(true)
-                    });
-                    if !expanded {
-                        break;
-                    }
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
+                    }))
+                },
+                |_| Ok(()),
+                Duration::from_millis(400),
+                Duration::from_millis(20),
+            )
+            .expect("customize menu must close");
         }
         detected
     };
@@ -461,7 +488,7 @@ fn session_documents_prunes_web_area_dom_toolbars_and_deep_empty_wrappers() {
     let mut visited = Vec::new();
     let observation = observe_tree_once_with_limit(
         Owned::text("window").unwrap(),
-        Instant::now() + Duration::from_secs(1),
+        mi_test_support::epoch() + Duration::from_secs(1),
         Some(MAX_SESSION_DOCUMENTS_EMPTY_WEB_AREA_DEPTH),
         |element| {
             let id = element.string().unwrap();

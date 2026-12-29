@@ -309,7 +309,7 @@ fn check_path(nodes: &[ControlNode<usize>], path: &[usize]) -> Result<(), String
         &0,
         &nodes.len(),
         123,
-        Instant::now() + Duration::from_secs(1),
+        mi_test_support::epoch() + Duration::from_secs(1),
         |left, right| left == right,
         |node| {
             nodes
@@ -408,7 +408,7 @@ fn exact_control_membership_rejects_read_errors_and_expired_budget() {
         &0,
         &3,
         123,
-        Instant::now() + Duration::from_secs(1),
+        mi_test_support::epoch() + Duration::from_secs(1),
         |left, right| left == right,
         |_| Err(blocked("ax_attribute_failed")),
     );
@@ -418,7 +418,7 @@ fn exact_control_membership_rejects_read_errors_and_expired_budget() {
         &0,
         &3,
         123,
-        Instant::now(),
+        mi_test_support::epoch(),
         |left, right| left == right,
         |_| panic!("expired validation must not read AX"),
     );

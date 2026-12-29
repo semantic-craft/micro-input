@@ -120,7 +120,7 @@ fn vendor_bridge_preview_lease_suppresses_thstatus_and_rotation_while_keeping_hi
     });
     assert_eq!(session1.request_count(), 900);
 
-    thread::sleep(Duration::from_millis(80));
+    bridge.wait_for_idle();
     assert!(
         !reopened_flag.load(Ordering::Acquire),
         "900-request rotation must stay deferred while preview lease is held"
@@ -142,16 +142,14 @@ fn vendor_bridge_preview_lease_suppresses_thstatus_and_rotation_while_keeping_hi
     for frame in framer.encode(press_line.as_bytes()).unwrap() {
         link1.inject.send(frame).unwrap();
     }
-    let wait_hid = Instant::now();
-    let mut hid_controls = Vec::new();
-    while hid_controls.is_empty() && wait_hid.elapsed() < Duration::from_secs(1) {
-        while let Some(ev) = receiver.next().unwrap() {
-            hid_controls.push(ev.control);
-        }
-        if hid_controls.is_empty() {
-            thread::sleep(Duration::from_millis(5));
-        }
-    }
+    let mut hid_controls = vec![
+        receiver
+            .next_timeout(Duration::from_secs(1))
+            .unwrap()
+            .unwrap()
+            .control,
+    ];
+    hid_controls.extend(receiver.take().unwrap().into_iter().map(|e| e.control));
     assert_eq!(
         hid_controls,
         vec![0],
@@ -160,13 +158,10 @@ fn vendor_bridge_preview_lease_suppresses_thstatus_and_rotation_while_keeping_hi
 
     drop(lease);
 
-    let wait_resume = Instant::now();
-    while (!reopened_flag.load(Ordering::Acquire)
-        || bridge.confirmed_digest().as_deref() != Some("digest-during-lease"))
-        && wait_resume.elapsed() < Duration::from_secs(2)
-    {
-        thread::sleep(Duration::from_millis(5));
-    }
+    bridge.observer.until(|| {
+        reopened_flag.load(Ordering::Acquire)
+            && bridge.confirmed_digest().as_deref() == Some("digest-during-lease")
+    });
     assert!(reopened_flag.load(Ordering::Acquire));
     assert!(session1.is_disconnected());
     assert_eq!(
@@ -189,7 +184,7 @@ fn vendor_bridge_preview_lease_suppresses_thstatus_and_rotation_while_keeping_hi
         .filter(|m| m.as_str() == "v.oai.thstatus")
         .count();
     bridge.queue_session_lighting("digest-after-lease2", &entries);
-    thread::sleep(Duration::from_millis(60));
+    bridge.wait_for_idle();
     assert_eq!(
         methods2
             .lock()
@@ -200,12 +195,9 @@ fn vendor_bridge_preview_lease_suppresses_thstatus_and_rotation_while_keeping_hi
         count_on_s2
     );
     drop(lease2);
-    let wait_flush2 = Instant::now();
-    while bridge.confirmed_digest().as_deref() != Some("digest-after-lease2")
-        && wait_flush2.elapsed() < Duration::from_secs(2)
-    {
-        thread::sleep(Duration::from_millis(5));
-    }
+    bridge
+        .observer
+        .until(|| bridge.confirmed_digest().as_deref() == Some("digest-after-lease2"));
     assert_eq!(
         bridge.confirmed_digest().as_deref(),
         Some("digest-after-lease2")
@@ -230,6 +222,7 @@ fn preview_lease_invalidates_overlapping_in_flight_thstatus_and_defers_v070_comm
     let recorded = Arc::clone(&sent_methods);
     let thstatus_seen = Arc::new(AtomicUsize::new(0));
     let thstatus_seen_resp = Arc::clone(&thstatus_seen);
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
     let thstatus_release = Arc::new(tokio::sync::Notify::new());
     let thstatus_release_resp = Arc::clone(&thstatus_release);
 
@@ -269,6 +262,7 @@ fn preview_lease_invalidates_overlapping_in_flight_thstatus_and_defers_v070_comm
                     "v.oai.thstatus" => {
                         let count = thstatus_seen_resp.fetch_add(1, Ordering::AcqRel) + 1;
                         if count == 1 {
+                            entered_tx.send(()).unwrap();
                             thstatus_release_resp.notified().await;
                         }
                         serde_json::json!({"id": req["id"], "result": null})
@@ -300,11 +294,7 @@ fn preview_lease_invalidates_overlapping_in_flight_thstatus_and_defers_v070_comm
     let entries = vec![OaiKeyStatusEntry::new("AG06", 0x22c55e)];
     let _ = running.queue_session_lighting("digest-overlap", &entries);
 
-    let wait_start = Instant::now();
-    while thstatus_seen.load(Ordering::Acquire) < 1 && wait_start.elapsed() < Duration::from_secs(2)
-    {
-        thread::sleep(Duration::from_millis(5));
-    }
+    entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
     assert_eq!(thstatus_seen.load(Ordering::Acquire), 1);
 
     let (_leased, lease) = running
@@ -321,7 +311,7 @@ fn preview_lease_invalidates_overlapping_in_flight_thstatus_and_defers_v070_comm
         })
         .expect("queue v070 command during preview lease");
 
-    thread::sleep(Duration::from_millis(80));
+    running.wait_bridge_idle();
     assert_eq!(
         running.confirmed_lighting_digest(),
         None,
@@ -339,16 +329,13 @@ fn preview_lease_invalidates_overlapping_in_flight_thstatus_and_defers_v070_comm
 
     drop(lease);
 
-    let wait_v070 = Instant::now();
-    while !sent_methods
-        .lock()
-        .unwrap()
-        .iter()
-        .any(|m| m == "kb.pl.set")
-        && wait_v070.elapsed() < Duration::from_secs(2)
-    {
-        thread::sleep(Duration::from_millis(5));
-    }
+    running.bridge_observer().until(|| {
+        sent_methods
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|m| m == "kb.pl.set")
+    });
     assert!(
         sent_methods
             .lock()
@@ -359,12 +346,9 @@ fn preview_lease_invalidates_overlapping_in_flight_thstatus_and_defers_v070_comm
     );
 
     let _ = running.queue_session_lighting("digest-overlap", &entries);
-    let wait_reflush = Instant::now();
-    while running.confirmed_lighting_digest().as_deref() != Some("digest-overlap")
-        && wait_reflush.elapsed() < Duration::from_secs(2)
-    {
-        thread::sleep(Duration::from_millis(5));
-    }
+    running
+        .bridge_observer()
+        .until(|| running.confirmed_lighting_digest().as_deref() == Some("digest-overlap"));
     assert_eq!(
         running.confirmed_lighting_digest().as_deref(),
         Some("digest-overlap")
@@ -512,7 +496,7 @@ fn vendor_bridge_900_request_rotation_preserves_shared_device_write_budget_acros
     assert_eq!(
         session1
             .write_budget()
-            .snapshot(Instant::now())
+            .snapshot(mi_test_support::epoch())
             .used_in_window,
         5
     );
@@ -539,26 +523,13 @@ fn vendor_bridge_900_request_rotation_preserves_shared_device_write_budget_acros
         },
     );
 
-    let wait = Instant::now();
-    while !reopened_flag.load(Ordering::Acquire) && wait.elapsed() < Duration::from_secs(2) {
-        thread::sleep(Duration::from_millis(5));
-    }
+    bridge.observer.until(|| {
+        bridge
+            .session_snapshot()
+            .is_some_and(|s| s.id == session2.id)
+    });
     assert!(reopened_flag.load(Ordering::Acquire));
-
-    let active_after = {
-        let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            let current = bridge.session_snapshot();
-            if current.as_ref().is_some_and(|s| s.id == session2.id) {
-                break current.unwrap();
-            }
-            assert!(
-                Instant::now() < deadline,
-                "rotated session must become active"
-            );
-            thread::sleep(Duration::from_millis(5));
-        }
-    };
+    let active_after = bridge.session_snapshot().unwrap();
 
     assert!(
         Arc::ptr_eq(session1.write_budget(), active_after.write_budget()),
@@ -567,7 +538,7 @@ fn vendor_bridge_900_request_rotation_preserves_shared_device_write_budget_acros
     assert_eq!(
         active_after
             .write_budget()
-            .snapshot(Instant::now())
+            .snapshot(mi_test_support::epoch())
             .used_in_window,
         5,
         "rolling 10s write count must survive VendorBridge 900-request rotation"
@@ -575,12 +546,12 @@ fn vendor_bridge_900_request_rotation_preserves_shared_device_write_budget_acros
 
     active_after
         .write_budget()
-        .try_acquire(Instant::now(), WritePriority::Normal)
+        .try_acquire(mi_test_support::epoch(), WritePriority::Normal)
         .unwrap();
     assert_eq!(
         session1
             .write_budget()
-            .snapshot(Instant::now())
+            .snapshot(mi_test_support::epoch())
             .used_in_window,
         6
     );
@@ -707,7 +678,7 @@ fn serial_less_usb_keyboard_shares_single_budget_key_across_sync_firmware_and_si
         six_layer_session.write_budget()
     ));
 
-    let t0 = Instant::now();
+    let t0 = mi_test_support::epoch();
     device_sync_budget
         .try_acquire(t0, WritePriority::Normal)
         .unwrap();

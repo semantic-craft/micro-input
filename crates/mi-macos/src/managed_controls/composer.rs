@@ -228,7 +228,7 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
                         leases.release_claim(&mut *provider, &window.identity.bundle_id);
                         return Ok(());
                     }
-                    let start = Instant::now();
+                    let start = provider.readback_now();
                     let mut deadline = start + self.readback_timeout;
                     let finishing_deadline = if self.readback_timeout >= Duration::from_millis(100)
                     {
@@ -264,13 +264,14 @@ impl<P: provider::ManagedAxProvider + 'static> ManagedAxControls<P> {
                         if still_finishing {
                             deadline = finishing_deadline;
                         }
-                        let now = Instant::now();
+                        let now = provider.readback_now();
                         if now >= deadline {
                             leases.retain_claim(&mut *provider, &window.identity)?;
                             return Err("unconfirmed:dictation_submit_readback".into());
                         }
                         let remaining = deadline.saturating_duration_since(now);
-                        std::thread::sleep(remaining.min(Duration::from_millis(backoff_ms)));
+                        provider
+                            .wait_for_readback(remaining.min(Duration::from_millis(backoff_ms)));
                         backoff_ms = next_readback_backoff_ms(backoff_ms);
                     }
                 }

@@ -57,7 +57,7 @@ fn switching_between_antigravity_and_local_codex_preserves_both_slot_tables_and_
                 "/tmp/hub",
             )),
         },
-        Instant::now(),
+        mi_test_support::epoch(),
     );
     assert!(store.session_navigation.catalog.is_none());
     assert_eq!(
@@ -88,7 +88,7 @@ fn switching_between_antigravity_and_local_codex_preserves_both_slot_tables_and_
             source: super::LiveSessionSource::Codex,
             catalog: Some(codex_cat),
         },
-        Instant::now(),
+        mi_test_support::epoch(),
     );
     assert_eq!(
         store.codex_slot_table.slot_table().slots()[0].place,
@@ -167,7 +167,7 @@ fn browse_profile_preserves_locked_and_active_codex_slots_lighting_and_activatio
     store
         .dispatch_sidebar_action(crate::sidebar::SidebarAction::BrowseProfile(ag_pid.clone()))
         .unwrap();
-    store.poll_at(Instant::now());
+    store.poll_at(mi_test_support::epoch());
 
     assert_eq!(store.selected_profile_id(), Some(ag_pid.as_str()));
     assert_eq!(
@@ -213,7 +213,7 @@ fn browse_profile_preserves_locked_and_active_codex_slots_lighting_and_activatio
     store
         .dispatch_sidebar_action(crate::sidebar::SidebarAction::BrowseProfile(ag_pid.clone()))
         .unwrap();
-    store.poll_at(Instant::now());
+    store.poll_at(mi_test_support::epoch());
 
     assert_eq!(
         store.active_host_profile_id().as_deref(),

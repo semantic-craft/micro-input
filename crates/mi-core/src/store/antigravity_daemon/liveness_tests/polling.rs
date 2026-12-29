@@ -2,7 +2,7 @@ use super::*;
 #[test]
 fn keepalive_counter_only_counts_antigravity_republishes() {
     let tx = RuntimeInbox::default();
-    let beats = state::sessions::LiveHeartbeats::new(Instant::now());
+    let beats = state::sessions::LiveHeartbeats::new(mi_test_support::epoch());
     let count = || mi_macos::perf::snapshot_counters().ag_keepalive_emits;
     for (source, expected) in [
         (LiveSessionSource::Codex, 0),
@@ -21,7 +21,7 @@ fn keepalive_counter_only_counts_antigravity_republishes() {
 
 #[test]
 fn live_catalog_emitter_skips_unchanged_polls_beyond_ttl() {
-    let t0 = Instant::now();
+    let t0 = mi_test_support::epoch();
     let make_cat = |phase: FourAppSessionKind| NavigationCatalog {
         instance: CatalogInstance::Antigravity(AntigravityInstance {
             hub: "hub-1".into(),
@@ -84,7 +84,7 @@ fn live_catalog_emitter_skips_unchanged_polls_beyond_ttl() {
 
 #[test]
 fn antigravity_cadence_backs_off_only_after_a_stable_poll() {
-    let now = Instant::now();
+    let now = mi_test_support::epoch();
     let mut emitter = LiveCatalogEmitter::default();
     let mut catalog = NavigationCatalog {
         instance: CatalogInstance::Antigravity(test_instance()),
@@ -445,15 +445,21 @@ fn codex_wal_waiter_wakes_on_wal_write_and_external_wake_without_fd_leaks() {
     let handle = std::thread::spawn(move || {
         let mut waiter = CodexWalWaiter::new(Arc::clone(&worker_source), Some(codex_home));
         assert!(waiter.has_watcher());
+        waiter.wait_ready = Some(ready_tx);
         for _ in 0..3 {
             let (source_gen, codex_gen) = {
                 let guard = worker_source.0.lock().unwrap();
                 (guard.generation, guard.codex_generation)
             };
-            ready_tx.send(()).unwrap();
-            let outcome =
-                waiter.wait_for_next_poll(&worker_tx, source_gen, codex_gen, false, Instant::now());
-            done_tx.send((Instant::now(), outcome)).unwrap();
+
+            let outcome = waiter.wait_for_next_poll(
+                &worker_tx,
+                source_gen,
+                codex_gen,
+                false,
+                mi_test_support::epoch(),
+            );
+            done_tx.send(outcome).unwrap();
             if worker_tx.is_closed() {
                 break;
             }
@@ -462,26 +468,24 @@ fn codex_wal_waiter_wakes_on_wal_write_and_external_wake_without_fd_leaks() {
 
     // 1. Idle 30s wait wakes promptly on a real -wal write.
     ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-    std::thread::sleep(Duration::from_millis(20));
-    let write_at = Instant::now();
+    let write_at = mi_test_support::Latency::start();
     {
         let mut f = fs::OpenOptions::new().append(true).open(&wal_path).unwrap();
         f.write_all(b"-frame1").unwrap();
         f.flush().unwrap();
     }
-    let (woke_wal, wal_outcome) = done_rx
+    let wal_outcome = done_rx
         .recv_timeout(Duration::from_secs(2))
         .expect("idle CodexWalWaiter must wake promptly on -wal write");
     assert_eq!(wal_outcome, CodexWaitOutcome::WalChanged);
     assert!(
-        woke_wal.saturating_duration_since(write_at) < Duration::from_secs(1),
+        write_at.elapsed() < Duration::from_secs(1),
         "WAL write wake exceeded 1s"
     );
 
     // 2. Idle 30s wait wakes promptly on external waker (source/foreground change).
     ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-    std::thread::sleep(Duration::from_millis(20));
-    let wake_at = Instant::now();
+    let wake_at = mi_test_support::Latency::start();
     let waker = {
         let mut guard = live_source.0.lock().unwrap();
         guard.codex_generation = guard.codex_generation.wrapping_add(1);
@@ -490,18 +494,17 @@ fn codex_wal_waiter_wakes_on_wal_write_and_external_wake_without_fd_leaks() {
     };
     waker.wake().unwrap();
     drop(waker);
-    let (woke_ext, ext_outcome) = done_rx
+    let ext_outcome = done_rx
         .recv_timeout(Duration::from_secs(2))
         .expect("idle CodexWalWaiter must wake promptly on CodexWalWaker");
     assert_eq!(ext_outcome, CodexWaitOutcome::ExternalWake);
     assert!(
-        woke_ext.saturating_duration_since(wake_at) < Duration::from_secs(1),
+        wake_at.elapsed() < Duration::from_secs(1),
         "external wake exceeded 1s"
     );
 
     // 3. Shutdown closes inbox + wakes watcher cleanly and drops all fds.
     ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-    std::thread::sleep(Duration::from_millis(20));
     tx.close();
     let waker = {
         let mut guard = live_source.0.lock().unwrap();
@@ -512,7 +515,7 @@ fn codex_wal_waiter_wakes_on_wal_write_and_external_wake_without_fd_leaks() {
     if let Some(waker) = waker {
         let _ = waker.wake();
     }
-    let (_, shutdown_outcome) = done_rx
+    let shutdown_outcome = done_rx
         .recv_timeout(Duration::from_secs(2))
         .expect("shutdown wake must interrupt idle wait");
     assert_eq!(shutdown_outcome, CodexWaitOutcome::ExternalWake);
@@ -558,15 +561,17 @@ fn codex_wal_waiter_falls_back_when_missing_and_attaches_when_codex_home_appears
     // Fallback wait wakes promptly when inbox closes + condvar notifies.
     let wake_source = Arc::clone(&live_source);
     let wake_tx = tx.clone();
+    let (ready, waiting) = std::sync::mpsc::channel();
+    waiter.wait_ready = Some(ready);
     let notifier = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(25));
+        waiting.recv_timeout(Duration::from_secs(2)).unwrap();
         wake_tx.close();
         let mut guard = wake_source.0.lock().unwrap();
         guard.generation = guard.generation.wrapping_add(1);
         wake_source.1.notify_all();
     });
-    let started = Instant::now();
-    let outcome = waiter.wait_for_next_poll(&tx, 0, 0, false, Instant::now());
+    let started = mi_test_support::Latency::start();
+    let outcome = waiter.wait_for_next_poll(&tx, 0, 0, false, mi_test_support::epoch());
     notifier.join().unwrap();
     assert_eq!(outcome, CodexWaitOutcome::Fallback);
     assert!(
@@ -603,21 +608,26 @@ fn workbench_store_wakes_codex_wal_waiter_on_wake_and_codex_foreground() {
     let handle = std::thread::spawn(move || {
         let mut waiter = CodexWalWaiter::new(Arc::clone(&live_source), Some(codex_home));
         assert!(waiter.has_watcher());
+        waiter.wait_ready = Some(ready_tx);
         for _ in 0..2 {
             let (source_gen, codex_gen) = {
                 let guard = live_source.0.lock().unwrap();
                 (guard.generation, guard.codex_generation)
             };
-            ready_tx.send(()).unwrap();
-            let outcome =
-                waiter.wait_for_next_poll(&tx, source_gen, codex_gen, false, Instant::now());
+
+            let outcome = waiter.wait_for_next_poll(
+                &tx,
+                source_gen,
+                codex_gen,
+                false,
+                mi_test_support::epoch(),
+            );
             done_tx.send(outcome).unwrap();
         }
     });
 
     // 1. Switching foreground to Codex wakes the idle kqueue waiter without bumping AG generation.
     ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-    std::thread::sleep(Duration::from_millis(20));
     let ag_gen_before = store.live_session_source.0.lock().unwrap().generation;
     store.foreground_changed(Some("com.openai.codex"));
     assert_eq!(
@@ -632,7 +642,6 @@ fn workbench_store_wakes_codex_wal_waiter_on_wake_and_codex_foreground() {
 
     // 2. wake_live_session_poller wakes the idle kqueue waiter and bumps shared generation.
     ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-    std::thread::sleep(Duration::from_millis(20));
     store.wake_live_session_poller();
     assert_eq!(
         done_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
@@ -747,8 +756,8 @@ fn disconnect_rows_freeze_semantics_to_at_most_two_emissions_and_backoff_exponen
     let mut tracker = AntigravityLivenessTracker::new();
     let mut emitter = LiveCatalogEmitter::default();
     let tx = RuntimeInbox::default();
-    let beats = state::sessions::LiveHeartbeats::new(Instant::now());
-    let t0 = Instant::now();
+    let beats = state::sessions::LiveHeartbeats::new(mi_test_support::epoch());
+    let t0 = mi_test_support::epoch();
     let now_ms = 1_700_000_000_000u64;
     let mut total_emitted = 0usize;
     let mut total_inbox_events = 0usize;
@@ -820,8 +829,9 @@ fn disconnect_rows_freeze_semantics_to_at_most_two_emissions_and_backoff_exponen
     let dir = tempfile::tempdir().unwrap();
     let mut store = WorkbenchStore::open_isolated(dir.path()).unwrap();
     let mut stale_disconnect = emitter.last_catalog.clone().unwrap();
-    stale_disconnect.observed_at =
-        Instant::now() - session_navigation::ANTIGRAVITY_CATALOG_TTL - Duration::from_secs(30);
+    stale_disconnect.observed_at = mi_test_support::epoch()
+        - session_navigation::ANTIGRAVITY_CATALOG_TTL
+        - Duration::from_secs(30);
     store.update_navigation_catalog_for_source(
         LiveSessionSource::Antigravity,
         Some(stale_disconnect),

@@ -42,7 +42,11 @@ fn dual_source_six_layer_coexistence_lights_codex_and_antigravity_keeps_dsh_dark
         running.set_routing_context(store.build_six_layer_routing_mode(), None);
         running.navigation = Some(store.session_navigation.dispatch.clone());
         running.receiver.arm().unwrap();
-        running.set_execution_policy(true, true, Instant::now() - Duration::from_secs(1));
+        running.set_execution_policy(
+            true,
+            true,
+            mi_test_support::epoch() - Duration::from_secs(1),
+        );
         let receiver = running.receiver.clone();
         running.start_executor(Arc::clone(&store.live_executor));
         store.six_layer_running = Some(running);
@@ -125,8 +129,7 @@ fn dual_source_six_layer_coexistence_lights_codex_and_antigravity_keeps_dsh_dark
 
         let rx_codex = worker(&mut store);
         assert!(receiver.push_layer1_vendor_activation(0));
-        let deadline = Instant::now() + Duration::from_secs(2);
-        std::thread::sleep(Duration::from_millis(20));
+        receive_intent(&mut store);
         let mut ag_rows_extra = ag_rows;
         ag_rows_extra.push(FourAppLiveCandidate {
             place: NavigationPlace::antigravity("ag-attn-new", "/work"),
@@ -142,14 +145,8 @@ fn dual_source_six_layer_coexistence_lights_codex_and_antigravity_keeps_dsh_dark
             LiveSessionSource::Antigravity,
             Some(catalog(ag_rows_extra, "/tmp/hub")),
         );
-        while store.session_navigation.pending.is_none() {
-            assert!(
-                Instant::now() < deadline,
-                "Layer 1 AG00 press must not be rejected when Antigravity slots change"
-            );
-            store.poll_session_navigation();
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        store.poll_session_navigation();
+        assert!(store.session_navigation.pending.is_some());
         let (place_codex, reply_codex) = rx_codex.recv_timeout(Duration::from_secs(1)).unwrap();
         assert_eq!(
             place_codex,
@@ -166,7 +163,7 @@ fn dual_source_six_layer_coexistence_lights_codex_and_antigravity_keeps_dsh_dark
             .unwrap()
             .send_to(&payload, receiver.path())
             .unwrap();
-        std::thread::sleep(Duration::from_millis(20));
+        receive_intent(&mut store);
         let codex_cat_updated = codex_observations_to_catalog(
             dir.path().join("codex-home"),
             &[codex_obs(
@@ -182,15 +179,8 @@ fn dual_source_six_layer_coexistence_lights_codex_and_antigravity_keeps_dsh_dark
             LiveSessionSource::Codex,
             Some(codex_cat_updated),
         );
-        let deadline_ag = Instant::now() + Duration::from_secs(2);
-        while store.session_navigation.pending.is_none() {
-            assert!(
-                Instant::now() < deadline_ag,
-                "Layer 2 AG06 press must not be rejected when Codex slots change"
-            );
-            store.poll_session_navigation();
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        store.poll_session_navigation();
+        assert!(store.session_navigation.pending.is_some());
         let (place_ag, reply_ag) = rx_ag.recv_timeout(Duration::from_secs(1)).unwrap();
         assert_eq!(
             place_ag,
@@ -343,7 +333,11 @@ fn source_exit_clears_stale_attention_leds_while_repeated_none_polls_do_not_chur
         running.set_routing_context(store.build_six_layer_routing_mode(), None);
         running.navigation = Some(store.session_navigation.dispatch.clone());
         running.receiver.arm().unwrap();
-        running.set_execution_policy(true, true, Instant::now() - Duration::from_secs(1));
+        running.set_execution_policy(
+            true,
+            true,
+            mi_test_support::epoch() - Duration::from_secs(1),
+        );
         let receiver = running.receiver.clone();
         running.observed_layer.store(2, Ordering::Release);
         let first_verified = running.first_event_verified.clone();
@@ -375,12 +369,8 @@ fn source_exit_clears_stale_attention_leds_while_repeated_none_polls_do_not_chur
             .unwrap()
             .send_to(&back_payload, receiver.path())
             .unwrap();
-        let delivery_deadline = Instant::now() + Duration::from_secs(2);
-        while !first_verified.load(Ordering::Acquire) {
-            assert!(Instant::now() < delivery_deadline);
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        std::thread::sleep(Duration::from_millis(15));
+        receive_intent(&mut store);
+        assert!(first_verified.load(Ordering::Acquire));
 
         store.update_navigation_catalog_for_source(LiveSessionSource::Antigravity, None);
         assert_eq!(store.projection().canvas.underglow_hex, "#000000");
@@ -477,7 +467,11 @@ fn reassigned_board_layer_aligns_source_cross_layer_back_ignores_slot_churn_and_
         running.set_routing_context(store.build_six_layer_routing_mode(), None);
         running.navigation = Some(store.session_navigation.dispatch.clone());
         running.receiver.arm().unwrap();
-        running.set_execution_policy(true, true, Instant::now() - Duration::from_secs(1));
+        running.set_execution_policy(
+            true,
+            true,
+            mi_test_support::epoch() - Duration::from_secs(1),
+        );
         let receiver = running.receiver.clone();
         running.start_executor(Arc::clone(&store.live_executor));
         store.six_layer_running = Some(running);
@@ -528,12 +522,9 @@ fn reassigned_board_layer_aligns_source_cross_layer_back_ignores_slot_churn_and_
             .unwrap()
             .send_to(&payload_l2_slot0, receiver.path())
             .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while store.session_navigation.pending.is_none() {
-            assert!(Instant::now() < deadline);
-            store.poll_session_navigation();
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        receive_intent(&mut store);
+        store.poll_session_navigation();
+        assert!(store.session_navigation.pending.is_some());
         let (jumped_codex, reply1) = rx1.recv_timeout(Duration::from_secs(1)).unwrap();
         assert_eq!(jumped_codex, codex_place);
         reply1.send(Ok(codex_place.clone())).unwrap();
@@ -553,7 +544,7 @@ fn reassigned_board_layer_aligns_source_cross_layer_back_ignores_slot_churn_and_
             .unwrap()
             .send_to(&payload_l2_back, receiver.path())
             .unwrap();
-        std::thread::sleep(Duration::from_millis(20));
+        receive_intent(&mut store);
         store.update_navigation_catalog_for_source(
             LiveSessionSource::Antigravity,
             Some(catalog(
@@ -582,15 +573,8 @@ fn reassigned_board_layer_aligns_source_cross_layer_back_ignores_slot_churn_and_
                 "/tmp/hub",
             )),
         );
-        let back_deadline = Instant::now() + Duration::from_secs(2);
-        while store.session_navigation.pending.is_none() {
-            assert!(
-                Instant::now() < back_deadline,
-                "cross-layer Back must not fail with blocked:session_slots_changed"
-            );
-            store.poll_session_navigation();
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        store.poll_session_navigation();
+        assert!(store.session_navigation.pending.is_some());
         let (back_target, reply_back) = rx_back.recv_timeout(Duration::from_secs(1)).unwrap();
         assert_eq!(back_target, codex_place);
         reply_back.send(Ok(codex_place)).unwrap();

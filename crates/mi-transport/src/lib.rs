@@ -1240,7 +1240,7 @@ impl HidLink for MockLink {
         self.writes
             .lock()
             .unwrap()
-            .push((std::time::Instant::now(), r.to_vec()));
+            .push((tokio::time::Instant::now().into_std(), r.to_vec()));
         self.outgoing
             .send(r.to_vec())
             .map_err(|_| TransportError::Disconnected)

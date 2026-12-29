@@ -30,14 +30,12 @@ fn interleaved_karabiner_l2_and_vendor_l1_and_expired_l1_never_misroute() {
 
     let mut received_events = Vec::new();
     send(&receiver, 0);
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while received_events.is_empty() && Instant::now() < deadline {
-        if let Some(ev) = receiver.next().unwrap() {
-            received_events.push(ev);
-        } else {
-            thread::sleep(Duration::from_millis(2));
-        }
-    }
+    received_events.push(
+        receiver
+            .next_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap(),
+    );
     assert_eq!(received_events.len(), 1);
     assert_eq!(received_events[0].control, 0);
     assert_eq!(received_events[0].layer_override, None);
@@ -57,7 +55,7 @@ fn interleaved_karabiner_l2_and_vendor_l1_and_expired_l1_never_misroute() {
     assert_eq!(l1_event.control, 0);
     assert_eq!(l1_event.layer_override, Some(1));
 
-    let now = Instant::now();
+    let now = mi_test_support::epoch();
     let policy = ExecutionPolicy::default();
     policy.set(true, true, now);
     let expired_l1 = mi_transport::Activation {
@@ -95,6 +93,7 @@ fn interleaved_karabiner_l2_and_vendor_l1_and_expired_l1_never_misroute() {
     let (tx, _rx) = std::sync::mpsc::sync_channel(8);
     let mut calls = Vec::new();
     execute_clicks(
+        mi_test_support::epoch,
         &receiver,
         &plan,
         &stop,
@@ -233,14 +232,10 @@ fn enc_clk_press_and_release_edges_emit_input_events_across_l1_vendor_and_l2_l3_
         sock.send_to(&release_payload, receiver.path()).unwrap();
 
         let wait_next = |label: &str| {
-            let deadline = Instant::now() + Duration::from_millis(500);
-            loop {
-                if let Some(ev) = receiver.next().unwrap() {
-                    return ev;
-                }
-                assert!(Instant::now() < deadline, "timed out waiting for {label}");
-                thread::sleep(Duration::from_millis(2));
-            }
+            receiver
+                .next_timeout(Duration::from_millis(500))
+                .unwrap()
+                .unwrap_or_else(|| panic!("timed out waiting for {label}"))
         };
 
         let press = wait_next("Karabiner ENC_CLK press");
@@ -273,7 +268,7 @@ fn six_layer_encoder_hold_opens_model_picker_navigates_and_confirms_without_shor
     });
     let ag_profile_id = plan.hosts[0].profile_id.clone();
 
-    let base = Instant::now() - Duration::from_millis(100);
+    let base = mi_test_support::epoch() - Duration::from_millis(100);
     let policy = ExecutionPolicy::default();
     policy.set(true, true, base - Duration::from_secs(1));
     let routing = Mutex::new(RoutingContext::default());
@@ -379,7 +374,7 @@ fn six_layer_custom_and_unassigned_encoder_hold_and_live_board_layer_override() 
         url: "https://stale.example/slot15".into(),
     });
 
-    let base = Instant::now() - Duration::from_millis(100);
+    let base = mi_test_support::epoch() - Duration::from_millis(100);
     let policy = ExecutionPolicy::default();
     policy.set(true, true, base - Duration::from_secs(1));
     let gen: String = receiver.generation().into();
@@ -550,7 +545,7 @@ fn six_layer_v090_short_press_enc_clk_opens_model_picker_and_second_short_press_
     let plan = test_plan();
     let ag_profile_id = plan.hosts[0].profile_id.clone();
 
-    let base = Instant::now() - Duration::from_millis(100);
+    let base = mi_test_support::epoch() - Duration::from_millis(100);
     let policy = ExecutionPolicy::default();
     policy.set(true, true, base - Duration::from_secs(1));
     let routing = Mutex::new(RoutingContext::default());
@@ -647,7 +642,7 @@ fn six_layer_v090_long_hold_enc_clk_opens_search_and_second_short_press_confirms
     let plan = test_plan();
     let ag_profile_id = plan.hosts[0].profile_id.clone();
 
-    let base = Instant::now() - Duration::from_millis(100);
+    let base = mi_test_support::epoch() - Duration::from_millis(100);
     let policy = ExecutionPolicy::default();
     policy.set(true, true, base - Duration::from_secs(1));
     let routing = Mutex::new(RoutingContext::default());
@@ -744,7 +739,7 @@ fn six_layer_v090_holding_search_while_model_picker_active_sends_esc_then_search
     let plan = test_plan();
     let ag_profile_id = plan.hosts[0].profile_id.clone();
 
-    let base = Instant::now() - Duration::from_millis(100);
+    let base = mi_test_support::epoch() - Duration::from_millis(100);
     let policy = ExecutionPolicy::default();
     policy.set(true, true, base - Duration::from_secs(1));
     let routing = Mutex::new(RoutingContext::default());
@@ -835,7 +830,7 @@ fn six_layer_foreground_app_switch_cancels_model_picker_on_idle_tick() {
     receiver.arm().unwrap();
     let plan = test_plan();
 
-    let base = Instant::now() - Duration::from_millis(100);
+    let base = mi_test_support::epoch() - Duration::from_millis(100);
     let policy = ExecutionPolicy::default();
     policy.set(true, true, base - Duration::from_secs(1));
     let routing = Mutex::new(RoutingContext::default());
@@ -912,7 +907,11 @@ fn six_layer_due_hold_timer_fires_search_and_transitions_from_model_picker() {
     let ag_profile_id = plan.hosts[0].profile_id.clone();
 
     let policy = ExecutionPolicy::default();
-    policy.set(true, true, Instant::now() - Duration::from_secs(1));
+    policy.set(
+        true,
+        true,
+        mi_test_support::epoch() - Duration::from_secs(1),
+    );
     let routing = Mutex::new(RoutingContext::default());
     let observed = AtomicU8::new(1);
     let first = AtomicBool::new(false);
@@ -929,7 +928,7 @@ fn six_layer_due_hold_timer_fires_search_and_transitions_from_model_picker() {
         received_at: at,
     };
 
-    let now = Instant::now();
+    let now = mi_test_support::epoch();
     let mut steps = std::collections::VecDeque::from([
         Some(mk_ev(1, 14, false, now)),
         Some(mk_ev(2, 15, false, now)),
@@ -938,9 +937,9 @@ fn six_layer_due_hold_timer_fires_search_and_transitions_from_model_picker() {
     ]);
 
     let mut dispatched = Vec::new();
-    let mut slept_for_hold = false;
-
-    execute_clicks_with_encoder_picker(
+    let clock = std::cell::Cell::new(now);
+    super::super::encoder_dispatch::execute_clicks_with_encoder_picker_wait(
+        || clock.get(),
         &receiver,
         &plan,
         &stop,
@@ -950,17 +949,15 @@ fn six_layer_due_hold_timer_fires_search_and_transitions_from_model_picker() {
         &routing,
         &tx,
         None,
-        || match steps.pop_front() {
-            Some(Some(ev)) => {
-                let mut ev = ev;
-                ev.received_at = Instant::now();
+        |_, timeout| match steps.pop_front() {
+            Some(Some(mut ev)) => {
+                ev.received_at = clock.get();
                 Ok(Some(ev))
             }
             Some(None) => {
-                if !slept_for_hold {
-                    slept_for_hold = true;
-                    thread::sleep(Duration::from_millis(360));
-                }
+                let delay = timeout.expect("hold deadline armed");
+                assert!(delay <= Duration::from_millis(360));
+                clock.set(clock.get() + delay);
                 Ok(None)
             }
             None => {
@@ -988,6 +985,8 @@ fn six_layer_due_hold_timer_fires_search_and_transitions_from_model_picker() {
                 timestamp_ms: 1,
             }
         },
+        || unreachable!(),
+        || {},
     );
 
     assert_eq!(
@@ -1021,7 +1020,7 @@ fn six_layer_sector_press_during_search_overlay_cancels_overlay() {
     });
     let ag_profile_id = plan.hosts[0].profile_id.clone();
 
-    let base = Instant::now() - Duration::from_millis(500);
+    let base = mi_test_support::epoch() - Duration::from_millis(500);
     let policy = ExecutionPolicy::default();
     policy.set(true, true, base - Duration::from_secs(1));
     let routing = Mutex::new(RoutingContext::default());
@@ -1140,7 +1139,7 @@ fn assert_closed_picker_fallback(open: &str, confirm: &str, closed: &str) {
     });
     let ag_profile_id = plan.hosts[0].profile_id.clone();
 
-    let base = Instant::now() - Duration::from_millis(200);
+    let base = mi_test_support::epoch() - Duration::from_millis(200);
     let policy = ExecutionPolicy::default();
     policy.set(true, true, base - Duration::from_secs(1));
     let routing = Mutex::new(RoutingContext::default());

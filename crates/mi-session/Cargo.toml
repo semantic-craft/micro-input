@@ -23,5 +23,7 @@ base64 = "0.22.1"
 sha1 = "0.10.6"
 
 [dev-dependencies]
+mi-test-support = { path = "../mi-test-support" }
 async-trait = "0.1"
 tempfile = "3"
+tokio = { workspace = true, features = ["test-util"] }

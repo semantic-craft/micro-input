@@ -88,7 +88,9 @@ fn with_serialized_host_effect_enforces_lock_admission_and_unconfirmed_apple_fn_
         .unwrap();
 
     let exec_fg = Arc::clone(&executor);
+    let (ready, wait) = std::sync::mpsc::sync_channel(0);
     let fg = std::thread::spawn(move || {
+        ready.send(()).unwrap();
         exec_fg.execute(
             "prof",
             "AG01",
@@ -97,7 +99,8 @@ fn with_serialized_host_effect_enforces_lock_admission_and_unconfirmed_apple_fn_
             },
         )
     });
-    std::thread::sleep(std::time::Duration::from_millis(30));
+    wait.recv().unwrap();
+    assert!(!fg.is_finished());
     release_tx.send(()).unwrap();
     bg.join().unwrap();
     let fg_receipt = fg.join().unwrap();
@@ -265,7 +268,7 @@ fn shell_command_enforces_timeout_kills_child_and_nulls_stdin() {
     let driver = RecordingOsDriver::new(true);
     let executor =
         LiveHostActionExecutor::new(driver).with_shell_command_timeout(Duration::from_millis(80));
-    let t0 = std::time::Instant::now();
+    let t0 = mi_test_support::Latency::start();
     let receipt = executor.execute(
         "Antigravity",
         "AG00",
@@ -339,16 +342,39 @@ fn shell_command_timeout_kills_process_group_orphans() {
         .expect("valid pid");
     let mut guard = PidCleanup(Some(grandchild_pid));
 
-    let deadline = std::time::Instant::now() + Duration::from_millis(250);
-    let mut exited = false;
-    while std::time::Instant::now() < deadline {
-        let rc = unsafe { libc::kill(grandchild_pid, 0) };
-        if rc != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
-            exited = true;
-            break;
+    // Grandchildren are reaped by the OS. Observe exit without polling the PID.
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        // SAFETY: kqueue returns a fresh descriptor. kevent reads and writes one
+        // initialized event. ESRCH on registration means exit already happened.
+        unsafe {
+            let fd = libc::kqueue();
+            assert!(fd >= 0);
+            let queue = OwnedFd::from_raw_fd(fd);
+            let change = libc::kevent {
+                ident: grandchild_pid as _,
+                filter: libc::EVFILT_PROC,
+                flags: libc::EV_ADD | libc::EV_ONESHOT,
+                fflags: libc::NOTE_EXIT,
+                data: 0,
+                udata: std::ptr::null_mut(),
+            };
+            let mut event = std::mem::zeroed();
+            let timeout = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 250_000_000,
+            };
+            let result = libc::kevent(queue.as_raw_fd(), &change, 1, &mut event, 1, &timeout);
+            assert!(
+                result == 1
+                    || (result < 0
+                        && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH))
+            );
         }
-        std::thread::sleep(Duration::from_millis(10));
     }
+    let exited = unsafe { libc::kill(grandchild_pid, 0) } != 0
+        && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
     if exited {
         guard.0 = None;
     }
@@ -858,7 +884,7 @@ fn paste_text_with_invalid_target_bundle_id_fails_without_touching_clipboard_or_
 
 #[test]
 fn mouse_click_state_progresses_to_double_and_triple_click_then_resets_on_delay_or_motion() {
-    let t0 = Instant::now();
+    let t0 = mi_test_support::epoch();
     let c1 = next_mouse_click_state(None, MouseButtonKind::Left, t0, 100.0, 200.0);
     assert_eq!(c1.count, 1);
 

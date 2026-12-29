@@ -590,8 +590,16 @@ mod tests {
             .send_to(&serde_json::to_vec(&value).unwrap(), receiver.path())
             .unwrap();
     }
-    fn settle() {
-        thread::sleep(Duration::from_millis(30));
+    fn wait_for_queue(receiver: &UserCommandReceiver, count: usize) {
+        let (q, timeout) = receiver
+            .wake
+            .wait_timeout_while(
+                receiver.queue.lock().unwrap(),
+                Duration::from_secs(2),
+                |q| q.failure.is_none() && q.events.len() < count,
+            )
+            .unwrap();
+        assert!(!timeout.timed_out(), "queue length {}", q.events.len());
     }
 
     #[test]
@@ -615,7 +623,7 @@ mod tests {
         let valid =
             serde_json::to_value(ActivationPayload::new(receiver.generation(), 12)).unwrap();
         send(&receiver, valid.clone());
-        settle();
+
         assert!(receiver.take().unwrap().is_empty());
         receiver.arm().unwrap();
         for invalid in [
@@ -626,7 +634,7 @@ mod tests {
             send(&receiver, invalid);
         }
         send(&receiver, valid);
-        settle();
+        wait_for_queue(&receiver, 1);
         let events = receiver.take().unwrap();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].control, 12);
@@ -636,7 +644,7 @@ mod tests {
             &receiver,
             serde_json::to_value(ActivationPayload::new(receiver.generation(), 12)).unwrap(),
         );
-        settle();
+
         assert!(receiver.take().is_err());
         assert!(receiver.arm().is_err());
     }
@@ -651,7 +659,7 @@ mod tests {
                 serde_json::to_value(ActivationPayload::new(receiver.generation(), 0)).unwrap(),
             );
         }
-        settle();
+        wait_for_queue(&receiver, MAX_PENDING + 1);
         assert!(receiver.take().unwrap_err().contains("积压"));
         assert!(receiver.arm().is_err());
     }
@@ -664,17 +672,17 @@ mod tests {
             &receiver,
             serde_json::to_value(ActivationPayload::new(receiver.generation(), 0)).unwrap(),
         );
-        settle();
-        assert!(receiver
-            .take_at(Instant::now() + MAX_AGE)
-            .unwrap()
-            .is_empty());
+        wait_for_queue(&receiver, 1);
+        let expired_at = receiver.queue.lock().unwrap().events[0].received_at
+            + MAX_AGE
+            + Duration::from_nanos(1);
+        assert!(receiver.take_at(expired_at).unwrap().is_empty());
         assert!(receiver.failure().is_none());
         send(
             &receiver,
             serde_json::to_value(ActivationPayload::new(receiver.generation(), 1)).unwrap(),
         );
-        settle();
+        wait_for_queue(&receiver, 1);
         assert_eq!(receiver.next().unwrap().unwrap().control, 1);
     }
 
@@ -690,11 +698,11 @@ mod tests {
                         .unwrap(),
                 );
             }
-            settle();
+            wait_for_queue(&receiver, 3);
             {
                 let mut queue = receiver.queue.lock().unwrap();
                 for event in queue.events.iter_mut().take(2) {
-                    event.received_at = Instant::now() - MAX_AGE - Duration::from_secs(1);
+                    event.received_at -= MAX_AGE + Duration::from_secs(1);
                 }
             }
             let events = if take_all {
@@ -759,7 +767,7 @@ mod tests {
 
         send(&receiver, press);
         send(&receiver, release);
-        settle();
+        wait_for_queue(&receiver, 2);
 
         let events = receiver.take().unwrap();
         assert_eq!(events.len(), 2);
@@ -797,7 +805,7 @@ mod tests {
         receiver.wake_waiters();
         assert_ne!(receiver.wake_epoch(), captured_epoch);
 
-        let started = Instant::now();
+        let started = mi_test_support::Latency::start();
         let waited = receiver
             .next_wait_since(captured_epoch, Some(Duration::from_secs(120)))
             .unwrap();
@@ -809,7 +817,7 @@ mod tests {
         );
 
         let current_epoch = receiver.wake_epoch();
-        let sleep_started = Instant::now();
+        let sleep_started = mi_test_support::Latency::start();
         let timed_out = receiver
             .next_wait_since(current_epoch, Some(Duration::from_millis(25)))
             .unwrap();

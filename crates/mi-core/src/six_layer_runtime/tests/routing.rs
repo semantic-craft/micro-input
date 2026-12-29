@@ -63,12 +63,17 @@ fn native_codex_all_controls_dispatch_compiled_actions_and_pause_without_events(
             }
             let stop = AtomicBool::new(false);
             let policy = ExecutionPolicy::default();
-            policy.set(enabled, true, Instant::now() - Duration::from_secs(1));
+            policy.set(
+                enabled,
+                true,
+                mi_test_support::epoch() - Duration::from_secs(1),
+            );
             let (tx, rx) = std::sync::mpsc::sync_channel(20);
             let mut dispatched = Vec::new();
             let mut received = 0;
-            let deadline = Instant::now() + Duration::from_secs(1);
+
             execute_clicks(
+                mi_test_support::epoch,
                 &receiver,
                 &plan,
                 &stop,
@@ -79,15 +84,16 @@ fn native_codex_all_controls_dispatch_compiled_actions_and_pause_without_events(
                 &tx,
                 None,
                 || {
-                    let next = receiver.next();
-                    match &next {
-                        Ok(Some(_)) => received += 1,
-                        Ok(None) if received == 20 => stop.store(true, Ordering::Release),
-                        Ok(None) => {
-                            assert!(Instant::now() < deadline, "input delivery timed out")
-                        }
-                        Err(error) => panic!("input delivery failed: {error}"),
+                    if received == 20 {
+                        stop.store(true, Ordering::Release);
+                        return Ok(None);
                     }
+                    let next = receiver.next_timeout(Duration::from_secs(1));
+                    assert!(
+                        matches!(next, Ok(Some(_))),
+                        "input delivery failed: {next:?}"
+                    );
+                    received += 1;
                     next
                 },
                 || Ok(()),
@@ -214,22 +220,18 @@ fn custom_codex_vendor_dispatches_in_each_mode_and_stops_when_exclusive_session_
         for frame in mi_proto::NativeFramer::default().encode(wire).unwrap() {
             link.inject.send(frame).unwrap();
         }
-        let until = Instant::now() + Duration::from_secs(1);
-        let mut event = loop {
-            if let Some(event) = receiver.next().unwrap() {
-                break Some(event);
-            }
-            assert!(
-                Instant::now() < until,
-                "Codex vendor press was not delivered"
-            );
-            thread::yield_now();
-        };
+        let mut event = receiver.next_timeout(Duration::from_secs(1)).unwrap();
+        assert!(event.is_some(), "Codex vendor press was not delivered");
         let stop = AtomicBool::new(false);
         let policy = ExecutionPolicy::default();
-        policy.set(true, true, Instant::now() - Duration::from_secs(1));
+        policy.set(
+            true,
+            true,
+            mi_test_support::epoch() - Duration::from_secs(1),
+        );
         let (tx, rx) = std::sync::mpsc::sync_channel(2);
         execute_clicks(
+            mi_test_support::epoch,
             &receiver,
             &plan,
             &stop,
@@ -261,11 +263,10 @@ fn custom_codex_vendor_dispatches_in_each_mode_and_stops_when_exclusive_session_
         assert_eq!(receipt.detail, "codex/focus-input");
         assert_eq!(receipt.outcome, "simulated");
         link.close();
-        let until = Instant::now() + Duration::from_secs(1);
-        while receiver.failure().is_none() {
-            assert!(Instant::now() < until, "lost owner must retire input");
-            thread::yield_now();
-        }
+        assert!(
+            receiver.next_timeout(Duration::from_secs(1)).is_err(),
+            "lost owner must retire input"
+        );
         assert!(receiver.next().is_err());
         assert!(rx.try_recv().is_err());
         bridge.shutdown(&runtime);
@@ -341,12 +342,21 @@ fn board_layers_route_by_physical_layer_regardless_of_foreground_app() {
         Some("com.google.antigravity"),
     );
     send(&receiver, 27);
-    thread::sleep(Duration::from_millis(30));
+    let mut queued = Some(
+        receiver
+            .next_timeout(Duration::from_secs(1))
+            .unwrap()
+            .unwrap(),
+    );
     routing.lock().unwrap().update(Some("com.deepseek.dsh"));
     send(&receiver, 7);
     let stop = AtomicBool::new(false);
     let policy = ExecutionPolicy::default();
-    policy.set(true, true, Instant::now() - Duration::from_secs(1));
+    policy.set(
+        true,
+        true,
+        mi_test_support::epoch() - Duration::from_secs(1),
+    );
     let observed = AtomicU8::new(1);
     let (tx, rx) = std::sync::mpsc::sync_channel(8);
     let mut dispatched = 0;
@@ -359,6 +369,7 @@ fn board_layers_route_by_physical_layer_regardless_of_foreground_app() {
             }
         });
         execute_clicks(
+            mi_test_support::epoch,
             &receiver,
             &plan,
             &stop,
@@ -368,7 +379,10 @@ fn board_layers_route_by_physical_layer_regardless_of_foreground_app() {
             &routing,
             &tx,
             None,
-            || receiver.next(),
+            || match queued.take() {
+                Some(ev) => Ok(Some(ev)),
+                None => receiver.next_timeout(Duration::from_secs(1)),
+            },
             || Ok(()),
             |profile, binding, action, _| {
                 dispatched += 1;
@@ -416,11 +430,14 @@ fn execute_clicks_ignores_retired_layer_and_stops_on_connection_loss() {
     send(&receiver, 20);
     send(&receiver, 40);
     send(&receiver, 21);
-    thread::sleep(Duration::from_millis(30));
 
     let stop = AtomicBool::new(false);
     let policy = ExecutionPolicy::default();
-    policy.set(true, true, Instant::now() - Duration::from_secs(1));
+    policy.set(
+        true,
+        true,
+        mi_test_support::epoch() - Duration::from_secs(1),
+    );
     let observed = AtomicU8::new(1);
     let first = AtomicBool::new(false);
     let (tx, rx) = std::sync::mpsc::sync_channel(8);
@@ -428,6 +445,7 @@ fn execute_clicks_ignores_retired_layer_and_stops_on_connection_loss() {
     let mut permit_calls = 0usize;
 
     execute_clicks(
+        mi_test_support::epoch,
         &receiver,
         &plan,
         &stop,
@@ -437,7 +455,7 @@ fn execute_clicks_ignores_retired_layer_and_stops_on_connection_loss() {
         &Mutex::new(RoutingContext::default()),
         &tx,
         None,
-        || receiver.next(),
+        || receiver.next_timeout(Duration::from_secs(1)),
         || {
             permit_calls += 1;
             if permit_calls <= 2 {
@@ -479,10 +497,15 @@ fn a_click_expiring_during_connection_check_does_not_stop_fresh_clicks() {
     let receiver = Arc::new(UserCommandReceiver::bind().unwrap());
     receiver.arm().unwrap();
     send(&receiver, 0);
-    thread::sleep(Duration::from_millis(30));
+
+    let clock = std::cell::Cell::new(mi_test_support::epoch());
     let stop = AtomicBool::new(false);
     let policy = ExecutionPolicy::default();
-    policy.set(true, true, Instant::now() - Duration::from_secs(3));
+    policy.set(
+        true,
+        true,
+        mi_test_support::epoch() - Duration::from_secs(3),
+    );
     let observed = AtomicU8::new(1);
     let first = AtomicBool::new(false);
     let (tx, rx) = std::sync::mpsc::sync_channel(8);
@@ -497,6 +520,7 @@ fn a_click_expiring_during_connection_check_does_not_stop_fresh_clicks() {
             }
         });
         execute_clicks(
+            || clock.get(),
             &receiver,
             &plan,
             &stop,
@@ -506,13 +530,19 @@ fn a_click_expiring_during_connection_check_does_not_stop_fresh_clicks() {
             &Mutex::new(RoutingContext::default()),
             &tx,
             None,
-            || receiver.next(),
+            || {
+                receiver.next_timeout(Duration::from_secs(1)).map(|event| {
+                    event.map(|mut e| {
+                        e.received_at = clock.get();
+                        e
+                    })
+                })
+            },
             || {
                 permit_calls += 1;
                 if permit_calls == 1 {
-                    thread::sleep(Duration::from_millis(2100));
+                    clock.set(clock.get() + Duration::from_millis(2100));
                     send(&receiver, 20);
-                    thread::sleep(Duration::from_millis(30));
                 }
                 Ok(())
             },
@@ -546,7 +576,7 @@ fn disable_then_enable_rejects_in_flight_request_and_accepts_new_input() {
 
     let receiver = Arc::new(UserCommandReceiver::bind().unwrap());
     let plan = test_plan();
-    let now = Instant::now();
+    let now = mi_test_support::epoch();
     let policy = Arc::new(ExecutionPolicy::default());
     policy.set(true, true, now);
     let old_admission = policy.capture(now);
@@ -571,6 +601,7 @@ fn disable_then_enable_rejects_in_flight_request_and_accepts_new_input() {
         };
         let mut pending = Some(event);
         execute_clicks(
+            mi_test_support::epoch,
             &receiver,
             &plan,
             &stop,
@@ -629,7 +660,7 @@ fn disable_then_enable_discards_queued_old_input_before_execution() {
 
     let receiver = UserCommandReceiver::bind().unwrap();
     let plan = test_plan();
-    let now = Instant::now();
+    let now = mi_test_support::epoch();
     let policy = ExecutionPolicy::default();
     policy.set(true, true, now);
     let mut pending = std::collections::VecDeque::from([
@@ -659,6 +690,7 @@ fn disable_then_enable_discards_queued_old_input_before_execution() {
     let (tx, rx) = std::sync::mpsc::sync_channel(2);
     let mut executed = 0;
     execute_clicks(
+        mi_test_support::epoch,
         &receiver,
         &plan,
         &stop,
