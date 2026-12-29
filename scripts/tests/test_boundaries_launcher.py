@@ -193,6 +193,18 @@ mi-macos = { path = "../mi-macos" }
             [],
         )
 
+    def test_appkit_only_in_sources_and_tests(self):
+        for directory in ("Sources", "Tests"):
+            path = f"app/MicroInput/{directory}/Nested/View.swift"
+            for token in ("import SwiftUI", "import\tSwiftUI", "import struct SwiftUI.Text",
+                          "NSHostingView", "NSHostingController", "NSViewRepresentable"):
+                with self.subTest(path=path, token=token):
+                    hits = module.find_swiftui_violations(path, f"import AppKit\n{token}\n")
+                    self.assertEqual(len(hits), 1)
+                    self.assertIn(f"{path}:2:", hits[0])
+            self.assertEqual(module.find_swiftui_violations(path, "import AppKit\nclass View: NSView {}"), [])
+        self.assertEqual(module.find_swiftui_violations("docs/example.swift", "import SwiftUI"), [])
+
     def test_raw_accessibility_identifier_guard(self):
         bad_swift = '\n'.join([
             'Button("Connect") {}',

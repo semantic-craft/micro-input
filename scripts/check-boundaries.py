@@ -72,6 +72,10 @@ _ACTIVE_CHAT_TURNS_ROWID_RE = re.compile(
     r'active_chat_turns[^;]{0,240}\browid\b|\browid\b[^;]{0,240}active_chat_turns',
     re.IGNORECASE | re.DOTALL,
 )
+_SWIFTUI_RE = re.compile(
+    r'import\s+(?:(?:typealias|struct|class|enum|protocol|let|var|func)\s+)?SwiftUI'
+    r'|NSHostingView|NSHostingController|NSViewRepresentable'
+)
 _SUBSECOND_REPEATING_TIMER_RE = re.compile(
     r'\bTimer\s*(?:\(\s*timeInterval\s*:|\.scheduledTimer\s*\(\s*withTimeInterval\s*:)\s*'
     r'(0?\.\d+)\s*,[^)\n]{0,120}\brepeats\s*:\s*true\b'
@@ -737,6 +741,17 @@ def find_forbidden_active_chat_turns_rowid(rel_path: str, rust_src: str) -> list
     return violations
 
 
+def find_swiftui_violations(rel_path: str, text: str) -> list[str]:
+    if not rel_path.startswith(('app/MicroInput/Sources/', 'app/MicroInput/Tests/')):
+        return []
+    # Match the zero-hit grep contract even in comments and test fixtures.
+    violations = []
+    for match in _SWIFTUI_RE.finditer(text):
+        lineno = text.count('\n', 0, match.start()) + 1
+        violations.append(f'{rel_path}:{lineno}: {match.group()} is forbidden; use native AppKit')
+    return violations
+
+
 def find_forbidden_repeating_subsecond_timer(rel_path: str, swift_src: str) -> list[str]:
     clean_src = _blank_swift_comments(swift_src)
     violations: list[str] = []
@@ -802,12 +817,13 @@ def run_boundary_checks(root: Path = ROOT) -> None:
     )
 
     tracked = subprocess.check_output(
-        ['git', 'ls-files', '--cached', '--others', '--exclude-standard'],
+        ['git', 'ls-files', '-z', '--cached', '--others', '--exclude-standard'],
         cwd=root,
         text=True,
-    ).splitlines()
+    ).split('\0')
     home_violations: list[str] = []
     clean_room_leaks: list[str] = []
+    swiftui_violations: list[str] = []
     for rel in tracked:
         if rel.startswith('.audit/'):
             continue
@@ -819,11 +835,13 @@ def run_boundary_checks(root: Path = ROOT) -> None:
         except UnicodeDecodeError:
             continue
         home_violations.extend(find_hardcoded_user_paths(rel, text))
+        swiftui_violations.extend(find_swiftui_violations(rel, text))
         if rel not in ('scripts/check-boundaries.py', 'scripts/tests/test_boundaries_launcher.py'):
             clean_room_leaks.extend(find_clean_room_leaks(rel, text))
 
     assert not home_violations, 'Hardcoded user home path found:\n  ' + '\n  '.join(home_violations)
     assert not clean_room_leaks, 'Clean-room leak found:\n  ' + '\n  '.join(clean_room_leaks)
+    assert not swiftui_violations, 'MicroInput is AppKit-only:\n  ' + '\n  '.join(swiftui_violations)
 
     gitignore_lines = {line.strip() for line in (root / '.gitignore').read_text(encoding='utf-8').splitlines()}
     assert '.scratch/' in gitignore_lines, '.gitignore must contain .scratch/ clean-room exclusion'

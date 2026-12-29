@@ -14,13 +14,6 @@ final class AppKitFoundationTests: XCTestCase {
     }
 
     @MainActor
-    private func drainProjection() async {
-        await withCheckedContinuation { continuation in
-            DispatchQueue.main.async { continuation.resume() }
-        }
-    }
-
-    @MainActor
     private func capture(_ view: NSView, name: String) throws {
         guard let output = ProcessInfo.processInfo.environment["MI_LAYOUT_OUTPUT"], !output.isEmpty else { return }
         let directory = URL(fileURLWithPath: output, isDirectory: true)

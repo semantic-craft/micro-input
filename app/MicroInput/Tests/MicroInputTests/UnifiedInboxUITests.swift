@@ -279,26 +279,8 @@ final class UnifiedInboxUITests: XCTestCase {
 
     @MainActor
     func testAccessibilityTreeExposesUnifiedInboxGatingByUnifiedProfileMode() throws {
-        let app = NSApplication.shared
-        app.setActivationPolicy(.accessory)
-        app.finishLaunching()
-
-        func hostedAXIdentifiers(_ view: NSView, width: CGFloat, height: CGFloat) throws -> Set<String> {
-            let title = "mi-inbox-ax-\(UUID().uuidString)"
-            let host = view
-            host.frame = NSRect(x: 0, y: 0, width: width, height: height)
-            let window = NSWindow(
-                contentRect: NSRect(x: 0, y: 0, width: width, height: height),
-                styleMask: [.titled],
-                backing: .buffered,
-                defer: false
-            )
-            window.title = title
-            window.alphaValue = 0
-            window.contentView = host
-            window.orderFrontRegardless()
-            host.layoutSubtreeIfNeeded()
-            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        func windowAXIdentifiers(_ view: NSView, width: CGFloat, height: CGFloat) throws -> Set<String> {
+            let (window, _, title) = makeAccessibilityWindow(view, width: width, height: height)
             defer { window.orderOut(nil) }
 
             let appEl = AXUIElementCreateApplication(ProcessInfo.processInfo.processIdentifier)
@@ -325,7 +307,7 @@ final class UnifiedInboxUITests: XCTestCase {
         }
         """
         store.commitDomainSlices(from: try JSONDecoder().decode(WorkbenchSlicesPayload.self, from: Data(enabledJSON.utf8)))
-        let unifiedPopoverIds = try hostedAXIdentifiers(
+        let unifiedPopoverIds = try windowAXIdentifiers(
             StatusMenuPopoverView(store: store, onOpenMainWindow: {}),
             width: 348,
             height: 680
@@ -346,7 +328,7 @@ final class UnifiedInboxUITests: XCTestCase {
         }
         """
         store.commitDomainSlices(from: try JSONDecoder().decode(WorkbenchSlicesPayload.self, from: Data(legacyJSON.utf8)))
-        let legacyPopoverIds = try hostedAXIdentifiers(
+        let legacyPopoverIds = try windowAXIdentifiers(
             StatusMenuPopoverView(store: store, onOpenMainWindow: {}),
             width: 348,
             height: 680

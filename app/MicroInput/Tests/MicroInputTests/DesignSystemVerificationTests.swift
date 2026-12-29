@@ -12,17 +12,16 @@ final class DesignSystemVerificationTests: XCTestCase {
     }
 
     @MainActor
-    private func makeHostedWindow(
+    private func makeTestWindow(
         _ rootView: NSView,
         width: CGFloat,
         fixedHeight: CGFloat? = nil
     ) -> (NSWindow, NSView) {
-        let host = rootView
-        host.appearance = NSAppearance(named: .aqua)
-        host.frame = NSRect(x: 0, y: 0, width: width, height: fixedHeight ?? 10)
-        host.layoutSubtreeIfNeeded()
-        let height = fixedHeight ?? max(1, ceil(host.fittingSize.height))
-        host.frame = NSRect(x: 0, y: 0, width: width, height: height)
+        rootView.appearance = NSAppearance(named: .aqua)
+        rootView.frame = NSRect(x: 0, y: 0, width: width, height: fixedHeight ?? 10)
+        rootView.layoutSubtreeIfNeeded()
+        let height = fixedHeight ?? max(1, ceil(rootView.fittingSize.height))
+        rootView.frame = NSRect(x: 0, y: 0, width: width, height: height)
 
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: width, height: height),
@@ -33,27 +32,18 @@ final class DesignSystemVerificationTests: XCTestCase {
         window.appearance = NSAppearance(named: .aqua)
         window.backgroundColor = .clear
         window.isOpaque = false
-        window.contentView = host
-        host.layoutSubtreeIfNeeded()
+        window.contentView = rootView
+        rootView.layoutSubtreeIfNeeded()
         RunLoop.main.run(until: Date().addingTimeInterval(0.02))
-        host.layoutSubtreeIfNeeded()
-        return (window, host)
+        rootView.layoutSubtreeIfNeeded()
+        return (window, rootView)
     }
 
     @MainActor
     private func collectTriggerRects(in root: NSView) -> [NSRect] {
-        var results: [NSRect] = []
-        func visit(_ view: NSView) {
-            if view is SelectDropdown<String>, view.bounds.width > 50, view.bounds.height >= 24, view.bounds.height <= 44 {
-                let rectInRoot = view.convert(view.bounds, to: root)
-                results.append(rectInRoot)
-            }
-            for child in view.subviews {
-                visit(child)
-            }
-        }
-        visit(root)
-        return results.sorted { $0.minY < $1.minY }
+        root.visibleSubviews(ofType: SelectDropdown<String>.self)
+            .map { $0.convert($0.bounds, to: root) }
+            .sorted { $0.minY < $1.minY }
     }
 
     @MainActor
@@ -90,14 +80,17 @@ final class DesignSystemVerificationTests: XCTestCase {
             .insetBy(20)
             .sizedForTest(width: cardWidth)
 
-            let (window, host) = makeHostedWindow(card, width: cardWidth)
+            let (window, host) = makeTestWindow(card, width: cardWidth)
             defer { window.orderOut(nil) }
 
             XCTAssertGreaterThan(host.fittingSize.height, 140)
             let rects = collectTriggerRects(in: host)
-            XCTAssertEqual(rects.count, 3, "Expected one anchor probe NSView per SelectDropdown row at width \(windowWidth)")
+            XCTAssertEqual(rects.count, 3, "Expected one SelectDropdown per settings row at width \(windowWidth)")
             if let firstMaxX = rects.first?.maxX {
                 for rect in rects {
+                    XCTAssertGreaterThan(rect.width, 50)
+                    XCTAssertGreaterThanOrEqual(rect.height, 24)
+                    XCTAssertLessThanOrEqual(rect.height, 44)
                     XCTAssertLessThan(rect.width, 200, "Dropdown inside SettingsRow must stay compact")
                     XCTAssertEqual(rect.maxX, firstMaxX, accuracy: 1.0, "All SettingsRow dropdown triggers must right-align to the same trailing edge")
                 }
@@ -106,7 +99,7 @@ final class DesignSystemVerificationTests: XCTestCase {
     }
 
     @MainActor
-    func testDropdownMenuCardSingleLineAndTwoLineLayoutAndSelection() {
+    func testDropdownMenuCardSingleLineAndTwoLineLayoutAndSelection() throws {
         let singleLineOptions: [SelectOption<String>] = [
             .init(value: "1m", title: "1 分钟"),
             .init(value: "5m", title: "5 分钟"),
@@ -128,7 +121,7 @@ final class DesignSystemVerificationTests: XCTestCase {
         let twoLineCard = DropdownMenuCardView(options: twoLineOptions, selectedValue: pickedValue, minWidth: 176) { chosen in
             pickedValue = chosen
         }
-        let (window, twoLineHost) = makeHostedWindow(twoLineCard, width: 280)
+        let (window, twoLineHost) = makeTestWindow(twoLineCard, width: 280)
         defer { window.orderOut(nil) }
 
         XCTAssertEqual(singleHost.fittingSize.width, 176, accuracy: 1.0)
@@ -147,7 +140,8 @@ final class DesignSystemVerificationTests: XCTestCase {
         XCTAssertGreaterThan(measuredLongSubtitleHeight, 24, "Fixture subtitle must wrap onto multiple lines")
         XCTAssertGreaterThan(twoLineHost.fittingSize.height, measuredLongSubtitleHeight + 160)
 
-        twoLineCard.onSelect("#14C76B")
+        let option = try XCTUnwrap(twoLineCard.button(withID: AccessibilityID.dropdownOption(value: "#14C76B", index: 1)))
+        option.performClick(nil)
         XCTAssertEqual(pickedValue, "#14C76B")
     }
 
@@ -173,9 +167,19 @@ final class DesignSystemVerificationTests: XCTestCase {
             "ClassicWorkbenchView must fit inside 820x640 minimum window size without horizontal overflow"
         )
 
-        let (window, rootHost) = makeHostedWindow(WorkbenchRootView(store: store), width: 820, fixedHeight: 640)
+        let navigation = WorkbenchNavigationModel(destination: .lighting)
+        let root = WorkbenchRootView(store: store, navigation: navigation)
+        let (window, rootHost) = makeTestWindow(root, width: 820, fixedHeight: 640)
         defer { window.orderOut(nil) }
         XCTAssertEqual(rootHost.bounds.width, 820, accuracy: 0.5)
+        let buttons = rootHost.visibleSubviews(ofType: NSButton.self)
+        for id in [
+            AccessibilityID.lightingTestPreviewCompleted, AccessibilityID.lightingTestPreviewThinking,
+            AccessibilityID.lightingTestPreviewAwaitingInput, AccessibilityID.lightingTestPreviewAuto,
+            AccessibilityID.lightingAcknowledgeAll, AccessibilityID.lightingEditLayer,
+        ] {
+            XCTAssertEqual(buttons.filter { $0.accessibilityIdentifier() == id }.count, 1, id)
+        }
     }
 
     @MainActor
@@ -223,9 +227,8 @@ final class DesignSystemVerificationTests: XCTestCase {
             selectedValue: "opt-0",
             hostedInPanel: true
         ) { _ in }
-        let cardHost = card
-        cardHost.layoutSubtreeIfNeeded()
-        XCTAssertLessThan(cardHost.fittingSize.height, 400)
+        card.layoutSubtreeIfNeeded()
+        XCTAssertLessThan(card.fittingSize.height, 400)
 
         let visible = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         let anchor = NSView(frame: NSRect(x: 20, y: 12, width: 120, height: 28))
@@ -282,7 +285,7 @@ final class DesignSystemVerificationTests: XCTestCase {
     }
 
     @MainActor
-    func testStatusMenuAlwaysShowsCheatSheetGeometryWithoutClipping() throws {
+    func testStatusMenuAlwaysShowsCheatSheetGeometryWithoutClipping() async throws {
         let dir = try makeIsolatedTempDir("status-menu-cheat-sheet")
         defer { try? FileManager.default.removeItem(at: dir) }
 
@@ -298,7 +301,7 @@ final class DesignSystemVerificationTests: XCTestCase {
         XCTAssertLessThanOrEqual(miniHost.fittingSize.width, 320.5)
         XCTAssertLessThan(miniHost.fittingSize.height, 300)
 
-        let (splitWin, splitHost) = makeHostedWindow(
+        let (splitWin, splitHost) = makeTestWindow(
             StatusMenuPopoverView(store: store, onOpenMainWindow: {}),
             width: 348
         )
@@ -347,7 +350,7 @@ final class DesignSystemVerificationTests: XCTestCase {
             XCTAssertFalse(cell.shortLabel.contains("…"), "Canonical merged cheat-sheet shortLabel must not contain ellipsis: \(cell.shortLabel)")
         }
 
-        let (mergedWin, mergedHost) = makeHostedWindow(
+        let (mergedWin, mergedHost) = makeTestWindow(
             StatusMenuPopoverView(store: store, onOpenMainWindow: {}),
             width: 348
         )
@@ -378,36 +381,37 @@ final class DesignSystemVerificationTests: XCTestCase {
 
         let persistentPopover = NSPopover()
         persistentPopover.animates = false
-        let hc = NSViewController()
-        hc.view = StatusMenuPopoverView(store: store, onOpenMainWindow: {})
-        persistentPopover.contentViewController = hc
+        let controller = NSViewController()
+        controller.view = StatusMenuPopoverView(store: store, onOpenMainWindow: {})
+        persistentPopover.contentViewController = controller
         defer {
             if persistentPopover.isShown {
                 persistentPopover.performClose(nil)
             }
         }
 
-        hc.view.layoutSubtreeIfNeeded()
-        let size1 = hc.view.fittingSize
+        controller.view.layoutSubtreeIfNeeded()
+        let size1 = controller.view.fittingSize
         persistentPopover.contentSize = size1
         persistentPopover.show(relativeTo: anchorButton.bounds, of: anchorButton, preferredEdge: .minY)
         let h1 = persistentPopover.contentSize.height
-        let renderedH1 = hc.view.frame.height
+        let renderedH1 = controller.view.frame.height
         XCTAssertEqual(size1.width, 348, accuracy: 1.0)
         XCTAssertLessThan(h1, 760)
         persistentPopover.performClose(nil)
 
         store.send(.canvas(.setBottomRowLayout(.split)))
-        hc.view.layoutSubtreeIfNeeded()
-        let size2 = hc.view.fittingSize
+        await drainProjection()
+        controller.view.layoutSubtreeIfNeeded()
+        let size2 = controller.view.fittingSize
         persistentPopover.contentSize = size2
         persistentPopover.show(relativeTo: anchorButton.bounds, of: anchorButton, preferredEdge: .minY)
         let h2 = persistentPopover.contentSize.height
         XCTAssertEqual(size2.width, 348, accuracy: 1.0)
         XCTAssertEqual(h2, h1, accuracy: 2.0)
-        XCTAssertEqual(hc.view.frame.height, renderedH1, accuracy: 2.0)
+        XCTAssertEqual(controller.view.frame.height, renderedH1, accuracy: 2.0)
         if let screen = NSScreen.main, screen.visibleFrame.height >= size2.height + 60 {
-            XCTAssertEqual(hc.view.frame.height, size2.height, accuracy: 2.0)
+            XCTAssertEqual(controller.view.frame.height, size2.height, accuracy: 2.0)
         }
         persistentPopover.performClose(nil)
     }
@@ -451,7 +455,7 @@ final class DesignSystemVerificationTests: XCTestCase {
         XCTAssertFalse(store.statusMenu.radialMenuEnabled)
 
         store.send(.canvas(.selectSurface(.encoderHold)))
-        let (encWin, encHost) = makeHostedWindow(
+        let (encWin, encHost) = makeTestWindow(
             ClassicWorkbenchView(store: store),
             width: 960,
             fixedHeight: 680
@@ -469,7 +473,7 @@ final class DesignSystemVerificationTests: XCTestCase {
         let ag18 = try XCTUnwrap(hwSheet.keyCells.first(where: { $0.bindingId == "AG18" }))
         XCTAssertEqual(ag18.shortLabel, "—")
 
-        let (workbenchWindow, workbenchHost) = makeHostedWindow(
+        let (workbenchWindow, workbenchHost) = makeTestWindow(
             ClassicWorkbenchView(store: store),
             width: 960,
             fixedHeight: 680
@@ -477,7 +481,7 @@ final class DesignSystemVerificationTests: XCTestCase {
         defer { workbenchWindow.orderOut(nil) }
         XCTAssertGreaterThan(workbenchHost.bounds.height, 0)
 
-        let (popoverWindow, popoverHost) = makeHostedWindow(
+        let (popoverWindow, popoverHost) = makeTestWindow(
             StatusMenuPopoverView(store: store, onOpenMainWindow: {}),
             width: 348
         )
@@ -512,7 +516,7 @@ final class DesignSystemVerificationTests: XCTestCase {
         )
         .insetBy(28)
         .sizedForTest(width: 720)
-        let (sectionWin, sectionHost) = makeHostedWindow(section, width: 720)
+        let (sectionWin, sectionHost) = makeTestWindow(section, width: 720)
         defer { sectionWin.orderOut(nil) }
         XCTAssertGreaterThan(sectionHost.bounds.height, 180)
         XCTAssertLessThanOrEqual(sectionHost.fittingSize.width, 720.5)
@@ -520,7 +524,7 @@ final class DesignSystemVerificationTests: XCTestCase {
 
         for (width, height) in [(CGFloat(820), CGFloat(640)), (CGFloat(1180), CGFloat(740))] {
             let nav = WorkbenchNavigationModel(destination: .general)
-            let (win, host) = makeHostedWindow(
+            let (win, host) = makeTestWindow(
                 ClassicWorkbenchView(store: store, navigation: nav, updater: updater),
                 width: width,
                 fixedHeight: height
@@ -531,7 +535,7 @@ final class DesignSystemVerificationTests: XCTestCase {
         }
 
         var settingsOpened = false
-        let (popWin, popHost) = makeHostedWindow(
+        let (popWin, popHost) = makeTestWindow(
             StatusMenuPopoverView(
                 store: store,
                 updater: updater,
@@ -545,6 +549,9 @@ final class DesignSystemVerificationTests: XCTestCase {
         XCTAssertGreaterThan(popHost.bounds.height, 260)
         XCTAssertLessThanOrEqual(popHost.bounds.height, 760)
         XCTAssertFalse(settingsOpened)
+        let settings = try XCTUnwrap(popHost.button(withID: AccessibilityID.popoverOpenSettings))
+        settings.performClick(nil)
+        XCTAssertTrue(settingsOpened)
     }
 
     @MainActor
@@ -560,7 +567,7 @@ final class DesignSystemVerificationTests: XCTestCase {
         for destination in [WorkbenchDestination.device, .profiles, .lighting, .radial, .general] {
             for (width, height) in [(CGFloat(820), CGFloat(640)), (CGFloat(1180), CGFloat(740))] {
                 let nav = WorkbenchNavigationModel(destination: destination)
-                let (win, host) = makeHostedWindow(
+                let (win, host) = makeTestWindow(
                     ClassicWorkbenchView(store: store, navigation: nav, updater: updater)
                         .sizedForTest(width: width, height: height),
                     width: width,
@@ -575,7 +582,7 @@ final class DesignSystemVerificationTests: XCTestCase {
 
         for enabled in [false, true] {
             store.send(.statusMenu(.setHostExecutionEnabled(enabled)))
-            let (popWin, popHost) = makeHostedWindow(
+            let (popWin, popHost) = makeTestWindow(
                 StatusMenuPopoverView(store: store, updater: updater, onOpenMainWindow: {}),
                 width: 348
             )
@@ -778,7 +785,7 @@ final class DesignSystemVerificationTests: XCTestCase {
 
         for destination in WorkbenchDestination.allCases {
             for (width, height) in [(CGFloat(820), CGFloat(640)), (CGFloat(1180), CGFloat(740))] {
-                let (win, host) = makeHostedWindow(
+                let (win, host) = makeTestWindow(
                     ClassicWorkbenchView(
                         store: store,
                         navigation: WorkbenchNavigationModel(destination: destination),
@@ -802,7 +809,7 @@ final class DesignSystemVerificationTests: XCTestCase {
         let splitPreview = try XCTUnwrap(store.statusMenu.cheatSheetPreview)
         XCTAssertEqual(splitPreview.keyCells.count, 20)
 
-        let (splitWin, splitHost) = makeHostedWindow(
+        let (splitWin, splitHost) = makeTestWindow(
             StatusMenuPopoverView(store: store, onOpenMainWindow: {}),
             width: 348
         )
@@ -921,17 +928,9 @@ final class DesignSystemVerificationTests: XCTestCase {
     }
 
     @MainActor
-    private static var didFinishAppKitLaunch = false
-
-    @MainActor
     func testGlobalKeyMappingKillSwitchesIgnoreSpacebarWhenWindowBecomesKey() throws {
-        let app = NSApplication.shared
         let previousFrontmostApp = NSWorkspace.shared.frontmostApplication
-        if !Self.didFinishAppKitLaunch {
-            app.setActivationPolicy(.accessory)
-            app.finishLaunching()
-            Self.didFinishAppKitLaunch = true
-        }
+        let app = testApplication
         defer {
             if let previousFrontmostApp, previousFrontmostApp.processIdentifier != ProcessInfo.processInfo.processIdentifier {
                 previousFrontmostApp.activate()
@@ -990,10 +989,9 @@ final class DesignSystemVerificationTests: XCTestCase {
                 defer: false
             )
             window.alphaValue = 0
-            let host = rootView
-            host.frame = NSRect(x: 0, y: 0, width: width, height: height)
-            window.contentView = host
-            host.layoutSubtreeIfNeeded()
+            rootView.frame = NSRect(x: 0, y: 0, width: width, height: height)
+            window.contentView = rootView
+            rootView.layoutSubtreeIfNeeded()
             window.recalculateKeyViewLoop()
             let activationDeadline = Date().addingTimeInterval(0.6)
             repeat {
@@ -1001,7 +999,7 @@ final class DesignSystemVerificationTests: XCTestCase {
                 window.makeKeyAndOrderFront(nil)
                 pumpEvents(0.04)
             } while !window.isKeyWindow && Date() < activationDeadline
-            host.layoutSubtreeIfNeeded()
+            rootView.layoutSubtreeIfNeeded()
             window.recalculateKeyViewLoop()
             pumpEvents(0.04)
             return window
@@ -1221,7 +1219,7 @@ final class DesignSystemVerificationTests: XCTestCase {
         for locale in [UiLanguagePreference.zhHans, UiLanguagePreference.en] {
             store.setUiLanguage(locale)
             for state in states {
-                let (win, host) = makeHostedWindow(
+                let (win, host) = makeTestWindow(
                     LightingEditorSheet(store: store, model: state),
                     width: 640
                 )
@@ -1278,7 +1276,7 @@ final class DesignSystemVerificationTests: XCTestCase {
         let minContentWidth: CGFloat = 535
         for language in [UiLanguagePreference.zhHans, UiLanguagePreference.en] {
             store.setUiLanguage(language)
-            let (panelWin, panelHost) = makeHostedWindow(
+            let (panelWin, panelHost) = makeTestWindow(
                 BoardLayersPanel(store: store, board: store.sidebar.boardLayers)
                     .sizedForTest(width: minContentWidth),
                 width: minContentWidth
@@ -1288,7 +1286,7 @@ final class DesignSystemVerificationTests: XCTestCase {
             XCTAssertLessThanOrEqual(panelHost.fittingSize.width, minContentWidth + 0.5)
             XCTAssertGreaterThan(panelHost.fittingSize.height, 120)
 
-            let (overviewWin, overviewHost) = makeHostedWindow(
+            let (overviewWin, overviewHost) = makeTestWindow(
                 BoardLayerOverview(store: store, board: store.sidebar.boardLayers)
                     .sizedForTest(width: minContentWidth),
                 width: minContentWidth
@@ -1360,7 +1358,7 @@ final class DesignSystemVerificationTests: XCTestCase {
                         nav.expandAdvancedHardwareLayersOnDevice = true
                     }
                     for (width, height) in [(CGFloat(820), CGFloat(640)), (CGFloat(1180), CGFloat(740))] {
-                        let (win, host) = makeHostedWindow(
+                        let (win, host) = makeTestWindow(
                             ClassicWorkbenchView(store: store, navigation: nav, updater: updater)
                                 .sizedForTest(width: width, height: height),
                             width: width,
@@ -1375,7 +1373,7 @@ final class DesignSystemVerificationTests: XCTestCase {
                     }
                 }
 
-                let (popWin, popHost) = makeHostedWindow(
+                let (popWin, popHost) = makeTestWindow(
                     StatusMenuPopoverView(store: store, updater: updater, onOpenMainWindow: {}),
                     width: 348
                 )
@@ -1436,10 +1434,8 @@ final class DesignSystemVerificationTests: XCTestCase {
                             onOpenFullActionLibrary: {},
                             onOpenMacroLibrary: {},
                             onOpenAdvancedHardwareSettings: {}
-                        )
-                        .sizedForTest(width: 680, height: 420),
+                        ),
                         width: 680,
-                        fixedHeight: 420,
                         to: outputDir.appendingPathComponent("unified-inspector-joystick-mouse.png")
                     )
 
@@ -1457,10 +1453,8 @@ final class DesignSystemVerificationTests: XCTestCase {
                             onOpenFullActionLibrary: {},
                             onOpenMacroLibrary: {},
                             onOpenAdvancedHardwareSettings: {}
-                        )
-                        .sizedForTest(width: 680, height: 440),
+                        ),
                         width: 680,
-                        fixedHeight: 440,
                         to: outputDir.appendingPathComponent("unified-inspector-joystick-scroll.png")
                     )
                     store.send(.inspector(.setJoystickMode(.logicalSectors)))
@@ -1476,8 +1470,9 @@ final class DesignSystemVerificationTests: XCTestCase {
         fixedHeight: CGFloat? = nil,
         to url: URL
     ) throws {
-        let (window, host) = makeHostedWindow(view, width: width, fixedHeight: fixedHeight)
+        let (window, host) = makeTestWindow(view, width: width, fixedHeight: fixedHeight)
         defer { window.orderOut(nil) }
+        XCTAssertLessThanOrEqual(host.fittingSize.height, host.bounds.height + 0.5, url.lastPathComponent)
         let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
         host.cacheDisplay(in: host.bounds, to: bitmap)
         let data = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
@@ -1509,13 +1504,5 @@ private extension WorkbenchSlicesPayload {
         firmware = store.firmware
         v070Hardware = store.v070Hardware
         activeModal = store.activeModal
-    }
-}
-
-extension NSView {
-    func sizedForTest(width: CGFloat, height: CGFloat? = nil) -> Self {
-        frame.size.width = width
-        frame.size.height = height ?? fittingSize.height
-        return self
     }
 }
