@@ -39,11 +39,11 @@ public struct StatusMenuPopoverView: View {
                     HStack(spacing: 6) {
                         Text(DesktopAgent.displayName(sm.activeProfileName, locale: locale))
                             .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(UITheme.textPrimary)
+                            .foregroundStyle(SwiftTheme.textPrimary)
                         if sm.showsLockControls && sm.isProfileLocked {
                             Image(systemName: "lock.fill")
                                 .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(UITheme.textPrimary)
+                                .foregroundStyle(SwiftTheme.textPrimary)
                         }
                         if effectiveUnifiedInbox, let boundSlug = intentBoundSlug, !boundSlug.isEmpty {
                             IntentBoundAgentPill(agentSlug: boundSlug, locale: locale, compact: true)
@@ -51,7 +51,7 @@ public struct StatusMenuPopoverView: View {
                     }
                     Text(sm.displaySubtitle(locale: locale))
                         .font(.system(size: 12.5, weight: .regular))
-                        .foregroundStyle(UITheme.textSecondary)
+                        .foregroundStyle(SwiftTheme.textSecondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 8)
@@ -91,10 +91,10 @@ public struct StatusMenuPopoverView: View {
                 HStack(spacing: 8) {
                     Image(systemName: "exclamationmark.triangle")
                         .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(UITheme.textSecondary)
+                        .foregroundStyle(SwiftTheme.textSecondary)
                     Text(store.tr("缺少 macOS 辅助功能权限，按键动作已被系统拦截"))
-                        .font(UITheme.micro)
-                        .foregroundStyle(UITheme.textPrimary)
+                        .font(SwiftTheme.micro)
+                        .foregroundStyle(SwiftTheme.textPrimary)
                         .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 4)
                     Button(store.tr("打开辅助功能设置")) { store.send(.statusMenu(.openAccessibilitySettings)) }
@@ -102,18 +102,18 @@ public struct StatusMenuPopoverView: View {
                         .accessibilityIdentifier(AccessibilityID.popoverAccessibilityButton)
                 }
                 .padding(10)
-                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(UITheme.subtleSurface))
-                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(UITheme.hairlineBorder, lineWidth: 1))
+                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(SwiftTheme.subtleSurface))
+                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(SwiftTheme.hairlineBorder, lineWidth: 1))
             }
 
             if let notice = sm.hostCautionNotice {
                 HStack(spacing: 8) {
                     Image(systemName: "exclamationmark.circle")
                         .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(UITheme.textSecondary)
+                        .foregroundStyle(SwiftTheme.textSecondary)
                     Text(notice)
-                        .font(UITheme.micro)
-                        .foregroundStyle(UITheme.textPrimary)
+                        .font(SwiftTheme.micro)
+                        .foregroundStyle(SwiftTheme.textPrimary)
                         .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 4)
                     if sm.canRetryHostCleanup {
@@ -123,18 +123,18 @@ public struct StatusMenuPopoverView: View {
                     }
                 }
                 .padding(10)
-                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(UITheme.subtleSurface))
-                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(UITheme.hairlineBorder, lineWidth: 1))
+                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(SwiftTheme.subtleSurface))
+                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(SwiftTheme.hairlineBorder, lineWidth: 1))
             }
 
-            Rectangle().fill(UITheme.rowDivider).frame(height: 1)
+            Rectangle().fill(SwiftTheme.rowDivider).frame(height: 1)
 
             if sm.showsLockControls {
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 8) {
                         Text(store.tr("锁定当前方案"))
-                            .font(UITheme.captionMedium)
-                            .foregroundStyle(UITheme.textPrimary)
+                            .font(SwiftTheme.captionMedium)
+                            .foregroundStyle(SwiftTheme.textPrimary)
                         Spacer()
                         Toggle("", isOn: Binding(
                             get: { sm.isProfileLocked },
@@ -145,31 +145,31 @@ public struct StatusMenuPopoverView: View {
                         .accessibilityIdentifier(AccessibilityID.popoverProfileLock)
                     }
                     if let notice = sm.competingHostNotice {
-                        Text(notice).font(UITheme.micro).foregroundStyle(UITheme.textSecondary)
+                        Text(notice).font(SwiftTheme.micro).foregroundStyle(SwiftTheme.textSecondary)
                     } else if sm.isProfileLocked {
-                        Text(store.tr("固定响应当前方案，屏蔽外部切档与干扰")).font(UITheme.micro).foregroundStyle(UITheme.textSecondary)
+                        Text(store.tr("固定响应当前方案，屏蔽外部切档与干扰")).font(SwiftTheme.micro).foregroundStyle(SwiftTheme.textSecondary)
                     }
                 }
             } else if let notice = sm.competingHostNotice {
                 HStack(spacing: 8) {
                     Image(systemName: "exclamationmark.triangle")
                         .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(UITheme.statusWarningText)
+                        .foregroundStyle(SwiftTheme.statusWarningText)
                     Text(notice)
-                        .font(UITheme.micro)
-                        .foregroundStyle(UITheme.textPrimary)
+                        .font(SwiftTheme.micro)
+                        .foregroundStyle(SwiftTheme.textPrimary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 .padding(10)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(UITheme.subtleSurface))
-                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(UITheme.hairlineBorder, lineWidth: 1))
+                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(SwiftTheme.subtleSurface))
+                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(SwiftTheme.hairlineBorder, lineWidth: 1))
             }
 
             VStack(alignment: .leading, spacing: 6) {
                 Text(store.tr("常用软件"))
-                    .font(UITheme.micro)
-                    .foregroundStyle(UITheme.textSecondary)
+                    .font(SwiftTheme.micro)
+                    .foregroundStyle(SwiftTheme.textSecondary)
 
                 LazyVGrid(columns: [GridItem(.flexible(), spacing: 6), GridItem(.flexible(), spacing: 6)], spacing: 6) {
                     ForEach(sm.favorites2x2) { fav in
@@ -181,21 +181,21 @@ public struct StatusMenuPopoverView: View {
                                 AgentBadge(name: fav.title, size: 18)
                                 Text(DesktopAgent.displayName(fav.title, locale: locale))
                                     .font(.system(size: 12.5, weight: fav.isActive ? .semibold : .medium))
-                                    .foregroundStyle(UITheme.textPrimary)
+                                    .foregroundStyle(SwiftTheme.textPrimary)
                                     .lineLimit(1)
                                 Spacer(minLength: 2)
                                 if fav.isActive {
                                     Circle()
-                                        .fill(UITheme.statusSuccess)
+                                        .fill(SwiftTheme.statusSuccess)
                                         .frame(width: 6, height: 6)
                                 }
                             }
                             .padding(.horizontal, 10)
                             .padding(.vertical, 8)
-                            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(UITheme.surface))
+                            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(SwiftTheme.surface))
                             .overlay(
                                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .stroke(fav.isActive ? UITheme.textPrimary : UITheme.hairlineBorder, lineWidth: fav.isActive ? 1.5 : 1)
+                                    .stroke(fav.isActive ? SwiftTheme.textPrimary : SwiftTheme.hairlineBorder, lineWidth: fav.isActive ? 1.5 : 1)
                             )
                             .contentShape(Rectangle())
                         }
@@ -214,23 +214,23 @@ public struct StatusMenuPopoverView: View {
                 PopoverCheatSheetEmptyCard(locale: locale)
             }
 
-            Rectangle().fill(UITheme.rowDivider).frame(height: 1)
+            Rectangle().fill(SwiftTheme.rowDivider).frame(height: 1)
 
             VStack(spacing: 6) {
                 if sm.unifiedProfileMode {
                     HStack {
                         HStack(spacing: 6) {
                             Text(store.tr("统一收件箱"))
-                                .font(UITheme.captionMedium)
-                                .foregroundStyle(UITheme.textPrimary)
+                                .font(SwiftTheme.captionMedium)
+                                .foregroundStyle(SwiftTheme.textPrimary)
                             if ss.unifiedInboxMode && ss.inboxUrgentCount > 0 {
                                 Text("\(ss.inboxUrgentCount)")
-                                    .font(UITheme.monoBadge)
-                                    .foregroundStyle(UITheme.textPrimary)
+                                    .font(SwiftTheme.monoBadge)
+                                    .foregroundStyle(SwiftTheme.textPrimary)
                                     .padding(.horizontal, 6)
                                     .padding(.vertical, 1)
-                                    .background(Capsule().fill(UITheme.subtleSurface))
-                                    .overlay(Capsule().stroke(UITheme.hairlineBorder, lineWidth: 1))
+                                    .background(Capsule().fill(SwiftTheme.subtleSurface))
+                                    .overlay(Capsule().stroke(SwiftTheme.hairlineBorder, lineWidth: 1))
                             }
                         }
                         Spacer()
@@ -249,8 +249,8 @@ public struct StatusMenuPopoverView: View {
 
                 HStack {
                     Text(L10n.destinationTitle(WorkbenchDestination.radial.rawValue, locale))
-                        .font(UITheme.captionMedium)
-                        .foregroundStyle(UITheme.textPrimary)
+                        .font(SwiftTheme.captionMedium)
+                        .foregroundStyle(SwiftTheme.textPrimary)
                     Spacer()
                     Toggle(
                         "",
@@ -266,8 +266,8 @@ public struct StatusMenuPopoverView: View {
 
                 HStack {
                     Text(store.tr("状态灯效"))
-                        .font(UITheme.captionMedium)
-                        .foregroundStyle(UITheme.textPrimary)
+                        .font(SwiftTheme.captionMedium)
+                        .foregroundStyle(SwiftTheme.textPrimary)
                     Spacer()
                     Toggle(
                         "",
@@ -282,7 +282,7 @@ public struct StatusMenuPopoverView: View {
                 }
             }
 
-            Rectangle().fill(UITheme.rowDivider).frame(height: 1)
+            Rectangle().fill(SwiftTheme.rowDivider).frame(height: 1)
 
             VStack(spacing: 2) {
                 PopoverActionRow(
@@ -337,7 +337,7 @@ public struct StatusMenuPopoverView: View {
         .padding(.vertical, 11)
         .frame(width: 348)
         .fixedSize(horizontal: false, vertical: true)
-        .background(UITheme.pageBackground)
+        .background(SwiftTheme.pageBackground)
         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(AccessibilityID.popoverRoot)
@@ -400,21 +400,21 @@ public struct IntentBoundAgentPill: View {
         HStack(spacing: 4) {
             Image(systemName: "scope")
                 .font(.system(size: compact ? 9.5 : 10, weight: .semibold))
-                .foregroundStyle(UITheme.textSecondary)
+                .foregroundStyle(SwiftTheme.textSecondary)
             Text("[\(badge)]")
                 .font(.system(size: compact ? 10 : 10.5, weight: .semibold, design: .monospaced))
-                .foregroundStyle(UITheme.textPrimary)
+                .foregroundStyle(SwiftTheme.textPrimary)
             if !compact && !name.isEmpty {
                 Text(name)
                     .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(UITheme.textSecondary)
+                    .foregroundStyle(SwiftTheme.textSecondary)
                     .lineLimit(1)
             }
         }
         .padding(.horizontal, compact ? 6 : 8)
         .padding(.vertical, compact ? 2 : 4)
-        .background(Capsule().fill(UITheme.subtleSurface))
-        .overlay(Capsule().strokeBorder(UITheme.hairlineBorder, lineWidth: 1))
+        .background(Capsule().fill(SwiftTheme.subtleSurface))
+        .overlay(Capsule().strokeBorder(SwiftTheme.hairlineBorder, lineWidth: 1))
         .clipShape(Capsule())
         .fixedSize()
         .help(L10n.tr("当前按键意图锁定目标代理", locale))
@@ -448,15 +448,15 @@ public struct UnifiedInboxSlotBadgesRow: View {
     private func indicatorColor(for slot: SessionSlotModel) -> Color {
         switch slot.kind {
         case "Error":
-            return UITheme.statusErrorText
+            return SwiftTheme.statusErrorText
         case "NeedsAttention":
-            return UITheme.statusWarningText
+            return SwiftTheme.statusWarningText
         case "Working":
-            return UITheme.statusSuccess
+            return SwiftTheme.statusSuccess
         case "BlueDotCompleted":
-            return UITheme.textPrimary
+            return SwiftTheme.textPrimary
         default:
-            return UITheme.textMuted
+            return SwiftTheme.textMuted
         }
     }
 
@@ -466,16 +466,16 @@ public struct UnifiedInboxSlotBadgesRow: View {
             if !compact {
                 HStack(spacing: 5) {
                     Text(L10n.tr("统一收件箱", locale))
-                        .font(UITheme.micro)
-                        .foregroundStyle(UITheme.textSecondary)
+                        .font(SwiftTheme.micro)
+                        .foregroundStyle(SwiftTheme.textSecondary)
                     if urgentCount > 0 {
                         Text("\(urgentCount)")
                             .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(UITheme.textPrimary)
+                            .foregroundStyle(SwiftTheme.textPrimary)
                             .padding(.horizontal, 5)
                             .padding(.vertical, 1)
-                            .background(Capsule().fill(UITheme.surface))
-                            .overlay(Capsule().stroke(UITheme.strongBorder, lineWidth: 1))
+                            .background(Capsule().fill(SwiftTheme.surface))
+                            .overlay(Capsule().stroke(SwiftTheme.strongBorder, lineWidth: 1))
                     }
                 }
                 .fixedSize()
@@ -483,8 +483,8 @@ public struct UnifiedInboxSlotBadgesRow: View {
 
             if populated.isEmpty {
                 Text(L10n.tr("等待跨代理会话接入", locale))
-                    .font(UITheme.micro)
-                    .foregroundStyle(UITheme.textMuted)
+                    .font(SwiftTheme.micro)
+                    .foregroundStyle(SwiftTheme.textMuted)
                     .lineLimit(1)
             } else {
                 ForEach(populated) { slot in
@@ -498,18 +498,18 @@ public struct UnifiedInboxSlotBadgesRow: View {
                                 .frame(width: compact ? 4.5 : 5, height: compact ? 4.5 : 5)
                             Text("\(slot.slotIndex + 1)")
                                 .font(.system(size: compact ? 9 : 10, weight: .medium, design: .monospaced))
-                                .foregroundStyle(UITheme.textMuted)
+                                .foregroundStyle(SwiftTheme.textMuted)
                                 .fixedSize()
                             Text("[\(badge)]")
                                 .font(.system(size: compact ? 9.5 : 10.5, weight: .semibold, design: .monospaced))
-                                .foregroundStyle(UITheme.textPrimary)
+                                .foregroundStyle(SwiftTheme.textPrimary)
                                 .lineLimit(1)
                                 .minimumScaleFactor(0.82)
                                 .fixedSize()
                             if !compact && !slot.title.isEmpty {
                                 Text(slot.title)
                                     .font(.system(size: 11.5, weight: .regular))
-                                    .foregroundStyle(UITheme.textSecondary)
+                                    .foregroundStyle(SwiftTheme.textSecondary)
                                     .lineLimit(1)
                                     .truncationMode(.tail)
                                     .frame(minWidth: 0, maxWidth: 84, alignment: .leading)
@@ -520,14 +520,14 @@ public struct UnifiedInboxSlotBadgesRow: View {
                         .padding(.vertical, compact ? 3 : 4)
                         .background(
                             RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                .fill(UITheme.surface)
+                                .fill(SwiftTheme.surface)
                         )
                         .overlay(
                             RoundedRectangle(cornerRadius: 7, style: .continuous)
                                 .strokeBorder(
                                     (slot.kind == "NeedsAttention" || slot.kind == "Error")
-                                        ? UITheme.strongBorder
-                                        : UITheme.hairlineBorder,
+                                        ? SwiftTheme.strongBorder
+                                        : SwiftTheme.hairlineBorder,
                                     lineWidth: 1
                                 )
                         )
@@ -551,16 +551,16 @@ private struct PopoverCheatSheetEmptyCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text(L10n.tr("按键速查", locale))
-                .font(UITheme.micro)
-                .foregroundStyle(UITheme.textSecondary)
+                .font(SwiftTheme.micro)
+                .foregroundStyle(SwiftTheme.textSecondary)
             Text(L10n.tr("当前未选择可展示的应用方案", locale))
-                .font(UITheme.caption)
-                .foregroundStyle(UITheme.textMuted)
+                .font(SwiftTheme.caption)
+                .foregroundStyle(SwiftTheme.textMuted)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 14)
-                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(UITheme.surface))
-                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(UITheme.hairlineBorder, lineWidth: 1))
+                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(SwiftTheme.surface))
+                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(SwiftTheme.hairlineBorder, lineWidth: 1))
         }
     }
 }
@@ -599,8 +599,8 @@ struct MacroEditorSheet: View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
                 Text(store.tr(model.macroId == nil ? "新建键盘宏序列" : "编辑键盘宏序列"))
-                    .font(UITheme.heading)
-                    .foregroundStyle(UITheme.textPrimary)
+                    .font(SwiftTheme.heading)
+                    .foregroundStyle(SwiftTheme.textPrimary)
                 Spacer()
                 Button {
                     store.send(.editor(.closeModal))
@@ -718,7 +718,7 @@ struct MacroEditorSheet: View {
 
             if let err = model.validationError {
                 Text(err)
-                    .font(UITheme.caption)
+                    .font(SwiftTheme.caption)
                     .foregroundStyle(.red)
             }
 
@@ -741,7 +741,7 @@ struct MacroEditorSheet: View {
         }
         .padding(20)
         .frame(width: 600)
-        .background(UITheme.pageBackground)
+        .background(SwiftTheme.pageBackground)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(AccessibilityID.modalMacro)
     }
@@ -778,8 +778,8 @@ struct MultiEditorSheet: View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
                 Text(store.tr(model.multiId == nil ? "新建四分支复用动作" : "编辑四分支复用动作"))
-                    .font(UITheme.heading)
-                    .foregroundStyle(UITheme.textPrimary)
+                    .font(SwiftTheme.heading)
+                    .foregroundStyle(SwiftTheme.textPrimary)
                 Spacer()
                 Button {
                     store.send(.editor(.closeModal))
@@ -848,7 +848,7 @@ struct MultiEditorSheet: View {
 
             if let err = model.validationError {
                 Text(err)
-                    .font(UITheme.caption)
+                    .font(SwiftTheme.caption)
                     .foregroundStyle(.red)
             }
 
@@ -871,7 +871,7 @@ struct MultiEditorSheet: View {
         }
         .padding(20)
         .frame(width: 600)
-        .background(UITheme.pageBackground)
+        .background(SwiftTheme.pageBackground)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(AccessibilityID.modalMulti)
     }
@@ -898,8 +898,8 @@ struct LightingEditorSheet: View {
         VStack(alignment: .leading, spacing: 16) {
             HStack(spacing: 12) {
                 Text("\(store.tr("按键层双区 RGB 灯效")) · \(model.layerName)")
-                    .font(UITheme.heading)
-                    .foregroundStyle(UITheme.textPrimary)
+                    .font(SwiftTheme.heading)
+                    .foregroundStyle(SwiftTheme.textPrimary)
                 Spacer()
                 Toggle(
                     store.tr("同步应用到所有可编辑层"),
@@ -949,7 +949,7 @@ struct LightingEditorSheet: View {
 
             if let err = model.validationError {
                 Text(err)
-                    .font(UITheme.caption)
+                    .font(SwiftTheme.caption)
                     .foregroundStyle(.red)
             }
 
@@ -989,7 +989,7 @@ struct LightingEditorSheet: View {
         }
         .padding(20)
         .frame(width: 640)
-        .background(UITheme.pageBackground)
+        .background(SwiftTheme.pageBackground)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(AccessibilityID.modalLighting)
     }
@@ -1029,7 +1029,7 @@ struct LightingEditorSheet: View {
                                     .overlay(
                                         Circle()
                                             .strokeBorder(
-                                                isSelected ? UITheme.textPrimary : UITheme.hairlineBorder,
+                                                isSelected ? SwiftTheme.textPrimary : SwiftTheme.hairlineBorder,
                                                 lineWidth: isSelected ? 2 : 1
                                             )
                                     )
@@ -1104,8 +1104,8 @@ struct ReconnectComparisonSheet: View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
                 Text(store.tr("设备重连三方比较"))
-                    .font(UITheme.heading)
-                    .foregroundStyle(UITheme.textPrimary)
+                    .font(SwiftTheme.heading)
+                    .foregroundStyle(SwiftTheme.textPrimary)
                 Spacer()
                 Button {
                     store.send(.editor(.closeModal))
@@ -1142,8 +1142,8 @@ struct ReconnectComparisonSheet: View {
                                 showsDivider: idx + 1 < model.rows.count
                             ) {
                                 Text(store.tr(row.resultBadge))
-                                    .font(UITheme.micro)
-                                    .foregroundStyle(row.isConflict ? Color.red : UITheme.statusSuccess)
+                                    .font(SwiftTheme.micro)
+                                    .foregroundStyle(row.isConflict ? Color.red : SwiftTheme.statusSuccess)
                             }
                         }
                     }
@@ -1173,7 +1173,7 @@ struct ReconnectComparisonSheet: View {
         }
         .padding(20)
         .frame(width: 620)
-        .background(UITheme.pageBackground)
+        .background(SwiftTheme.pageBackground)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(AccessibilityID.modalReconnect)
     }
@@ -1187,8 +1187,8 @@ struct ApplyPreparationSheet: View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
                 Text(store.tr("配置应用预检与备份"))
-                    .font(UITheme.heading)
-                    .foregroundStyle(UITheme.textPrimary)
+                    .font(SwiftTheme.heading)
+                    .foregroundStyle(SwiftTheme.textPrimary)
                 Spacer()
                 Button {
                     store.send(.device(.cancelApplyPreview))
@@ -1204,8 +1204,8 @@ struct ApplyPreparationSheet: View {
                     ? "Before: \(model.beforeSummary) → After: \(model.afterSummary)"
                     : "变更前：\(model.beforeSummary) → 变更后：\(model.afterSummary)"
             )
-            .font(UITheme.caption)
-            .foregroundStyle(UITheme.textSecondary)
+            .font(SwiftTheme.caption)
+            .foregroundStyle(SwiftTheme.textSecondary)
 
             ScrollView {
                 SettingsCard {
@@ -1215,8 +1215,8 @@ struct ApplyPreparationSheet: View {
                         ForEach(Array(model.changes.enumerated()), id: \.element.id) { idx, ch in
                             SettingsRow(ch.locationLabel, showsDivider: idx + 1 < model.changes.count) {
                                 Text("\(ch.before) → \(ch.after)")
-                                    .font(UITheme.monoBadge)
-                                    .foregroundStyle(UITheme.textSecondary)
+                                    .font(SwiftTheme.monoBadge)
+                                    .foregroundStyle(SwiftTheme.textSecondary)
                             }
                         }
                     }
@@ -1226,8 +1226,8 @@ struct ApplyPreparationSheet: View {
 
             if let path = model.backupPath {
                 Text(store.locale == .en ? "Rollback backup created: \(path)" : "已生成本地回滚备份：\(path)")
-                    .font(UITheme.micro)
-                    .foregroundStyle(UITheme.statusSuccess)
+                    .font(SwiftTheme.micro)
+                    .foregroundStyle(SwiftTheme.statusSuccess)
             }
             if let opId = model.candidateOperationId {
                 Text(
@@ -1235,8 +1235,8 @@ struct ApplyPreparationSheet: View {
                         ? "Candidate operation confirmed: \(opId) (\(model.unavailableReason))"
                         : "已确认写入候选记录：\(opId)（\(model.unavailableReason)）"
                 )
-                .font(UITheme.micro)
-                .foregroundStyle(UITheme.textSecondary)
+                .font(SwiftTheme.micro)
+                .foregroundStyle(SwiftTheme.textSecondary)
             }
 
             HStack(spacing: 8) {
@@ -1265,7 +1265,7 @@ struct ApplyPreparationSheet: View {
         }
         .padding(20)
         .frame(width: 620)
-        .background(UITheme.pageBackground)
+        .background(SwiftTheme.pageBackground)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(AccessibilityID.modalApply)
     }

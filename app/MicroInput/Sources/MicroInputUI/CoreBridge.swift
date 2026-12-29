@@ -2,7 +2,6 @@ import AppKit
 import Foundation
 import MicroInputCoreFFI
 import Observation
-import SwiftUI
 
 private final class CoreWakeRelay: @unchecked Sendable {
     private let lock = NSLock()

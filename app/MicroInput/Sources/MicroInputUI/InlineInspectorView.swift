@@ -33,43 +33,43 @@ struct CreatorMicroInlineInspectorView: View {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 8) {
                     Text(titleForSlot(slot: slot, isSplit: insp.bottomRowLayout == "split", insp: insp, locale: locale))
-                        .font(UITheme.heading)
-                        .foregroundStyle(UITheme.textPrimary)
+                        .font(SwiftTheme.heading)
+                        .foregroundStyle(SwiftTheme.textPrimary)
                     Spacer(minLength: 4)
                     Text("\(insp.selectedDisplayName) · \(insp.inspectorLayerName)")
-                        .font(UITheme.micro)
+                        .font(SwiftTheme.micro)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3)
-                        .background(Capsule().fill(UITheme.subtleSurface))
-                        .overlay(Capsule().stroke(UITheme.hairlineBorder, lineWidth: 1))
-                        .foregroundStyle(UITheme.textPrimary)
+                        .background(Capsule().fill(SwiftTheme.subtleSurface))
+                        .overlay(Capsule().stroke(SwiftTheme.hairlineBorder, lineWidth: 1))
+                        .foregroundStyle(SwiftTheme.textPrimary)
                     Text(store.tr(insp.isProtectedLayer ? "原生直通" : (isTaskRole ? "会话键" : "动作键")))
-                        .font(UITheme.micro)
+                        .font(SwiftTheme.micro)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3)
-                        .background(Capsule().fill(UITheme.subtleSurface))
-                        .foregroundStyle(UITheme.textSecondary)
+                        .background(Capsule().fill(SwiftTheme.subtleSurface))
+                        .foregroundStyle(SwiftTheme.textSecondary)
                 }
                 Text(boundSummaryText(insp: insp, slot: slot, locale: locale))
-                    .font(UITheme.bodyMedium)
-                    .foregroundStyle(UITheme.textSecondary)
+                    .font(SwiftTheme.bodyMedium)
+                    .foregroundStyle(SwiftTheme.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 14)
             .id("inspector-header-\(layerIdentity)")
 
-            Rectangle().fill(UITheme.hairlineBorder).frame(height: 1)
+            Rectangle().fill(SwiftTheme.hairlineBorder).frame(height: 1)
 
             if let lock = insp.protectedLock {
                 HStack(spacing: 12) {
                     VStack(alignment: .leading, spacing: 4) {
                         Text("\(lock.ownerClientName) · \(lock.lockBadgeText)")
-                            .font(UITheme.bodySemibold)
-                            .foregroundStyle(UITheme.textPrimary)
+                            .font(SwiftTheme.bodySemibold)
+                            .foregroundStyle(SwiftTheme.textPrimary)
                         Text(lock.explanationText)
-                            .font(UITheme.caption)
-                            .foregroundStyle(UITheme.textSecondary)
+                            .font(SwiftTheme.caption)
+                            .foregroundStyle(SwiftTheme.textSecondary)
                     }
                     Spacer(minLength: 8)
                     Button(lock.unlockButtonTitle) {
@@ -79,8 +79,8 @@ struct CreatorMicroInlineInspectorView: View {
                     .accessibilityIdentifier(AccessibilityID.inspectorUnlockProtected)
                 }
                 .padding(14)
-                .background(UITheme.subtleSurface)
-                Rectangle().fill(UITheme.hairlineBorder).frame(height: 1)
+                .background(SwiftTheme.subtleSurface)
+                Rectangle().fill(SwiftTheme.hairlineBorder).frame(height: 1)
             }
 
             let edit = insp.editableInspector ?? EditableInspectorModel()
@@ -145,7 +145,7 @@ struct CreatorMicroInlineInspectorView: View {
             .opacity(hasEditable || insp.isProtectedLayer ? 1 : 0)
             .allowsHitTesting(hasEditable || insp.isProtectedLayer)
 
-            Rectangle().fill(UITheme.hairlineBorder).frame(height: 1)
+            Rectangle().fill(SwiftTheme.hairlineBorder).frame(height: 1)
 
             HStack(spacing: 8) {
                 Button(store.tr("更多动作…")) {
@@ -164,7 +164,7 @@ struct CreatorMicroInlineInspectorView: View {
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
-            .background(UITheme.surface)
+            .background(SwiftTheme.surface)
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(AccessibilityID.inspectorRoot)
@@ -214,8 +214,8 @@ struct CreatorMicroInlineInspectorView: View {
         if slot < 6 && agentKind.supportsLiveSessionSlots {
             VStack(alignment: .leading, spacing: 6) {
                 Text(store.tr("按键用途"))
-                    .font(UITheme.captionMedium)
-                    .foregroundStyle(UITheme.textSecondary)
+                    .font(SwiftTheme.captionMedium)
+                    .foregroundStyle(SwiftTheme.textSecondary)
                 Picker(
                     store.tr("按键用途"),
                     selection: Binding(
@@ -273,8 +273,8 @@ struct CreatorMicroInlineInspectorView: View {
             }()
             VStack(alignment: .leading, spacing: 8) {
                 Text(store.tr("无极旋钮动作方向"))
-                    .font(UITheme.captionMedium)
-                    .foregroundStyle(UITheme.textSecondary)
+                    .font(SwiftTheme.captionMedium)
+                    .foregroundStyle(SwiftTheme.textSecondary)
                 Picker(
                     store.tr("旋钮方向"),
                     selection: Binding(
@@ -347,8 +347,8 @@ struct CreatorMicroInlineInspectorView: View {
 
             VStack(alignment: .leading, spacing: 8) {
                 Text(store.tr("摇杆驱动模式"))
-                    .font(UITheme.captionMedium)
-                    .foregroundStyle(UITheme.textSecondary)
+                    .font(SwiftTheme.captionMedium)
+                    .foregroundStyle(SwiftTheme.textSecondary)
                 Picker(
                     store.tr("摇杆驱动模式"),
                     selection: Binding(
@@ -379,21 +379,21 @@ struct CreatorMicroInlineInspectorView: View {
                 if unified {
                     if isUnsupportedHardwareMode {
                         Text(store.tr("当前设备固件暂不支持硬件指针或滚轮，请先升级固件或改用四向快捷动作。"))
-                            .font(UITheme.micro)
-                            .foregroundStyle(UITheme.textPrimary)
+                            .font(SwiftTheme.micro)
+                            .foregroundStyle(SwiftTheme.textPrimary)
                             .padding(8)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(UITheme.cautionSoft))
+                            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(SwiftTheme.cautionSoft))
                             .fixedSize(horizontal: false, vertical: true)
                             .accessibilityIdentifier(AccessibilityID.inspectorJoystickModeSummary)
                     } else if showScrollUnavailableNotice {
                         HStack(alignment: .center, spacing: 10) {
                             Image(systemName: "info.circle")
                                 .font(.system(size: 13, weight: .medium))
-                                .foregroundStyle(UITheme.textSecondary)
+                                .foregroundStyle(SwiftTheme.textSecondary)
                             Text(store.tr("硬件滚轮需先在「设备与连接 → 硬件与脱机层（高级）」中一次性更新板载摇杆配置，之后即可自动切换。"))
-                                .font(UITheme.micro)
-                                .foregroundStyle(UITheme.textPrimary)
+                                .font(SwiftTheme.micro)
+                                .foregroundStyle(SwiftTheme.textPrimary)
                                 .fixedSize(horizontal: false, vertical: true)
                             if let onOpenAdvancedHardwareSettings {
                                 Spacer(minLength: 4)
@@ -406,26 +406,26 @@ struct CreatorMicroInlineInspectorView: View {
                         }
                         .padding(10)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(UITheme.cautionSoft))
-                        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(UITheme.hairlineBorder, lineWidth: 1))
+                        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(SwiftTheme.cautionSoft))
+                        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(SwiftTheme.hairlineBorder, lineWidth: 1))
                         .accessibilityElement(children: .contain)
                         .accessibilityIdentifier(AccessibilityID.inspectorJoystickScrollNotice)
                     } else {
                         Text(store.tr("切换方案时自动同步，无需写入固件"))
-                            .font(UITheme.micro)
-                            .foregroundStyle(UITheme.textSecondary)
+                            .font(SwiftTheme.micro)
+                            .foregroundStyle(SwiftTheme.textSecondary)
                             .fixedSize(horizontal: false, vertical: true)
                             .accessibilityIdentifier(AccessibilityID.inspectorJoystickUnifiedCaption)
                     }
                 } else if !modeSummary.isEmpty {
                     Text(modeSummary)
-                        .font(UITheme.micro)
-                        .foregroundStyle(isUnsupportedHardwareMode ? UITheme.textPrimary : UITheme.textSecondary)
+                        .font(SwiftTheme.micro)
+                        .foregroundStyle(isUnsupportedHardwareMode ? SwiftTheme.textPrimary : SwiftTheme.textSecondary)
                         .padding(isUnsupportedHardwareMode ? 8 : 0)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background(
                             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .fill(isUnsupportedHardwareMode ? UITheme.cautionSoft : Color.clear)
+                                .fill(isUnsupportedHardwareMode ? SwiftTheme.cautionSoft : Color.clear)
                         )
                         .fixedSize(horizontal: false, vertical: true)
                         .accessibilityIdentifier(AccessibilityID.inspectorJoystickModeSummary)
@@ -435,12 +435,12 @@ struct CreatorMicroInlineInspectorView: View {
                     if unified {
                         VStack(alignment: .leading, spacing: 10) {
                             Text(store.tr(currentMode == "mouse" ? "硬件鼠标指针" : "硬件滚轮"))
-                                .font(UITheme.bodyMedium)
-                                .foregroundStyle(UITheme.textPrimary)
+                                .font(SwiftTheme.bodyMedium)
+                                .foregroundStyle(SwiftTheme.textPrimary)
 
                             if hw.supported {
                                 HStack(spacing: 6) {
-                                    Text(store.tr("速度档位")).font(UITheme.micro).foregroundStyle(UITheme.textSecondary)
+                                    Text(store.tr("速度档位")).font(SwiftTheme.micro).foregroundStyle(SwiftTheme.textSecondary)
                                     Spacer(minLength: 4)
                                     ForEach([("slow", "慢速"), ("standard", "标准"), ("fast", "快速"), ("precise", "精准")], id: \.0) { presetId, title in
                                         Button(store.tr(title)) {
@@ -456,15 +456,15 @@ struct CreatorMicroInlineInspectorView: View {
                                 InspectorJoystickDeadzoneRow(store: store, hw: hw)
                             } else {
                                 Text(store.tr("连接小键盘后可在此调整指针速度与摇杆死区。"))
-                                    .font(UITheme.micro)
-                                    .foregroundStyle(UITheme.textSecondary)
+                                    .font(SwiftTheme.micro)
+                                    .foregroundStyle(SwiftTheme.textSecondary)
                                     .fixedSize(horizontal: false, vertical: true)
                             }
                         }
                         .padding(12)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(UITheme.subtleSurface))
-                        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(UITheme.hairlineBorder, lineWidth: 1))
+                        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(SwiftTheme.subtleSurface))
+                        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(SwiftTheme.hairlineBorder, lineWidth: 1))
                         .accessibilityElement(children: .contain)
                         .accessibilityIdentifier(AccessibilityID.inspectorV070Card)
                     } else {
@@ -473,10 +473,10 @@ struct CreatorMicroInlineInspectorView: View {
                         VStack(alignment: .leading, spacing: 10) {
                             HStack(spacing: 8) {
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text(modeTitle).font(UITheme.bodyMedium).foregroundStyle(UITheme.textPrimary)
+                                    Text(modeTitle).font(SwiftTheme.bodyMedium).foregroundStyle(SwiftTheme.textPrimary)
                                     Text(store.tr(hw.supported ? (isSynced ? "小键盘当前档位已同步此硬件模式" : "待写入小键盘当前档位固件") : "离线草稿已保存；接入 0.7.0+ 固件后可一键写入键盘"))
-                                        .font(UITheme.micro)
-                                        .foregroundStyle(UITheme.textSecondary)
+                                        .font(SwiftTheme.micro)
+                                        .foregroundStyle(SwiftTheme.textSecondary)
                                 }
                                 Spacer(minLength: 6)
                                 Button(store.tr(isSynced ? "重新写入固件" : "写入键盘固件")) {
@@ -489,7 +489,7 @@ struct CreatorMicroInlineInspectorView: View {
 
                             if hw.supported {
                                 HStack(spacing: 6) {
-                                    Text(store.tr("速度档位")).font(UITheme.micro).foregroundStyle(UITheme.textSecondary)
+                                    Text(store.tr("速度档位")).font(SwiftTheme.micro).foregroundStyle(SwiftTheme.textSecondary)
                                     Spacer(minLength: 4)
                                     ForEach([("slow", "慢速"), ("standard", "标准"), ("fast", "快速"), ("precise", "精准")], id: \.0) { presetId, title in
                                         Button(store.tr(title)) {
@@ -506,13 +506,13 @@ struct CreatorMicroInlineInspectorView: View {
                             }
 
                             Text(store.tr("摇杆全层固定为纯硬件高速鼠标指针，任何时候推动摇杆均直接高速移动光标，不拦截或抢占方向。"))
-                                .font(UITheme.micro)
-                                .foregroundStyle(UITheme.textSecondary)
+                                .font(SwiftTheme.micro)
+                                .foregroundStyle(SwiftTheme.textSecondary)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                         .padding(12)
-                        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(UITheme.subtleSurface))
-                        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(UITheme.hairlineBorder, lineWidth: 1))
+                        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(SwiftTheme.subtleSurface))
+                        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(SwiftTheme.hairlineBorder, lineWidth: 1))
                         .accessibilityElement(children: .contain)
                         .accessibilityIdentifier(AccessibilityID.inspectorV070Card)
                     }
@@ -521,8 +521,8 @@ struct CreatorMicroInlineInspectorView: View {
                         let hwTag = hw.activeJoystickMode == "mouse" ? "MOUSE" : "SCROLL"
                         HStack(spacing: 8) {
                             Text(locale == .en ? "Keypad firmware is still in hardware \(hwTag) mode" : "当前键盘固件仍处于硬件 \(hwTag) 模式")
-                                .font(UITheme.micro)
-                                .foregroundStyle(UITheme.textSecondary)
+                                .font(SwiftTheme.micro)
+                                .foregroundStyle(SwiftTheme.textSecondary)
                             Spacer(minLength: 4)
                             Button(store.tr("恢复键盘扇区模式")) {
                                 store.send(.v070Hardware(.applyJoystickHardwareMode(mode: "logical_sectors")))
@@ -532,13 +532,13 @@ struct CreatorMicroInlineInspectorView: View {
                             .accessibilityIdentifier(AccessibilityID.inspectorRestoreSectors)
                         }
                         .padding(10)
-                        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(UITheme.subtleSurface))
-                        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(UITheme.hairlineBorder, lineWidth: 1))
+                        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(SwiftTheme.subtleSurface))
+                        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(SwiftTheme.hairlineBorder, lineWidth: 1))
                     }
 
                     Text(store.tr("四向摇杆方向"))
-                        .font(UITheme.captionMedium)
-                        .foregroundStyle(UITheme.textSecondary)
+                        .font(SwiftTheme.captionMedium)
+                        .foregroundStyle(SwiftTheme.textSecondary)
                     Picker(
                         store.tr("摇杆方向"),
                         selection: Binding(
@@ -586,8 +586,8 @@ struct CreatorMicroInlineInspectorView: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 Text(store.tr("自定义快捷键映射"))
-                    .font(UITheme.captionMedium)
-                    .foregroundStyle(UITheme.textSecondary)
+                    .font(SwiftTheme.captionMedium)
+                    .foregroundStyle(SwiftTheme.textSecondary)
                 Spacer()
                 Button(store.tr("设为 Fn 听写键")) {
                     store.send(.inspector(.bindAppleFnKey))
@@ -605,8 +605,8 @@ struct CreatorMicroInlineInspectorView: View {
             if edit.shortcutRecorder.isRecording {
                 HStack(spacing: 8) {
                     Text(store.tr("录制："))
-                        .font(UITheme.captionMedium)
-                        .foregroundStyle(UITheme.textPrimary)
+                        .font(SwiftTheme.captionMedium)
+                        .foregroundStyle(SwiftTheme.textPrimary)
                     ForEach([("r", "⌘R"), ("k", "⌘K"), ("l", "⌘L")], id: \.0) { key, label in
                         Button(label) {
                             store.send(.inspector(.captureShortcutChord(key: key, modifiers: [.command])))
@@ -625,11 +625,11 @@ struct CreatorMicroInlineInspectorView: View {
                 .padding(10)
                 .background(
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(UITheme.subtleSurface)
+                        .fill(SwiftTheme.subtleSurface)
                 )
                 .overlay(
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .stroke(UITheme.hairlineBorder, lineWidth: 1)
+                        .stroke(SwiftTheme.hairlineBorder, lineWidth: 1)
                 )
                 .accessibilityElement(children: .contain)
                 .accessibilityIdentifier(AccessibilityID.inspectorShortcutRecorder)
@@ -640,25 +640,25 @@ struct CreatorMicroInlineInspectorView: View {
                 } label: {
                     HStack {
                         Image(systemName: "keyboard")
-                            .foregroundStyle(UITheme.textSecondary)
+                            .foregroundStyle(SwiftTheme.textSecondary)
                         Text(
                             edit.shortcutRecorder.previewBadge.isEmpty
                                 ? store.tr("点击录制键盘快捷键…")
                                 : (locale == .en ? "Recorded: \(edit.shortcutRecorder.previewBadge)" : "已录制：\(edit.shortcutRecorder.previewBadge)")
                         )
-                        .font(UITheme.caption)
-                        .foregroundStyle(UITheme.textPrimary)
+                        .font(SwiftTheme.caption)
+                        .foregroundStyle(SwiftTheme.textPrimary)
                         Spacer()
                     }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 8)
                     .background(
                         RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .fill(UITheme.subtleSurface)
+                            .fill(SwiftTheme.subtleSurface)
                     )
                     .overlay(
                         RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .stroke(UITheme.hairlineBorder, lineWidth: 1)
+                            .stroke(SwiftTheme.hairlineBorder, lineWidth: 1)
                     )
                     .contentShape(Rectangle())
                 }
@@ -683,15 +683,15 @@ private struct SessionSlotExplanationSection: View {
         let slotTitle = sessionSlot?.title.isEmpty == false ? sessionSlot!.title : store.tr("等待关联活跃会话")
         VStack(alignment: .leading, spacing: 10) {
             Text(store.tr("实时会话槽位（自动跟灯）"))
-                .font(UITheme.bodySemibold)
-                .foregroundStyle(UITheme.textPrimary)
+                .font(SwiftTheme.bodySemibold)
+                .foregroundStyle(SwiftTheme.textPrimary)
             Text(locale == .en ? "Current slot: \(slotTitle)" : "当前槽位：\(slotTitle)")
-                .font(UITheme.caption)
-                .foregroundStyle(UITheme.textSecondary)
+                .font(SwiftTheme.caption)
+                .foregroundStyle(SwiftTheme.textSecondary)
             if let detail = sessionSlot?.statusDetail, !detail.isEmpty {
                 Text(detail)
-                    .font(UITheme.micro)
-                    .foregroundStyle(UITheme.sessionDetailColor(for: sessionSlot?.kind))
+                    .font(SwiftTheme.micro)
+                    .foregroundStyle(SwiftTheme.sessionDetailColor(for: sessionSlot?.kind))
                     .fixedSize(horizontal: false, vertical: true)
                     .help(detail)
             }
@@ -715,11 +715,11 @@ private struct SessionSlotExplanationSection: View {
         .padding(14)
         .background(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(UITheme.subtleSurface)
+                .fill(SwiftTheme.subtleSurface)
         )
         .overlay(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .stroke(UITheme.hairlineBorder, lineWidth: 1)
+                .stroke(SwiftTheme.hairlineBorder, lineWidth: 1)
         )
     }
 }
@@ -747,8 +747,8 @@ private struct KeycapGlyphGridSectionView: View, Equatable {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text(L10n.tr("键帽丝印图标", locale))
-                    .font(UITheme.captionMedium)
-                    .foregroundStyle(UITheme.textSecondary)
+                    .font(SwiftTheme.captionMedium)
+                    .foregroundStyle(SwiftTheme.textSecondary)
                 Spacer()
                 TextField(
                     L10n.tr("搜索图标…", locale),
@@ -799,22 +799,23 @@ private struct KeycapGlyphCellButton: View, Equatable {
             store.send(.inspector(.applyKeycapIcon(keycap: cap, bindDefaultAction: bindDefaultAction)))
         } label: {
             VStack(spacing: 4) {
-                CodexKeycapGlyphView(keycap: cap, size: 17, color: UITheme.textPrimary)
-                    .equatable()
+                InspectorGlyph(keycap: cap)
+                    .frame(width: 17, height: 17)
+                    .allowsHitTesting(false)
                 Text(item.shortLabel)
-                    .font(UITheme.caption)
-                    .foregroundStyle(item.isSelected ? UITheme.textPrimary : UITheme.textSecondary)
+                    .font(SwiftTheme.caption)
+                    .foregroundStyle(item.isSelected ? SwiftTheme.textPrimary : SwiftTheme.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
             .frame(maxWidth: .infinity)
             .frame(minHeight: 56)
             .background(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(item.isSelected ? UITheme.accentSoft : UITheme.subtleSurface)
+                    .fill(item.isSelected ? SwiftTheme.accentSoft : SwiftTheme.subtleSurface)
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .stroke(item.isSelected ? UITheme.textPrimary : UITheme.hairlineBorder, lineWidth: item.isSelected ? 1.5 : 1)
+                    .stroke(item.isSelected ? SwiftTheme.textPrimary : SwiftTheme.hairlineBorder, lineWidth: item.isSelected ? 1.5 : 1)
             )
             .contentShape(Rectangle())
         }
@@ -848,8 +849,8 @@ private struct AgentActionCatalogSectionView: View, Equatable {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text(L10n.tr("常用功能动作", locale))
-                .font(UITheme.captionMedium)
-                .foregroundStyle(UITheme.textSecondary)
+                .font(SwiftTheme.captionMedium)
+                .foregroundStyle(SwiftTheme.textSecondary)
 
             TextField(
                 L10n.tr("搜索动作名称或快捷键…", locale),
@@ -895,33 +896,33 @@ private struct ActionCatalogRowButton: View, Equatable {
             HStack(spacing: 8) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(act.name)
-                        .font(isBound ? UITheme.bodySemibold : UITheme.body)
-                        .foregroundStyle(UITheme.textPrimary)
+                        .font(isBound ? SwiftTheme.bodySemibold : SwiftTheme.body)
+                        .foregroundStyle(SwiftTheme.textPrimary)
                         .fixedSize(horizontal: false, vertical: true)
                     Text(act.category)
-                        .font(UITheme.micro)
-                        .foregroundStyle(UITheme.textSecondary)
+                        .font(SwiftTheme.micro)
+                        .foregroundStyle(SwiftTheme.textSecondary)
                 }
                 Spacer()
                 if isBound {
                     Text(L10n.tr("已启用", locale))
-                        .font(UITheme.micro)
+                        .font(SwiftTheme.micro)
                         .padding(.horizontal, 7)
                         .padding(.vertical, 2)
-                        .background(Capsule().fill(UITheme.surface))
-                        .overlay(Capsule().stroke(UITheme.hairlineBorder, lineWidth: 1))
-                        .foregroundStyle(UITheme.textPrimary)
+                        .background(Capsule().fill(SwiftTheme.surface))
+                        .overlay(Capsule().stroke(SwiftTheme.hairlineBorder, lineWidth: 1))
+                        .foregroundStyle(SwiftTheme.textPrimary)
                 }
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
             .background(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(isBound ? UITheme.accentSoft : UITheme.subtleSurface)
+                    .fill(isBound ? SwiftTheme.accentSoft : SwiftTheme.subtleSurface)
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .stroke(isBound ? UITheme.textPrimary : UITheme.hairlineBorder, lineWidth: isBound ? 1.5 : 1)
+                    .stroke(isBound ? SwiftTheme.textPrimary : SwiftTheme.hairlineBorder, lineWidth: isBound ? 1.5 : 1)
             )
             .contentShape(Rectangle())
         }
@@ -942,8 +943,8 @@ struct ClassicActionLibrarySheet: View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
                 Text("\(store.tr("全部可用动作库")) · \(selectedDisplayName)")
-                    .font(UITheme.heading)
-                    .foregroundStyle(UITheme.textPrimary)
+                    .font(SwiftTheme.heading)
+                    .foregroundStyle(SwiftTheme.textPrimary)
                 Spacer()
                 Button {
                     dismiss()
@@ -1002,7 +1003,7 @@ struct ClassicActionLibrarySheet: View {
         }
         .padding(20)
         .frame(width: 620)
-        .background(UITheme.pageBackground)
+        .background(SwiftTheme.pageBackground)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(AccessibilityID.modalActionLibrary)
     }
@@ -1017,8 +1018,8 @@ struct ClassicMacroAndMultiLibrarySheet: View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 8) {
                 Text(store.tr("键盘宏与四分支动作"))
-                    .font(UITheme.heading)
-                    .foregroundStyle(UITheme.textPrimary)
+                    .font(SwiftTheme.heading)
+                    .foregroundStyle(SwiftTheme.textPrimary)
                 Spacer()
                 Button(store.tr("+ 新建宏…")) {
                     dismiss()
@@ -1114,7 +1115,7 @@ struct ClassicMacroAndMultiLibrarySheet: View {
         }
         .padding(20)
         .frame(width: 620)
-        .background(UITheme.pageBackground)
+        .background(SwiftTheme.pageBackground)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(AccessibilityID.modalMacroLibrary)
     }

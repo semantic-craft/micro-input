@@ -41,10 +41,10 @@ public struct ClassicWorkbenchView: View {
                     locale: store.locale
                 )
                     .frame(width: UITheme.Layout.sidebarWidth)
-                Rectangle().fill(UITheme.hairlineBorder).frame(width: 1)
+                Rectangle().fill(SwiftTheme.hairlineBorder).frame(width: 1)
                 VStack(spacing: 0) {
                     WorkbenchHeaderBarView(store: store)
-                    Rectangle().fill(UITheme.hairlineBorder).frame(height: 1)
+                    Rectangle().fill(SwiftTheme.hairlineBorder).frame(height: 1)
                     if store.sidebar.unifiedProfileMode && store.sessionStrip.unifiedInboxMode {
                         UnifiedInboxSlotBadgesRow(
                             slots: store.sessionStrip.sessionSlots,
@@ -57,8 +57,8 @@ public struct ClassicWorkbenchView: View {
                         }
                         .padding(.horizontal, 16)
                         .padding(.vertical, 6)
-                        .background(UITheme.subtleSurface)
-                        Rectangle().fill(UITheme.hairlineBorder).frame(height: 1)
+                        .background(SwiftTheme.subtleSurface)
+                        Rectangle().fill(SwiftTheme.hairlineBorder).frame(height: 1)
                     }
                     if destination == .keyboard {
                         CreatorMicroStageView(
@@ -77,7 +77,7 @@ public struct ClassicWorkbenchView: View {
                     } else if destination == .profiles {
                         ScrollView {
                             VStack(alignment: .leading, spacing: 24) {
-                                Text(store.tr("应用方案")).font(UITheme.title).foregroundStyle(UITheme.textPrimary)
+                                Text(store.tr("应用方案")).font(SwiftTheme.title).foregroundStyle(SwiftTheme.textPrimary)
                                 WorkbenchSidebarView(
                                     store: store,
                                     onBrowseProfile: { navigation.destination = .keyboard },
@@ -104,12 +104,12 @@ public struct ClassicWorkbenchView: View {
                     }
                 }
             }
-            Rectangle().fill(UITheme.hairlineBorder).frame(height: 1)
+            Rectangle().fill(SwiftTheme.hairlineBorder).frame(height: 1)
             WorkbenchFooterBarView(store: store)
         }
-        .background(UITheme.pageBackground)
-        .font(UITheme.body)
-        .tint(UITheme.accent)
+        .background(SwiftTheme.pageBackground)
+        .font(SwiftTheme.body)
+        .tint(SwiftTheme.accent)
         .sheet(isPresented: $showFullActionLibrarySheet) {
             ClassicActionLibrarySheet(store: store)
         }
@@ -167,17 +167,17 @@ struct WorkbenchHeaderBarView: View {
         HStack(spacing: 10) {
             HStack(spacing: 7) {
                 Circle()
-                    .fill(isReady ? UITheme.statusSuccess : UITheme.textMuted)
+                    .fill(isReady ? SwiftTheme.statusSuccess : SwiftTheme.textMuted)
                     .frame(width: 7, height: 7)
                 Text(h.readyText)
                     .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(isReady ? UITheme.textPrimary : UITheme.textSecondary)
+                    .foregroundStyle(isReady ? SwiftTheme.textPrimary : SwiftTheme.textSecondary)
                     .lineLimit(1)
             }
             .padding(.horizontal, 11)
             .padding(.vertical, 6)
-            .background(Capsule().fill(UITheme.subtleSurface))
-            .overlay(Capsule().stroke(UITheme.hairlineBorder, lineWidth: 1))
+            .background(Capsule().fill(SwiftTheme.subtleSurface))
+            .overlay(Capsule().stroke(SwiftTheme.hairlineBorder, lineWidth: 1))
 
             if store.sidebar.unifiedProfileMode,
                ss.unifiedInboxMode,
@@ -260,7 +260,7 @@ struct WorkbenchHeaderBarView: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
-        .background(UITheme.surface)
+        .background(SwiftTheme.surface)
     }
 }
 
@@ -482,15 +482,15 @@ private struct WorkbenchFooterBarView: View {
         let f = store.footer
         HStack {
             Text(f.statusMessage)
-                .font(UITheme.caption)
-                .foregroundStyle(UITheme.textSecondary)
+                .font(SwiftTheme.caption)
+                .foregroundStyle(SwiftTheme.textSecondary)
                 .fixedSize(horizontal: false, vertical: true)
                 .textSelection(.enabled)
             Spacer()
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
-        .background(UITheme.surface)
+        .background(SwiftTheme.surface)
     }
 }
 
@@ -554,10 +554,10 @@ private struct QuickSwitchSideButtonSettingsCard: View {
                         VStack(alignment: .leading, spacing: 3) {
                             Text(store.tr("参与侧键轮切的常用方案"))
                                 .font(.system(size: 14, weight: .medium))
-                                .foregroundStyle(UITheme.textPrimary)
+                                .foregroundStyle(SwiftTheme.textPrimary)
                             Text(cycleSubtitle)
                                 .font(.system(size: 13, weight: .regular))
-                                .foregroundStyle(UITheme.textSecondary)
+                                .foregroundStyle(SwiftTheme.textSecondary)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
 
@@ -571,22 +571,22 @@ private struct QuickSwitchSideButtonSettingsCard: View {
                                         AgentBadge(name: row.rawName, size: 16)
                                         Text(DesktopAgent.displayName(row.displayName, locale: locale))
                                             .font(.system(size: 13, weight: isMember ? .semibold : .regular))
-                                            .foregroundStyle(UITheme.textPrimary)
+                                            .foregroundStyle(SwiftTheme.textPrimary)
                                             .lineLimit(1)
                                         Spacer(minLength: 4)
                                         Image(systemName: isMember ? "checkmark.circle.fill" : "circle")
                                             .font(.system(size: 13, weight: .medium))
-                                            .foregroundStyle(isMember ? UITheme.textPrimary : UITheme.textMuted)
+                                            .foregroundStyle(isMember ? SwiftTheme.textPrimary : SwiftTheme.textMuted)
                                     }
                                     .padding(.horizontal, 11)
                                     .padding(.vertical, 8)
                                     .background(
                                         RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                            .fill(isMember ? UITheme.subtleSurface : UITheme.surface)
+                                            .fill(isMember ? SwiftTheme.subtleSurface : SwiftTheme.surface)
                                     )
                                     .overlay(
                                         RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                            .stroke(isMember ? UITheme.textPrimary : UITheme.hairlineBorder, lineWidth: isMember ? 1.5 : 1)
+                                            .stroke(isMember ? SwiftTheme.textPrimary : SwiftTheme.hairlineBorder, lineWidth: isMember ? 1.5 : 1)
                                     )
                                     .contentShape(Rectangle())
                                 }
@@ -635,23 +635,23 @@ private struct SidebarProfileRowButton: View, Equatable {
                 HStack(spacing: 10) {
                     AgentBadge(name: row.rawName, size: 22)
                     Text(DesktopAgent.displayName(row.displayName, locale: locale))
-                        .font(row.isSelected ? UITheme.bodySemibold : UITheme.body)
-                        .foregroundStyle(UITheme.textPrimary)
+                        .font(row.isSelected ? SwiftTheme.bodySemibold : SwiftTheme.body)
+                        .foregroundStyle(SwiftTheme.textPrimary)
                         .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 4)
                     if row.isActiveHost {
                         HStack(spacing: 5) {
                             Circle()
-                                .fill(UITheme.statusSuccess)
+                                .fill(SwiftTheme.statusSuccess)
                                 .frame(width: 6, height: 6)
                             Text(L10n.tr("使用中", locale))
-                                .font(UITheme.micro)
-                                .foregroundStyle(UITheme.textPrimary)
+                                .font(SwiftTheme.micro)
+                                .foregroundStyle(SwiftTheme.textPrimary)
                         }
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3)
-                        .background(Capsule().fill(UITheme.subtleSurface))
-                        .overlay(Capsule().stroke(UITheme.hairlineBorder, lineWidth: 1))
+                        .background(Capsule().fill(SwiftTheme.subtleSurface))
+                        .overlay(Capsule().stroke(SwiftTheme.hairlineBorder, lineWidth: 1))
                     }
                 }
                 .padding(.horizontal, 12)
@@ -670,7 +670,7 @@ private struct SidebarProfileRowButton: View, Equatable {
                 } label: {
                     Image(systemName: isQuickSwitchMember ? "star.fill" : "star")
                         .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(isQuickSwitchMember ? UITheme.textPrimary : UITheme.textMuted)
+                        .foregroundStyle(isQuickSwitchMember ? SwiftTheme.textPrimary : SwiftTheme.textMuted)
                         .frame(width: 28, height: 28)
                         .contentShape(Rectangle())
                 }
@@ -685,11 +685,11 @@ private struct SidebarProfileRowButton: View, Equatable {
         }
         .background(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(row.isSelected ? UITheme.subtleSurface : Color.clear)
+                .fill(row.isSelected ? SwiftTheme.subtleSurface : Color.clear)
         )
         .overlay(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .stroke(row.isSelected ? UITheme.strongBorder : Color.clear, lineWidth: 1)
+                .stroke(row.isSelected ? SwiftTheme.strongBorder : Color.clear, lineWidth: 1)
         )
     }
 }
@@ -749,11 +749,11 @@ struct BoardLayersPanel: View {
                                     HStack(spacing: 6) {
                                         Text(L10n.layerNumber(row.layer, locale))
                                             .font(.system(size: 14, weight: row.isPreviewSelected ? .semibold : .medium))
-                                            .foregroundStyle(UITheme.textPrimary)
+                                            .foregroundStyle(SwiftTheme.textPrimary)
                                         HStack(spacing: 4) {
                                             ForEach(Array(row.leds.enumerated()), id: \.offset) { led in
                                                 Circle()
-                                                    .fill(led.element ? UITheme.textPrimary : UITheme.strongBorder)
+                                                    .fill(led.element ? SwiftTheme.textPrimary : SwiftTheme.strongBorder)
                                                     .frame(width: 4.5, height: 4.5)
                                             }
                                         }
@@ -761,12 +761,12 @@ struct BoardLayersPanel: View {
                                     if let issue = row.assignmentIssue {
                                         Text(issue)
                                             .font(.system(size: 12.5))
-                                            .foregroundStyle(UITheme.textSecondary)
+                                            .foregroundStyle(SwiftTheme.textSecondary)
                                             .fixedSize(horizontal: false, vertical: true)
                                     } else if row.owner == "MicroInput" {
                                         Text(store.tr("切到此档位时由 Micro Input 接管"))
                                             .font(.system(size: 12.5))
-                                            .foregroundStyle(UITheme.textSecondary)
+                                            .foregroundStyle(SwiftTheme.textSecondary)
                                             .fixedSize(horizontal: false, vertical: true)
                                     }
                                 }
@@ -789,10 +789,10 @@ struct BoardLayersPanel: View {
                         }
                         .padding(.horizontal, 20)
                         .padding(.vertical, 12)
-                        .background(row.isPreviewSelected ? UITheme.subtleSurface.opacity(0.65) : Color.clear)
+                        .background(row.isPreviewSelected ? SwiftTheme.subtleSurface.opacity(0.65) : Color.clear)
 
                         Rectangle()
-                            .fill(UITheme.rowDivider)
+                            .fill(SwiftTheme.rowDivider)
                             .frame(height: 1)
                             .padding(.horizontal, 20)
                     }
@@ -873,8 +873,8 @@ private struct WorkbenchNavigationView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 24) {
             Text("Micro Input")
-                .font(UITheme.bodySemibold)
-                .foregroundStyle(UITheme.textPrimary)
+                .font(SwiftTheme.bodySemibold)
+                .foregroundStyle(SwiftTheme.textPrimary)
                 .padding(.horizontal, 12)
             navigationGroup(L10n.tr("小键盘", locale), [.keyboard, .lighting, .device])
             navigationGroup(L10n.tr("自定义", locale), [.profiles, .radial])
@@ -882,13 +882,13 @@ private struct WorkbenchNavigationView: View {
             Spacer(minLength: 0)
             Button { selection = .general } label: {
                 HStack(spacing: 6) {
-                    Text(L10n.tr("版本", locale)).font(UITheme.micro).foregroundStyle(UITheme.textMuted)
+                    Text(L10n.tr("版本", locale)).font(SwiftTheme.micro).foregroundStyle(SwiftTheme.textMuted)
                     Spacer(minLength: 4)
-                    Text(versionLabel).font(UITheme.monoBadge).foregroundStyle(UITheme.textSecondary)
+                    Text(versionLabel).font(SwiftTheme.monoBadge).foregroundStyle(SwiftTheme.textSecondary)
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 6)
-                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(selection == .general ? UITheme.surface : Color.clear))
+                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(selection == .general ? SwiftTheme.surface : Color.clear))
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -899,14 +899,14 @@ private struct WorkbenchNavigationView: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 24)
         .frame(maxHeight: .infinity, alignment: .top)
-        .background(UITheme.subtleSurface)
+        .background(SwiftTheme.subtleSurface)
     }
 
     private func navigationGroup(_ title: String, _ destinations: [WorkbenchDestination]) -> some View {
         VStack(alignment: .leading, spacing: 3) {
             Text(title)
                 .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(UITheme.textSecondary)
+                .foregroundStyle(SwiftTheme.textSecondary)
                 .padding(.horizontal, 12)
                 .padding(.bottom, 4)
             ForEach(destinations) { item in
@@ -917,23 +917,23 @@ private struct WorkbenchNavigationView: View {
                     HStack(spacing: 10) {
                         Image(systemName: item.symbol)
                             .font(.system(size: 13.5, weight: isSelected ? .medium : .regular))
-                            .foregroundStyle(isSelected ? UITheme.textPrimary : UITheme.textSecondary)
+                            .foregroundStyle(isSelected ? SwiftTheme.textPrimary : SwiftTheme.textSecondary)
                             .frame(width: 18)
                         Text(L10n.destinationTitle(item.rawValue, locale))
                             .fixedSize(horizontal: false, vertical: true)
                         Spacer(minLength: 0)
                     }
-                    .font(isSelected ? UITheme.bodyMedium : UITheme.body)
-                    .foregroundStyle(UITheme.textPrimary)
+                    .font(isSelected ? SwiftTheme.bodyMedium : SwiftTheme.body)
+                    .foregroundStyle(SwiftTheme.textPrimary)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 8)
                     .background(
                         RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .fill(isSelected ? UITheme.surface : Color.clear)
+                            .fill(isSelected ? SwiftTheme.surface : Color.clear)
                     )
                     .overlay(
                         RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .stroke(isSelected ? UITheme.hairlineBorder : Color.clear, lineWidth: 1)
+                            .stroke(isSelected ? SwiftTheme.hairlineBorder : Color.clear, lineWidth: 1)
                     )
                     .contentShape(Rectangle())
                 }
@@ -979,8 +979,8 @@ private struct WorkbenchSettingsPage: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 28) {
                 Text(L10n.destinationTitle(destination.rawValue, locale))
-                    .font(UITheme.title)
-                    .foregroundStyle(UITheme.textPrimary)
+                    .font(SwiftTheme.title)
+                    .foregroundStyle(SwiftTheme.textPrimary)
 
                 switch destination {
                 case .lighting:
@@ -1067,17 +1067,17 @@ private struct WorkbenchSettingsPage: View {
                             disclosure: .deviceAdvancedLayers
                         ) {
                             VStack(alignment: .leading, spacing: 0) {
-                                Rectangle().fill(UITheme.rowDivider).frame(height: 1).padding(.top, 10)
+                                Rectangle().fill(SwiftTheme.rowDivider).frame(height: 1).padding(.top, 10)
 
                                 HStack(alignment: .center, spacing: 16) {
                                     VStack(alignment: .leading, spacing: 3) {
                                         Text(store.tr("使用传统六层板载档位模式"))
                                             .font(.system(size: 14, weight: .medium))
-                                            .foregroundStyle(UITheme.textPrimary)
+                                            .foregroundStyle(SwiftTheme.textPrimary)
                                             .fixedSize(horizontal: false, vertical: true)
                                         Text(store.tr("关闭时自动按当前方案同步硬件（推荐）；开启后恢复传统 1–6 档位物理路由与锁定控制。"))
                                             .font(.system(size: 13, weight: .regular))
-                                            .foregroundStyle(UITheme.textSecondary)
+                                            .foregroundStyle(SwiftTheme.textSecondary)
                                             .fixedSize(horizontal: false, vertical: true)
                                     }
                                     Spacer(minLength: 16)
@@ -1094,21 +1094,21 @@ private struct WorkbenchSettingsPage: View {
                                 }
                                 .padding(.vertical, 12)
 
-                                Rectangle().fill(UITheme.rowDivider).frame(height: 1)
+                                Rectangle().fill(SwiftTheme.rowDivider).frame(height: 1)
 
                                 VStack(alignment: .leading, spacing: 3) {
                                     Text(store.tr("当前硬件层状态"))
                                         .font(.system(size: 14, weight: .medium))
-                                        .foregroundStyle(UITheme.textPrimary)
+                                        .foregroundStyle(SwiftTheme.textPrimary)
                                     Text(store.sidebar.boardLayers.observedStatus)
                                         .font(.system(size: 13, weight: .regular))
-                                        .foregroundStyle(UITheme.textSecondary)
+                                        .foregroundStyle(SwiftTheme.textSecondary)
                                         .fixedSize(horizontal: false, vertical: true)
                                 }
                                 .padding(.vertical, 12)
 
                                 if store.sidebar.unifiedProfileMode && store.v070Hardware.supported {
-                                    Rectangle().fill(UITheme.rowDivider).frame(height: 1)
+                                    Rectangle().fill(SwiftTheme.rowDivider).frame(height: 1)
                                     V070JoystickFirmwareModeRow(
                                         model: store.v070Hardware,
                                         locale: locale,
@@ -1120,7 +1120,7 @@ private struct WorkbenchSettingsPage: View {
                                 }
 
                                 if !store.sidebar.boardLayers.layers.isEmpty {
-                                    Rectangle().fill(UITheme.rowDivider).frame(height: 1)
+                                    Rectangle().fill(SwiftTheme.rowDivider).frame(height: 1)
                                     BoardLayersPanel(store: store, board: store.sidebar.boardLayers)
                                         .padding(.top, 14)
                                 }
@@ -1171,8 +1171,8 @@ private struct WorkbenchSettingsPage: View {
                     VStack(alignment: .leading, spacing: 10) {
                         SettingsSectionHeader(store.tr("八向轮盘"))
                         Text(store.tr("当前展示内置的固定八向快捷动作"))
-                            .font(UITheme.caption)
-                            .foregroundStyle(UITheme.textSecondary)
+                            .font(SwiftTheme.caption)
+                            .foregroundStyle(SwiftTheme.textSecondary)
                         SettingsCard {
                             SettingsRow(
                                 store.tr("启用轮盘菜单"),
@@ -1196,8 +1196,8 @@ private struct WorkbenchSettingsPage: View {
                                 let dirName = directions[max(0, min(7, slot.id))]
                                 SettingsRow(dirName, showsDivider: idx + 1 < slots.count) {
                                     Text(slot.label.isEmpty ? store.tr("未分配") : slot.label)
-                                        .font(UITheme.captionMedium)
-                                        .foregroundStyle(slot.label.isEmpty ? UITheme.textMuted : UITheme.textPrimary)
+                                        .font(SwiftTheme.captionMedium)
+                                        .foregroundStyle(slot.label.isEmpty ? SwiftTheme.textMuted : SwiftTheme.textPrimary)
                                 }
                             }
                         }
@@ -1237,16 +1237,16 @@ private struct WorkbenchSettingsPage: View {
                                 if store.header.accessibilityTrusted {
                                     HStack(spacing: 6) {
                                         Circle()
-                                            .fill(UITheme.statusSuccess)
+                                            .fill(SwiftTheme.statusSuccess)
                                             .frame(width: 7, height: 7)
                                         Text(store.tr("已就绪"))
-                                            .font(UITheme.captionMedium)
-                                            .foregroundStyle(UITheme.textPrimary)
+                                            .font(SwiftTheme.captionMedium)
+                                            .foregroundStyle(SwiftTheme.textPrimary)
                                     }
                                     .padding(.horizontal, 10)
                                     .padding(.vertical, 5)
-                                    .background(Capsule().fill(UITheme.subtleSurface))
-                                    .overlay(Capsule().stroke(UITheme.hairlineBorder, lineWidth: 1))
+                                    .background(Capsule().fill(SwiftTheme.subtleSurface))
+                                    .overlay(Capsule().stroke(SwiftTheme.hairlineBorder, lineWidth: 1))
                                 } else {
                                     Button(store.tr("打开辅助功能设置")) {
                                         store.send(.header(.openAccessibilitySettings))
@@ -1288,23 +1288,23 @@ struct BoardLayerOverview: View {
                             HStack(spacing: 4) {
                                 ForEach(Array(layer.leds.enumerated()), id: \.offset) { led in
                                     Circle()
-                                        .fill(led.element ? UITheme.textPrimary : UITheme.strongBorder)
+                                        .fill(led.element ? SwiftTheme.textPrimary : SwiftTheme.strongBorder)
                                         .frame(width: 5, height: 5)
                                 }
                             }
                             .accessibilityHidden(true)
                             Text(L10n.layerNumber(layer.layer, locale))
-                                .font(UITheme.caption)
-                                .foregroundStyle(UITheme.textSecondary)
+                                .font(SwiftTheme.caption)
+                                .foregroundStyle(SwiftTheme.textSecondary)
                             Text(store.sidebar.boardLabel(layer.profileId, fallback: layer.displayName))
-                                .font(UITheme.bodySemibold)
-                                .foregroundStyle(UITheme.textPrimary)
+                                .font(SwiftTheme.bodySemibold)
+                                .foregroundStyle(SwiftTheme.textPrimary)
                                 .fixedSize(horizontal: false, vertical: true)
                                 .multilineTextAlignment(.center)
                             if board.runtimeReady && board.observedLayer == layer.layer {
                                 HStack(spacing: 4) {
-                                    Circle().fill(UITheme.statusSuccess).frame(width: 5, height: 5)
-                                    Text(store.tr("使用中")).font(UITheme.micro).foregroundStyle(UITheme.textPrimary)
+                                    Circle().fill(SwiftTheme.statusSuccess).frame(width: 5, height: 5)
+                                    Text(store.tr("使用中")).font(SwiftTheme.micro).foregroundStyle(SwiftTheme.textPrimary)
                                 }
                             }
                         }
@@ -1312,11 +1312,11 @@ struct BoardLayerOverview: View {
                         .frame(maxWidth: .infinity, minHeight: 104)
                         .background(
                             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .fill(isCurrent ? UITheme.subtleSurface : UITheme.surface)
+                                .fill(isCurrent ? SwiftTheme.subtleSurface : SwiftTheme.surface)
                         )
                         .overlay(
                             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .stroke(isCurrent ? UITheme.textPrimary : UITheme.hairlineBorder, lineWidth: isCurrent ? 1.5 : 1)
+                                .stroke(isCurrent ? SwiftTheme.textPrimary : SwiftTheme.hairlineBorder, lineWidth: isCurrent ? 1.5 : 1)
                         )
                         .contentShape(Rectangle())
                     }

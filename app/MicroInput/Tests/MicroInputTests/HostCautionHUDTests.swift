@@ -1,6 +1,5 @@
 import AppKit
 import Foundation
-import SwiftUI
 import XCTest
 @testable import MicroInputUI
 
@@ -420,11 +419,8 @@ final class HostCautionHUDTests: XCTestCase {
         }
 
         for item in cases {
-            let colorScheme: ColorScheme = item.dark ? .dark : .light
             let appearance = NSAppearance(named: item.dark ? .darkAqua : .aqua)
-            let wrapped = HostCautionToastCardView(payload: item.payload)
-                .environment(\.colorScheme, colorScheme)
-            let host = NSHostingView(rootView: wrapped)
+            let host = HostCautionToastCardView(payload: item.payload)
             host.appearance = appearance
             host.frame = NSRect(x: 0, y: 0, width: HostCautionHUDLayout.cardWidth, height: 10)
             host.layoutSubtreeIfNeeded()

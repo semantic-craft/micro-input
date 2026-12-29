@@ -95,7 +95,7 @@ final class DesignSystemVerificationTests: XCTestCase {
             }
             .padding(20)
             .frame(width: cardWidth)
-            .background(UITheme.pageBackground)
+            .background(SwiftTheme.pageBackground)
 
             let (window, host) = makeHostedWindow(card, width: cardWidth)
             defer { window.orderOut(nil) }
@@ -264,7 +264,7 @@ final class DesignSystemVerificationTests: XCTestCase {
         }
 
         let controller = DropdownPanelController()
-        controller.present(from: anchor, content: card)
+        controller.present(from: anchor, content: NSHostingView(rootView: card))
         let popup = try XCTUnwrap(controller.panel)
         let actualVisible = parentWindow.screen?.visibleFrame ?? visible
         XCTAssertGreaterThanOrEqual(popup.frame.minY + DropdownPanelController.bottomInset, actualVisible.minY + 7.5)
@@ -275,7 +275,7 @@ final class DesignSystemVerificationTests: XCTestCase {
         XCTAssertNil(controller.panel)
 
         var transientController: DropdownPanelController? = DropdownPanelController()
-        transientController?.present(from: upperAnchor, content: card)
+        transientController?.present(from: upperAnchor, content: NSHostingView(rootView: card))
         let transientPopup = try XCTUnwrap(transientController?.panel)
         XCTAssertTrue(transientPopup.isVisible)
         transientController = nil
@@ -611,11 +611,11 @@ final class DesignSystemVerificationTests: XCTestCase {
         let lightingPage = VStack(alignment: .leading, spacing: 20) {
             VStack(alignment: .leading, spacing: 4) {
                 Text("灯效设置")
-                    .font(UITheme.title)
-                    .foregroundStyle(UITheme.textPrimary)
+                    .font(SwiftTheme.title)
+                    .foregroundStyle(SwiftTheme.textPrimary)
                 Text("配置会话状态背光反馈、自动熄灯与当前按键层硬件灯效。")
-                    .font(UITheme.caption)
-                    .foregroundStyle(UITheme.textSecondary)
+                    .font(SwiftTheme.caption)
+                    .foregroundStyle(SwiftTheme.textSecondary)
             }
             SimpleLightingControlCard(store: store)
             VStack(alignment: .leading, spacing: 10) {
@@ -630,7 +630,7 @@ final class DesignSystemVerificationTests: XCTestCase {
         }
         .padding(28)
         .frame(width: 720)
-        .background(UITheme.pageBackground)
+        .background(SwiftTheme.pageBackground)
         try saveSnapshot(lightingPage, width: 720, to: outputDir.appendingPathComponent("lighting-settings-card.png"))
 
         let twoLineMenu = VStack {
@@ -647,7 +647,7 @@ final class DesignSystemVerificationTests: XCTestCase {
             ) { _ in }
         }
         .padding(8)
-        .background(UITheme.pageBackground)
+        .background(SwiftTheme.pageBackground)
         try saveSnapshot(twoLineMenu, width: 340, to: outputDir.appendingPathComponent("dropdown-open-twoline.png"))
 
         let singleLineMenu = VStack {
@@ -665,7 +665,7 @@ final class DesignSystemVerificationTests: XCTestCase {
             ) { _ in }
         }
         .padding(8)
-        .background(UITheme.pageBackground)
+        .background(SwiftTheme.pageBackground)
         try saveSnapshot(singleLineMenu, width: 260, to: outputDir.appendingPathComponent("dropdown-open-singleline.png"))
 
         let editorModel = LightingEditorModel(
@@ -716,16 +716,16 @@ final class DesignSystemVerificationTests: XCTestCase {
                 StatusMenuPopoverView(store: store, onOpenMainWindow: {})
                     .background(
                         RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .fill(UITheme.surface)
+                            .fill(SwiftTheme.surface)
                             .shadow(color: Color.black.opacity(0.10), radius: 14, x: 0, y: 6)
                     )
                     .overlay(
                         RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .stroke(UITheme.hairlineBorder, lineWidth: 1)
+                            .stroke(SwiftTheme.hairlineBorder, lineWidth: 1)
                     )
             }
             .padding(20)
-            .background(UITheme.pageBackground)
+            .background(SwiftTheme.pageBackground)
         }
         try saveSnapshot(makePopoverCard(), width: 388, to: outputDir.appendingPathComponent("status-menu-popover.png"))
 
@@ -739,7 +739,7 @@ final class DesignSystemVerificationTests: XCTestCase {
         store.send(.overlay(.toggleCheatSheet))
         let liveSheet = try XCTUnwrap(store.overlay.cheatSheet)
         let cheatSheetContainer = ZStack {
-            UITheme.pageBackground
+            SwiftTheme.pageBackground
             CheatSheetOverlayView(store: store, sheet: liveSheet)
         }
         .frame(width: 860, height: 640)
@@ -1472,7 +1472,7 @@ final class DesignSystemVerificationTests: XCTestCase {
                             onOpenAdvancedHardwareSettings: {}
                         )
                         .frame(width: 680, height: 420)
-                        .background(UITheme.surface),
+                        .background(SwiftTheme.surface),
                         width: 680,
                         fixedHeight: 420,
                         to: outputDir.appendingPathComponent("unified-inspector-joystick-mouse.png")
@@ -1494,7 +1494,7 @@ final class DesignSystemVerificationTests: XCTestCase {
                             onOpenAdvancedHardwareSettings: {}
                         )
                         .frame(width: 680, height: 440)
-                        .background(UITheme.surface),
+                        .background(SwiftTheme.surface),
                         width: 680,
                         fixedHeight: 440,
                         to: outputDir.appendingPathComponent("unified-inspector-joystick-scroll.png")

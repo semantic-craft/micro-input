@@ -1,5 +1,4 @@
 import AppKit
-import SwiftUI
 
 public enum CodexKeycapId: String, CaseIterable, Identifiable, Sendable {
     case blank = "blank"
@@ -119,389 +118,411 @@ public enum CodexKeycapId: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
-public struct CodexKeycapGlyphView: View, Equatable {
-    public let keycap: CodexKeycapId
+public final class CodexKeycapGlyphView: NSView {
+    public var keycap: CodexKeycapId {
+        didSet { if oldValue != keycap { needsDisplay = true } }
+    }
     public let size: CGFloat
-    public let color: Color
+    public let color: NSColor
 
-    public init(keycap: CodexKeycapId, size: CGFloat = 22, color: Color = .white) {
+    public init(keycap: CodexKeycapId, size: CGFloat = 22, color: NSColor = .white) {
         self.keycap = keycap
         self.size = size
         self.color = color
+        super.init(frame: NSRect(x: 0, y: 0, width: size, height: size))
+        setAccessibilityElement(false)
     }
 
-    nonisolated public static func == (lhs: CodexKeycapGlyphView, rhs: CodexKeycapGlyphView) -> Bool {
-        lhs.keycap == rhs.keycap && lhs.size == rhs.size && lhs.color == rhs.color
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+
+    public override var isFlipped: Bool { true }
+    public override var intrinsicContentSize: NSSize { NSSize(width: size, height: size) }
+    public override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    public override func draw(_ dirtyRect: NSRect) {
+        Self.draw(keycap, in: bounds, color: color)
     }
 
-    public var body: some View {
-        Canvas { context, canvasSize in
-            let scale = min(canvasSize.width, canvasSize.height) / 20.0
-            func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
-                CGPoint(x: x * scale, y: y * scale)
-            }
-            func rect(_ x: CGFloat, _ y: CGFloat, _ w: CGFloat, _ h: CGFloat) -> CGRect {
-                CGRect(x: x * scale, y: y * scale, width: w * scale, height: h * scale)
-            }
-            let stroke = StrokeStyle(lineWidth: 1.65 * scale, lineCap: .round, lineJoin: .round)
-            let thinStroke = StrokeStyle(lineWidth: 1.4 * scale, lineCap: .round, lineJoin: .round)
+    // All paths share a 20 x 20, top-left-origin coordinate system.
+    static func draw(_ keycap: CodexKeycapId, in bounds: CGRect, color: NSColor) {
+        guard let context = NSGraphicsContext.current?.cgContext, !bounds.isEmpty else { return }
+        context.saveGState()
+        defer { context.restoreGState() }
+        let side = min(bounds.width, bounds.height)
+        context.translateBy(x: bounds.midX - side / 2, y: bounds.midY - side / 2)
+        context.scaleBy(x: side / 20, y: side / 20)
+        context.setStrokeColor(color.cgColor)
+        context.setFillColor(color.cgColor)
+        context.setLineCap(.round)
+        context.setLineJoin(.round)
 
-            switch keycap {
-            case .blank:
-                let r = RoundedRectangle(cornerRadius: 2.5 * scale).path(in: rect(5.5, 5.5, 9, 9))
-                context.stroke(r, with: .color(color.opacity(0.35)), style: thinStroke)
-
-            case .fast:
-                var p = Path()
-                p.move(to: pt(11.2, 2.8))
-                p.addLine(to: pt(5.6, 10.4))
-                p.addLine(to: pt(9.6, 10.4))
-                p.addLine(to: pt(8.8, 17.2))
-                p.addLine(to: pt(14.4, 9.6))
-                p.addLine(to: pt(10.4, 9.6))
-                p.closeSubpath()
-                context.stroke(p, with: .color(color), style: stroke)
-
-            case .approve:
-                let c = Circle().path(in: rect(3.6, 3.6, 12.8, 12.8))
-                context.stroke(c, with: .color(color), style: stroke)
-                var p = Path()
-                p.move(to: pt(7.3, 10.1))
-                p.addLine(to: pt(9.2, 12.0))
-                p.addLine(to: pt(12.9, 8.1))
-                context.stroke(p, with: .color(color), style: stroke)
-
-            case .decline:
-                let c = Circle().path(in: rect(3.6, 3.6, 12.8, 12.8))
-                context.stroke(c, with: .color(color), style: stroke)
-                var p = Path()
-                p.move(to: pt(7.8, 7.8))
-                p.addLine(to: pt(12.2, 12.2))
-                p.move(to: pt(12.2, 7.8))
-                p.addLine(to: pt(7.8, 12.2))
-                context.stroke(p, with: .color(color), style: stroke)
-
-            case .split:
-                var p = Path()
-                p.move(to: pt(4.2, 10))
-                p.addLine(to: pt(8.4, 10))
-                p.addLine(to: pt(11.2, 6.2))
-                p.addLine(to: pt(15.4, 6.2))
-                p.move(to: pt(13.2, 4.2))
-                p.addLine(to: pt(15.6, 6.2))
-                p.addLine(to: pt(13.2, 8.2))
-                p.move(to: pt(8.4, 10))
-                p.addLine(to: pt(11.2, 13.8))
-                p.addLine(to: pt(15.4, 13.8))
-                p.move(to: pt(13.2, 11.8))
-                p.addLine(to: pt(15.6, 13.8))
-                p.addLine(to: pt(13.2, 15.8))
-                context.stroke(p, with: .color(color), style: stroke)
-
-            case .mic:
-                let cap = RoundedRectangle(cornerRadius: 2.6 * scale).path(in: rect(7.4, 3.6, 5.2, 7.8))
-                context.stroke(cap, with: .color(color), style: stroke)
-                var p = Path()
-                p.addArc(center: pt(10, 9.6), radius: 4.5 * scale, startAngle: .degrees(0), endAngle: .degrees(180), clockwise: false)
-                p.move(to: pt(10, 14.1))
-                p.addLine(to: pt(10, 16.6))
-                p.move(to: pt(7.5, 16.6))
-                p.addLine(to: pt(12.5, 16.6))
-                context.stroke(p, with: .color(color), style: stroke)
-
-            case .codex:
-                let c = RoundedRectangle(cornerRadius: 4.6 * scale).path(in: rect(3.6, 3.8, 12.8, 12.4))
-                context.stroke(c, with: .color(color), style: thinStroke)
-                var p = Path()
-                p.move(to: pt(7.2, 8.4))
-                p.addLine(to: pt(9.2, 10.0))
-                p.addLine(to: pt(7.2, 11.6))
-                p.move(to: pt(10.4, 11.6))
-                p.addLine(to: pt(12.8, 11.6))
-                context.stroke(p, with: .color(color), style: thinStroke)
-
-            case .bug:
-                let bodyRect = RoundedRectangle(cornerRadius: 3.4 * scale).path(in: rect(6.6, 6.8, 6.8, 8.2))
-                context.stroke(bodyRect, with: .color(color), style: stroke)
-                var p = Path()
-                p.move(to: pt(4.2, 9.2))
-                p.addLine(to: pt(6.5, 9.2))
-                p.move(to: pt(13.5, 9.2))
-                p.addLine(to: pt(15.8, 9.2))
-                p.move(to: pt(4.6, 13.0))
-                p.addLine(to: pt(6.6, 12.2))
-                p.move(to: pt(15.4, 13.0))
-                p.addLine(to: pt(13.4, 12.2))
-                context.stroke(p, with: .color(color), style: thinStroke)
-
-            case .openai:
-                let outer = Circle().path(in: rect(3.8, 3.8, 12.4, 12.4))
-                let inner = Circle().path(in: rect(7.6, 7.6, 4.8, 4.8))
-                context.stroke(outer, with: .color(color), style: thinStroke)
-                context.stroke(inner, with: .color(color), style: thinStroke)
-
-            case .term:
-                let box = RoundedRectangle(cornerRadius: 2.4 * scale).path(in: rect(3.4, 4.4, 13.2, 11.2))
-                context.stroke(box, with: .color(color), style: stroke)
-                var p = Path()
-                p.move(to: pt(6.6, 8.2))
-                p.addLine(to: pt(8.8, 10.0))
-                p.addLine(to: pt(6.6, 11.8))
-                p.move(to: pt(10.2, 11.8))
-                p.addLine(to: pt(13.4, 11.8))
-                context.stroke(p, with: .color(color), style: stroke)
-
-            case .download:
-                var p = Path()
-                p.move(to: pt(10, 4.0))
-                p.addLine(to: pt(10, 12.4))
-                p.move(to: pt(7.0, 9.6))
-                p.addLine(to: pt(10, 12.6))
-                p.addLine(to: pt(13.0, 9.6))
-                p.move(to: pt(4.8, 15.8))
-                p.addLine(to: pt(15.2, 15.8))
-                context.stroke(p, with: .color(color), style: stroke)
-
-            case .delete:
-                var p = Path()
-                p.move(to: pt(5.2, 6.2))
-                p.addLine(to: pt(14.8, 6.2))
-                p.move(to: pt(8.0, 6.2))
-                p.addLine(to: pt(8.0, 4.6))
-                p.addLine(to: pt(12.0, 4.6))
-                p.addLine(to: pt(12.0, 6.2))
-                p.move(to: pt(6.6, 6.2))
-                p.addLine(to: pt(7.2, 15.4))
-                p.addLine(to: pt(12.8, 15.4))
-                p.addLine(to: pt(13.4, 6.2))
-                context.stroke(p, with: .color(color), style: thinStroke)
-
-            case .new:
-                var p = Path()
-                p.move(to: pt(11.6, 4.4))
-                p.addLine(to: pt(5.4, 4.4))
-                p.addLine(to: pt(5.4, 15.4))
-                p.addLine(to: pt(15.4, 15.4))
-                p.addLine(to: pt(15.4, 9.2))
-                p.move(to: pt(9.4, 10.6))
-                p.addLine(to: pt(15.6, 4.4))
-                context.stroke(p, with: .color(color), style: stroke)
-
-            case .nav:
-                var p = Path()
-                p.move(to: pt(4.2, 9.4))
-                p.addLine(to: pt(15.6, 4.6))
-                p.addLine(to: pt(10.8, 16.0))
-                p.addLine(to: pt(8.9, 11.3))
-                p.closeSubpath()
-                context.stroke(p, with: .color(color), style: stroke)
-
-            case .magic:
-                var p = Path()
-                p.move(to: pt(10, 3.6))
-                p.addLine(to: pt(11.9, 7.6))
-                p.addLine(to: pt(16.2, 8.2))
-                p.addLine(to: pt(13.1, 11.2))
-                p.addLine(to: pt(13.8, 15.5))
-                p.addLine(to: pt(10, 13.5))
-                p.addLine(to: pt(6.2, 15.5))
-                p.addLine(to: pt(6.9, 11.2))
-                p.addLine(to: pt(3.8, 8.2))
-                p.addLine(to: pt(8.1, 7.6))
-                p.closeSubpath()
-                context.stroke(p, with: .color(color), style: thinStroke)
-
-            case .diff:
-                let box = RoundedRectangle(cornerRadius: 2.4 * scale).path(in: rect(4.2, 4.2, 11.6, 11.6))
-                context.stroke(box, with: .color(color), style: stroke)
-                var p = Path()
-                p.move(to: pt(10, 6.8))
-                p.addLine(to: pt(10, 10.4))
-                p.move(to: pt(8.2, 8.6))
-                p.addLine(to: pt(11.8, 8.6))
-                p.move(to: pt(8.2, 13.0))
-                p.addLine(to: pt(11.8, 13.0))
-                context.stroke(p, with: .color(color), style: stroke)
-
-            case .git:
-                let n1 = Circle().path(in: rect(4.8, 4.2, 3.2, 3.2))
-                let n2 = Circle().path(in: rect(4.8, 12.6, 3.2, 3.2))
-                let n3 = Circle().path(in: rect(12.0, 8.4, 3.2, 3.2))
-                context.stroke(n1, with: .color(color), style: thinStroke)
-                context.stroke(n2, with: .color(color), style: thinStroke)
-                context.stroke(n3, with: .color(color), style: thinStroke)
-                var p = Path()
-                p.move(to: pt(6.4, 7.4))
-                p.addLine(to: pt(6.4, 12.6))
-                p.move(to: pt(8.0, 5.8))
-                p.addLine(to: pt(12.0, 9.2))
-                context.stroke(p, with: .color(color), style: thinStroke)
-
-            case .branchAlt:
-                var p = Path()
-                p.move(to: pt(6.0, 15.6))
-                p.addLine(to: pt(6.0, 4.8))
-                p.move(to: pt(6.0, 10.6))
-                p.addLine(to: pt(13.8, 6.2))
-                p.move(to: pt(11.2, 5.6))
-                p.addLine(to: pt(14.0, 6.0))
-                p.addLine(to: pt(13.2, 8.8))
-                context.stroke(p, with: .color(color), style: stroke)
-
-            case .branch:
-                let topNode = Circle().path(in: rect(12.0, 4.4, 3.2, 3.2))
-                let botNode = Circle().path(in: rect(4.8, 12.4, 3.2, 3.2))
-                context.stroke(topNode, with: .color(color), style: thinStroke)
-                context.stroke(botNode, with: .color(color), style: thinStroke)
-                var p = Path()
-                p.move(to: pt(6.4, 4.6))
-                p.addLine(to: pt(6.4, 12.4))
-                p.move(to: pt(6.4, 10.0))
-                p.addLine(to: pt(13.6, 10.0))
-                p.addLine(to: pt(13.6, 7.6))
-                context.stroke(p, with: .color(color), style: stroke)
-
-            case .merge:
-                var p = Path()
-                p.move(to: pt(5.4, 4.8))
-                p.addLine(to: pt(10.0, 10.2))
-                p.move(to: pt(14.6, 4.8))
-                p.addLine(to: pt(10.0, 10.2))
-                p.addLine(to: pt(10.0, 15.6))
-                p.move(to: pt(7.6, 13.2))
-                p.addLine(to: pt(10.0, 15.6))
-                p.addLine(to: pt(12.4, 13.2))
-                context.stroke(p, with: .color(color), style: stroke)
-
-            case .pr:
-                let leftDot = Circle().path(in: rect(4.6, 4.4, 3.0, 3.0))
-                let rightDot = Circle().path(in: rect(12.4, 12.6, 3.0, 3.0))
-                context.stroke(leftDot, with: .color(color), style: thinStroke)
-                context.stroke(rightDot, with: .color(color), style: thinStroke)
-                var p = Path()
-                p.move(to: pt(6.1, 7.4))
-                p.addLine(to: pt(6.1, 15.4))
-                p.move(to: pt(10.4, 5.8))
-                p.addLine(to: pt(13.9, 5.8))
-                p.addLine(to: pt(13.9, 12.6))
-                context.stroke(p, with: .color(color), style: stroke)
-
-            case .paint:
-                let palette = Circle().path(in: rect(3.8, 3.8, 12.4, 12.4))
-                context.stroke(palette, with: .color(color), style: stroke)
-                for (x, y) in [(7.2, 6.8), (11.2, 6.8), (6.8, 10.8)] {
-                    let dot = Circle().path(in: rect(x, y, 1.8, 1.8))
-                    context.fill(dot, with: .color(color))
-                }
-
-            case .lab:
-                var p = Path()
-                p.move(to: pt(8.0, 4.4))
-                p.addLine(to: pt(12.0, 4.4))
-                p.move(to: pt(8.8, 4.4))
-                p.addLine(to: pt(8.8, 8.2))
-                p.addLine(to: pt(5.0, 15.2))
-                p.addLine(to: pt(15.0, 15.2))
-                p.addLine(to: pt(11.2, 8.2))
-                p.addLine(to: pt(11.2, 4.4))
-                context.stroke(p, with: .color(color), style: stroke)
-
-            case .party:
-                var p = Path()
-                for (x, y1, y2) in [(4.8, 8.2, 11.8), (7.4, 5.8, 14.2), (10.0, 4.0, 16.0), (12.6, 6.4, 13.6), (15.2, 8.4, 11.6)] {
-                    p.move(to: pt(x, y1))
-                    p.addLine(to: pt(x, y2))
-                }
-                context.stroke(p, with: .color(color), style: stroke)
-
-            case .time:
-                let c = Circle().path(in: rect(3.8, 3.8, 12.4, 12.4))
-                context.stroke(c, with: .color(color), style: stroke)
-                var p = Path()
-                p.move(to: pt(10.0, 6.4))
-                p.addLine(to: pt(10.0, 10.2))
-                p.addLine(to: pt(12.8, 11.8))
-                context.stroke(p, with: .color(color), style: stroke)
-
-            case .yolo:
-                var p = Path()
-                p.move(to: pt(5.0, 5.6))
-                p.addLine(to: pt(9.8, 10.0))
-                p.addLine(to: pt(5.0, 14.4))
-                p.move(to: pt(10.4, 5.6))
-                p.addLine(to: pt(15.2, 10.0))
-                p.addLine(to: pt(10.4, 14.4))
-                context.stroke(p, with: .color(color), style: stroke)
-
-            case .yeet:
-                var p = Path()
-                p.move(to: pt(4.6, 15.4))
-                p.addLine(to: pt(15.2, 4.8))
-                p.move(to: pt(9.6, 4.8))
-                p.addLine(to: pt(15.2, 4.8))
-                p.addLine(to: pt(15.2, 10.4))
-                context.stroke(p, with: .color(color), style: stroke)
-
-            case .play:
-                var p = Path()
-                p.move(to: pt(7.0, 5.2))
-                p.addLine(to: pt(7.0, 14.8))
-                p.addLine(to: pt(14.8, 10.0))
-                p.closeSubpath()
-                context.stroke(p, with: .color(color), style: stroke)
-
-            case .mindPlus, .mindMinus:
-                let lobe = RoundedRectangle(cornerRadius: 3.2 * scale).path(in: rect(3.4, 5.0, 6.8, 10.0))
-                context.stroke(lobe, with: .color(color), style: thinStroke)
-                var p = Path()
-                p.move(to: pt(12.2, 10.0))
-                p.addLine(to: pt(16.8, 10.0))
-                if keycap == .mindPlus {
-                    p.move(to: pt(14.5, 7.7))
-                    p.addLine(to: pt(14.5, 12.3))
-                }
-                context.stroke(p, with: .color(color), style: stroke)
-
-            case .folder:
-                var p = Path()
-                p.move(to: pt(3.6, 6.2))
-                p.addLine(to: pt(8.0, 6.2))
-                p.addLine(to: pt(9.6, 7.8))
-                p.addLine(to: pt(16.4, 7.8))
-                p.addLine(to: pt(16.4, 15.0))
-                p.addLine(to: pt(3.6, 15.0))
-                p.closeSubpath()
-                context.stroke(p, with: .color(color), style: stroke)
-
-            case .upload:
-                var p = Path()
-                p.move(to: pt(10, 13.6))
-                p.addLine(to: pt(10, 5.2))
-                p.move(to: pt(7.0, 8.0))
-                p.addLine(to: pt(10, 5.0))
-                p.addLine(to: pt(13.0, 8.0))
-                p.move(to: pt(4.8, 15.8))
-                p.addLine(to: pt(15.2, 15.8))
-                context.stroke(p, with: .color(color), style: stroke)
-
-            case .apps:
-                for (x, y) in [(4.2, 4.2), (11.0, 4.2), (4.2, 11.0), (11.0, 11.0)] {
-                    let r = RoundedRectangle(cornerRadius: 1.4 * scale).path(in: rect(x, y, 4.8, 4.8))
-                    context.stroke(r, with: .color(color), style: thinStroke)
-                }
-
-            case .setup:
-                let c = Circle().path(in: rect(6.6, 6.6, 6.8, 6.8))
-                context.stroke(c, with: .color(color), style: stroke)
-                var p = Path()
-                p.move(to: pt(10, 3.6)); p.addLine(to: pt(10, 5.4))
-                p.move(to: pt(10, 14.6)); p.addLine(to: pt(10, 16.4))
-                p.move(to: pt(3.6, 10)); p.addLine(to: pt(5.4, 10))
-                p.move(to: pt(14.6, 10)); p.addLine(to: pt(16.4, 10))
-                context.stroke(p, with: .color(color), style: stroke)
-            }
+        func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: x, y: y) }
+        func rect(_ x: CGFloat, _ y: CGFloat, _ w: CGFloat, _ h: CGFloat) -> CGRect {
+            CGRect(x: x, y: y, width: w, height: h)
         }
-        .frame(width: size, height: size)
+        func stroke(_ path: CGPath, width: CGFloat = 1.65) {
+            context.setLineWidth(width)
+            context.addPath(path)
+            context.strokePath()
+        }
+
+        switch keycap {
+        case .blank:
+            let r = CGPath(roundedRect: rect(5.5, 5.5, 9, 9), cornerWidth: 2.5, cornerHeight: 2.5, transform: nil)
+            context.setAlpha(0.35)
+            stroke(r, width: 1.4)
+
+        case .fast:
+            let p = CGMutablePath()
+            p.move(to: pt(11.2, 2.8))
+            p.addLine(to: pt(5.6, 10.4))
+            p.addLine(to: pt(9.6, 10.4))
+            p.addLine(to: pt(8.8, 17.2))
+            p.addLine(to: pt(14.4, 9.6))
+            p.addLine(to: pt(10.4, 9.6))
+            p.closeSubpath()
+            stroke(p)
+
+        case .approve:
+            let c = CGPath(ellipseIn: rect(3.6, 3.6, 12.8, 12.8), transform: nil)
+            stroke(c)
+            let p = CGMutablePath()
+            p.move(to: pt(7.3, 10.1))
+            p.addLine(to: pt(9.2, 12.0))
+            p.addLine(to: pt(12.9, 8.1))
+            stroke(p)
+
+        case .decline:
+            let c = CGPath(ellipseIn: rect(3.6, 3.6, 12.8, 12.8), transform: nil)
+            stroke(c)
+            let p = CGMutablePath()
+            p.move(to: pt(7.8, 7.8))
+            p.addLine(to: pt(12.2, 12.2))
+            p.move(to: pt(12.2, 7.8))
+            p.addLine(to: pt(7.8, 12.2))
+            stroke(p)
+
+        case .split:
+            let p = CGMutablePath()
+            p.move(to: pt(4.2, 10))
+            p.addLine(to: pt(8.4, 10))
+            p.addLine(to: pt(11.2, 6.2))
+            p.addLine(to: pt(15.4, 6.2))
+            p.move(to: pt(13.2, 4.2))
+            p.addLine(to: pt(15.6, 6.2))
+            p.addLine(to: pt(13.2, 8.2))
+            p.move(to: pt(8.4, 10))
+            p.addLine(to: pt(11.2, 13.8))
+            p.addLine(to: pt(15.4, 13.8))
+            p.move(to: pt(13.2, 11.8))
+            p.addLine(to: pt(15.6, 13.8))
+            p.addLine(to: pt(13.2, 15.8))
+            stroke(p)
+
+        case .mic:
+            let cap = CGPath(roundedRect: rect(7.4, 3.6, 5.2, 7.8), cornerWidth: 2.6, cornerHeight: 2.6, transform: nil)
+            stroke(cap)
+            let p = CGMutablePath()
+            p.addArc(center: pt(10, 9.6), radius: 4.5, startAngle: 0, endAngle: .pi, clockwise: false)
+            p.move(to: pt(10, 14.1))
+            p.addLine(to: pt(10, 16.6))
+            p.move(to: pt(7.5, 16.6))
+            p.addLine(to: pt(12.5, 16.6))
+            stroke(p)
+
+        case .codex:
+            let c = CGPath(roundedRect: rect(3.6, 3.8, 12.8, 12.4), cornerWidth: 4.6, cornerHeight: 4.6, transform: nil)
+            stroke(c, width: 1.4)
+            let p = CGMutablePath()
+            p.move(to: pt(7.2, 8.4))
+            p.addLine(to: pt(9.2, 10.0))
+            p.addLine(to: pt(7.2, 11.6))
+            p.move(to: pt(10.4, 11.6))
+            p.addLine(to: pt(12.8, 11.6))
+            stroke(p, width: 1.4)
+
+        case .bug:
+            let bodyRect = CGPath(roundedRect: rect(6.6, 6.8, 6.8, 8.2), cornerWidth: 3.4, cornerHeight: 3.4, transform: nil)
+            stroke(bodyRect)
+            let p = CGMutablePath()
+            p.move(to: pt(4.2, 9.2))
+            p.addLine(to: pt(6.5, 9.2))
+            p.move(to: pt(13.5, 9.2))
+            p.addLine(to: pt(15.8, 9.2))
+            p.move(to: pt(4.6, 13.0))
+            p.addLine(to: pt(6.6, 12.2))
+            p.move(to: pt(15.4, 13.0))
+            p.addLine(to: pt(13.4, 12.2))
+            stroke(p, width: 1.4)
+
+        case .openai:
+            let outer = CGPath(ellipseIn: rect(3.8, 3.8, 12.4, 12.4), transform: nil)
+            let inner = CGPath(ellipseIn: rect(7.6, 7.6, 4.8, 4.8), transform: nil)
+            stroke(outer, width: 1.4)
+            stroke(inner, width: 1.4)
+
+        case .term:
+            let box = CGPath(roundedRect: rect(3.4, 4.4, 13.2, 11.2), cornerWidth: 2.4, cornerHeight: 2.4, transform: nil)
+            stroke(box)
+            let p = CGMutablePath()
+            p.move(to: pt(6.6, 8.2))
+            p.addLine(to: pt(8.8, 10.0))
+            p.addLine(to: pt(6.6, 11.8))
+            p.move(to: pt(10.2, 11.8))
+            p.addLine(to: pt(13.4, 11.8))
+            stroke(p)
+
+        case .download:
+            let p = CGMutablePath()
+            p.move(to: pt(10, 4.0))
+            p.addLine(to: pt(10, 12.4))
+            p.move(to: pt(7.0, 9.6))
+            p.addLine(to: pt(10, 12.6))
+            p.addLine(to: pt(13.0, 9.6))
+            p.move(to: pt(4.8, 15.8))
+            p.addLine(to: pt(15.2, 15.8))
+            stroke(p)
+
+        case .delete:
+            let p = CGMutablePath()
+            p.move(to: pt(5.2, 6.2))
+            p.addLine(to: pt(14.8, 6.2))
+            p.move(to: pt(8.0, 6.2))
+            p.addLine(to: pt(8.0, 4.6))
+            p.addLine(to: pt(12.0, 4.6))
+            p.addLine(to: pt(12.0, 6.2))
+            p.move(to: pt(6.6, 6.2))
+            p.addLine(to: pt(7.2, 15.4))
+            p.addLine(to: pt(12.8, 15.4))
+            p.addLine(to: pt(13.4, 6.2))
+            stroke(p, width: 1.4)
+
+        case .new:
+            let p = CGMutablePath()
+            p.move(to: pt(11.6, 4.4))
+            p.addLine(to: pt(5.4, 4.4))
+            p.addLine(to: pt(5.4, 15.4))
+            p.addLine(to: pt(15.4, 15.4))
+            p.addLine(to: pt(15.4, 9.2))
+            p.move(to: pt(9.4, 10.6))
+            p.addLine(to: pt(15.6, 4.4))
+            stroke(p)
+
+        case .nav:
+            let p = CGMutablePath()
+            p.move(to: pt(4.2, 9.4))
+            p.addLine(to: pt(15.6, 4.6))
+            p.addLine(to: pt(10.8, 16.0))
+            p.addLine(to: pt(8.9, 11.3))
+            p.closeSubpath()
+            stroke(p)
+
+        case .magic:
+            let p = CGMutablePath()
+            p.move(to: pt(10, 3.6))
+            p.addLine(to: pt(11.9, 7.6))
+            p.addLine(to: pt(16.2, 8.2))
+            p.addLine(to: pt(13.1, 11.2))
+            p.addLine(to: pt(13.8, 15.5))
+            p.addLine(to: pt(10, 13.5))
+            p.addLine(to: pt(6.2, 15.5))
+            p.addLine(to: pt(6.9, 11.2))
+            p.addLine(to: pt(3.8, 8.2))
+            p.addLine(to: pt(8.1, 7.6))
+            p.closeSubpath()
+            stroke(p, width: 1.4)
+
+        case .diff:
+            let box = CGPath(roundedRect: rect(4.2, 4.2, 11.6, 11.6), cornerWidth: 2.4, cornerHeight: 2.4, transform: nil)
+            stroke(box)
+            let p = CGMutablePath()
+            p.move(to: pt(10, 6.8))
+            p.addLine(to: pt(10, 10.4))
+            p.move(to: pt(8.2, 8.6))
+            p.addLine(to: pt(11.8, 8.6))
+            p.move(to: pt(8.2, 13.0))
+            p.addLine(to: pt(11.8, 13.0))
+            stroke(p)
+
+        case .git:
+            let n1 = CGPath(ellipseIn: rect(4.8, 4.2, 3.2, 3.2), transform: nil)
+            let n2 = CGPath(ellipseIn: rect(4.8, 12.6, 3.2, 3.2), transform: nil)
+            let n3 = CGPath(ellipseIn: rect(12.0, 8.4, 3.2, 3.2), transform: nil)
+            stroke(n1, width: 1.4)
+            stroke(n2, width: 1.4)
+            stroke(n3, width: 1.4)
+            let p = CGMutablePath()
+            p.move(to: pt(6.4, 7.4))
+            p.addLine(to: pt(6.4, 12.6))
+            p.move(to: pt(8.0, 5.8))
+            p.addLine(to: pt(12.0, 9.2))
+            stroke(p, width: 1.4)
+
+        case .branchAlt:
+            let p = CGMutablePath()
+            p.move(to: pt(6.0, 15.6))
+            p.addLine(to: pt(6.0, 4.8))
+            p.move(to: pt(6.0, 10.6))
+            p.addLine(to: pt(13.8, 6.2))
+            p.move(to: pt(11.2, 5.6))
+            p.addLine(to: pt(14.0, 6.0))
+            p.addLine(to: pt(13.2, 8.8))
+            stroke(p)
+
+        case .branch:
+            let topNode = CGPath(ellipseIn: rect(12.0, 4.4, 3.2, 3.2), transform: nil)
+            let botNode = CGPath(ellipseIn: rect(4.8, 12.4, 3.2, 3.2), transform: nil)
+            stroke(topNode, width: 1.4)
+            stroke(botNode, width: 1.4)
+            let p = CGMutablePath()
+            p.move(to: pt(6.4, 4.6))
+            p.addLine(to: pt(6.4, 12.4))
+            p.move(to: pt(6.4, 10.0))
+            p.addLine(to: pt(13.6, 10.0))
+            p.addLine(to: pt(13.6, 7.6))
+            stroke(p)
+
+        case .merge:
+            let p = CGMutablePath()
+            p.move(to: pt(5.4, 4.8))
+            p.addLine(to: pt(10.0, 10.2))
+            p.move(to: pt(14.6, 4.8))
+            p.addLine(to: pt(10.0, 10.2))
+            p.addLine(to: pt(10.0, 15.6))
+            p.move(to: pt(7.6, 13.2))
+            p.addLine(to: pt(10.0, 15.6))
+            p.addLine(to: pt(12.4, 13.2))
+            stroke(p)
+
+        case .pr:
+            let leftDot = CGPath(ellipseIn: rect(4.6, 4.4, 3.0, 3.0), transform: nil)
+            let rightDot = CGPath(ellipseIn: rect(12.4, 12.6, 3.0, 3.0), transform: nil)
+            stroke(leftDot, width: 1.4)
+            stroke(rightDot, width: 1.4)
+            let p = CGMutablePath()
+            p.move(to: pt(6.1, 7.4))
+            p.addLine(to: pt(6.1, 15.4))
+            p.move(to: pt(10.4, 5.8))
+            p.addLine(to: pt(13.9, 5.8))
+            p.addLine(to: pt(13.9, 12.6))
+            stroke(p)
+
+        case .paint:
+            let palette = CGPath(ellipseIn: rect(3.8, 3.8, 12.4, 12.4), transform: nil)
+            stroke(palette)
+            for (x, y) in [(7.2, 6.8), (11.2, 6.8), (6.8, 10.8)] {
+                let dot = CGPath(ellipseIn: rect(x, y, 1.8, 1.8), transform: nil)
+                context.addPath(dot)
+                context.fillPath()
+            }
+
+        case .lab:
+            let p = CGMutablePath()
+            p.move(to: pt(8.0, 4.4))
+            p.addLine(to: pt(12.0, 4.4))
+            p.move(to: pt(8.8, 4.4))
+            p.addLine(to: pt(8.8, 8.2))
+            p.addLine(to: pt(5.0, 15.2))
+            p.addLine(to: pt(15.0, 15.2))
+            p.addLine(to: pt(11.2, 8.2))
+            p.addLine(to: pt(11.2, 4.4))
+            stroke(p)
+
+        case .party:
+            let p = CGMutablePath()
+            for (x, y1, y2) in [(4.8, 8.2, 11.8), (7.4, 5.8, 14.2), (10.0, 4.0, 16.0), (12.6, 6.4, 13.6), (15.2, 8.4, 11.6)] {
+                p.move(to: pt(x, y1))
+                p.addLine(to: pt(x, y2))
+            }
+            stroke(p)
+
+        case .time:
+            let c = CGPath(ellipseIn: rect(3.8, 3.8, 12.4, 12.4), transform: nil)
+            stroke(c)
+            let p = CGMutablePath()
+            p.move(to: pt(10.0, 6.4))
+            p.addLine(to: pt(10.0, 10.2))
+            p.addLine(to: pt(12.8, 11.8))
+            stroke(p)
+
+        case .yolo:
+            let p = CGMutablePath()
+            p.move(to: pt(5.0, 5.6))
+            p.addLine(to: pt(9.8, 10.0))
+            p.addLine(to: pt(5.0, 14.4))
+            p.move(to: pt(10.4, 5.6))
+            p.addLine(to: pt(15.2, 10.0))
+            p.addLine(to: pt(10.4, 14.4))
+            stroke(p)
+
+        case .yeet:
+            let p = CGMutablePath()
+            p.move(to: pt(4.6, 15.4))
+            p.addLine(to: pt(15.2, 4.8))
+            p.move(to: pt(9.6, 4.8))
+            p.addLine(to: pt(15.2, 4.8))
+            p.addLine(to: pt(15.2, 10.4))
+            stroke(p)
+
+        case .play:
+            let p = CGMutablePath()
+            p.move(to: pt(7.0, 5.2))
+            p.addLine(to: pt(7.0, 14.8))
+            p.addLine(to: pt(14.8, 10.0))
+            p.closeSubpath()
+            stroke(p)
+
+        case .mindPlus, .mindMinus:
+            let lobe = CGPath(roundedRect: rect(3.4, 5.0, 6.8, 10.0), cornerWidth: 3.2, cornerHeight: 3.2, transform: nil)
+            stroke(lobe, width: 1.4)
+            let p = CGMutablePath()
+            p.move(to: pt(12.2, 10.0))
+            p.addLine(to: pt(16.8, 10.0))
+            if keycap == .mindPlus {
+                p.move(to: pt(14.5, 7.7))
+                p.addLine(to: pt(14.5, 12.3))
+            }
+            stroke(p)
+
+        case .folder:
+            let p = CGMutablePath()
+            p.move(to: pt(3.6, 6.2))
+            p.addLine(to: pt(8.0, 6.2))
+            p.addLine(to: pt(9.6, 7.8))
+            p.addLine(to: pt(16.4, 7.8))
+            p.addLine(to: pt(16.4, 15.0))
+            p.addLine(to: pt(3.6, 15.0))
+            p.closeSubpath()
+            stroke(p)
+
+        case .upload:
+            let p = CGMutablePath()
+            p.move(to: pt(10, 13.6))
+            p.addLine(to: pt(10, 5.2))
+            p.move(to: pt(7.0, 8.0))
+            p.addLine(to: pt(10, 5.0))
+            p.addLine(to: pt(13.0, 8.0))
+            p.move(to: pt(4.8, 15.8))
+            p.addLine(to: pt(15.2, 15.8))
+            stroke(p)
+
+        case .apps:
+            for (x, y) in [(4.2, 4.2), (11.0, 4.2), (4.2, 11.0), (11.0, 11.0)] {
+                let r = CGPath(roundedRect: rect(x, y, 4.8, 4.8), cornerWidth: 1.4, cornerHeight: 1.4, transform: nil)
+                stroke(r, width: 1.4)
+            }
+
+        case .setup:
+            let c = CGPath(ellipseIn: rect(6.6, 6.6, 6.8, 6.8), transform: nil)
+            stroke(c)
+            let p = CGMutablePath()
+            p.move(to: pt(10, 3.6)); p.addLine(to: pt(10, 5.4))
+            p.move(to: pt(10, 14.6)); p.addLine(to: pt(10, 16.4))
+            p.move(to: pt(3.6, 10)); p.addLine(to: pt(5.4, 10))
+            p.move(to: pt(14.6, 10)); p.addLine(to: pt(16.4, 10))
+            stroke(p)
+        }
     }
 }
 

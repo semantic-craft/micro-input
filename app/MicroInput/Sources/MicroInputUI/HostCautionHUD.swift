@@ -1,6 +1,5 @@
 import AppKit
 import Foundation
-import SwiftUI
 
 public struct HostCautionHUDPayload: Equatable, Sendable {
     public let profileName: String
@@ -97,57 +96,68 @@ public enum HostCautionHUDLayout {
     }
 }
 
-public struct HostCautionToastCardView: View {
+public final class HostCautionToastCardView: NSView {
     public let payload: HostCautionHUDPayload
+    private let profile: NSTextField
+    private let message: NSTextField
+    private let icon = NSImageView()
+    private let textInset: CGFloat = 50
+    private let padding: CGFloat = 14
 
     public init(payload: HostCautionHUDPayload) {
         self.payload = payload
+        profile = UITheme.label(payload.profileName, font: UITheme.micro, color: UITheme.textSecondary)
+        message = UITheme.label(payload.message, font: UITheme.captionMedium, lines: 4)
+        super.init(frame: .zero)
+        profile.isHidden = payload.profileName.isEmpty
+        icon.image = NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: nil)
+        icon.symbolConfiguration = .init(pointSize: 12.5, weight: .semibold)
+        icon.contentTintColor = UITheme.statusWarningText
+        icon.setAccessibilityElement(false)
+        addSubview(icon)
+        addSubview(profile)
+        addSubview(message)
+        setFrameSize(fittingSize)
     }
 
-    public var body: some View {
-        HStack(alignment: .top, spacing: 10) {
-            ZStack {
-                Circle()
-                    .fill(UITheme.statusWarningText.opacity(0.14))
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(UITheme.statusWarningText)
-            }
-            .frame(width: 26, height: 26)
-            .accessibilityHidden(true)
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
 
-            VStack(alignment: .leading, spacing: 3) {
-                if !payload.profileName.isEmpty {
-                    Text(payload.profileName)
-                        .font(UITheme.micro)
-                        .foregroundStyle(UITheme.textSecondary)
-                        .lineLimit(1)
-                }
-                Text(payload.message)
-                    .font(UITheme.captionMedium)
-                    .foregroundStyle(UITheme.textPrimary)
-                    .multilineTextAlignment(.leading)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .lineLimit(4)
-            }
-            .frame(maxWidth: .infinity, minHeight: 26, alignment: .leading)
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 12)
-        .frame(width: HostCautionHUDLayout.cardWidth, alignment: .leading)
-        .background(
-            RoundedRectangle(cornerRadius: UITheme.Radius.panelOuter, style: .continuous)
-                .fill(.regularMaterial)
-                .overlay(
-                    RoundedRectangle(cornerRadius: UITheme.Radius.panelOuter, style: .continuous)
-                        .fill(UITheme.surface.opacity(0.76))
-                )
-        )
-        .clipShape(RoundedRectangle(cornerRadius: UITheme.Radius.panelOuter, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: UITheme.Radius.panelOuter, style: .continuous)
-                .strokeBorder(UITheme.strongBorder, lineWidth: 1)
-        )
+    public override var isFlipped: Bool { true }
+
+    private var profileHeight: CGFloat {
+        profile.isHidden ? 0 : ceil(profile.intrinsicContentSize.height) + 3
+    }
+
+    private func messageHeight(width: CGFloat) -> CGFloat {
+        let available = NSRect(x: 0, y: 0, width: max(1, width - textInset - padding), height: .greatestFiniteMagnitude)
+        let height = message.cell?.cellSize(forBounds: available).height ?? message.intrinsicContentSize.height
+        let line = NSLayoutManager().defaultLineHeight(for: UITheme.captionMedium)
+        return ceil(min(height, line * 4))
+    }
+
+    func size(forWidth width: CGFloat) -> NSSize {
+        let height = profileHeight + messageHeight(width: width) + 24
+        return NSSize(width: width, height: min(HostCautionHUDLayout.maxCardHeight,
+                                               max(HostCautionHUDLayout.minCardHeight, height)))
+    }
+
+    public override var fittingSize: NSSize { size(forWidth: HostCautionHUDLayout.cardWidth) }
+
+    public override func layout() {
+        super.layout()
+        let height = messageHeight(width: bounds.width)
+        let top = max(0, floor((bounds.height - height - profileHeight) / 2))
+        let width = max(0, bounds.width - textInset - padding)
+        profile.frame = NSRect(x: textInset, y: top, width: width, height: max(0, profileHeight - 3))
+        message.frame = NSRect(x: textInset, y: top + profileHeight, width: width, height: height)
+        icon.frame = NSRect(x: padding, y: min(top, bounds.midY - 13), width: 26, height: 26)
+    }
+
+    public override func draw(_ dirtyRect: NSRect) {
+        UITheme.drawCard(in: bounds, radius: UITheme.Radius.panelOuter, fill: UITheme.surface, border: UITheme.strongBorder)
+        UITheme.statusWarningText.withAlphaComponent(0.14).setFill()
+        NSBezierPath(ovalIn: icon.frame).fill()
     }
 }
 
@@ -293,25 +303,16 @@ public final class HostCautionHUDController {
         lastPresentedPayload = payload
         presentCount += 1
 
-        let hostingView = NSHostingView(rootView: HostCautionToastCardView(payload: payload))
-        hostingView.frame = NSRect(x: 0, y: 0, width: HostCautionHUDLayout.cardWidth, height: 10)
-        hostingView.layoutSubtreeIfNeeded()
-        let fitted = hostingView.fittingSize
-        let measuredSize = NSSize(
-            width: HostCautionHUDLayout.cardWidth,
-            height: min(
-                max(ceil(fitted.height), HostCautionHUDLayout.minCardHeight),
-                HostCautionHUDLayout.maxCardHeight
-            )
-        )
-        let frame = HostCautionHUDLayout.topRightFrame(size: measuredSize, in: screenFrameProvider())
-        hostingView.frame = NSRect(origin: .zero, size: frame.size)
-
+        let card = HostCautionToastCardView(payload: payload)
+        let screen = screenFrameProvider()
+        let width = min(HostCautionHUDLayout.cardWidth, max(0, screen.width - 2 * HostCautionHUDLayout.topRightInset))
+        let frame = HostCautionHUDLayout.topRightFrame(size: card.size(forWidth: width), in: screen)
         let targetPanel = panel ?? NonActivatingCautionPanel(contentRect: frame)
         panel = targetPanel
-        targetPanel.contentView = hostingView
-        targetPanel.setFrame(frame, display: true)
-        targetPanel.invalidateShadow()
+        let resized = targetPanel.frame.size != frame.size
+        targetPanel.setFrame(frame, display: false)
+        targetPanel.contentView = card
+        if resized { targetPanel.invalidateShadow() }
         if presentPanelInWindowServer {
             targetPanel.orderFrontRegardless()
         }

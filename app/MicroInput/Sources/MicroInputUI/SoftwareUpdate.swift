@@ -621,15 +621,15 @@ public struct StartupAndLanguageSettingsSection: View {
                     HStack(spacing: 6) {
                         Image(systemName: "exclamationmark.triangle")
                             .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(UITheme.textSecondary)
+                            .foregroundStyle(SwiftTheme.textSecondary)
                         Text(store.tr("登录项变更失败：") + err)
-                            .font(UITheme.micro)
-                            .foregroundStyle(UITheme.textPrimary)
+                            .font(SwiftTheme.micro)
+                            .foregroundStyle(SwiftTheme.textPrimary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     .padding(.horizontal, 16)
                     .padding(.vertical, 8)
-                    Rectangle().fill(UITheme.rowDivider).frame(height: 1).padding(.leading, 16)
+                    Rectangle().fill(SwiftTheme.rowDivider).frame(height: 1).padding(.leading, 16)
                 }
 
                 SettingsRow(
@@ -688,12 +688,12 @@ public struct AboutAndUpdatesSettingsSection: View {
                     ) {
                         HStack(spacing: 10) {
                             Text(updater.identity.displayVersionLabel)
-                                .font(UITheme.monoBadge)
-                                .foregroundStyle(UITheme.textSecondary)
+                                .font(SwiftTheme.monoBadge)
+                                .foregroundStyle(SwiftTheme.textSecondary)
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 4)
-                                .background(Capsule().fill(UITheme.subtleSurface))
-                                .overlay(Capsule().stroke(UITheme.hairlineBorder, lineWidth: 1))
+                                .background(Capsule().fill(SwiftTheme.subtleSurface))
+                                .overlay(Capsule().stroke(SwiftTheme.hairlineBorder, lineWidth: 1))
 
                             Button(L10n.tr("检查更新…", locale)) {
                                 updater.checkForUpdates()
@@ -729,8 +729,8 @@ public struct AboutAndUpdatesSettingsSection: View {
                         showsDivider: true
                     ) {
                         Text("\(updater.identity.licenseName) License")
-                            .font(UITheme.monoBadge)
-                            .foregroundStyle(UITheme.textSecondary)
+                            .font(SwiftTheme.monoBadge)
+                            .foregroundStyle(SwiftTheme.textSecondary)
                     }
 
                     SettingsRow(

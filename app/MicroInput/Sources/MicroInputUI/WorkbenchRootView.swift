@@ -134,8 +134,8 @@ private struct StagedPresetImportSheet: View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
                 Text(store.tr("确认导入预设预览"))
-                    .font(UITheme.heading)
-                    .foregroundStyle(UITheme.textPrimary)
+                    .font(SwiftTheme.heading)
+                    .foregroundStyle(SwiftTheme.textPrimary)
                 Spacer()
                 Button {
                     store.send(.statusMenu(.cancelStagedPresetImport))
@@ -149,13 +149,13 @@ private struct StagedPresetImportSheet: View {
             SettingsCard {
                 SettingsRow(store.tr("预设名称"), showsDivider: true) {
                     Text(preview.name)
-                        .font(UITheme.bodySemibold)
-                        .foregroundStyle(UITheme.textPrimary)
+                        .font(SwiftTheme.bodySemibold)
+                        .foregroundStyle(SwiftTheme.textPrimary)
                 }
                 SettingsRow(store.tr("导入来源范围"), subtitle: countsSummary, showsDivider: true) {
                     Text(scopeTitle)
-                        .font(UITheme.monoBadge)
-                        .foregroundStyle(UITheme.textSecondary)
+                        .font(SwiftTheme.monoBadge)
+                        .foregroundStyle(SwiftTheme.textSecondary)
                 }
                 SettingsRow(
                     store.tr("覆盖与权限提醒"),
@@ -186,7 +186,7 @@ private struct StagedPresetImportSheet: View {
         }
         .padding(20)
         .frame(width: 540)
-        .background(UITheme.pageBackground)
+        .background(SwiftTheme.pageBackground)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(AccessibilityID.modalStagedImport)
     }
@@ -307,19 +307,19 @@ struct CheatSheetOverlayView: View {
                     VStack(alignment: .leading, spacing: 3) {
                         Text("\(DesktopAgent.displayName(sheet.profileName, locale: locale)) · \(store.tr("按键速查"))")
                             .font(.system(size: 18, weight: .semibold))
-                            .foregroundStyle(UITheme.textPrimary)
+                            .foregroundStyle(SwiftTheme.textPrimary)
                         Text(subtitle)
-                            .font(UITheme.caption)
-                            .foregroundStyle(UITheme.textSecondary)
+                            .font(SwiftTheme.caption)
+                            .foregroundStyle(SwiftTheme.textSecondary)
                     }
                     Spacer()
                     Text("ESC")
-                        .font(UITheme.monoBadge)
-                        .foregroundStyle(UITheme.textMuted)
+                        .font(SwiftTheme.monoBadge)
+                        .foregroundStyle(SwiftTheme.textMuted)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 4)
-                        .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(UITheme.subtleSurface))
-                        .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).stroke(UITheme.hairlineBorder, lineWidth: 1))
+                        .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(SwiftTheme.subtleSurface))
+                        .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).stroke(SwiftTheme.hairlineBorder, lineWidth: 1))
 
                     Button {
                         store.send(.overlay(.closeCheatSheet))
@@ -344,22 +344,22 @@ struct CheatSheetOverlayView: View {
                 .padding(14)
                 .background(
                     RoundedRectangle(cornerRadius: 20, style: .continuous)
-                        .fill(UITheme.subtleSurface)
+                        .fill(SwiftTheme.subtleSurface)
                 )
                 .overlay(
                     RoundedRectangle(cornerRadius: 20, style: .continuous)
-                        .stroke(UITheme.hairlineBorder, lineWidth: 1)
+                        .stroke(SwiftTheme.hairlineBorder, lineWidth: 1)
                 )
             }
             .padding(22)
             .background(
                 RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .fill(UITheme.surface)
+                    .fill(SwiftTheme.surface)
                     .shadow(color: Color.black.opacity(0.14), radius: 24, x: 0, y: 10)
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .stroke(UITheme.hairlineBorder, lineWidth: 1)
+                    .stroke(SwiftTheme.hairlineBorder, lineWidth: 1)
             )
         }
         .onExitCommand {
@@ -377,10 +377,10 @@ struct CheatSheetOverlayView: View {
                 HStack(spacing: 6) {
                     Image(systemName: "dial.low")
                         .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(UITheme.textSecondary)
+                        .foregroundStyle(SwiftTheme.textSecondary)
                     Text(store.tr("无极旋钮"))
-                        .font(UITheme.micro)
-                        .foregroundStyle(UITheme.textSecondary)
+                        .font(SwiftTheme.micro)
+                        .foregroundStyle(SwiftTheme.textSecondary)
                     Spacer()
                 }
                 compactSubBindingRow(prefix: "↺", label: ccw?.label)
@@ -389,8 +389,8 @@ struct CheatSheetOverlayView: View {
             }
             .padding(10)
             .frame(width: unitWidth, height: unitHeight, alignment: .topLeading)
-            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(UITheme.surface))
-            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(UITheme.strongBorder, lineWidth: 1))
+            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(SwiftTheme.surface))
+            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(SwiftTheme.strongBorder, lineWidth: 1))
 
         case .joystick(let north, let west, let south, let east):
             let isHwMode = sheet.joystickMode != "logical_sectors" && sheet.joystickMode != "source"
@@ -398,17 +398,17 @@ struct CheatSheetOverlayView: View {
                 HStack(spacing: 5) {
                     Image(systemName: isHwMode ? "cursorarrow.motionlines" : "dpad")
                         .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(UITheme.textSecondary)
+                        .foregroundStyle(SwiftTheme.textSecondary)
                     Text(isHwMode ? (north?.controlName ?? store.tr("硬件摇杆")) : store.tr("四向摇杆"))
-                        .font(UITheme.micro)
-                        .foregroundStyle(UITheme.textSecondary)
+                        .font(SwiftTheme.micro)
+                        .foregroundStyle(SwiftTheme.textSecondary)
                         .lineLimit(1)
                     Spacer()
                 }
                 if isHwMode {
                     Text(north?.shortLabel ?? store.tr("鼠标指针"))
                         .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(UITheme.textPrimary)
+                        .foregroundStyle(SwiftTheme.textPrimary)
                         .lineLimit(1)
                     compactSubBindingRow(prefix: "→", label: east?.label)
                 } else {
@@ -421,8 +421,8 @@ struct CheatSheetOverlayView: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 8)
             .frame(width: unitWidth, height: unitHeight, alignment: .topLeading)
-            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(UITheme.surface))
-            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(UITheme.strongBorder, lineWidth: 1))
+            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(SwiftTheme.surface))
+            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(SwiftTheme.strongBorder, lineWidth: 1))
 
         case .key(let cell, let bindingId, let fallbackName, let spanCols):
             let cellWidth = spanCols == 2 ? (unitWidth * 2 + gridSpacing) : unitWidth
@@ -432,51 +432,51 @@ struct CheatSheetOverlayView: View {
                 HStack(spacing: 4) {
                     Text(bindingId)
                         .font(.system(size: 11, weight: .medium, design: .monospaced))
-                        .foregroundStyle(UITheme.textMuted)
+                        .foregroundStyle(SwiftTheme.textMuted)
                     Spacer(minLength: 4)
                     Text(cell?.controlName ?? store.tr(fallbackName))
                         .font(.system(size: 11, weight: .regular))
-                        .foregroundStyle(UITheme.textSecondary)
+                        .foregroundStyle(SwiftTheme.textSecondary)
                         .lineLimit(1)
                 }
                 Spacer(minLength: 0)
                 Text(title)
                     .font(.system(size: 13.5, weight: isAvailable ? .medium : .regular))
-                    .foregroundStyle(isAvailable ? UITheme.textPrimary : UITheme.textMuted)
+                    .foregroundStyle(isAvailable ? SwiftTheme.textPrimary : SwiftTheme.textMuted)
                     .lineLimit(2)
                     .fixedSize(horizontal: false, vertical: true)
             }
             .padding(10)
             .frame(width: cellWidth, height: unitHeight, alignment: .topLeading)
-            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(UITheme.surface))
-            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(UITheme.hairlineBorder, lineWidth: 1))
+            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(SwiftTheme.surface))
+            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(SwiftTheme.hairlineBorder, lineWidth: 1))
 
         case .statusCluster(let profileName, _):
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 5) {
                     ForEach(0..<3, id: \.self) { _ in
                         Circle()
-                            .fill(UITheme.textPrimary)
+                            .fill(SwiftTheme.textPrimary)
                             .frame(width: 5, height: 5)
                     }
                     Spacer()
                     Text("4×4")
                         .font(.system(size: 11, weight: .medium, design: .monospaced))
-                        .foregroundStyle(UITheme.textMuted)
+                        .foregroundStyle(SwiftTheme.textMuted)
                 }
                 Spacer(minLength: 0)
                 Text(DesktopAgent.displayName(profileName, locale: store.locale))
                     .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(UITheme.textPrimary)
+                    .foregroundStyle(SwiftTheme.textPrimary)
                     .lineLimit(1)
                 Text(store.tr("物理坐标对齐"))
                     .font(.system(size: 11.5))
-                    .foregroundStyle(UITheme.textSecondary)
+                    .foregroundStyle(SwiftTheme.textSecondary)
             }
             .padding(10)
             .frame(width: unitWidth, height: unitHeight, alignment: .topLeading)
-            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(UITheme.mutedSurface.opacity(0.65)))
-            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(UITheme.hairlineBorder, lineWidth: 1))
+            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(SwiftTheme.mutedSurface.opacity(0.65)))
+            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(SwiftTheme.hairlineBorder, lineWidth: 1))
         }
     }
 
@@ -485,10 +485,10 @@ struct CheatSheetOverlayView: View {
         return HStack(spacing: 4) {
             Text(prefix)
                 .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                .foregroundStyle(UITheme.textMuted)
+                .foregroundStyle(SwiftTheme.textMuted)
             Text(display)
                 .font(.system(size: 11.5, weight: .medium))
-                .foregroundStyle((label?.isEmpty == false) ? UITheme.textPrimary : UITheme.textMuted)
+                .foregroundStyle((label?.isEmpty == false) ? SwiftTheme.textPrimary : SwiftTheme.textMuted)
                 .lineLimit(1)
             Spacer(minLength: 0)
         }
@@ -513,12 +513,12 @@ public struct PopoverMiniCheatSheetView: View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
                 Text(L10n.tr("按键速查", locale))
-                    .font(UITheme.micro)
-                    .foregroundStyle(UITheme.textSecondary)
+                    .font(SwiftTheme.micro)
+                    .foregroundStyle(SwiftTheme.textSecondary)
                 Spacer(minLength: 4)
                 Text("\(DesktopAgent.displayName(sheet.profileName, locale: locale)) · 4×4")
                     .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                    .foregroundStyle(UITheme.textMuted)
+                    .foregroundStyle(SwiftTheme.textMuted)
                     .lineLimit(1)
             }
 
@@ -534,11 +534,11 @@ public struct PopoverMiniCheatSheetView: View {
             .padding(8)
             .background(
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(UITheme.subtleSurface)
+                    .fill(SwiftTheme.subtleSurface)
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .stroke(UITheme.hairlineBorder, lineWidth: 1)
+                    .stroke(SwiftTheme.hairlineBorder, lineWidth: 1)
             )
         }
     }
@@ -551,10 +551,10 @@ public struct PopoverMiniCheatSheetView: View {
                 HStack(spacing: 3) {
                     Image(systemName: "dial.low")
                         .font(.system(size: 8.5, weight: .semibold))
-                        .foregroundStyle(UITheme.textMuted)
+                        .foregroundStyle(SwiftTheme.textMuted)
                     Text(L10n.tr("旋钮", locale))
                         .font(.system(size: 8.5, weight: .medium))
-                        .foregroundStyle(UITheme.textSecondary)
+                        .foregroundStyle(SwiftTheme.textSecondary)
                     Spacer(minLength: 0)
                 }
                 miniRotaryRow(prefix: "↺", cell: ccw)
@@ -564,8 +564,8 @@ public struct PopoverMiniCheatSheetView: View {
             .padding(.horizontal, 5)
             .padding(.vertical, 3.5)
             .frame(width: unitWidth, height: unitHeight, alignment: .topLeading)
-            .background(RoundedRectangle(cornerRadius: UITheme.Radius.keycapInner, style: .continuous).fill(UITheme.surface))
-            .overlay(RoundedRectangle(cornerRadius: UITheme.Radius.keycapInner, style: .continuous).stroke(UITheme.strongBorder, lineWidth: 1))
+            .background(RoundedRectangle(cornerRadius: UITheme.Radius.keycapInner, style: .continuous).fill(SwiftTheme.surface))
+            .overlay(RoundedRectangle(cornerRadius: UITheme.Radius.keycapInner, style: .continuous).stroke(SwiftTheme.strongBorder, lineWidth: 1))
 
         case .joystick(let north, let west, let south, let east):
             let isHwMode = sheet.joystickMode != "logical_sectors" && sheet.joystickMode != "source"
@@ -574,7 +574,7 @@ public struct PopoverMiniCheatSheetView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(north?.shortLabel ?? L10n.tr("鼠标指针", locale))
                             .font(.system(size: 9.5, weight: .semibold))
-                            .foregroundStyle(UITheme.textPrimary)
+                            .foregroundStyle(SwiftTheme.textPrimary)
                             .lineLimit(1)
                         miniRotaryRow(prefix: "→", cell: east)
                         Spacer(minLength: 0)
@@ -597,8 +597,8 @@ public struct PopoverMiniCheatSheetView: View {
                     .frame(width: unitWidth, height: unitHeight)
                 }
             }
-            .background(RoundedRectangle(cornerRadius: UITheme.Radius.keycapInner, style: .continuous).fill(UITheme.surface))
-            .overlay(RoundedRectangle(cornerRadius: UITheme.Radius.keycapInner, style: .continuous).stroke(UITheme.strongBorder, lineWidth: 1))
+            .background(RoundedRectangle(cornerRadius: UITheme.Radius.keycapInner, style: .continuous).fill(SwiftTheme.surface))
+            .overlay(RoundedRectangle(cornerRadius: UITheme.Radius.keycapInner, style: .continuous).stroke(SwiftTheme.strongBorder, lineWidth: 1))
 
         case .key(let cell, let bindingId, _, let spanCols):
             let cellWidth = spanCols == 2 ? (unitWidth * 2 + gridSpacing) : unitWidth
@@ -609,18 +609,18 @@ public struct PopoverMiniCheatSheetView: View {
                 HStack(spacing: 3) {
                     Text(bindingId)
                         .font(.system(size: 9, weight: .medium, design: .monospaced))
-                        .foregroundStyle(UITheme.textMuted)
+                        .foregroundStyle(SwiftTheme.textMuted)
                     if spanCols == 2 {
                         Spacer(minLength: 2)
                         Text("2U")
                             .font(.system(size: 8.5, weight: .medium, design: .monospaced))
-                            .foregroundStyle(UITheme.textMuted)
+                            .foregroundStyle(SwiftTheme.textMuted)
                     }
                 }
                 Spacer(minLength: 0)
                 Text(title)
                     .font(.system(size: 10.5, weight: isAvailable ? .medium : .regular))
-                    .foregroundStyle(isAvailable ? UITheme.textPrimary : UITheme.textMuted)
+                    .foregroundStyle(isAvailable ? SwiftTheme.textPrimary : SwiftTheme.textMuted)
                     .lineLimit(2)
                     .lineSpacing(0)
                     .minimumScaleFactor(0.82)
@@ -629,8 +629,8 @@ public struct PopoverMiniCheatSheetView: View {
             .padding(.horizontal, 6)
             .padding(.vertical, 5)
             .frame(width: cellWidth, height: unitHeight, alignment: .topLeading)
-            .background(RoundedRectangle(cornerRadius: UITheme.Radius.keycapInner, style: .continuous).fill(UITheme.surface))
-            .overlay(RoundedRectangle(cornerRadius: UITheme.Radius.keycapInner, style: .continuous).stroke(UITheme.hairlineBorder, lineWidth: 1))
+            .background(RoundedRectangle(cornerRadius: UITheme.Radius.keycapInner, style: .continuous).fill(SwiftTheme.surface))
+            .overlay(RoundedRectangle(cornerRadius: UITheme.Radius.keycapInner, style: .continuous).stroke(SwiftTheme.hairlineBorder, lineWidth: 1))
             .help(cell?.label ?? unbound)
 
         case .statusCluster(let profileName, _):
@@ -638,18 +638,18 @@ public struct PopoverMiniCheatSheetView: View {
                 HStack(spacing: 3.5) {
                     ForEach(0..<3, id: \.self) { _ in
                         Circle()
-                            .fill(UITheme.textPrimary)
+                            .fill(SwiftTheme.textPrimary)
                             .frame(width: 4, height: 4)
                     }
                     Spacer(minLength: 2)
                     Text("4×4")
                         .font(.system(size: 8.5, weight: .medium, design: .monospaced))
-                        .foregroundStyle(UITheme.textMuted)
+                        .foregroundStyle(SwiftTheme.textMuted)
                 }
                 Spacer(minLength: 0)
                 Text(DesktopAgent.displayName(profileName, locale: locale))
                     .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(UITheme.textPrimary)
+                    .foregroundStyle(SwiftTheme.textPrimary)
                     .lineLimit(2)
                     .minimumScaleFactor(0.82)
                     .fixedSize(horizontal: false, vertical: true)
@@ -657,8 +657,8 @@ public struct PopoverMiniCheatSheetView: View {
             .padding(.horizontal, 6)
             .padding(.vertical, 5)
             .frame(width: unitWidth, height: unitHeight, alignment: .topLeading)
-            .background(RoundedRectangle(cornerRadius: UITheme.Radius.keycapInner, style: .continuous).fill(UITheme.mutedSurface.opacity(0.65)))
-            .overlay(RoundedRectangle(cornerRadius: UITheme.Radius.keycapInner, style: .continuous).stroke(UITheme.hairlineBorder, lineWidth: 1))
+            .background(RoundedRectangle(cornerRadius: UITheme.Radius.keycapInner, style: .continuous).fill(SwiftTheme.mutedSurface.opacity(0.65)))
+            .overlay(RoundedRectangle(cornerRadius: UITheme.Radius.keycapInner, style: .continuous).stroke(SwiftTheme.hairlineBorder, lineWidth: 1))
         }
     }
 
@@ -668,10 +668,10 @@ public struct PopoverMiniCheatSheetView: View {
         return HStack(spacing: 2.5) {
             Text(prefix)
                 .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
-                .foregroundStyle(UITheme.textMuted)
+                .foregroundStyle(SwiftTheme.textMuted)
             Text(text)
                 .font(.system(size: 9, weight: .medium))
-                .foregroundStyle(isAvailable ? UITheme.textPrimary : UITheme.textMuted)
+                .foregroundStyle(isAvailable ? SwiftTheme.textPrimary : SwiftTheme.textMuted)
                 .lineLimit(1)
                 .minimumScaleFactor(0.75)
             Spacer(minLength: 0)
@@ -685,10 +685,10 @@ public struct PopoverMiniCheatSheetView: View {
         return HStack(alignment: .top, spacing: 1.5) {
             Text(arrow)
                 .font(.system(size: 8, weight: .semibold, design: .monospaced))
-                .foregroundStyle(UITheme.textMuted)
+                .foregroundStyle(SwiftTheme.textMuted)
             Text(text)
                 .font(.system(size: 8, weight: .medium))
-                .foregroundStyle(isAvailable ? UITheme.textPrimary : UITheme.textMuted)
+                .foregroundStyle(isAvailable ? SwiftTheme.textPrimary : SwiftTheme.textMuted)
                 .lineLimit(2)
                 .lineSpacing(-1)
                 .minimumScaleFactor(0.75)
@@ -698,7 +698,7 @@ public struct PopoverMiniCheatSheetView: View {
         .padding(.horizontal, 2)
         .padding(.vertical, 1.5)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .background(RoundedRectangle(cornerRadius: 4, style: .continuous).fill(UITheme.subtleSurface.opacity(0.7)))
+        .background(RoundedRectangle(cornerRadius: 4, style: .continuous).fill(SwiftTheme.subtleSurface.opacity(0.7)))
         .help(cell?.label ?? L10n.tr("未绑定", locale))
     }
 }
@@ -710,22 +710,22 @@ struct HardwarePowerStatusCapsule: View {
         HStack(spacing: 6) {
             if badge.isCharging == true || badge.usbHostHold {
                 Circle()
-                    .fill(UITheme.statusSuccess)
+                    .fill(SwiftTheme.statusSuccess)
                     .frame(width: 6, height: 6)
             } else {
                 Image(systemName: badge.linePowered ? "cable.connector" : "battery.75")
                     .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(UITheme.textSecondary)
+                    .foregroundStyle(SwiftTheme.textSecondary)
             }
             Text(badge.summaryLabel)
-                .font(UITheme.micro)
-                .foregroundStyle(UITheme.textPrimary)
+                .font(SwiftTheme.micro)
+                .foregroundStyle(SwiftTheme.textPrimary)
                 .lineLimit(1)
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 5)
-        .background(Capsule().fill(UITheme.subtleSurface))
-        .overlay(Capsule().stroke(UITheme.hairlineBorder, lineWidth: 1))
+        .background(Capsule().fill(SwiftTheme.subtleSurface))
+        .overlay(Capsule().stroke(SwiftTheme.hairlineBorder, lineWidth: 1))
         .fixedSize()
         .accessibilityElement(children: .combine)
         .accessibilityIdentifier(AccessibilityID.headerHardwarePowerCapsule)
@@ -810,19 +810,19 @@ struct SessionTitleRow: View {
         Button(action: onSelect) {
             HStack(alignment: .top, spacing: 12) {
                 Text("\(slotIndex + 1)")
-                    .font(UITheme.bodySemibold)
-                    .foregroundStyle(isSelected ? UITheme.textPrimary : UITheme.textSecondary)
+                    .font(SwiftTheme.bodySemibold)
+                    .foregroundStyle(isSelected ? SwiftTheme.textPrimary : SwiftTheme.textSecondary)
                     .frame(width: 28, height: 28)
-                    .background(UITheme.subtleSurface, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .background(SwiftTheme.subtleSurface, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title)
-                        .font(UITheme.body)
-                        .foregroundStyle(UITheme.textPrimary)
+                        .font(SwiftTheme.body)
+                        .foregroundStyle(SwiftTheme.textPrimary)
                         .fixedSize(horizontal: false, vertical: true)
                     if let detailText {
                         Text(detailText)
-                            .font(UITheme.micro)
-                            .foregroundStyle(UITheme.sessionDetailColor(for: sessionSlot?.kind))
+                            .font(SwiftTheme.micro)
+                            .foregroundStyle(SwiftTheme.sessionDetailColor(for: sessionSlot?.kind))
                             .lineLimit(1)
                             .truncationMode(.tail)
                     }
@@ -830,12 +830,12 @@ struct SessionTitleRow: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.top, 4)
                 SessionKeyStatusView(sessionSlot: sessionSlot, locale: locale)
-                    .font(UITheme.caption)
+                    .font(SwiftTheme.caption)
                     .fixedSize()
                     .padding(.top, 4)
             }
             .padding(12)
-            .background(isSelected ? UITheme.accentSoft : Color.clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .background(isSelected ? SwiftTheme.accentSoft : Color.clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -844,29 +844,9 @@ struct SessionTitleRow: View {
         .accessibilityHint(detailText ?? "")
         .accessibilityIdentifier(AccessibilityID.sessionsRow(slotIndex))
         .accessibilityLabel(locale == .en
-            ? "Session \(slotIndex + 1), \(title), \(SessionKeyStatusView.label(for: sessionSlot, locale: locale))"
-            : "会话 \(slotIndex + 1)，\(title)，\(SessionKeyStatusView.label(for: sessionSlot, locale: locale))")
+            ? "Session \(slotIndex + 1), \(title), \(SessionKeycapContent.label(for: sessionSlot, locale: locale))"
+            : "会话 \(slotIndex + 1)，\(title)，\(SessionKeycapContent.label(for: sessionSlot, locale: locale))")
         .accessibilityAddTraits(isSelected ? .isSelected : [])
-    }
-}
-
-struct SessionKeycapContent: View {
-    let slotIndex: Int
-    let sessionSlot: SessionSlotModel?
-    let showLabels: Bool
-    var locale: ResolvedLocale = .zhHans
-
-    var body: some View {
-        VStack(spacing: 6) {
-            Text("\(slotIndex + 1)")
-                .font(UITheme.heading)
-                .foregroundStyle(UITheme.textPrimary)
-            if showLabels {
-                SessionKeyStatusView(sessionSlot: sessionSlot, locale: locale)
-                    .font(UITheme.caption)
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 
@@ -874,22 +854,9 @@ struct SessionKeyStatusView: View {
     let sessionSlot: SessionSlotModel?
     var locale: ResolvedLocale = .zhHans
 
-    nonisolated static func label(for slot: SessionSlotModel?, locale: ResolvedLocale = .zhHans) -> String {
-        guard let slot else { return L10n.tr("未分配", locale) }
-        if slot.title.isEmpty && !slot.hasAssignedPlace { return L10n.tr("未分配", locale) }
-        switch slot.kind {
-        case "Working": return L10n.tr("进行中", locale)
-        case "BlueDotCompleted": return L10n.tr("已完成", locale)
-        case "NeedsAttention": return L10n.tr("待回应", locale)
-        case "Error": return L10n.tr("执行异常", locale)
-        case "Idle": return L10n.tr("就绪", locale)
-        default: return L10n.tr("状态未知", locale)
-        }
-    }
-
     var body: some View {
-        Text(Self.label(for: sessionSlot, locale: locale))
-            .foregroundStyle(sessionSlot?.isUnreadBlueDot == true ? UITheme.textPrimary : UITheme.textSecondary)
+        Text(SessionKeycapContent.label(for: sessionSlot, locale: locale))
+            .foregroundStyle(sessionSlot?.isUnreadBlueDot == true ? SwiftTheme.textPrimary : SwiftTheme.textSecondary)
     }
 }
 

@@ -187,8 +187,8 @@ public struct FirmwareUpdateSettingsSection: View {
                             disclosure: .firmwareReleaseNotes
                         ) {
                             Text(model.releaseNotes)
-                                .font(UITheme.caption)
-                                .foregroundStyle(UITheme.textSecondary)
+                                .font(SwiftTheme.caption)
+                                .foregroundStyle(SwiftTheme.textSecondary)
                                 .textSelection(.enabled)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .padding(.top, 8)
@@ -507,13 +507,13 @@ private struct V070Badge: View {
     var accentDot = false
     var body: some View {
         HStack(spacing: 5) {
-            if accentDot { Circle().fill(UITheme.statusSuccess).frame(width: 6, height: 6) }
-            Text(text).font(UITheme.monoBadge).foregroundStyle(UITheme.textSecondary).lineLimit(1)
+            if accentDot { Circle().fill(SwiftTheme.statusSuccess).frame(width: 6, height: 6) }
+            Text(text).font(SwiftTheme.monoBadge).foregroundStyle(SwiftTheme.textSecondary).lineLimit(1)
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 4)
-        .background(Capsule().fill(UITheme.subtleSurface))
-        .overlay(Capsule().stroke(UITheme.hairlineBorder, lineWidth: 1))
+        .background(Capsule().fill(SwiftTheme.subtleSurface))
+        .overlay(Capsule().stroke(SwiftTheme.hairlineBorder, lineWidth: 1))
     }
 }
 
@@ -613,7 +613,7 @@ public struct V070HardwareSettingsSection: View {
                     }
                     SettingsRow(tr("状态同步"), subtitle: tr(model.lastError ?? model.statusMessage), showsDivider: hasSerial) {
                         if let err = model.lastError, !err.isEmpty {
-                            Text(tr("异常")).font(UITheme.micro).foregroundStyle(.red)
+                            Text(tr("异常")).font(SwiftTheme.micro).foregroundStyle(.red)
                         } else {
                             V070Badge(text: tr(model.synced ? "已同步" : "待同步"), accentDot: model.synced)
                         }
@@ -632,8 +632,8 @@ public struct V070HardwareSettingsSection: View {
         VStack(alignment: .leading, spacing: 10) {
             SettingsSectionHeader(tr("鼠标速度与摇杆死区"))
             Text(tr("速度参数仅对绑定了硬件鼠标或滚轮的按键层生效；摇杆死区同时影响轮盘菜单离中阈值。"))
-                .font(UITheme.caption)
-                .foregroundStyle(UITheme.textSecondary)
+                .font(SwiftTheme.caption)
+                .foregroundStyle(SwiftTheme.textSecondary)
             SettingsCard {
                 if showJoystickFirmwareModeRow {
                     V070JoystickFirmwareModeRow(
@@ -677,8 +677,8 @@ public struct V070HardwareSettingsSection: View {
                         .disabled(model.busy)
                         .accessibilityIdentifier(AccessibilityID.deviceV070StickSpeedSlider)
                         Text("\(currentStickSpeed)")
-                            .font(UITheme.monoBadge)
-                            .foregroundStyle(UITheme.textSecondary)
+                            .font(SwiftTheme.monoBadge)
+                            .foregroundStyle(SwiftTheme.textSecondary)
                             .frame(width: 42, alignment: .trailing)
                         if currentStickSpeed != model.mouse.stickSpeed {
                             Button(tr("保存速度")) { applyMouseCurveDraft() }
@@ -694,7 +694,7 @@ public struct V070HardwareSettingsSection: View {
                             value: Binding(get: { deadzoneDraft }, set: { deadzoneDraft = (($0 * 100.0).rounded() / 100.0) }),
                             in: 0.02...0.45, step: 0.01, trackWidth: 132, showsPercentage: false
                         ).disabled(model.busy).accessibilityIdentifier(AccessibilityID.deviceV070DeadzoneSlider)
-                        Text(String(format: "%.2f", deadzoneDraft)).font(UITheme.monoBadge).foregroundStyle(UITheme.textSecondary).frame(width: 42, alignment: .trailing)
+                        Text(String(format: "%.2f", deadzoneDraft)).font(SwiftTheme.monoBadge).foregroundStyle(SwiftTheme.textSecondary).frame(width: 42, alignment: .trailing)
                         if abs(deadzoneDraft - model.mouse.deadzone) > 0.001 {
                             Button(tr("保存死区")) { send(.applyJoystickDeadzone(deadzone: deadzoneDraft)) }
                                 .surfaceButton(.secondary)
@@ -709,7 +709,7 @@ public struct V070HardwareSettingsSection: View {
                     disclosure: .deviceV070AdvancedCurves
                 ) {
                     VStack(spacing: 0) {
-                        Rectangle().fill(UITheme.rowDivider).frame(height: 1).padding(.top, 10)
+                        Rectangle().fill(SwiftTheme.rowDivider).frame(height: 1).padding(.top, 10)
                         mouseSliderRow(tr("指针初速"), subtitle: tr("按键鼠标单步位移（推荐 4–32，固件上限 127）"), text: $mouseCurveDraft.moveDelta, defaultRange: 1...32, unit: "px/tick", curve: .moveDelta)
                         mouseSliderRow(tr("指针上限"), subtitle: tr("按键鼠标加速上限（推荐 4–40，固件上限 100）"), text: $mouseCurveDraft.maxSpeed, defaultRange: 1...40, unit: "px/tick", curve: .maxSpeed)
                         mouseSliderRow(tr("滚轮步进"), subtitle: tr("旋钮或按键单步滚动（推荐 1–16，固件上限 127）"), text: $mouseCurveDraft.wheelDelta, defaultRange: 1...16, unit: "x/tick", curve: .wheelDelta)
@@ -828,8 +828,8 @@ public struct V070HardwareSettingsSection: View {
                 .disabled(model.busy)
                 .accessibilityIdentifier(AccessibilityID.deviceV070CurveSlider(curve))
                 Text("\(current) \(unit)")
-                    .font(UITheme.monoBadge)
-                    .foregroundStyle(UITheme.textSecondary)
+                    .font(SwiftTheme.monoBadge)
+                    .foregroundStyle(SwiftTheme.textSecondary)
                     .frame(minWidth: 78, alignment: .trailing)
             }
         }
@@ -947,11 +947,11 @@ struct V070JoystickFirmwareModeRow: View {
                     VStack(alignment: .leading, spacing: 3) {
                         Text(tr("摇杆固件模式"))
                             .font(.system(size: 14, weight: .medium))
-                            .foregroundStyle(UITheme.textPrimary)
+                            .foregroundStyle(SwiftTheme.textPrimary)
                             .fixedSize(horizontal: false, vertical: true)
                         Text(subtitle)
                             .font(.system(size: 13, weight: .regular))
-                            .foregroundStyle(UITheme.textSecondary)
+                            .foregroundStyle(SwiftTheme.textSecondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     Spacer(minLength: 12)
@@ -959,7 +959,7 @@ struct V070JoystickFirmwareModeRow: View {
                 }
                 .padding(.vertical, 12)
                 if showsDivider {
-                    Rectangle().fill(UITheme.rowDivider).frame(height: 1)
+                    Rectangle().fill(SwiftTheme.rowDivider).frame(height: 1)
                 }
             }
         }
@@ -991,7 +991,7 @@ struct InspectorJoystickDeadzoneRow: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            Text(store.tr("摇杆死区")).font(UITheme.micro).foregroundStyle(UITheme.textSecondary)
+            Text(store.tr("摇杆死区")).font(SwiftTheme.micro).foregroundStyle(SwiftTheme.textSecondary)
             Spacer(minLength: 4)
             NeutralTrackSlider(
                 value: Binding(
@@ -1006,8 +1006,8 @@ struct InspectorJoystickDeadzoneRow: View {
             .disabled(hw.busy)
             .accessibilityIdentifier(AccessibilityID.inspectorDeadzoneSlider)
             Text(String(format: "%.2f", deadzoneDraft))
-                .font(UITheme.monoBadge)
-                .foregroundStyle(UITheme.textSecondary)
+                .font(SwiftTheme.monoBadge)
+                .foregroundStyle(SwiftTheme.textSecondary)
                 .frame(minWidth: 32, alignment: .trailing)
             if abs(deadzoneDraft - hw.mouse.deadzone) > 0.001 {
                 Button(store.tr("保存死区")) {
@@ -1036,7 +1036,7 @@ struct InspectorJoystickStickSpeedRow: View {
     var body: some View {
         let bounds = Double(min(1, stickSpeedDraft))...Double(max(40, stickSpeedDraft))
         HStack(spacing: 8) {
-            Text(store.tr("摇杆速度")).font(UITheme.micro).foregroundStyle(UITheme.textSecondary)
+            Text(store.tr("摇杆速度")).font(SwiftTheme.micro).foregroundStyle(SwiftTheme.textSecondary)
             Spacer(minLength: 4)
             NeutralTrackSlider(
                 value: Binding(get: { Double(stickSpeedDraft) }, set: { stickSpeedDraft = Int($0.rounded()) }),
@@ -1044,7 +1044,7 @@ struct InspectorJoystickStickSpeedRow: View {
             )
             .disabled(hw.busy)
             .accessibilityIdentifier(AccessibilityID.inspectorStickSpeedSlider)
-            Text("\(stickSpeedDraft)").font(UITheme.monoBadge).foregroundStyle(UITheme.textSecondary).frame(minWidth: 26, alignment: .trailing)
+            Text("\(stickSpeedDraft)").font(SwiftTheme.monoBadge).foregroundStyle(SwiftTheme.textSecondary).frame(minWidth: 26, alignment: .trailing)
             if stickSpeedDraft != hw.mouse.stickSpeed {
                 Button(store.tr("保存速度")) {
                     guard let moveDelta = UInt16(exactly: hw.mouse.moveDelta),

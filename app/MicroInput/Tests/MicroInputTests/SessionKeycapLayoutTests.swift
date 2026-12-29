@@ -20,7 +20,7 @@ final class SessionKeycapLayoutTests: XCTestCase {
 
     @MainActor
     private func fitted<V: View>(_ content: V, width: CGFloat) -> NSHostingView<some View> {
-        let host = NSHostingView(rootView: content.frame(width: width).background(UITheme.pageBackground))
+        let host = NSHostingView(rootView: content.frame(width: width).background(SwiftTheme.pageBackground))
         host.frame = NSRect(x: 0, y: 0, width: width, height: 1)
         host.layoutSubtreeIfNeeded()
         let height = host.fittingSize.height
@@ -37,21 +37,30 @@ final class SessionKeycapLayoutTests: XCTestCase {
                     let content = SessionKeycapContent(
                         slotIndex: 5, sessionSlot: session(title: title, status: status), showLabels: showLabels
                     )
-                    let host = fitted(content, width: 56)
-                    XCTAssertGreaterThan(host.fittingSize.height, 0)
-                    XCTAssertLessThanOrEqual(host.fittingSize.height, 56, "\(status), labels=\(showLabels): text must fit the 68 pt key minus padding")
+                    XCTAssertGreaterThan(content.fittingSize.height, 0)
+                    XCTAssertLessThanOrEqual(content.fittingSize.height, 56, "\(status), labels=\(showLabels): text must fit the 68 pt key minus padding")
                 }
+            }
+        }
+    }
+
+    func testEnglishSessionStatusesFitWithoutTruncating() {
+        for status in ["running", "unread", "needs_interaction", "error", "idle"] {
+            for title in ["", titles[0]] {
+                let content = SessionKeycapContent(slotIndex: 0, sessionSlot: session(title: title, status: status),
+                                                   showLabels: true, locale: .en)
+                XCTAssertLessThanOrEqual(content.fittingSize.width, 62, content.status)
             }
         }
     }
 
     func testStatusLabelsUseProjectedSessionStates() {
         for (status, expected) in [("running", "进行中"), ("unread", "已完成"), ("needs_interaction", "待回应"), ("error", "执行异常"), ("idle", "就绪")] {
-            XCTAssertEqual(SessionKeyStatusView.label(for: session(title: titles[0], status: status)), expected)
+            XCTAssertEqual(SessionKeycapContent.label(for: session(title: titles[0], status: status)), expected)
         }
-        XCTAssertEqual(SessionKeyStatusView.label(for: session(title: titles[0], status: "unread", kind: "Idle")), "就绪")
-        XCTAssertEqual(SessionKeyStatusView.label(for: nil), "未分配")
-        XCTAssertEqual(SessionKeyStatusView.label(for: session(title: "", status: "idle")), "未分配")
+        XCTAssertEqual(SessionKeycapContent.label(for: session(title: titles[0], status: "unread", kind: "Idle")), "就绪")
+        XCTAssertEqual(SessionKeycapContent.label(for: nil), "未分配")
+        XCTAssertEqual(SessionKeycapContent.label(for: session(title: "", status: "idle")), "未分配")
     }
 
     @MainActor
@@ -63,7 +72,7 @@ final class SessionKeycapLayoutTests: XCTestCase {
         XCTAssertEqual(slots.count, 6)
         for slot in slots {
             XCTAssertTrue(slot.title.isEmpty)
-            XCTAssertEqual(SessionKeyStatusView.label(for: slot), "未分配")
+            XCTAssertEqual(SessionKeycapContent.label(for: slot), "未分配")
         }
     }
 
