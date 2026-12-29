@@ -42,7 +42,7 @@ async fn open_vendor_session(
     Some(session)
 }
 
-pub(super) const THSTATUS_RETRY_BACKOFF: Duration = Duration::from_secs(2);
+const THSTATUS_RETRY_BACKOFF: Duration = Duration::from_secs(2);
 
 struct ThstatusSync<'a> {
     sync_state: &'a Mutex<WireSyncState>,
@@ -334,7 +334,7 @@ impl Drop for VendorBridgePreviewLease {
 pub(crate) struct BridgeObserver {
     progress: mi_test_support::Progress,
     notifications: Arc<AtomicU64>,
-    idle: Arc<AtomicBool>,
+    idle_seq: Arc<AtomicU64>,
 }
 #[cfg(test)]
 impl BridgeObserver {
@@ -349,6 +349,8 @@ impl BridgeObserver {
 pub(crate) struct VendorBridge {
     #[cfg(test)]
     pub(crate) observer: BridgeObserver,
+    #[cfg(test)]
+    idle_probe_tx: tokio::sync::watch::Sender<u64>,
     led_tx: tokio::sync::watch::Sender<Option<(String, Vec<OaiKeyStatusEntry>)>>,
     stop_tx: tokio::sync::watch::Sender<bool>,
     pub(super) connected: Arc<AtomicBool>,
@@ -381,10 +383,13 @@ pub(super) struct VendorBridgeSpawnConfig {
 impl VendorBridge {
     #[cfg(test)]
     pub(crate) fn wait_for_idle(&self) {
-        self.observer.idle.store(false, Ordering::Release);
-        self.preview_lease_tx.send_modify(|_| {});
+        let mut target = 0;
+        self.idle_probe_tx.send_modify(|seq| {
+            *seq += 1;
+            target = *seq;
+        });
         self.observer
-            .until(|| self.observer.idle.load(Ordering::Acquire));
+            .until(|| self.observer.idle_seq.load(Ordering::Acquire) >= target);
     }
 
     pub(super) fn vendor_session_id(&self) -> Option<u64> {
@@ -502,6 +507,8 @@ impl VendorBridge {
             retry_not_before: Arc::new(Mutex::new(None)),
             #[cfg(test)]
             observer: Default::default(),
+            #[cfg(test)]
+            idle_probe_tx: tokio::sync::watch::channel(0).0,
             active_session: Arc::new(Mutex::new(initial_session)),
             retired_session: Mutex::new(None),
             observed_layer,
@@ -701,6 +708,8 @@ impl VendorBridge {
         let v070_cmd_tx_slot = Arc::clone(&self.v070_cmd_tx);
         #[cfg(test)]
         let observer = self.observer.clone();
+        #[cfg(test)]
+        let mut idle_probe_rx = self.idle_probe_tx.subscribe();
         self.task = Some(runtime.spawn(async move {
             let thstatus_sync = ThstatusSync {
                 sync_state: &sync_state,
@@ -715,6 +724,32 @@ impl VendorBridge {
             let mut last_v070_snapshot_session: Option<u64> = None;
             let mut pending_v070_cmd: Option<crate::runtime::device::V070BridgeCommand> =
                 None;
+            #[cfg(test)]
+            let mut acknowledged_idle_seq = 0;
+            // tokio::select! does not accept cfg on individual branches.
+            macro_rules! select_bridge {
+                ($($branches:tt)*) => {{
+                    #[cfg(not(test))]
+                    tokio::select! { biased; $($branches)* }
+                    #[cfg(test)]
+                    {
+                        let before = *idle_probe_rx.borrow();
+                        tokio::select! {
+                            biased;
+                            $($branches)*
+                            _ = idle_probe_rx.changed() => {
+                                let target = *idle_probe_rx.borrow_and_update();
+                                if target == before {
+                                    acknowledged_idle_seq = target;
+                                } else {
+                                    // The probe arrived mid-poll. Give all higher priorities a full pass.
+                                    idle_probe_rx.mark_changed();
+                                }
+                            }
+                        }
+                    }
+                }};
+            }
             while !*stop_rx.borrow() {
                 if current_session.is_none() {
                     pressed_mask = 0;
@@ -914,11 +949,10 @@ impl VendorBridge {
                     }
                     #[cfg(test)]
                     {
-                        observer.idle.store(true, Ordering::Release);
+                        observer.idle_seq.store(acknowledged_idle_seq, Ordering::Release);
                         observer.progress.signal();
                     }
-                    tokio::select! {
-                        biased;
+                    select_bridge! {
                         _ = stop_rx.changed() => break,
                         _ = session.wait_disconnected() => {
                             session_ok = false;

@@ -176,6 +176,8 @@ pub(super) fn execute_clicks(
                 receiver.invalidate("会话导航积压，输入已暂停");
                 return;
             }
+            #[cfg(test)]
+            let _ = dispatch.sent.send(());
             continue;
         }
         let receipt = execute(
@@ -696,6 +698,8 @@ pub(super) fn execute_clicks_with_encoder_picker_wait(
                 receiver.invalidate("会话导航积压，输入已暂停");
                 return;
             }
+            #[cfg(test)]
+            let _ = dispatch.sent.send(());
             continue;
         }
         let (receipt, _) = picker.run_slot(

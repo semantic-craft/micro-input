@@ -23,6 +23,7 @@ thiserror.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+mi-transport = { path = "../mi-transport", features = ["test-util"] }
 mi-test-support = { path = "../mi-test-support" }
 mi-macos = { path = "../mi-macos", features = ["test-util"] }
 tempfile = "3"

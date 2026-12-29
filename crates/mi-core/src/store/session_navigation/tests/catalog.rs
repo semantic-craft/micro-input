@@ -526,7 +526,7 @@ fn six_layer_receiver_and_workbench_resolve_the_same_dynamic_target() {
         .unwrap()
         .send_to(&payload, receiver.path())
         .unwrap();
-    receive_intent(&mut store);
+    wait_for_intent(&store);
     store.poll_session_navigation();
     assert!(store.session_navigation.pending.is_some());
     let (physical, reply) = rx.recv().unwrap();

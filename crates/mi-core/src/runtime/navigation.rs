@@ -131,6 +131,8 @@ impl Default for SlotRevision {
 pub(crate) struct NavigationDispatch {
     pub slots: Arc<Mutex<SlotRevision>>,
     pub tx: mpsc::SyncSender<PhysicalNavigationIntent>,
+    #[cfg(test)]
+    pub sent: mpsc::Sender<()>,
 }
 pub(crate) struct PhysicalNavigationIntent {
     pub command: NavigationCommand,

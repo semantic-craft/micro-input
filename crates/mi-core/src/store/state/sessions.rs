@@ -139,6 +139,8 @@ pub(in crate::store) struct SessionNavigation {
     pub unified_slot_table: FourAppSlotTable,
     pub extra_inbox_feeds: BTreeMap<CanonicalAgent, Vec<FourAppLiveCandidate>>,
     pub dispatch: NavigationDispatch,
+    #[cfg(test)]
+    pub(in crate::store) sent_intents: mpsc::Receiver<()>,
     pub(in crate::store) intents: mpsc::Receiver<PhysicalNavigationIntent>,
     pub(in crate::store) queued_intents: std::collections::VecDeque<PhysicalNavigationIntent>,
     pub(in crate::store) pending: Option<PendingNavigation>,
@@ -192,6 +194,8 @@ impl SessionNavigation {
 impl Default for SessionNavigation {
     fn default() -> Self {
         let (tx, intents) = mpsc::sync_channel(16);
+        #[cfg(test)]
+        let (sent, sent_intents) = mpsc::channel();
         Self {
             catalog: None,
             antigravity_catalog: None,
@@ -201,7 +205,11 @@ impl Default for SessionNavigation {
             dispatch: NavigationDispatch {
                 slots: Arc::new(Mutex::new(SlotRevision::default())),
                 tx,
+                #[cfg(test)]
+                sent,
             },
+            #[cfg(test)]
+            sent_intents,
             intents,
             queued_intents: std::collections::VecDeque::new(),
             pending: None,

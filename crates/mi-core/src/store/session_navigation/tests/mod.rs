@@ -32,15 +32,13 @@ fn store() -> (tempfile::TempDir, WorkbenchStore) {
     let store = WorkbenchStore::open_isolated(dir.path()).unwrap();
     (dir, store)
 }
-// Observe delivery before mutating a catalog. Leave dispatch and revision checks
-// to the real session-navigation poll, including the queued-intent invalidation path.
-fn receive_intent(store: &mut WorkbenchStore) {
-    let nav = &mut store.session_navigation;
-    let intent = nav
-        .intents
+// Each successful send leaves one signal. Only the store drains the intent channel.
+fn wait_for_intent(store: &WorkbenchStore) {
+    store
+        .session_navigation
+        .sent_intents
         .recv_timeout(Duration::from_secs(2))
         .expect("physical navigation intent");
-    nav.queued_intents.push_back(intent);
 }
 
 fn worker(

@@ -85,8 +85,13 @@ fn native_codex_all_controls_dispatch_compiled_actions_and_pause_without_events(
                 None,
                 || {
                     if received == 20 {
-                        stop.store(true, Ordering::Release);
-                        return Ok(None);
+                        receiver.sync_worker();
+                        let next = receiver.next();
+                        if matches!(next, Ok(None)) {
+                            stop.store(true, Ordering::Release);
+                            return next;
+                        }
+                        panic!("unexpected event or error after 20 controls: {next:?}");
                     }
                     let next = receiver.next_timeout(Duration::from_secs(1));
                     assert!(

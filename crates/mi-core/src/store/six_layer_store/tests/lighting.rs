@@ -212,6 +212,7 @@ fn six_layer_disconnected_and_faulty_bridge_report_truthful_unsynced_lighting_un
         .unwrap()
         .attach_test_vendor_session(&store.tokio_runtime, vendor_session.clone());
     let failed_rpc = rpc_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    let failed_at = mi_test_support::Latency::start();
     assert_eq!(failed_rpc["method"], "v.oai.thstatus");
     assert!(!store.lighting_arbiter.hardware_synced);
     store.poll_six_layer_runtime();
@@ -219,17 +220,20 @@ fn six_layer_disconnected_and_faulty_bridge_report_truthful_unsynced_lighting_un
     let gen_after_failure = store.projection_generation();
     for _ in 0..5 {
         store.poll_six_layer_runtime();
-        assert!(rpc_rx.try_recv().is_err());
+        assert!(matches!(
+            rpc_rx.recv_timeout(Duration::from_millis(30)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
     }
     assert_eq!(store.projection_generation(), gen_after_failure);
 
-    store
-        .six_layer_running
-        .as_ref()
-        .unwrap()
-        .advance_lighting_retry();
-    wait_lighting_synced(&mut store, true);
+    wait_lighting_synced_after_backoff(&mut store);
     let synced_rpc = rpc_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    let elapsed = failed_at.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(1500),
+        "early lighting retry after {elapsed:?}"
+    );
     assert_eq!(synced_rpc["method"], "v.oai.thstatus");
     assert_eq!(synced_rpc["params"][0]["c"], 0);
     assert_eq!(synced_rpc["params"][6]["c"], 0x00FF66);

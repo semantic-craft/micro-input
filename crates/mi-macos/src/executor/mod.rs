@@ -195,6 +195,10 @@ pub struct LiveHostActionExecutor<
     #[cfg(target_os = "macos")]
     rex_controls: Mutex<crate::rex::RexControls>,
     execution_lock: Mutex<()>,
+    #[cfg(test)]
+    lock_contentions: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    lock_progress: mi_test_support::Progress,
     lease: Mutex<HostLease>,
     mouse_speed_tier: AtomicU8,
     shell_command_timeout: Duration,
@@ -231,6 +235,10 @@ impl<D: HostOsDriver, P: ManagedAxProvider + 'static> LiveHostActionExecutor<D, 
             #[cfg(target_os = "macos")]
             rex_controls: Mutex::default(),
             execution_lock: Mutex::new(()),
+            #[cfg(test)]
+            lock_contentions: Default::default(),
+            #[cfg(test)]
+            lock_progress: Default::default(),
             lease: Mutex::default(),
             mouse_speed_tier: AtomicU8::new(1),
             shell_command_timeout: DEFAULT_SHELL_COMMAND_TIMEOUT,
@@ -866,12 +874,25 @@ impl<D: HostOsDriver, P: ManagedAxProvider + 'static> LiveHostActionExecutor<D, 
         self.execute_when(profile_id, binding_id, action, || true)
     }
 
+    fn lock_execution(&self) -> std::sync::MutexGuard<'_, ()> {
+        #[cfg(test)]
+        match self.execution_lock.try_lock() {
+            Ok(guard) => return guard,
+            Err(std::sync::TryLockError::WouldBlock) => {
+                self.lock_contentions.fetch_add(1, Ordering::Release);
+                self.lock_progress.signal();
+            }
+            Err(std::sync::TryLockError::Poisoned(err)) => panic!("{err}"),
+        }
+        self.execution_lock.lock().unwrap()
+    }
+
     pub fn with_serialized_host_effect<T>(
         &self,
         admitted: impl FnOnce() -> bool,
         effect: impl FnOnce(&D) -> Result<T, String>,
     ) -> Result<T, String> {
-        let _execution = self.execution_lock.lock().unwrap();
+        let _execution = self.lock_execution();
         if !admitted() {
             return Err("blocked:session_navigation_retired".to_string());
         }
@@ -908,7 +929,7 @@ impl<D: HostOsDriver, P: ManagedAxProvider + 'static> LiveHostActionExecutor<D, 
         generation: Option<&str>,
         admitted: impl Fn() -> bool,
     ) -> HostActionReceipt {
-        let execution = self.execution_lock.lock().unwrap();
+        let execution = self.lock_execution();
         let desc = describe_resolved_action(action);
         let make_receipt = |outcome: &str, detail: String| HostActionReceipt {
             action_type: desc.action_type.clone(),

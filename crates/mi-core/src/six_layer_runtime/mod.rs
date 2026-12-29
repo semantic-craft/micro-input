@@ -664,20 +664,6 @@ impl RunningSixLayer {
         self.vendor_bridge.wait_for_idle();
     }
 
-    #[cfg(test)]
-    pub(crate) fn advance_lighting_retry(&self) {
-        self.vendor_bridge.observer.until(|| {
-            self.vendor_bridge
-                .retry_not_before
-                .lock()
-                .unwrap()
-                .is_some()
-        });
-        let mut deadline = self.vendor_bridge.retry_not_before.lock().unwrap();
-        let at = deadline.as_mut().unwrap();
-        *at -= vendor_bridge::THSTATUS_RETRY_BACKOFF;
-    }
-
     pub fn attach_test_vendor_session(
         &mut self,
         runtime: &tokio::runtime::Runtime,

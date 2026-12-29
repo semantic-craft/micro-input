@@ -88,9 +88,8 @@ fn with_serialized_host_effect_enforces_lock_admission_and_unconfirmed_apple_fn_
         .unwrap();
 
     let exec_fg = Arc::clone(&executor);
-    let (ready, wait) = std::sync::mpsc::sync_channel(0);
+    let before = executor.lock_contentions.load(Ordering::Acquire);
     let fg = std::thread::spawn(move || {
-        ready.send(()).unwrap();
         exec_fg.execute(
             "prof",
             "AG01",
@@ -99,7 +98,9 @@ fn with_serialized_host_effect_enforces_lock_admission_and_unconfirmed_apple_fn_
             },
         )
     });
-    wait.recv().unwrap();
+    executor.lock_progress.until(Duration::from_secs(1), || {
+        executor.lock_contentions.load(Ordering::Acquire) > before
+    });
     assert!(!fg.is_finished());
     release_tx.send(()).unwrap();
     bg.join().unwrap();

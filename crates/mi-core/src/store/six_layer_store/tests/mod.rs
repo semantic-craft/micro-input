@@ -315,6 +315,22 @@ fn wait_lighting_synced(store: &mut WorkbenchStore, expected: bool) {
     assert_eq!(store.lighting_arbiter.hardware_synced, expected);
 }
 
+fn wait_lighting_synced_after_backoff(store: &mut WorkbenchStore) {
+    // Expiring the retry deadline does not wake the bridge. Drive the store until it retries.
+    let started = mi_test_support::Latency::start();
+    loop {
+        store.poll_six_layer_runtime();
+        if store.lighting_arbiter.hardware_synced {
+            return;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "lighting did not recover"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 mod lighting;
 use crate::six_layer_runtime::{test_b64_decode, test_b64_encode};
 

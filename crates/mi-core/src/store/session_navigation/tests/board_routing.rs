@@ -129,7 +129,7 @@ fn dual_source_six_layer_coexistence_lights_codex_and_antigravity_keeps_dsh_dark
 
         let rx_codex = worker(&mut store);
         assert!(receiver.push_layer1_vendor_activation(0));
-        receive_intent(&mut store);
+        wait_for_intent(&store);
         let mut ag_rows_extra = ag_rows;
         ag_rows_extra.push(FourAppLiveCandidate {
             place: NavigationPlace::antigravity("ag-attn-new", "/work"),
@@ -163,7 +163,7 @@ fn dual_source_six_layer_coexistence_lights_codex_and_antigravity_keeps_dsh_dark
             .unwrap()
             .send_to(&payload, receiver.path())
             .unwrap();
-        receive_intent(&mut store);
+        wait_for_intent(&store);
         let codex_cat_updated = codex_observations_to_catalog(
             dir.path().join("codex-home"),
             &[codex_obs(
@@ -369,7 +369,7 @@ fn source_exit_clears_stale_attention_leds_while_repeated_none_polls_do_not_chur
             .unwrap()
             .send_to(&back_payload, receiver.path())
             .unwrap();
-        receive_intent(&mut store);
+        wait_for_intent(&store);
         assert!(first_verified.load(Ordering::Acquire));
 
         store.update_navigation_catalog_for_source(LiveSessionSource::Antigravity, None);
@@ -522,7 +522,7 @@ fn reassigned_board_layer_aligns_source_cross_layer_back_ignores_slot_churn_and_
             .unwrap()
             .send_to(&payload_l2_slot0, receiver.path())
             .unwrap();
-        receive_intent(&mut store);
+        wait_for_intent(&store);
         store.poll_session_navigation();
         assert!(store.session_navigation.pending.is_some());
         let (jumped_codex, reply1) = rx1.recv_timeout(Duration::from_secs(1)).unwrap();
@@ -544,7 +544,7 @@ fn reassigned_board_layer_aligns_source_cross_layer_back_ignores_slot_churn_and_
             .unwrap()
             .send_to(&payload_l2_back, receiver.path())
             .unwrap();
-        receive_intent(&mut store);
+        wait_for_intent(&store);
         store.update_navigation_catalog_for_source(
             LiveSessionSource::Antigravity,
             Some(catalog(

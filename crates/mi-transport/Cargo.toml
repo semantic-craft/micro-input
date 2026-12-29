@@ -6,6 +6,7 @@ license-file.workspace = true
 repository.workspace = true
 description.workspace = true
 [features]
+test-util = []
 synthetic-backend = ["dep:base64", "dep:sha1"]
 [dependencies]
 sha1 = { version = "0.10.6", optional = true }

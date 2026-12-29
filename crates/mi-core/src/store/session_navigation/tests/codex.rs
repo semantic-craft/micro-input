@@ -471,7 +471,7 @@ fn native_codex_top_six_receiver_controls_navigate_our_catalog_with_native_ident
                 .unwrap()
                 .send_to(&payload, receiver.path())
                 .unwrap();
-            receive_intent(&mut store);
+            wait_for_intent(&store);
             store.poll_session_navigation();
             assert!(store.session_navigation.pending.is_some());
             let pending = store.session_navigation.pending.as_ref().unwrap();
