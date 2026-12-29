@@ -395,6 +395,11 @@ public struct V070HardwareSliceModel: Equatable, Decodable {
     public var deviceName = V070DeviceNameModel()
     public var saRgb = V070SaRgbModel()
 
+    func sharesDrafts(with other: Self) -> Bool {
+        preferredDeviceSerial == other.preferredDeviceSerial && connectedSelector == other.connectedSelector
+            && supported == other.supported
+    }
+
     private enum CodingKeys: String, CodingKey {
         case supported, busy, synced, activeProfile = "active_profile", activeLayer = "active_layer"
         case activeJoystickMode = "active_joystick_mode", batteryPercent = "battery_percent"
@@ -559,11 +564,14 @@ final class HardwareForm {
     func sync(_ next: V070HardwareSliceModel) -> Bool {
         let previous = model
         model = next
-        let reset = next.preferredDeviceSerial != previous.preferredDeviceSerial
-            || next.connectedSelector != previous.connectedSelector
-            || next.supported != previous.supported
-        if reset || (next.deviceName.name != previous.deviceName.name && nameField?.currentEditor() == nil) {
+        let reset = !next.sharesDrafts(with: previous)
+        let editor = nameField?.currentEditor() as? NSTextView
+        let editingDraft = editor != nil && deviceNameDraft != previous.deviceName.name
+        if reset || (next.deviceName.name != previous.deviceName.name && !editingDraft) {
             deviceNameDraft = next.deviceName.name
+            if !reset, let editor, !editor.hasMarkedText() {
+                editor.string = deviceNameDraft
+            }
         }
         if reset || next.mouse.deadzone != previous.mouse.deadzone { deadzoneDraft = next.mouse.deadzone }
         let old = V070MouseDraft(from: previous.mouse)
@@ -587,6 +595,7 @@ final class HardwareForm {
         }
         // Keep the field editor (including marked text), but gate commands immediately.
         renameButton?.isEnabled = canApplyDeviceName
+        renameButton?.toolTip = deviceNameSubtitle
         refreshButton?.isEnabled = model.supported && !model.busy
         nameField.pendingRefresh = { [weak self, weak overview, weak nameField] in
             guard let self, let overview, let nameField, self.nameField === nameField else { return }

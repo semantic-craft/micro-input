@@ -8,9 +8,7 @@ final class CreatorMicroInlineInspectorView: FormStack {
         super.init([], spacing: 14, inset: 16)
         identified(AccessibilityID.inspectorRoot)
         fill = UITheme.surface
-        let inspector = InspectorControls(
-            store: store, agentKind: agentKind, openAdvanced: onOpenAdvancedHardwareSettings,
-            hardware: HardwareForm(model: store.v070Hardware, locale: store.locale) { store.send(.v070Hardware($0)) })
+        let inspector = InspectorControls(store: store, agentKind: agentKind, openAdvanced: onOpenAdvancedHardwareSettings)
         addSubview(LiveSection { inspector.heading() })
         let scroll = FormScrollView(LiveSection { inspector.controls() })
         scroll.viewportHeight = 350
@@ -24,11 +22,31 @@ final class CreatorMicroInlineInspectorView: FormStack {
 }
 
 @MainActor
+private final class InspectorHardware {
+    private var hardwareForm: HardwareForm?
+
+    func form(for store: CoreStore) -> HardwareForm {
+        let model = store.v070Hardware
+        if let hardwareForm, hardwareForm.model.sharesDrafts(with: model) {
+            hardwareForm.sync(model)
+            return hardwareForm
+        }
+        let form = HardwareForm(model: model, locale: store.locale) { command in
+            // A save can arrive before the queued observation refresh replaces the old controls.
+            guard model.sharesDrafts(with: store.v070Hardware) else { return }
+            store.send(.v070Hardware(command))
+        }
+        hardwareForm = form
+        return form
+    }
+}
+
+@MainActor
 private struct InspectorControls {
     let store: CoreStore
     let agentKind: AgentProfileKind
     let openAdvanced: (() -> Void)?
-    let hardware: HardwareForm
+    private let inspectorHardware = InspectorHardware()
 
     private func titleForSlot(slot: Int, isSplit: Bool, insp: InspectorSliceModel, locale: ResolvedLocale) -> String {
         L10n.inspectorSlotTitle(
@@ -119,7 +137,8 @@ private struct InspectorControls {
             } else if (13...15).contains(slot) || insp.selectedSurface.hasPrefix("Encoder") {
                 encoder(insp)
             } else if joystick {
-                joystickControls(insp)
+                // Search editing may defer the surrounding section, never the device controls.
+                LiveSection { joystickControls(insp) }
             }
             if let edit = insp.editableInspector {
                 if task {
@@ -187,10 +206,10 @@ private struct InspectorControls {
         let modeSummary = insp.editableInspector?.joystickModeSummary ?? ""
         let mouseSupported = insp.editableInspector?.v070HardwareMouseSupported ?? true
         let isUnsupportedHardwareMode = !mouseSupported && (currentMode == "mouse" || currentMode == "scroll")
-        let hw = store.v070Hardware
+        let hardware = inspectorHardware.form(for: store)
+        let hw = hardware.model
         let unified = store.sidebar.unifiedProfileMode
         let showScrollUnavailableNotice = unified && currentMode == "scroll" && !store.sidebar.scrollChannelAvailable
-        hardware.sync(hw)
         let modes = choice(
             [
                 ("logical_sectors", unified ? "四向快捷动作" : "宿主逻辑扇区"), ("mouse", unified ? "硬件鼠标指针" : "硬件 MOUSE"),

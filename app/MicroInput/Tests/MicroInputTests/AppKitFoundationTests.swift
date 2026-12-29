@@ -94,6 +94,53 @@ final class AppKitFoundationTests: XCTestCase {
     }
 
     @MainActor
+    func testInspectorSwitchResetsDeadzoneWhileActionSearchIsFocused() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = CoreStore(isolatedDirectory: directory.path)
+        var payload = WorkbenchSlicesPayload()
+        payload.header.candidateDevices = [.init(path: "A", product: "Pad", isConnected: true)]
+        payload.inspector.selectedSurface = "Joystick"
+        payload.inspector.selectedLogicalSlot = 16
+        payload.inspector.editableInspector?.joystickMode = "logical_sectors"
+        payload.inspector.editableInspector?.actionSearchQuery = "Copy"
+        payload.v070Hardware.supported = true
+        payload.v070Hardware.mouse.deadzone = 0.15
+        store.commitDomainSlices(from: payload)
+        let inspector = CreatorMicroInlineInspectorView(
+            store: store, agentKind: .codex, onOpenFullActionLibrary: {}, onOpenMacroLibrary: {})
+        let (window, _, _) = makeAccessibilityWindow(inspector, width: 720, height: 720)
+        defer { window.orderOut(nil) }
+        let sliderID = AccessibilityID.inspectorDeadzoneSlider
+        let saveID = AccessibilityID.inspectorDeadzoneSave
+        adjust(try XCTUnwrap(find(sliderID, in: inspector) as? NSSlider), to: 0.32)
+        let save = try XCTUnwrap(inspector.button(withID: saveID) as? ActionButton)
+        XCTAssertTrue(save.isEnabled)
+        let search = try XCTUnwrap(find(AccessibilityID.inspectorActionSearch, in: inspector) as? InputField)
+        search.scrollToVisible(search.bounds)
+        XCTAssertTrue(window.makeFirstResponder(search))
+        let editor = try XCTUnwrap(search.currentEditor() as? NSTextView)
+        let selection = NSRange(location: 1, length: 2)
+        editor.setSelectedRange(selection)
+
+        // Only the connected device changes. Both devices report the same settings.
+        payload.header.candidateDevices = [.init(path: "B", product: "Pad", isConnected: true)]
+        store.commitDomainSlices(from: payload)
+        // Exercise the old action both before and after the queued UI refresh.
+        save.perform()
+        XCTAssertEqual(store.v070Hardware.connectedSelector, "B")
+        await drainProjection()
+        XCTAssertTrue(search.currentEditor() === editor)
+        XCTAssertEqual(editor.string, "Copy")
+        XCTAssertEqual(editor.selectedRange(), selection)
+        XCTAssertEqual((find(sliderID, in: inspector) as? NSSlider)?.doubleValue, 0.15)
+        XCTAssertFalse(try XCTUnwrap(inspector.button(withID: saveID)).isEnabled)
+        try captureLayout(inspector, name: "inspector-switch")
+        save.perform()
+        XCTAssertEqual(store.v070Hardware.connectedSelector, "B")
+    }
+
+    @MainActor
     func testHardwareDraftsSurviveIndependentProjectionChanges() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -448,6 +495,54 @@ extension AppKitFoundationTests {
         adjust(try XCTUnwrap(find(AccessibilityID.deviceV070StickSpeedSlider, in: section) as? NSSlider), to: 32)
         try XCTUnwrap(section.button(withID: AccessibilityID.deviceV070StickSpeedSave)).performClick(nil)
         XCTAssertEqual(submitted, 14)
+    }
+
+    @MainActor
+    func testFocusedDeviceNameFollowsProjectionUnlessEdited() async throws {
+        var model = V070HardwareSliceModel()
+        model.supported = true
+        model.deviceName.name = "Original"
+        var submitted: String?
+        let section = V070HardwareSettingsSection(model: model) {
+            if case .renameDevice(let name) = $0 { submitted = name }
+        }
+        let (window, _, _) = makeAccessibilityWindow(section, width: 800, height: 800)
+        defer { window.orderOut(nil) }
+        let nameID = AccessibilityID.deviceV070NameField
+        let renameID = AccessibilityID.deviceV070Rename
+        let field = try XCTUnwrap(find(nameID, in: section) as? InputField)
+        XCTAssertTrue(window.makeFirstResponder(field))
+        let editor = try XCTUnwrap(field.currentEditor())
+        model.deviceName.name = "Pad"
+        model.deviceName.maxLength = 4
+        section.update(model, showMode: true)
+        XCTAssertTrue(field.currentEditor() === editor)
+        XCTAssertEqual(editor.string, "Pad")
+        XCTAssertTrue(try XCTUnwrap(section.button(withID: renameID)).isEnabled)
+        XCTAssertTrue(window.makeFirstResponder(nil))
+        await drainProjection()
+        let refreshed = try XCTUnwrap(find(nameID, in: section) as? InputField)
+        XCTAssertEqual(refreshed.stringValue, "Pad")
+        try captureLayout(section, name: "name-refresh")
+
+        XCTAssertTrue(window.makeFirstResponder(refreshed))
+        let active = try XCTUnwrap(refreshed.currentEditor() as? NSTextView)
+        active.selectAll(nil)
+        active.insertText("Mine", replacementRange: active.selectedRange())
+        model.deviceName.name = "New"
+        section.update(model, showMode: true)
+        XCTAssertTrue(refreshed.currentEditor() === active)
+        XCTAssertEqual(active.string, "Mine")
+        XCTAssertTrue(window.makeFirstResponder(nil))
+        await drainProjection()
+        XCTAssertEqual((find(nameID, in: section) as? InputField)?.stringValue, "Mine")
+        try XCTUnwrap(section.button(withID: renameID)).performClick(nil)
+        XCTAssertEqual(submitted, "Mine")
+        model.deviceName.name = "Mine"
+        section.update(model, showMode: true)
+        model.deviceName.name = "Next"
+        section.update(model, showMode: true)
+        XCTAssertEqual((find(nameID, in: section) as? InputField)?.stringValue, "Next")
     }
 
     @MainActor
