@@ -87,6 +87,13 @@ class FormStack: NSView {
         arrange(width: width, place: false)
     }
 
+    override func didAddSubview(_ subview: NSView) {
+        super.didAddSubview(subview)
+        // A replacement can have the same measured size as the old content.
+        // In that case the parent won't resize this stack to trigger layout.
+        needsLayout = true
+    }
+
     override func layout() {
         super.layout()
         _ = arrange(width: bounds.width, place: true)
@@ -220,8 +227,10 @@ final class FormScrollView: NSScrollView {
 // the main queue and keep the enclosing scroll view and its position intact.
 final class LiveSection: FormStack {
     private let build: () -> NSView
+    private let defersWhileEditing: Bool
     var onResize: (() -> Void)?
-    init(_ build: @escaping () -> NSView) {
+    init(defersWhileEditing: Bool = true, _ build: @escaping () -> NSView) {
+        self.defersWhileEditing = defersWhileEditing
         self.build = build
         super.init()
         refresh()
@@ -229,7 +238,7 @@ final class LiveSection: FormStack {
     private func refresh() {
         // Observation is one-shot. While AppKit owns the field editor, wait
         // for the edit to finish, then read the latest projection once.
-        if let editor = window?.firstResponder as? NSTextView,
+        if defersWhileEditing, let editor = window?.firstResponder as? NSTextView,
             let owner = editor.delegate as? NSView, let field = owner as? InputField,
             field.currentEditor() === editor, field.isDescendant(of: self) {
             field.pendingRefresh = { [weak self] in self?.refresh() }
@@ -463,6 +472,7 @@ final class DropdownMenuCardView<Value: Hashable>: FormStack {
                 option.title, AccessibilityID.dropdownOption(value: String(describing: option.value), index: index),
                 selected: option.value == selectedValue
             ) { onSelect(option.value) }
+            button.setAccessibilitySelected(button.selected)
             button.plain = true
             button.alignment = .left
             if let subtitle = option.subtitle, !subtitle.isEmpty {

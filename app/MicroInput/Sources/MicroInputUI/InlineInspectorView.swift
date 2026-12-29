@@ -417,11 +417,15 @@ final class ClassicActionLibrarySheet: LibrarySheet {
                     for action in store.inspector.editableInspector?.filteredActions ?? [] {
                         settingsRow(action.name, subtitle: action.category + " · " + action.detail, showsDivider: true)
                         {
-                            ActionButton(store.tr("绑定"), AccessibilityID.modalActionLibraryBind(action.actionId)) {
-                                [weak self] in
+                            let button = ActionButton(
+                                store.tr(action.isCurrentlyBound ? "已绑定" : "绑定"),
+                                AccessibilityID.modalActionLibraryBind(action.actionId)
+                            ) { [weak self] in
                                 store.send(.inspector(.assignCatalogAction(action.actionId)))
                                 self?.dismiss()
                             }
+                            button.plain = action.isCurrentlyBound
+                            return button
                         }
                     }
                 }

@@ -388,6 +388,7 @@ public struct V070HardwareSliceModel: Equatable, Decodable {
     public var autoLayerSyncEnabled = false
     public var sessionSaRgbSyncEnabled = false
     public var preferredDeviceSerial: String?
+    var connectedSelector: String?
     public var mouse = V070MouseConfigModel()
     public var pmConfig = V070PmConfigModel()
     public var pmState = V070PmStateModel()
@@ -485,15 +486,19 @@ final class V070HardwareSettingsSection: FormStack {
 
     func update(_ model: V070HardwareSliceModel, showMode: Bool) {
         let previous = form.model
-        let rebuild = subviews.isEmpty || previous.supported != model.supported
+        let resetDrafts = form.sync(model)
+        let rebuild = subviews.isEmpty || resetDrafts
         let controlsChanged = rebuild || previous.busy != model.busy
-        form.sync(model)
-        if controlsChanged || previous.deviceName != model.deviceName
-            || previous.preferredDeviceSerial != model.preferredDeviceSerial || !model.supported {
+        if rebuild || !model.supported {
             overview.subviews = [form.overview]
-        } else if previous.statusMessage != model.statusMessage || previous.lastError != model.lastError
-            || previous.synced != model.synced {
-            form.refreshStatus()
+        } else {
+            if controlsChanged || previous.deviceName != model.deviceName {
+                form.refreshNameControls(in: overview)
+            }
+            if previous.statusMessage != model.statusMessage || previous.lastError != model.lastError
+                || previous.synced != model.synced {
+                form.refreshStatus()
+            }
         }
         if model.supported {
             if controlsChanged || previous.mouse != model.mouse || self.showMode != showMode
@@ -513,6 +518,9 @@ final class V070HardwareSettingsSection: FormStack {
 final class HardwareForm {
     private(set) var model: V070HardwareSliceModel
     private weak var statusRow: NSView?
+    private weak var nameField: InputField?
+    private weak var renameButton: ActionButton?
+    private weak var refreshButton: ActionButton?
     private var advancedExpanded: Bool
     private var showSpeed: ((Int) -> Void)?
     private var showAdvancedSpeed: ((Int) -> Void)?
@@ -547,21 +555,43 @@ final class HardwareForm {
 
     // Merge device changes against the previous projection, never against
     // unsaved edits. Each curve parameter can change independently.
-    func sync(_ next: V070HardwareSliceModel) {
+    @discardableResult
+    func sync(_ next: V070HardwareSliceModel) -> Bool {
         let previous = model
         model = next
-        if next.deviceName.name != previous.deviceName.name { deviceNameDraft = next.deviceName.name }
-        if next.mouse.deadzone != previous.mouse.deadzone { deadzoneDraft = next.mouse.deadzone }
+        let reset = next.preferredDeviceSerial != previous.preferredDeviceSerial
+            || next.connectedSelector != previous.connectedSelector
+            || next.supported != previous.supported
+        if reset || (next.deviceName.name != previous.deviceName.name && nameField?.currentEditor() == nil) {
+            deviceNameDraft = next.deviceName.name
+        }
+        if reset || next.mouse.deadzone != previous.mouse.deadzone { deadzoneDraft = next.mouse.deadzone }
         let old = V070MouseDraft(from: previous.mouse)
         let new = V070MouseDraft(from: next.mouse)
         for key in [\V070MouseDraft.moveDelta, \.maxSpeed, \.wheelDelta, \.wheelMaxSpeed, \.stickSpeed, \.stickScroll]
-            where old[keyPath: key] != new[keyPath: key] {
+            where reset || old[keyPath: key] != new[keyPath: key] {
             mouseCurveDraft[keyPath: key] = new[keyPath: key]
         }
-        if next.pmConfig.autoSleep != previous.pmConfig.autoSleep { pmAutoSleepDraft = next.pmConfig.autoSleep }
-        if next.pmConfig.hostSleep != previous.pmConfig.hostSleep { pmHostSleepDraft = next.pmConfig.hostSleep }
-        if next.pmConfig.sleepAfterMin != previous.pmConfig.sleepAfterMin {
+        if reset || next.pmConfig.autoSleep != previous.pmConfig.autoSleep { pmAutoSleepDraft = next.pmConfig.autoSleep }
+        if reset || next.pmConfig.hostSleep != previous.pmConfig.hostSleep { pmHostSleepDraft = next.pmConfig.hostSleep }
+        if reset || next.pmConfig.sleepAfterMin != previous.pmConfig.sleepAfterMin {
             pmSleepAfterMinDraft = next.pmConfig.sleepAfterMin
+        }
+        return reset
+    }
+
+    func refreshNameControls(in overview: FormStack) {
+        guard let nameField, nameField.currentEditor() != nil else {
+            overview.subviews = [self.overview]
+            return
+        }
+        // Keep the field editor (including marked text), but gate commands immediately.
+        renameButton?.isEnabled = canApplyDeviceName
+        refreshButton?.isEnabled = model.supported && !model.busy
+        nameField.pendingRefresh = { [weak self, weak overview, weak nameField] in
+            guard let self, let overview, let nameField, self.nameField === nameField else { return }
+            self.refreshNameControls(in: overview)
+            overview.invalidateForm()
         }
     }
 
@@ -583,6 +613,7 @@ final class HardwareForm {
         let refresh = ActionButton(
             tr("刷新状态"), AccessibilityID.deviceV070Refresh, enabled: model.supported && !model.busy
         ) { [send] in send(.refresh) }
+        refreshButton = refresh
         return column {
             row([sectionTitle(tr("设备识别与状态同步")), refresh], stretch: 0)
             settingsCard {
@@ -602,6 +633,8 @@ final class HardwareForm {
                             apply.isEnabled = canApplyDeviceName
                             apply.toolTip = deviceNameSubtitle
                         }
+                        nameField = field
+                        renameButton = apply
                         field.isEnabled = !model.busy
                         return row([field, apply])
                     }

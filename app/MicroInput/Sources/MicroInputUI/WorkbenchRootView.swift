@@ -3,6 +3,7 @@ import Observation
 
 public final class WorkbenchRootView: NSView {
     private let store: CoreStore
+    private let workbench: ClassicWorkbenchView
     private var panel: NSPanel?
     private var panelID: String?
     private var overlayView: NSView?
@@ -12,14 +13,15 @@ public final class WorkbenchRootView: NSView {
         launchAtLogin: LaunchAtLoginController? = nil
     ) {
         self.store = store
+        workbench = ClassicWorkbenchView(
+            store: store, navigation: navigation, updater: updater, launchAtLogin: launchAtLogin)
         super.init(frame: NSRect(x: 0, y: 0, width: 1180, height: 740))
-        addSubview(
-            ClassicWorkbenchView(store: store, navigation: navigation, updater: updater, launchAtLogin: launchAtLogin))
+        addSubview(workbench)
         observePresentation()
     }
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError() }
-    public override var fittingSize: NSSize { NSSize(width: 820, height: 640) }
+    public override var fittingSize: NSSize { workbench.fittingSize }
     public override func layout() {
         super.layout()
         for view in subviews { view.frame = bounds }
@@ -287,15 +289,46 @@ final class PopoverMiniCheatSheetView: FormStack {
 
 private final class CheatGrid: NSView {
     private let compact: Bool
-    private let grid: CheatSheetSpatialLayout
-    private let locale: ResolvedLocale
-    private let hardware: Bool
+    private var rows: [[(card: NSView, span: Int, columns: Int)]] = []
+
     init(sheet: CheatSheetModel, locale: ResolvedLocale, compact: Bool) {
         self.compact = compact
-        self.locale = locale
-        grid = CheatSheetSpatialLayout(sheet: sheet)
-        hardware = !["logical_sectors", "source"].contains(sheet.joystickMode)
         super.init(frame: .zero)
+        let hardware = !["logical_sectors", "source"].contains(sheet.joystickMode)
+        func action(_ cell: CheatSheetCellModel?, _ prefix: String, header: String? = nil, name: String? = nil) -> NSView {
+            let bound = cell.flatMap { $0.label.isEmpty ? nil : $0 }
+            let full = bound?.label ?? L10n.tr("未绑定", locale)
+            let display = bound.map { compact ? $0.shortLabel : $0.label } ?? "—"
+            return CheatItem(
+                title: name ?? cell?.controlName ?? prefix, value: full, header: header, text: prefix + display,
+                compact: compact, muted: cell?.available != true)
+        }
+        rows = CheatSheetSpatialLayout(sheet: sheet).rows.map { row in
+            row.map { item in
+                let card = UITheme.card(radius: 8, fill: UITheme.subtleSurface)
+                addSubview(card)
+                var columns = 1
+                switch item {
+                case .key(let cell, let id, let fallback, _):
+                    let name = id + " · " + (cell?.controlName ?? L10n.tr(fallback, locale))
+                    card.addSubview(action(cell, "", header: compact ? id : name, name: name))
+                case .rotaryEncoder(let left, let right, let press):
+                    card.subviews = [action(left, "↺ "), action(right, "↻ "), action(press, "● ")]
+                case .joystick(let north, let west, let south, let east):
+                    if hardware {
+                        card.subviews = [action(north, ""), action(east, "→")]
+                    } else {
+                        columns = 2
+                        card.subviews = [action(north, "↑"), action(west, "←"), action(south, "↓"), action(east, "→")]
+                    }
+                case .statusCluster(let name, let routing):
+                    let profile = DesktopAgent.displayName(name, locale: locale)
+                    card.addSubview(CheatItem(
+                        title: profile, value: routing, text: "● ● ●\n" + profile, compact: compact, muted: true))
+                }
+                return (card, item.spanCols, columns)
+            }
+        }
     }
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError() }
@@ -303,78 +336,76 @@ private final class CheatGrid: NSView {
     override var intrinsicContentSize: NSSize {
         compact ? NSSize(width: 320, height: 226) : NSSize(width: 704, height: 438)
     }
-    override func draw(_ dirtyRect: NSRect) {
+    override func layout() {
+        super.layout()
         let gap: CGFloat = compact ? 5 : 9
         let w = (bounds.width + gap) / 4
         let h = (bounds.height + gap) / 4
-        func tr(_ key: String) -> String { L10n.tr(key, locale) }
-        func label(_ cell: CheatSheetCellModel?) -> String {
-            guard let cell, !cell.label.isEmpty else { return "—" }
-            return compact ? cell.shortLabel : cell.label
-        }
-        for (index, cells) in grid.rows.enumerated() {
+        for (index, row) in rows.enumerated() {
             var x: CGFloat = 0
-            for item in cells {
-                let rect = NSRect(x: x, y: CGFloat(index) * h, width: w * CGFloat(item.spanCols) - gap, height: h - gap)
-                x += w * CGFloat(item.spanCols)
-                UITheme.drawCard(in: rect, radius: 8, fill: UITheme.subtleSurface, border: UITheme.hairlineBorder)
-                func text(_ string: String, _ area: NSRect, muted: Bool = false) {
-                    let style = NSMutableParagraphStyle()
-                    style.alignment = .center
-                    style.lineBreakMode = .byWordWrapping
-                    let attrs: [NSAttributedString.Key: Any] = [
-                        .font: NSFont.systemFont(ofSize: compact ? 10 : (muted ? 12 : 13), weight: .medium),
-                        .foregroundColor: muted ? UITheme.textSecondary : UITheme.textPrimary, .paragraphStyle: style,
-                    ]
-                    let area = area.insetBy(dx: 2, dy: 0)
-                    let size = string.boundingRect(
-                        with: NSSize(width: area.width, height: 1000),
-                        options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: attrs)
-                    let offset = max(0, floor((area.height - size.height) / 2) - 1)
-                    var textRect = area
-                    textRect.origin.y += offset
-                    string.draw(
-                        with: textRect,
-                        options: [.usesLineFragmentOrigin, .usesFontLeading, .truncatesLastVisibleLine],
-                        attributes: attrs)
-                }
-                switch item {
-                case .key(let cell, let id, let name, _):
-                    let head: CGFloat = compact ? 16 : 32
-                    text(
-                        compact ? id : id + " · " + (cell?.controlName ?? tr(name)),
-                        NSRect(x: rect.minX, y: rect.minY, width: rect.width, height: head), muted: true)
-                    text(
-                        label(cell),
-                        NSRect(x: rect.minX, y: rect.minY + head, width: rect.width, height: rect.height - head - 3),
-                        muted: cell?.available != true)
-                case .rotaryEncoder(let left, let right, let press):
-                    for (i, line) in ["↺ " + label(left), "↻ " + label(right), "● " + label(press)].enumerated() {
-                        text(
-                            line,
-                            NSRect(
-                                x: rect.minX, y: rect.minY + CGFloat(i) * rect.height / 3, width: rect.width,
-                                height: rect.height / 3))
-                    }
-                case .joystick(let north, let west, let south, let east):
-                    if hardware {
-                        text(label(north) + "\n" + label(east), rect)
-                    } else {
-                        for (i, line) in ["↑" + label(north), "←" + label(west), "↓" + label(south), "→" + label(east)]
-                            .enumerated()
-                        {
-                            text(
-                                line,
-                                NSRect(
-                                    x: rect.minX + CGFloat(i % 2) * rect.width / 2,
-                                    y: rect.minY + CGFloat(i / 2) * rect.height / 2, width: rect.width / 2,
-                                    height: rect.height / 2))
-                        }
-                    }
-                case .statusCluster(let name, _):
-                    text("● ● ●\n" + DesktopAgent.displayName(name, locale: locale), rect, muted: true)
+            for (card, span, columns) in row {
+                card.frame = NSRect(x: x, y: CGFloat(index) * h, width: w * CGFloat(span) - gap, height: h - gap)
+                x += w * CGFloat(span)
+                let width = card.bounds.width / CGFloat(columns)
+                let height = card.bounds.height / CGFloat(card.subviews.count / columns)
+                for (i, item) in card.subviews.enumerated() {
+                    item.frame = NSRect(
+                        x: CGFloat(i % columns) * width, y: CGFloat(i / columns) * height, width: width, height: height)
                 }
             }
+        }
+    }
+}
+
+// One hit region per binding, even when several bindings share a physical control.
+private final class CheatItem: NSView {
+    private let header: String?
+    private let display: String
+    private let compact: Bool
+    private let muted: Bool
+
+    init(title: String, value: String, header: String? = nil, text: String, compact: Bool, muted: Bool) {
+        self.header = header
+        display = text
+        self.compact = compact
+        self.muted = muted
+        super.init(frame: .zero)
+        toolTip = value
+        setAccessibilityElement(true)
+        setAccessibilityRole(.staticText)
+        setAccessibilityLabel(title)
+        setAccessibilityValue(value)
+    }
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+    override var isFlipped: Bool { true }
+    override func draw(_ dirtyRect: NSRect) {
+        func text(_ string: String, _ area: NSRect, muted: Bool = false) {
+            let style = NSMutableParagraphStyle()
+            style.alignment = .center
+            style.lineBreakMode = .byWordWrapping
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: compact ? 10 : (muted ? 12 : 13), weight: .medium),
+                .foregroundColor: muted ? UITheme.textSecondary : UITheme.textPrimary, .paragraphStyle: style,
+            ]
+            let area = area.insetBy(dx: 2, dy: 0)
+            let size = string.boundingRect(
+                with: NSSize(width: area.width, height: 1000),
+                options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: attrs)
+            let offset = max(0, floor((area.height - size.height) / 2) - 1)
+            var textRect = area
+            textRect.origin.y += offset
+            string.draw(
+                with: textRect,
+                options: [.usesLineFragmentOrigin, .usesFontLeading, .truncatesLastVisibleLine],
+                attributes: attrs)
+        }
+        if let header {
+            let parts = bounds.divided(atDistance: compact ? 16 : 32, from: .minYEdge)
+            text(header, parts.slice, muted: true)
+            text(display, parts.remainder, muted: muted)
+        } else {
+            text(display, bounds, muted: muted)
         }
     }
 }

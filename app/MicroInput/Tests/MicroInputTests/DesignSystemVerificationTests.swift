@@ -140,6 +140,11 @@ final class DesignSystemVerificationTests: XCTestCase {
         XCTAssertGreaterThan(measuredLongSubtitleHeight, 24, "Fixture subtitle must wrap onto multiple lines")
         XCTAssertGreaterThan(twoLineHost.fittingSize.height, measuredLongSubtitleHeight + 160)
 
+        for card in [singleHost, twoLineCard] {
+            let buttons = card.visibleSubviews(ofType: NSButton.self)
+            XCTAssertEqual(buttons.map { $0.isAccessibilitySelected() },
+                           card === singleHost ? [false, true, false, false] : [true, false, false, false])
+        }
         let option = try XCTUnwrap(twoLineCard.button(withID: AccessibilityID.dropdownOption(value: "#14C76B", index: 1)))
         option.performClick(nil)
         XCTAssertEqual(pickedValue, "#14C76B")
@@ -797,11 +802,7 @@ final class DesignSystemVerificationTests: XCTestCase {
                     fixedHeight: height
                 )
                 defer { win.orderOut(nil) }
-                XCTAssertLessThanOrEqual(
-                    host.fittingSize.width,
-                    width + 0.5,
-                    "English workbench destination \(destination) overflowed width \(width)"
-                )
+                try assertWorkbenchLayout(host)
             }
         }
 

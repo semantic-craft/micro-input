@@ -67,6 +67,7 @@ final class AppKitFoundationTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: directory) }
         let store = CoreStore(isolatedDirectory: directory.path)
         var payload = WorkbenchSlicesPayload()
+        payload.header.candidateDevices = [.init(path: "first", product: "Pad", isConnected: true)]
         payload.inspector.selectedSurface = "Joystick"
         payload.inspector.selectedLogicalSlot = 16
         payload.inspector.editableInspector?.joystickMode = "mouse"
@@ -82,6 +83,11 @@ final class AppKitFoundationTests: XCTestCase {
         XCTAssertEqual((find(speedID, in: inspector) as? NSSlider)?.doubleValue, 31)
         XCTAssertTrue(try XCTUnwrap(inspector.button(withID: AccessibilityID.inspectorStickSpeedSave)).isEnabled)
         payload.v070Hardware.mouse.stickSpeed = 22
+        store.commitDomainSlices(from: payload)
+        await drainProjection()
+        XCTAssertEqual((find(speedID, in: inspector) as? NSSlider)?.doubleValue, 22)
+        adjust(try XCTUnwrap(find(speedID, in: inspector) as? NSSlider), to: 34)
+        payload.header.candidateDevices = [.init(path: "other", product: "Pad", isConnected: true)]
         store.commitDomainSlices(from: payload)
         await drainProjection()
         XCTAssertEqual((find(speedID, in: inspector) as? NSSlider)?.doubleValue, 22)
@@ -410,5 +416,147 @@ final class AppKitFoundationTests: XCTestCase {
         let long = try show(String(repeating: "Long warning ", count: 25) + "end")
         XCTAssertGreaterThan(long, short)
         XCTAssertLessThanOrEqual(long, HostCautionHUDLayout.maxCardHeight)
+    }
+}
+
+extension AppKitFoundationTests {
+    @MainActor
+    func testHardwareSwitchResetsDraftsEvenWhenBothDevicesReportIdenticalSettings() throws {
+        var model = V070HardwareSliceModel()
+        model.supported = true
+        model.preferredDeviceSerial = "A"
+        model.deviceName.name = "Pad"
+        model.mouse.preset = "custom"
+        var submitted: UInt16?
+        let section = V070HardwareSettingsSection(model: model) {
+            if case .applyMouseConfig(let delta, _, _, _, _, _) = $0 { submitted = delta }
+        }
+        let deltaID = AccessibilityID.deviceV070CurveSlider(.moveDelta)
+        let zoneID = AccessibilityID.deviceV070DeadzoneSlider
+        let nameID = AccessibilityID.deviceV070NameField
+        adjust(try XCTUnwrap(find(deltaID, in: section) as? NSSlider), to: 27)
+        adjust(try XCTUnwrap(find(zoneID, in: section) as? NSSlider), to: 0.32)
+        let name = try XCTUnwrap(find(nameID, in: section) as? InputField)
+        name.stringValue = "Edited"
+        name.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: name))
+
+        model.preferredDeviceSerial = "B"
+        section.update(model, showMode: true)
+        XCTAssertEqual((find(nameID, in: section) as? InputField)?.stringValue, "Pad")
+        XCTAssertEqual((find(deltaID, in: section) as? NSSlider)?.doubleValue, 14)
+        XCTAssertEqual((find(zoneID, in: section) as? NSSlider)?.doubleValue, 0.15)
+        adjust(try XCTUnwrap(find(AccessibilityID.deviceV070StickSpeedSlider, in: section) as? NSSlider), to: 32)
+        try XCTUnwrap(section.button(withID: AccessibilityID.deviceV070StickSpeedSave)).performClick(nil)
+        XCTAssertEqual(submitted, 14)
+    }
+
+    @MainActor
+    func testHardwareRefreshWhileEditingNameUpdatesPresetAvailability() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = CoreStore(isolatedDirectory: directory.path)
+        var payload = WorkbenchSlicesPayload()
+        payload.v070Hardware.supported = true
+        payload.v070Hardware.deviceName.name = "Pad"
+        store.commitDomainSlices(from: payload)
+        let view = ClassicWorkbenchView(store: store, navigation: .init(destination: .device))
+        let (window, _, _) = makeAccessibilityWindow(view, width: 1180, height: 740)
+        defer { window.orderOut(nil) }
+        let id = AccessibilityID.deviceV070MousePreset("fast")
+        let field = try XCTUnwrap(find(AccessibilityID.deviceV070NameField, in: view) as? InputField)
+        XCTAssertTrue(window.makeFirstResponder(field))
+        let editor = try XCTUnwrap(field.currentEditor() as? NSTextView)
+        editor.selectAll(nil)
+        editor.insertText("Draft", replacementRange: editor.selectedRange())
+        XCTAssertTrue(try XCTUnwrap(view.button(withID: id)).isEnabled)
+        for busy in [true, false] {
+            payload.v070Hardware.busy = busy
+            store.commitDomainSlices(from: payload)
+            await drainProjection()
+            XCTAssertTrue(field.currentEditor() === editor)
+            XCTAssertEqual(editor.string, "Draft")
+            view.layoutSubtreeIfNeeded()
+            let preset = try XCTUnwrap(view.button(withID: id))
+            XCTAssertEqual(preset.isEnabled, !busy)
+            XCTAssertGreaterThanOrEqual(preset.bounds.width, preset.intrinsicContentSize.width)
+            XCTAssertTrue(preset.bounds.intersects(preset.visibleRect))
+            XCTAssertEqual(view.button(withID: AccessibilityID.deviceV070Rename)?.isEnabled, !busy)
+            if busy { try captureLayout(view, name: "busy") }
+        }
+        payload.v070Hardware.supported = false
+        store.commitDomainSlices(from: payload)
+        await drainProjection()
+        XCTAssertNil(view.button(withID: id))
+    }
+
+    @MainActor
+    func testLibraryAndUSBLabelsReflectBindingAndMissingProfile() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = CoreStore(isolatedDirectory: directory.path)
+        var payload = WorkbenchSlicesPayload()
+        payload.inspector.editableInspector?.filteredActions = try JSONDecoder().decode([ActionRowModel].self, from: Data("""
+            [{"action_id":"copy","name":"复制","is_currently_bound":true},{"action_id":"paste","name":"粘贴"}]
+            """.utf8))
+        payload.sidebar.boardLayers.usbStartupProfileId = "deleted-id"
+        payload.sidebar.boardLayers.usbStartupDisplayName = "缺失的方案（原引用保留）"
+        store.commitDomainSlices(from: payload)
+        let library = ClassicActionLibrarySheet(store: store).sizedForTest(width: 600)
+        let panel = BoardLayersPanel(store: store, board: store.sidebar.boardLayers).sizedForTest(width: 740)
+        try captureLayout(library, name: "library")
+        try captureLayout(panel, name: "usb")
+        XCTAssertEqual(library.button(withID: AccessibilityID.modalActionLibraryBind("copy"))?.title, "已绑定")
+        XCTAssertEqual(library.button(withID: AccessibilityID.modalActionLibraryBind("paste"))?.title, "绑定")
+        let usb = try XCTUnwrap(panel.button(withID: AccessibilityID.deviceBoardUsbStartup))
+        XCTAssertEqual(usb.accessibilityValue() as? String, "缺失的方案（原引用保留）")
+        XCTAssertTrue(usb.title.contains("缺失的方案（原引用保留）"))
+    }
+
+    @MainActor
+    func testCheatItemsExposeFullActionsForKeysEncoderAndJoystick() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = CoreStore(isolatedDirectory: directory.path)
+        let ids = ["AG00", "AG13", "AG14", "ENC_CLK", "AG15", "AG16", "AG17", "AG18"]
+        let sheet = CheatSheetModel(profileName: "Test", keyCells: ids.map {
+            .init(
+                bindingId: $0, controlName: "Control \($0)", label: "Full action \($0)",
+                shortLabel: "Go", available: true)
+        })
+        let mini = PopoverMiniCheatSheetView(sheet: sheet).sizedForTest(width: 320)
+        let overlay = CheatSheetOverlayView(store: store, sheet: sheet).sizedForTest(width: 820, height: 640)
+        for view in [mini, overlay] as [NSView] {
+            try captureLayout(view, name: view === mini ? "mini" : "overlay")
+            view.layoutSubtreeIfNeeded()
+            let items = view.visibleSubviews(ofType: NSView.self).filter { $0.isAccessibilityElement() }
+            for id in ids {
+                let matches = items.filter { $0.toolTip == "Full action \(id)" }
+                XCTAssertEqual(matches.count, 1, id)
+                guard let item = matches.first else { continue }
+                XCTAssertEqual(item.accessibilityRole(), .staticText)
+                XCTAssertTrue(item.accessibilityLabel()?.contains(id) == true)
+                XCTAssertEqual(item.accessibilityValue() as? String, "Full action \(id)")
+                XCTAssertFalse(item.bounds.isEmpty)
+            }
+        }
+    }
+
+    @MainActor
+    func testWorkbenchFittingSizeRespondsToWidthAndHeaderContent() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = CoreStore(isolatedDirectory: directory.path)
+        let root = WorkbenchRootView(store: store, navigation: .init(destination: .device))
+        let narrow = root.sizedForTest(width: 820, height: 640).fittingSize
+        let wide = root.sizedForTest(width: 1180, height: 740).fittingSize
+        XCTAssertGreaterThan(wide.width, narrow.width)
+        let view = try XCTUnwrap(root.visibleSubviews(ofType: ClassicWorkbenchView.self).first)
+        XCTAssertEqual(wide, view.fittingSize)
+        let header = try XCTUnwrap(view.visibleSubviews(ofType: WorkbenchHeaderBarView.self).first)
+        let button = ActionButton("Extra header row") {}
+        button.buttonHeight = 300
+        header.addSubview(button)
+        XCTAssertGreaterThan(view.fittingSize.height, wide.height)
+        XCTAssertEqual(root.fittingSize, view.fittingSize)
     }
 }

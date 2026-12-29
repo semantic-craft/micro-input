@@ -228,6 +228,9 @@ final class FirmwareUpdateTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: dir) }
 
         let store = CoreStore(isolatedDirectory: dir.path)
+        var payload = WorkbenchSlicesPayload()
+        payload.v070Hardware.supported = true
+        store.commitDomainSlices(from: payload)
         let updater = SoftwareUpdateController(
             bundlePath: "/Applications/Micro Input.app",
             environment: ["MI_DISABLE_UPDATER": "1"]
@@ -239,10 +242,9 @@ final class FirmwareUpdateTests: XCTestCase {
                     navigation: WorkbenchNavigationModel(destination: destination),
                     updater: updater
                 )
-                let host = root.sizedForTest(width: width, height: height)
-                host.layoutSubtreeIfNeeded()
-                XCTAssertGreaterThan(host.fittingSize.height, 200)
-                XCTAssertLessThanOrEqual(host.fittingSize.width, width + 0.5)
+                let (window, host, _) = makeAccessibilityWindow(root, width: width, height: height)
+                defer { window.orderOut(nil) }
+                try assertWorkbenchLayout(host)
             }
         }
     }

@@ -42,8 +42,9 @@ extension NSView {
     }
 
     func sizedForTest(width: CGFloat, height: CGFloat? = nil) -> Self {
-        frame.size.width = width
-        frame.size.height = height ?? fittingSize.height
+        setFrameSize(NSSize(width: width, height: height ?? frame.height))
+        if height == nil { frame.size.height = fittingSize.height }
+        layoutSubtreeIfNeeded()
         return self
     }
 }
@@ -66,4 +67,30 @@ func captureLayout(_ view: NSView, name: String) throws {
     view.cacheDisplay(in: view.bounds, to: bitmap)
     let data = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
     try data.write(to: directory.appendingPathComponent("\(name).png"))
+}
+
+@MainActor
+func assertWorkbenchLayout(_ view: NSView, file: StaticString = #filePath, line: UInt = #line) throws {
+    view.layoutSubtreeIfNeeded()
+    let size = view.fittingSize
+    XCTAssertGreaterThan(size.width, 0, file: file, line: line)
+    XCTAssertGreaterThan(size.height, 200, file: file, line: line)
+    XCTAssertLessThanOrEqual(size.width, view.bounds.width + 0.5, file: file, line: line)
+    XCTAssertLessThanOrEqual(size.height, view.bounds.height + 0.5, file: file, line: line)
+
+    // The viewport can legitimately be shorter than its document. Check both,
+    // since fitting a scroll container alone cannot detect collapsed page content.
+    let scroll = try XCTUnwrap(view.subviews.compactMap { $0 as? NSScrollView }.first, file: file, line: line)
+    let document = try XCTUnwrap(scroll.documentView, file: file, line: line)
+    XCTAssertGreaterThan(scroll.contentSize.height, 200, file: file, line: line)
+    XCTAssertGreaterThan(document.frame.height, 200, file: file, line: line)
+    XCTAssertEqual(document.frame.width, scroll.contentSize.width, accuracy: 0.5, file: file, line: line)
+    for parent in [view] + view.visibleSubviews(ofType: NSView.self) where !(parent is NSClipView) {
+        for child in parent.subviews where !child.isHidden {
+            XCTAssertGreaterThanOrEqual(
+                child.frame.minX, parent.bounds.minX - 0.5, "\(child) in \(parent)", file: file, line: line)
+            XCTAssertLessThanOrEqual(
+                child.frame.maxX, parent.bounds.maxX + 0.5, "\(child) in \(parent)", file: file, line: line)
+        }
+    }
 }

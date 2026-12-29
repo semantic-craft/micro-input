@@ -65,7 +65,21 @@ final class ClassicWorkbenchView: NSView {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError() }
     override var isFlipped: Bool { true }
-    override var fittingSize: NSSize { NSSize(width: 820, height: 640) }
+    private let footerHeight: CGFloat = 32
+
+    override var fittingSize: NSSize {
+        let left = UITheme.Layout.sidebarWidth
+        let width = max(1, bounds.width - left)
+        let bar = header.measure(width)
+        let strip = badges.measure(width)
+        let document = scroll.documentView.map { measure($0, width: width) } ?? .zero
+        // Only the document can scroll. All navigation and header rows must fit.
+        let pageHeight = bar.height + strip.height + min(document.height, scroll.intrinsicContentSize.height)
+        let navigationHeight = 8 + sidebar.measure(left).height + version.intrinsicContentSize.height + 16
+        return NSSize(
+            width: left + max(bar.width, strip.width, document.width),
+            height: max(navigationHeight, pageHeight) + footerHeight)
+    }
 
     private func observeNavigation() {
         let (destination, locale) = withObservationTracking {
@@ -119,7 +133,7 @@ final class ClassicWorkbenchView: NSView {
         super.layout()
         let left = UITheme.Layout.sidebarWidth
         let width = max(1, bounds.width - left)
-        let bottom = max(0, bounds.height - 32)
+        let bottom = max(0, bounds.height - footerHeight)
         sidebar.frame = NSRect(x: 0, y: 8, width: left, height: bottom - 8)
         version.frame = NSRect(x: 14, y: bottom - 48, width: left - 28, height: 32)
         header.frame = NSRect(x: left, y: 0, width: width, height: header.measure(width).height)
@@ -136,7 +150,7 @@ final class ClassicWorkbenchView: NSView {
         NSRect(x: 0, y: 0, width: UITheme.Layout.sidebarWidth, height: bounds.height).fill()
         UITheme.hairlineBorder.setFill()
         NSRect(x: UITheme.Layout.sidebarWidth - 1, y: 0, width: 1, height: bounds.height).fill()
-        NSRect(x: 0, y: bounds.height - 32, width: bounds.width, height: 1).fill()
+        NSRect(x: 0, y: bounds.height - footerHeight, width: bounds.width, height: 1).fill()
     }
 }
 
@@ -364,7 +378,7 @@ private struct WorkbenchSettings {
                     }
                 }
             }
-            LiveSection {
+            LiveSection(defersWhileEditing: false) {
                 hardware.update(store.v070Hardware, showMode: !store.sidebar.unifiedProfileMode)
                 return hardware
             }
@@ -673,7 +687,10 @@ final class BoardLayersPanel: FormStack {
                             store.tr("预览"), AccessibilityID.deviceBoardUsbPreview, selected: board.usbPreviewSelected
                         ) { store.send(.sidebar(.previewUsbStartup)) },
                         SelectDropdown(
-                            options: options, selection: board.usbStartupProfileId ?? empty, minTriggerWidth: 148
+                            options: options, selection: board.usbStartupProfileId ?? empty,
+                            overrideLabel: store.sidebar.boardLabel(
+                                board.usbStartupProfileId, fallback: board.usbStartupDisplayName),
+                            minTriggerWidth: 148
                         ) { store.send(.sidebar(.setUsbStartupProfile($0 == empty ? nil : $0))) }.identified(
                             AccessibilityID.deviceBoardUsbStartup),
                     ])
