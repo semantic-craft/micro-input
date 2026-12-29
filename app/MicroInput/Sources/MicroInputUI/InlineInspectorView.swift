@@ -9,7 +9,8 @@ final class CreatorMicroInlineInspectorView: FormStack {
         identified(AccessibilityID.inspectorRoot)
         fill = UITheme.surface
         let inspector = InspectorControls(
-            store: store, agentKind: agentKind, openAdvanced: onOpenAdvancedHardwareSettings)
+            store: store, agentKind: agentKind, openAdvanced: onOpenAdvancedHardwareSettings,
+            hardware: HardwareForm(model: store.v070Hardware, locale: store.locale) { store.send(.v070Hardware($0)) })
         addSubview(LiveSection { inspector.heading() })
         let scroll = FormScrollView(LiveSection { inspector.controls() })
         scroll.viewportHeight = 350
@@ -27,6 +28,8 @@ private struct InspectorControls {
     let store: CoreStore
     let agentKind: AgentProfileKind
     let openAdvanced: (() -> Void)?
+    let hardware: HardwareForm
+
     private func titleForSlot(slot: Int, isSplit: Bool, insp: InspectorSliceModel, locale: ResolvedLocale) -> String {
         L10n.inspectorSlotTitle(
             slot: slot,
@@ -187,7 +190,7 @@ private struct InspectorControls {
         let hw = store.v070Hardware
         let unified = store.sidebar.unifiedProfileMode
         let showScrollUnavailableNotice = unified && currentMode == "scroll" && !store.sidebar.scrollChannelAvailable
-        let hardware = HardwareForm(model: hw, locale: store.locale) { store.send(.v070Hardware($0)) }
+        hardware.sync(hw)
         let modes = choice(
             [
                 ("logical_sectors", unified ? "四向快捷动作" : "宿主逻辑扇区"), ("mouse", unified ? "硬件鼠标指针" : "硬件 MOUSE"),
@@ -307,12 +310,13 @@ private struct InspectorControls {
                             store.send(.inspector(.cancelShortcutRecording))
                         }
                     ]
-                ).identified(AccessibilityID.inspectorShortcutRecorder)
+                ).identified(AccessibilityID.inspectorShortcutRecorder).withAccessibilityValue("recording")
             } else {
                 ActionButton(
                     store.tr("点击录制键盘快捷键…") + "   " + edit.shortcutRecorder.previewBadge,
                     AccessibilityID.inspectorShortcutRecorder, symbol: "keyboard"
                 ) { store.send(.inspector(.startShortcutRecording)) }
+                .withAccessibilityValue(edit.shortcutRecorder.previewBadge)
             }
         }
     }
@@ -321,24 +325,28 @@ private struct InspectorControls {
         let search = InputField(
             store.tr("搜索图标…"), text: edit.keycapSearchQuery, id: AccessibilityID.inspectorKeycapSearch
         ) { store.send(.inspector(.setKeycapSearchQuery($0))) }
-        let buttons = edit.filteredKeycaps.map { item in
-            let cap = CodexKeycapId(rustVariant: item.keycapId)
-            let button = ActionButton(
-                item.shortLabel, AccessibilityID.inspectorKeycapGlyph(item.keycapId),
-                enabled: cap.rustVariant == item.keycapId, selected: item.isSelected
-            ) {
-                store.send(
-                    .inspector(.applyKeycapIcon(keycap: cap, bindDefaultAction: edit.bindKeycapDefaultActionOnSelect)))
+        let results = LiveSection { [weak search] in
+            guard let edit = store.inspector.editableInspector else { return NSView() }
+            let buttons = edit.filteredKeycaps.map { item in
+                let cap = CodexKeycapId(rustVariant: item.keycapId)
+                let button = ActionButton(
+                    item.shortLabel, AccessibilityID.inspectorKeycapGlyph(item.keycapId),
+                    enabled: cap.rustVariant == item.keycapId, selected: item.isSelected
+                ) {
+                    store.send(
+                        .inspector(.applyKeycapIcon(keycap: cap, bindDefaultAction: edit.bindKeycapDefaultActionOnSelect)))
+                }
+                button.keycap = cap
+                button.buttonHeight = 52
+                button.toolTip = item.shortLabel
+                return button
             }
-            button.keycap = cap
-            button.buttonHeight = 52
-            button.toolTip = item.shortLabel
-            return button
+            search?.submit = buttons.first?.perform
+            return gridRows(buttons, columns: 6)
         }
-        search.submit = buttons.first?.perform
         return column {
             row([sectionTitle(store.tr("键帽丝印图标")), search], stretch: 1)
-            gridRows(buttons, columns: 6)
+            results
         }
     }
 
@@ -347,15 +355,22 @@ private struct InspectorControls {
             store.tr("搜索动作名称…"), text: edit.actionSearchQuery, id: AccessibilityID.inspectorActionSearch
         ) { store.send(.inspector(.setActionSearchQuery($0))) }
         search.submit = {
-            if let first = edit.filteredActions.first { store.send(.inspector(.assignCatalogAction(first.actionId))) }
+            if let first = store.inspector.editableInspector?.filteredActions.first {
+                store.send(.inspector(.assignCatalogAction(first.actionId)))
+            }
         }
         return column {
             search
-            for action in edit.filteredActions.prefix(16) {
-                ActionButton(
-                    action.name + " · " + action.category, AccessibilityID.inspectorCatalogAction(action.actionId),
-                    selected: edit.boundActionId == action.actionId
-                ) { store.send(.inspector(.assignCatalogAction(action.actionId))) }
+            LiveSection {
+                guard let edit = store.inspector.editableInspector else { return NSView() }
+                return column {
+                    for action in edit.filteredActions.prefix(16) {
+                        ActionButton(
+                            action.name + " · " + action.category, AccessibilityID.inspectorCatalogAction(action.actionId),
+                            selected: edit.boundActionId == action.actionId
+                        ) { store.send(.inspector(.assignCatalogAction(action.actionId))) }
+                    }
+                }
             }
         }
     }
@@ -380,18 +395,21 @@ final class ClassicActionLibrarySheet: LibrarySheet {
             title: store.tr("全部可用动作库") + " · " + store.sidebar.selectedDisplayName,
             id: AccessibilityID.modalActionLibrary)
         guard let edit = store.inspector.editableInspector else { return }
-        let categories = [store.tr("全部")] + edit.availableCategories.filter { $0 != "全部" && $0 != "All" }
         addSubview(
             row(
                 [
                     InputField(
                         store.tr("搜索动作名称…"), text: edit.actionSearchQuery, id: AccessibilityID.modalActionLibrarySearch
                     ) { store.send(.inspector(.setActionSearchQuery($0))) },
-                    SelectDropdown(
-                        options: categories.map { SelectOption(value: $0, title: $0) },
-                        selection: edit.actionCategoryFilter, minTriggerWidth: 132
-                    ) { store.send(.inspector(.setActionCategoryFilter($0))) }.identified(
-                        AccessibilityID.modalActionLibraryCategory),
+                    LiveSection {
+                        guard let current = store.inspector.editableInspector else { return NSView() }
+                        let categories = [store.tr("全部")] + current.availableCategories.filter { $0 != "全部" && $0 != "All" }
+                        return SelectDropdown(
+                            options: categories.map { SelectOption(value: $0, title: $0) },
+                            selection: current.actionCategoryFilter, minTriggerWidth: 132
+                        ) { store.send(.inspector(.setActionCategoryFilter($0))) }.identified(
+                            AccessibilityID.modalActionLibraryCategory)
+                    },
                 ], stretch: 0))
         addSubview(
             LiveSection { [weak self] in

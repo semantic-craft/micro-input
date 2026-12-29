@@ -1,3 +1,4 @@
+import XCTest
 import AppKit
 
 @MainActor
@@ -53,4 +54,16 @@ func drainProjection() async {
     await withCheckedContinuation { continuation in
         DispatchQueue.main.async { continuation.resume() }
     }
+}
+
+@MainActor
+func captureLayout(_ view: NSView, name: String) throws {
+    guard let output = ProcessInfo.processInfo.environment["MI_LAYOUT_OUTPUT"], !output.isEmpty else { return }
+    let directory = URL(fileURLWithPath: output, isDirectory: true)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    view.layoutSubtreeIfNeeded()
+    let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+    view.cacheDisplay(in: view.bounds, to: bitmap)
+    let data = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+    try data.write(to: directory.appendingPathComponent("\(name).png"))
 }

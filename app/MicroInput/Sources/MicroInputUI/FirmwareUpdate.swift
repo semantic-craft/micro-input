@@ -466,24 +466,56 @@ struct V070MouseDraft: Equatable {
 
 
 final class V070HardwareSettingsSection: FormStack {
+    private let form: HardwareForm
+    private var showMode: Bool
+    private let overview = FormStack()
+    private let mouse = FormStack()
+    private let power = FormStack()
+
     init(
         model: V070HardwareSliceModel, locale: ResolvedLocale = .zhHans, showJoystickFirmwareModeRow: Bool = true,
         send: @escaping (CoreCommand.V070Hardware) -> Void
     ) {
+        form = HardwareForm(model: model, locale: locale, send: send)
+        showMode = showJoystickFirmwareModeRow
         super.init()
         identified(AccessibilityID.deviceV070Section)
-        let form = HardwareForm(model: model, locale: locale, send: send)
-        addSubview(form.overview)
-        if model.supported {
-            addSubview(form.mouse(showMode: showJoystickFirmwareModeRow))
-            addSubview(form.power)
+        update(model, showMode: showMode)
+    }
+
+    func update(_ model: V070HardwareSliceModel, showMode: Bool) {
+        let previous = form.model
+        let rebuild = subviews.isEmpty || previous.supported != model.supported
+        let controlsChanged = rebuild || previous.busy != model.busy
+        form.sync(model)
+        if controlsChanged || previous.deviceName != model.deviceName
+            || previous.preferredDeviceSerial != model.preferredDeviceSerial || !model.supported {
+            overview.subviews = [form.overview]
+        } else if previous.statusMessage != model.statusMessage || previous.lastError != model.lastError
+            || previous.synced != model.synced {
+            form.refreshStatus()
         }
+        if model.supported {
+            if controlsChanged || previous.mouse != model.mouse || self.showMode != showMode
+                || (showMode && previous.activeJoystickMode != model.activeJoystickMode) {
+                mouse.subviews = [form.mouse(showMode: showMode)]
+            }
+            if controlsChanged || previous.pmConfig != model.pmConfig {
+                power.subviews = [form.power]
+            }
+        }
+        self.showMode = showMode
+        if rebuild { subviews = model.supported ? [overview, mouse, power] : [overview] }
     }
 }
 
 @MainActor
 final class HardwareForm {
-    let model: V070HardwareSliceModel
+    private(set) var model: V070HardwareSliceModel
+    private weak var statusRow: NSView?
+    private var advancedExpanded: Bool
+    private var showSpeed: ((Int) -> Void)?
+    private var showAdvancedSpeed: ((Int) -> Void)?
     let locale: ResolvedLocale
 
     let send: (CoreCommand.V070Hardware) -> Void
@@ -501,6 +533,7 @@ final class HardwareForm {
     ]
     private static let baseSleepMinutes = [1, 5, 10, 15, 30, 60, 120, 240, 480, 1440]
     init(model: V070HardwareSliceModel, locale: ResolvedLocale, send: @escaping (CoreCommand.V070Hardware) -> Void) {
+        advancedExpanded = model.mouse.preset == "custom"
         self.model = model
         self.locale = locale
         self.send = send
@@ -511,6 +544,40 @@ final class HardwareForm {
         pmHostSleepDraft = model.pmConfig.hostSleep
         pmSleepAfterMinDraft = model.pmConfig.sleepAfterMin
     }
+
+    // Merge device changes against the previous projection, never against
+    // unsaved edits. Each curve parameter can change independently.
+    func sync(_ next: V070HardwareSliceModel) {
+        let previous = model
+        model = next
+        if next.deviceName.name != previous.deviceName.name { deviceNameDraft = next.deviceName.name }
+        if next.mouse.deadzone != previous.mouse.deadzone { deadzoneDraft = next.mouse.deadzone }
+        let old = V070MouseDraft(from: previous.mouse)
+        let new = V070MouseDraft(from: next.mouse)
+        for key in [\V070MouseDraft.moveDelta, \.maxSpeed, \.wheelDelta, \.wheelMaxSpeed, \.stickSpeed, \.stickScroll]
+            where old[keyPath: key] != new[keyPath: key] {
+            mouseCurveDraft[keyPath: key] = new[keyPath: key]
+        }
+        if next.pmConfig.autoSleep != previous.pmConfig.autoSleep { pmAutoSleepDraft = next.pmConfig.autoSleep }
+        if next.pmConfig.hostSleep != previous.pmConfig.hostSleep { pmHostSleepDraft = next.pmConfig.hostSleep }
+        if next.pmConfig.sleepAfterMin != previous.pmConfig.sleepAfterMin {
+            pmSleepAfterMinDraft = next.pmConfig.sleepAfterMin
+        }
+    }
+
+    private func makeStatusRow() -> NSView {
+        let status = settingsRow(tr("状态同步"), subtitle: tr(model.lastError ?? model.statusMessage)) {
+            caption(tr(model.lastError != nil ? "异常" : model.synced ? "已同步" : "待同步"))
+        }
+        statusRow = status
+        return status
+    }
+
+    func refreshStatus() {
+        guard let statusRow else { return }
+        statusRow.superview?.replaceSubview(statusRow, with: makeStatusRow())
+    }
+
     private func tr(_ zh: String) -> String { L10n.tr(zh, locale) }
     var overview: NSView {
         let refresh = ActionButton(
@@ -538,9 +605,7 @@ final class HardwareForm {
                         field.isEnabled = !model.busy
                         return row([field, apply])
                     }
-                    settingsRow(tr("状态同步"), subtitle: tr(model.lastError ?? model.statusMessage)) {
-                        caption(tr(model.lastError != nil ? "异常" : model.synced ? "已同步" : "待同步"))
-                    }
+                    makeStatusRow()
                 }
                 if let serial = model.preferredDeviceSerial, !serial.isEmpty {
                     settingsRow(tr("已记忆设备序列号"), subtitle: tr("多台 Creator Micro 2 同时接入时将优先匹配此设备")) { caption(serial) }
@@ -584,7 +649,7 @@ final class HardwareForm {
                 deadzoneRow(inspector: false)
                 DisclosureSection(
                     tr("高级曲线参数"), id: AccessibilityID.deviceV070AdvancedCurvesDisclosure,
-                    expanded: model.mouse.preset == "custom"
+                    expanded: advancedExpanded, changed: { [self] in advancedExpanded = $0 }
                 ) { [self] in
                     column(spacing: 0) {
                         mouseSliderRow(
@@ -623,14 +688,27 @@ final class HardwareForm {
         defaultRange: ClosedRange<Int>, unit: String, curve: AccessibilityID.V070CurveSlider
     ) -> NSView {
         let current = Int(mouseCurveDraft[keyPath: text]) ?? defaultRange.lowerBound
-        let bounds = Double(min(defaultRange.lowerBound, current))...Double(max(defaultRange.upperBound, current))
+        let bounds = curve == .stickSpeed
+            ? speedBounds
+            : Double(min(defaultRange.lowerBound, current))...Double(max(defaultRange.upperBound, current))
         return settingsRow(title, subtitle: subtitle, showsDivider: true) {
             let value = caption("\(current) \(unit)")
             let slider = NeutralTrackSlider(value: Double(current), in: bounds, step: 1, showsPercentage: false) {
                 [self] number in
+                if curve == .stickSpeed {
+                    setSpeed(Int(number))
+                    return
+                }
                 mouseCurveDraft[keyPath: text] = String(Int(number))
                 value.stringValue = "\(Int(number)) \(unit)"
                 value.invalidateForm()
+            }
+            if curve == .stickSpeed {
+                showAdvancedSpeed = { [weak slider, weak value] speed in
+                    slider?.doubleValue = Double(speed)
+                    value?.stringValue = "\(speed) \(unit)"
+                    value?.invalidateForm()
+                }
             }
             slider.isEnabled = !model.busy
             slider.setAccessibilityLabel(title)
@@ -638,20 +716,37 @@ final class HardwareForm {
         }
     }
 
+    // Both sliders must keep the same range even when the disclosure opens
+    // after the user has moved a high firmware value into the standard range.
+    private var speedBounds: ClosedRange<Double> {
+        let current = Int(mouseCurveDraft.stickSpeed) ?? model.mouse.stickSpeed
+        return Double(min(1, current, model.mouse.stickSpeed))...Double(max(40, current, model.mouse.stickSpeed))
+    }
+
+    private func setSpeed(_ speed: Int) {
+        mouseCurveDraft.stickSpeed = String(speed)
+        showSpeed?(speed)
+        showAdvancedSpeed?(speed)
+    }
+
+    private var canSaveSpeed: Bool {
+        !model.busy && Int(mouseCurveDraft.stickSpeed) != model.mouse.stickSpeed && mouseCurveDraft.validated != nil
+    }
+
     func speedRow(inspector: Bool) -> NSView {
-        let current = model.mouse.stickSpeed
+        let current = Int(mouseCurveDraft.stickSpeed) ?? model.mouse.stickSpeed
         let save = ActionButton(
             tr("保存速度"), inspector ? AccessibilityID.inspectorStickSpeedSave : AccessibilityID.deviceV070StickSpeedSave,
-            enabled: false, action: applyMouseCurveDraft)
+            enabled: canSaveSpeed, action: applyMouseCurveDraft)
         let value = caption(String(current))
         let slider = NeutralTrackSlider(
-            value: Double(current), in: Double(min(1, current))...Double(max(40, current)), step: 1, trackWidth: 132,
-            showsPercentage: false
-        ) { [self] next in
-            mouseCurveDraft.stickSpeed = String(Int(next))
-            value.stringValue = mouseCurveDraft.stickSpeed
-            save.isEnabled = Int(next) != current && mouseCurveDraft.validated != nil
-            value.invalidateForm()
+            value: Double(current), in: speedBounds, step: 1, trackWidth: 132, showsPercentage: false
+        ) { [self] next in setSpeed(Int(next)) }
+        showSpeed = { [weak self, weak slider, weak value, weak save] speed in
+            slider?.doubleValue = Double(speed)
+            value?.stringValue = String(speed)
+            save?.isEnabled = self?.canSaveSpeed == true
+            value?.invalidateForm()
         }
         slider.isEnabled = !model.busy
         slider.setAccessibilityLabel(tr("摇杆速度"))
@@ -667,7 +762,8 @@ final class HardwareForm {
     func deadzoneRow(inspector: Bool) -> NSView {
         let save = ActionButton(
             tr("保存死区"), inspector ? AccessibilityID.inspectorDeadzoneSave : AccessibilityID.deviceV070DeadzoneSave,
-            enabled: false
+            enabled: !model.busy && abs(deadzoneDraft - model.mouse.deadzone) > 0.001
+                && V070MouseDraft.isValidDeadzone(deadzoneDraft)
         ) { [self] in
             if V070MouseDraft.isValidDeadzone(deadzoneDraft) { send(.applyJoystickDeadzone(deadzone: deadzoneDraft)) }
         }

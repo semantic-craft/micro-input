@@ -2,6 +2,10 @@ import hashlib
 import importlib.machinery
 import importlib.util
 from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
 import unittest
 
 
@@ -197,6 +201,9 @@ mi-macos = { path = "../mi-macos" }
         for directory in ("Sources", "Tests"):
             path = f"app/MicroInput/{directory}/Nested/View.swift"
             for token in ("import SwiftUI", "import\tSwiftUI", "import struct SwiftUI.Text",
+                          "import /* native */ SwiftUI", "import `SwiftUI`",
+                          "import /* a */ struct /* b */ `SwiftUI`.Text", "SwiftUI.Text",
+                          "let module = SwiftUI.self", "#if canImport(SwiftUI)",
                           "NSHostingView", "NSHostingController", "NSViewRepresentable"):
                 with self.subTest(path=path, token=token):
                     hits = module.find_swiftui_violations(path, f"import AppKit\n{token}\n")
@@ -204,6 +211,27 @@ mi-macos = { path = "../mi-macos" }
                     self.assertIn(f"{path}:2:", hits[0])
             self.assertEqual(module.find_swiftui_violations(path, "import AppKit\nclass View: NSView {}"), [])
         self.assertEqual(module.find_swiftui_violations("docs/example.swift", "import SwiftUI"), [])
+
+    def test_optimized_gate_checks_ignored_swift_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            (root / ".gitignore").write_text(".scratch/\nHidden.swift\n")
+            (root / "scripts").mkdir()
+            script = root / "scripts/check-boundaries.py"
+            shutil.copyfile(module.__file__, script)
+            for folder in ("Sources", "Tests"):
+                path = root / "app/MicroInput" / folder / "Nested/Hidden.swift"
+                path.parent.mkdir(parents=True)
+                path.write_text("import /* native */ SwiftUI\n")
+                subprocess.run(["git", "check-ignore", "-q", str(path)], cwd=root, check=True)
+            result = subprocess.run(
+                [sys.executable, "-O", str(script)], cwd=root, capture_output=True, text=True
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("MicroInput is AppKit-only", result.stderr)
+            for folder in ("Sources", "Tests"):
+                self.assertIn(f"app/MicroInput/{folder}/Nested/Hidden.swift:1:", result.stderr)
 
     def test_raw_accessibility_identifier_guard(self):
         bad_swift = '\n'.join([

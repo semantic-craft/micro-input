@@ -329,6 +329,10 @@ private struct WorkbenchSettings {
     private func device() -> NSView {
         var expanded = navigation.expandAdvancedHardwareLayersOnDevice || !store.sidebar.unifiedProfileMode
         navigation.expandAdvancedHardwareLayersOnDevice = false
+        let hardware = V070HardwareSettingsSection(
+            model: store.v070Hardware, locale: store.locale,
+            showJoystickFirmwareModeRow: !store.sidebar.unifiedProfileMode
+        ) { store.send(.v070Hardware($0)) }
         return column(spacing: 18) {
             sectionTitle(store.tr("连接"))
             LiveSection {
@@ -361,10 +365,8 @@ private struct WorkbenchSettings {
                 }
             }
             LiveSection {
-                V070HardwareSettingsSection(
-                    model: store.v070Hardware, locale: store.locale,
-                    showJoystickFirmwareModeRow: !store.sidebar.unifiedProfileMode
-                ) { store.send(.v070Hardware($0)) }
+                hardware.update(store.v070Hardware, showMode: !store.sidebar.unifiedProfileMode)
+                return hardware
             }
             LiveSection {
                 FirmwareUpdateSettingsSection(
@@ -515,15 +517,21 @@ private struct WorkbenchSettings {
             }
             navigation.destination = .keyboard
         }
+        button.valueText = item.isActiveHost ? "active" : (item.isSelected ? "selected" : "idle")
+        button.setAccessibilitySelected(item.isSelected)
         button.alignment = .left
         button.plain = true
         let line = row([button], stretch: 0)
         line.inset = 5
         if s.unifiedProfileMode && !item.isProtectedOai {
-            line.addSubview(
-                ActionButton(
-                    s.quickSwitchProfileIds.contains(id) ? "★" : "☆", AccessibilityID.profilesQuickSwitchStar(id)
-                ) { store.toggleQuickSwitchProfile(id) })
+            let member = s.quickSwitchProfileIds.contains(id)
+            let star = ActionButton(member ? "★" : "☆", AccessibilityID.profilesQuickSwitchStar(id)) {
+                store.toggleQuickSwitchProfile(id)
+            }
+            star.valueText = member ? "on" : "off"
+            star.toolTip = store.tr(member ? "移出常用轮切方案" : "加入常用轮切方案")
+            star.setAccessibilityLabel(star.toolTip)
+            line.addSubview(star)
         }
         return line
     }
@@ -629,7 +637,13 @@ final class BoardLayersPanel: FormStack {
                 for layer in board.layers {
                     settingsRow(
                         L10n.layerNumber(layer.layer, store.locale),
-                        subtitle: layer.assignmentIssue ?? store.tr("切到此档位时由 Micro Input 接管"), showsDivider: true
+                        subtitle: layer.assignmentIssue ?? {
+                            switch layer.owner {
+                            case "MicroInput": return store.tr("切到此档位时由 Micro Input 接管")
+                            case "Unassigned": return store.tr("未分配")
+                            default: return nil
+                            }
+                        }(), showsDivider: true
                     ) {
                         row([
                             ActionButton(

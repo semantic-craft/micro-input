@@ -76,6 +76,8 @@ public final class StatusMenuPopoverView: NSView {
                     guard let slot = UInt8(exactly: fav.slotIndex) else { return }
                     store.send(.statusMenu(.activateFavoriteSlot(slot)))
                 }
+                button.valueText = fav.isActive ? "active" : "inactive"
+                button.setAccessibilitySelected(fav.isActive)
                 button.buttonHeight = 27
                 return button
             }
@@ -216,9 +218,22 @@ public enum UnifiedInboxAgentPresenter {
         }
         button.font = NSFont.systemFont(ofSize: compact ? 10 : 12, weight: .medium)
         button.buttonHeight = 24
+        let color: NSColor
+        switch slot.kind {
+        case "Error": color = UITheme.statusErrorText
+        case "NeedsAttention": color = UITheme.statusWarningText
+        case "Working": color = UITheme.statusSuccess
+        case "BlueDotCompleted": color = UITheme.textPrimary
+        default: color = UITheme.textMuted
+        }
+        let dot = UITheme.label("●", font: .systemFont(ofSize: compact ? 7 : 8), color: color)
+        dot.setAccessibilityElement(false)
+        dot.frame = NSRect(x: 3, y: 6, width: 10, height: 12)
+        button.titleLeadingInset = 6
+        button.addSubview(dot)
+        button.valueText = SessionKeycapContent.label(for: slot, locale: store.locale)
         button.toolTip = slot.title
-        button.setAccessibilityLabel(title + " " + slot.title)
-        button.selected = ["Error", "NeedsAttention"].contains(slot.kind)
+        button.setAccessibilityLabel(compact ? title + " " + slot.title : title)
         return button
     }
     let badges = row(buttons, spacing: 4, equal: true)
@@ -288,7 +303,8 @@ final class MacroEditorSheet: EditorSheet {
                         if let delay = UInt32($0) { store.send(.editor(.macroSetDraftDelayMs(max(1, delay)))) }
                     },
                     ActionButton(store.tr("+ 添加"), AccessibilityID.modalMacroAddStep) {
-                        guard let delay = UInt32(exactly: model.draftDelayMs) else { return }
+                        guard case .macroEditor(let model) = store.activeModal,
+                            let delay = UInt32(exactly: model.draftDelayMs) else { return }
                         store.send(.editor(.macroAddTapKey(key: model.draftKeyInput, delayMs: delay)))
                     },
                     ActionButton(store.tr("清空"), AccessibilityID.modalMacroClearSteps) {
@@ -359,12 +375,16 @@ final class MultiEditorSheet: EditorSheet {
             InputField(store.tr("动作名称"), text: model.name, id: AccessibilityID.modalMultiName) {
                 store.send(.editor(.multiSetName($0)))
             })
+        let term = InputField("200", text: String(model.termMs), id: AccessibilityID.modalMultiTerm)
+        term.commit = { text in
+            guard case .multiEditor(let current) = store.activeModal else { return text }
+            guard let ms = UInt32(text) else { return String(current.termMs) }
+            let value = max(50, ms)
+            if value != current.termMs { store.send(.editor(.multiSetTermMs(value))) }
+            return String(value)
+        }
         addSubview(
-            settingsRow(store.tr("双击判定窗口 (ms)"), subtitle: store.tr("区分单击与连续双击的时间窗口")) {
-                InputField("200", text: String(model.termMs), id: AccessibilityID.modalMultiTerm) {
-                    if let ms = UInt32($0) { store.send(.editor(.multiSetTermMs(max(50, ms)))) }
-                }
-            })
+            settingsRow(store.tr("双击判定窗口 (ms)"), subtitle: store.tr("区分单击与连续双击的时间窗口")) { term })
         let choices = branchOptions
         addSubview(
             settingsCard {
@@ -390,6 +410,7 @@ final class MultiEditorSheet: EditorSheet {
             })
         if let err = model.validationError { addSubview(caption(err)) }
         saveBar(store, "保存四分支动作", AccessibilityID.modalMultiBindOnSave, options: options) {
+            if term.currentEditor() != nil { term.window?.makeFirstResponder(nil) }
             store.send(.editor(.multiSave(bindToSelectedSlot: $0)))
         }
     }
@@ -477,14 +498,15 @@ final class LightingEditorSheet: EditorSheet {
             }
         ])
         if model.hasLighting {
-            controls.addSubview(
-                ActionButton(
-                    model.previewActive
-                        ? (store.locale == .en ? "Stop Preview" : "停止预览") + " (\(model.previewRemainingSecs)s)"
-                        : store.tr("在键盘上预览"), AccessibilityID.modalLightingPreview
-                ) {
-                    store.send(.editor(model.previewActive ? .lightingEndPreview : .lightingBeginPreview))
-                })
+            let preview = ActionButton(
+                model.previewActive
+                    ? (store.locale == .en ? "Stop Preview" : "停止预览") + " (\(model.previewRemainingSecs)s)"
+                    : store.tr("在键盘上预览"), AccessibilityID.modalLightingPreview
+            ) {
+                store.send(.editor(model.previewActive ? .lightingEndPreview : .lightingBeginPreview))
+            }
+            preview.valueText = model.previewActive ? "active" : "inactive"
+            controls.addSubview(preview)
         }
         controls.addSubview(
             ActionButton(
@@ -533,19 +555,29 @@ final class ReconnectComparisonSheet: EditorSheet {
         super.init(store.tr("设备重连三方比较"), id: AccessibilityID.modalReconnect) { store.send(.editor(.closeModal)) }
         if model.identityConfirmationRequired && !model.identityUserConfirmed {
             addSubview(
-                ActionButton(store.tr("确认是同一台设备"), AccessibilityID.modalReconnectConfirmIdentity) {
-                    store.send(.device(.confirmComparisonIdentity))
+                settingsCard {
+                    settingsRow(store.tr("检测到 USB 接口路径变化"),
+                                subtitle: store.tr("请先确认当前连接设备与原基线为同一台 Creator Micro。")) {
+                        ActionButton(store.tr("确认是同一台设备"), AccessibilityID.modalReconnectConfirmIdentity) {
+                            store.send(.device(.confirmComparisonIdentity))
+                        }
+                    }
                 })
         }
         if let error = model.errorMessage { addSubview(caption(error)) }
         addSubview(
             settingsCard {
-                for item in model.rows {
-                    settingsRow(
-                        item.label,
-                        subtitle: [item.baseSummary, item.localSummary, item.deviceSummary].joined(separator: " · "),
-                        showsDivider: true
-                    ) { caption(store.tr(item.resultBadge)) }
+                if model.rows.isEmpty {
+                    settingsRow(store.tr("配置完全一致"), subtitle: store.tr("基线、本地草稿与设备端配置无差异"))
+                }
+                for (index, item) in model.rows.enumerated() {
+                    let summary = store.locale == .en
+                        ? "Base: \(item.baseSummary) → Local: \(item.localSummary) | Device: \(item.deviceSummary)"
+                        : "基线：\(item.baseSummary) → 本地：\(item.localSummary) ｜ 设备：\(item.deviceSummary)"
+                    settingsRow(item.label, subtitle: summary, showsDivider: index + 1 < model.rows.count) {
+                        UITheme.label(store.tr(item.resultBadge), font: UITheme.micro,
+                                      color: item.isConflict ? UITheme.statusErrorText : UITheme.statusSuccess)
+                    }
                 }
             })
         addSubview(

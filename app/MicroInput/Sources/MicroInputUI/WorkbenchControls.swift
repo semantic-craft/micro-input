@@ -12,6 +12,11 @@ extension NSView {
         return self
     }
 
+    func withAccessibilityValue(_ value: String) -> Self {
+        setAccessibilityValue(value)
+        return self
+    }
+
     func insetBy(_ amount: CGFloat) -> FormStack {
         FormStack([self], inset: amount)
     }
@@ -222,36 +227,21 @@ final class LiveSection: FormStack {
         refresh()
     }
     private func refresh() {
+        // Observation is one-shot. While AppKit owns the field editor, wait
+        // for the edit to finish, then read the latest projection once.
+        if let editor = window?.firstResponder as? NSTextView,
+            let owner = editor.delegate as? NSView, let field = owner as? InputField,
+            field.currentEditor() === editor, field.isDescendant(of: self) {
+            field.pendingRefresh = { [weak self] in self?.refresh() }
+            return
+        }
         let content = withObservationTracking {
             build()
         } onChange: { [weak self] in
             DispatchQueue.main.async { [weak self] in self?.refresh() }
         }
-        // AppKit shares a field editor across controls. Keep its insertion
-        // point when a search or draft command replaces this section.
-        let editor = window?.firstResponder as? NSTextView
-        let field = editor?.delegate as? InputField
-        let selection = editor?.selectedRange()
-        let replacement = field.flatMap { current in
-            current.isDescendant(of: self) ? current.matchingField(in: content) : nil
-        }
-        subviews = [content]
+        if subviews.first !== content { subviews = [content] }
         invalidateForm()
-        if let replacement, let selection {
-            window?.layoutIfNeeded()
-            window?.makeFirstResponder(replacement)
-            // Becoming first responder selects the whole field on the next
-            // run-loop turn. Restore only if the user has not edited again.
-            let text = replacement.stringValue
-            DispatchQueue.main.async { [weak replacement] in
-                guard let editor = replacement?.currentEditor() as? NSTextView,
-                    editor.string == text, !editor.hasMarkedText()
-                else { return }
-                let length = (text as NSString).length
-                let start = min(selection.location, length)
-                editor.setSelectedRange(NSRange(location: start, length: min(selection.length, length - start)))
-            }
-        }
         onResize?()
     }
 }
@@ -260,6 +250,7 @@ class ActionButton: NSButton {
     var perform: () -> Void
     var keycap: CodexKeycapId?
     var valueText: String?
+    var titleLeadingInset: CGFloat = 0
     var minimumWidth: CGFloat = 28
     var buttonHeight: CGFloat = 32
     var selected = false { didSet { needsDisplay = true } }
@@ -298,7 +289,8 @@ class ActionButton: NSButton {
         NSSize(
             width: max(
                 minimumWidth,
-                ceil(title.size(withAttributes: [.font: font ?? UITheme.caption]).width) + 22 + (image == nil ? 0 : 20)),
+                ceil(title.size(withAttributes: [.font: font ?? UITheme.caption]).width) + 22 + titleLeadingInset
+                    + (image == nil ? 0 : 20)),
             height: buttonHeight)
     }
     override var fittingSize: NSSize { intrinsicContentSize }
@@ -335,6 +327,8 @@ class ActionButton: NSButton {
             string: title,
             attributes: [.font: font ?? UITheme.captionMedium, .foregroundColor: color, .paragraphStyle: style])
         var rect = bounds.insetBy(dx: 8, dy: 0)
+        rect.origin.x += titleLeadingInset
+        rect.size.width -= titleLeadingInset
         if let image {
             let x = title.isEmpty ? bounds.midX - 8 : rect.minX
             let symbol = image.withSymbolConfiguration(.init(paletteColors: [color])) ?? image
@@ -415,13 +409,15 @@ final class DisclosureSection: FormStack {
 
 final class InputField: NSTextField, NSTextFieldDelegate {
     var submit: (() -> Void)?
+    var commit: ((String) -> String)?
+    var pendingRefresh: (() -> Void)?
     func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
         guard commandSelector == #selector(NSResponder.insertNewline(_:)), let submit else { return false }
         submit()
         return true
     }
     private let change: (String) -> Void
-    init(_ placeholder: String, text: String, id: String, change: @escaping (String) -> Void) {
+    init(_ placeholder: String, text: String, id: String, change: @escaping (String) -> Void = { _ in }) {
         self.change = change
         super.init(frame: .zero)
         placeholderString = placeholder
@@ -440,14 +436,12 @@ final class InputField: NSTextField, NSTextFieldDelegate {
         change(stringValue)
     }
 
-    func matchingField(in view: NSView) -> InputField? {
-        if let field = view as? InputField, field.identifier == identifier {
-            return field
+    func controlTextDidEndEditing(_ obj: Notification) {
+        if let commit { stringValue = commit(stringValue) }
+        if let refresh = pendingRefresh {
+            pendingRefresh = nil
+            DispatchQueue.main.async { refresh() }
         }
-        for child in view.subviews {
-            if let match = matchingField(in: child) { return match }
-        }
-        return nil
     }
 }
 
@@ -509,6 +503,7 @@ final class SelectDropdown<Value: Hashable>: ActionButton {
         options: [SelectOption<Value>], selection: Value, overrideLabel: String? = nil, minTriggerWidth: CGFloat = 0,
         onSelect: @escaping (Value) -> Void
     ) {
+        var selectedValue = selection
         let label = overrideLabel ?? options.first { $0.value == selection }?.title ?? String(describing: selection)
         super.init(label + "  ▾", enabled: !options.isEmpty) {}
         valueText = label
@@ -517,10 +512,11 @@ final class SelectDropdown<Value: Hashable>: ActionButton {
         perform = { [weak self] in
             guard let self else { return }
             let card = DropdownMenuCardView(
-                options: options, selectedValue: selection, minWidth: self.bounds.width, hostedInPanel: true
+                options: options, selectedValue: selectedValue, minWidth: self.bounds.width, hostedInPanel: true
             ) { [weak self] value in
                 self?.panel.close()
                 if let option = options.first(where: { $0.value == value }) {
+                    selectedValue = value
                     self?.title = option.title + "  ▾"
                     self?.valueText = option.title
                     self?.invalidateForm()

@@ -1224,6 +1224,10 @@ final class DesignSystemVerificationTests: XCTestCase {
                     width: 640
                 )
                 defer { win.orderOut(nil) }
+                if state.hasLighting {
+                    let preview = try XCTUnwrap(host.button(withID: AccessibilityID.modalLightingPreview))
+                    XCTAssertEqual(preview.accessibilityValue() as? String, state.previewActive ? "active" : "inactive")
+                }
                 XCTAssertEqual(host.bounds.width, 640, accuracy: 0.5)
                 XCTAssertLessThanOrEqual(host.fittingSize.width, 640.5)
                 XCTAssertGreaterThan(host.fittingSize.height, 140)

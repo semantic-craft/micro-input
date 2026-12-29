@@ -361,11 +361,12 @@ final class MicroInputTests: XCTestCase {
     }
 
     @MainActor
-    func testRenderInvalidationAndLatencyProfile() throws {
+    func testRenderInvalidationAndLatencyProfile() async throws {
         let dir = try makeIsolatedTempDir("perf")
         defer { try? FileManager.default.removeItem(at: dir) }
 
         let store = CoreStore(isolatedDirectory: dir.path)
+        store.send(.canvas(.selectLogicalSlot(6)))
         let mainView = WorkbenchRootView(store: store)
         mainView.frame = NSRect(x: 0, y: 0, width: 1180, height: 740)
         let statusView = StatusMenuPopoverView(store: store, onOpenMainWindow: {})
@@ -380,6 +381,11 @@ final class MicroInputTests: XCTestCase {
                 store.send(.inspector(.setActionSearchQuery(query)))
             }
             searchInvalidations.append(invalidated)
+            await drainProjection()
+            let field = mainView.visibleSubviews(ofType: InputField.self).first {
+                $0.accessibilityIdentifier() == AccessibilityID.inspectorActionSearch
+            }
+            XCTAssertEqual(field?.stringValue, query)
             mainView.layoutSubtreeIfNeeded()
             statusView.layoutSubtreeIfNeeded()
         }
@@ -401,6 +407,9 @@ final class MicroInputTests: XCTestCase {
                 store.send(.canvas(.selectLogicalSlot(UInt32(slot))))
             }
             slotInvalidations.append(invalidated)
+            await drainProjection()
+            let key = try XCTUnwrap(mainView.button(withID: AccessibilityID.boardKey(slot)))
+            XCTAssertTrue(key.isAccessibilitySelected(), "Board did not render slot \(slot)")
             mainView.layoutSubtreeIfNeeded()
             statusView.layoutSubtreeIfNeeded()
         }
@@ -422,6 +431,7 @@ final class MicroInputTests: XCTestCase {
             store.send(.mainWindowActiveChanged(active: true))
             store.pollHardware()
         }
+        await drainProjection()
         mainView.layoutSubtreeIfNeeded()
         statusView.layoutSubtreeIfNeeded()
         let noopElapsedMs = Double(DispatchTime.now().uptimeNanoseconds - noopStart) / 1_000_000.0
@@ -572,6 +582,14 @@ final class MicroInputTests: XCTestCase {
         XCTAssertEqual(store.sidebar.boardLayers.layers.map(\.displayName), ["Codex", "Antigravity", "DeepSeek Coder (DSH)", "Cursor", "未分配", "未分配"])
         XCTAssertEqual(store.sidebar.boardLayers.layers[0].owner, "Codex")
         XCTAssertEqual(store.sidebar.boardLayers.layers[3].owner, "MicroInput")
+        let panel = BoardLayersPanel(store: store, board: store.sidebar.boardLayers)
+        for slot in [4, 5, 6] {
+            let picker = try XCTUnwrap(panel.button(withID: AccessibilityID.deviceBoardAssignment(slot)))
+            let row = try XCTUnwrap(picker.superview?.superview)
+            let labels = row.visibleSubviews(ofType: NSTextField.self).map(\.stringValue)
+            XCTAssertEqual(labels.contains("切到此档位时由 Micro Input 接管"), slot == 4)
+            if slot != 4 { XCTAssertTrue(labels.contains("未分配")) }
+        }
         for (layer, leds) in [(4, [true,true,false]), (5, [false,true,true]), (6, [true,true,true])] {
             store.send(.sidebar(.previewBoardLayer(try XCTUnwrap(CoreCommand.BoardLayer(rawValue: layer)))))
             XCTAssertEqual(store.canvas.boardPreviewLayer, layer)

@@ -231,6 +231,20 @@ final class UnifiedInboxUITests: XCTestCase {
         let unifiedPayload = try JSONDecoder().decode(WorkbenchSlicesPayload.self, from: Data(unifiedJSON.utf8))
         store.commitDomainSlices(from: unifiedPayload)
 
+        for compact in [true, false] {
+            let badges = inboxBadges(store, compact: compact)
+            try captureLayout(badges.sizedForTest(width: compact ? 312 : 620), name: compact ? "compact" : "full")
+            let buttons = badges.visibleSubviews(ofType: ActionButton.self)
+            XCTAssertEqual(buttons.compactMap { $0.accessibilityValue() as? String },
+                           ["待回应", "执行异常", "进行中", "已完成", "就绪", "就绪"])
+            let dots = buttons.compactMap { $0.visibleSubviews(ofType: NSTextField.self).first }
+            XCTAssertEqual(dots.map(\.stringValue), Array(repeating: "●", count: 6))
+            XCTAssertEqual(dots.compactMap(\.textColor), [
+                UITheme.statusWarningText, UITheme.statusErrorText, UITheme.statusSuccess,
+                UITheme.textPrimary, UITheme.textMuted, UITheme.textMuted,
+            ])
+        }
+
         let headerHost = WorkbenchHeaderBarView(store: store)
         headerHost.layoutSubtreeIfNeeded()
         XCTAssertLessThanOrEqual(
