@@ -1,5 +1,4 @@
 import AppKit
-import SwiftUI
 import XCTest
 @testable import MicroInputUI
 
@@ -19,8 +18,8 @@ final class SessionKeycapLayoutTests: XCTestCase {
     }
 
     @MainActor
-    private func fitted<V: View>(_ content: V, width: CGFloat) -> NSHostingView<some View> {
-        let host = NSHostingView(rootView: content.frame(width: width).background(SwiftTheme.pageBackground))
+    private func fitted(_ content: NSView, width: CGFloat) -> NSView {
+        let host = content.sizedForTest(width: width)
         host.frame = NSRect(x: 0, y: 0, width: width, height: 1)
         host.layoutSubtreeIfNeeded()
         let height = host.fittingSize.height

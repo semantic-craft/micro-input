@@ -1,449 +1,596 @@
 import AppKit
-import SwiftUI
+import Observation
 
-public struct DropdownMenuCardView<Value: Hashable>: View {
-    public let options: [SelectOption<Value>]
-    public let selectedValue: Value
-    public let minWidth: CGFloat
-    public let hostedInPanel: Bool
-    public let onSelect: (Value) -> Void
-    @State private var hoveredValue: Value?
+extension NSView {
+    @discardableResult
+    func identified(_ id: String) -> Self {
+        if !(self is NSControl) {
+            setAccessibilityElement(true)
+            setAccessibilityRole(.group)
+        }
+        setAccessibilityIdentifier(id)
+        return self
+    }
 
-    public init(
-        options: [SelectOption<Value>],
-        selectedValue: Value,
-        minWidth: CGFloat = 176,
-        hostedInPanel: Bool = false,
+    func insetBy(_ amount: CGFloat) -> FormStack {
+        FormStack([self], inset: amount)
+    }
+
+    func invalidateForm() {
+        var ancestor: NSView? = self
+        while let view = ancestor {
+            view.needsLayout = true
+            ancestor = view.superview
+        }
+    }
+}
+
+@resultBuilder
+enum FormContents {
+    static func buildExpression(_ view: NSView) -> [NSView] { [view] }
+    static func buildBlock(_ parts: [NSView]...) -> [NSView] { parts.flatMap { $0 } }
+    static func buildOptional(_ views: [NSView]?) -> [NSView] { views ?? [] }
+    static func buildEither(first: [NSView]) -> [NSView] { first }
+    static func buildEither(second: [NSView]) -> [NSView] { second }
+    static func buildArray(_ parts: [[NSView]]) -> [NSView] { parts.flatMap { $0 } }
+}
+
+// Use the same width proposal for fitting and placement, including multiline
+// labels in scroll documents and rows whose trailing controls must stay compact.
+@MainActor
+func measure(_ view: NSView, width: CGFloat) -> NSSize {
+    if let stack = view as? FormStack { return stack.measure(width) }
+    if let label = view as? NSTextField, label.maximumNumberOfLines != 1, !label.isEditable,
+        let cell = label.cell
+    {
+        let size = cell.cellSize(forBounds: NSRect(x: 0, y: 0, width: max(1, width), height: 100000))
+        return NSSize(width: min(width, ceil(size.width) + 5), height: ceil(size.height))
+    }
+    var size = view.intrinsicContentSize
+    if view is NSTextField { size.width += 5 }
+    if size.width < 0 || size.height < 0 { size = view.fittingSize }
+    return NSSize(width: min(width, max(0, size.width)), height: max(0, size.height))
+}
+
+class FormStack: NSView {
+    var horizontal = false
+    var stretch: Int?
+    var spacing: CGFloat
+    var inset: CGFloat
+    var preferredWidth: CGFloat?
+    var fill: NSColor?
+    var radius: CGFloat = 12
+    var divider = false
+    var equalWidths = false
+
+    init(_ views: [NSView] = [], spacing: CGFloat = 8, inset: CGFloat = 0) {
+        self.spacing = spacing
+        self.inset = inset
+        super.init(frame: .zero)
+        views.forEach { addSubview($0) }
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+
+    override var isFlipped: Bool { true }
+    override var fittingSize: NSSize {
+        measure(preferredWidth ?? (bounds.width > 0 ? bounds.width : 680))
+    }
+
+    func measure(_ width: CGFloat) -> NSSize {
+        arrange(width: width, place: false)
+    }
+
+    override func layout() {
+        super.layout()
+        _ = arrange(width: bounds.width, place: true)
+    }
+
+    private func arrange(width available: CGFloat, place: Bool) -> NSSize {
+        let width = max(1, min(preferredWidth ?? available, available))
+        let inner = max(1, width - inset * 2)
+        let children = subviews.filter { !$0.isHidden }
+        let gap = CGFloat(max(0, children.count - 1)) * spacing
+        var sizes = children.map { MicroInputUI.measure($0, width: inner) }
+        var stacked = !horizontal
+        if horizontal, !children.isEmpty {
+            if equalWidths {
+                let cellWidth = max(1, (inner - gap) / CGFloat(children.count))
+                for i in children.indices {
+                    sizes[i] = MicroInputUI.measure(children[i], width: cellWidth)
+                    sizes[i].width = cellWidth
+                }
+            } else if let i = stretch, sizes.indices.contains(i) {
+                let room = inner - gap - sizes.indices.filter { $0 != i }.reduce(0) { $0 + sizes[$1].width }
+                if room >= min(86, sizes[i].width) {
+                    sizes[i] = MicroInputUI.measure(children[i], width: room)
+                    sizes[i].width = room
+                } else {
+                    stacked = true
+                }
+            } else if sizes.reduce(gap, { $0 + $1.width }) > inner {
+                stacked = true
+            }
+        }
+        let height = 2 * inset + (stacked ? sizes.reduce(gap) { $0 + $1.height } : sizes.map(\.height).max() ?? 0)
+        if place {
+            let origin = floor((available - width) / 2)
+            var offset = inset
+            for (child, size) in zip(children, sizes) {
+                let rect =
+                    stacked
+                    ? NSRect(x: origin + inset, y: offset, width: inner, height: size.height)
+                    : NSRect(x: origin + offset, y: floor((height - size.height) / 2), width: size.width, height: size.height)
+                if child.frame != rect { child.frame = rect }
+                offset += (stacked ? size.height : size.width) + spacing
+            }
+        }
+        let natural = stacked ? (sizes.map(\.width).max() ?? 0) : sizes.reduce(gap) { $0 + $1.width }
+        return NSSize(
+            width: preferredWidth != nil || stretch != nil || equalWidths ? width : min(width, natural + 2 * inset),
+            height: height)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        if let fill {
+            UITheme.drawCard(
+                in: bounds, radius: radius, fill: fill, border: radius == 0 ? .clear : UITheme.hairlineBorder)
+        }
+        if divider {
+            UITheme.rowDivider.setFill()
+            NSRect(x: 12, y: bounds.height - 1, width: max(0, bounds.width - 24), height: 1).fill()
+        }
+    }
+}
+
+@MainActor func column(spacing: CGFloat = 10, @FormContents _ content: () -> [NSView]) -> FormStack {
+    FormStack(content(), spacing: spacing)
+}
+
+@MainActor func row(_ views: [NSView], stretch: Int? = nil, spacing: CGFloat = 8, equal: Bool = false) -> FormStack {
+    let stack = FormStack(views, spacing: spacing)
+    stack.horizontal = true
+    stack.stretch = stretch
+    stack.equalWidths = equal
+    return stack
+}
+
+@MainActor func settingsCard(@FormContents _ content: () -> [NSView]) -> FormStack {
+    let stack = FormStack(content(), spacing: 0, inset: 4)
+    stack.fill = UITheme.surface
+    return stack
+}
+
+@MainActor func sectionTitle(_ title: String) -> NSTextField {
+    UITheme.label(title, font: UITheme.sectionHeader)
+}
+
+@MainActor func caption(_ text: String) -> NSTextField {
+    UITheme.label(text, font: UITheme.caption, color: UITheme.textSecondary, lines: 0)
+}
+
+@MainActor func settingsRow(
+    _ title: String, subtitle: String? = nil, showsDivider: Bool = false,
+    trailing: () -> NSView? = { nil }
+) -> FormStack {
+    let labels = column(spacing: 4) {
+        UITheme.label(title, font: UITheme.bodyMedium, lines: 0)
+        if let subtitle, !subtitle.isEmpty { caption(subtitle) }
+    }
+    let control = trailing()
+    if let control = control as? NSControl, control.accessibilityLabel()?.isEmpty != false {
+        control.setAccessibilityLabel(title)
+    }
+    let stack = row([labels, control].compactMap { $0 }, stretch: 0, spacing: 14)
+    stack.inset = 12
+    stack.divider = showsDivider
+    return stack
+}
+
+final class FormScrollView: NSScrollView {
+    var viewportHeight: CGFloat = 400
+    init(_ content: NSView) {
+        super.init(frame: .zero)
+        drawsBackground = false
+        hasVerticalScroller = true
+        autohidesScrollers = true
+        documentView = content
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+    override var intrinsicContentSize: NSSize { NSSize(width: 600, height: viewportHeight) }
+    override func layout() {
+        super.layout()
+        guard let documentView, contentSize.width > 0 else { return }
+        let width = contentSize.width
+        let height = measure(documentView, width: width).height
+        let rect = NSRect(x: 0, y: 0, width: width, height: height)
+        if documentView.frame != rect { documentView.frame = rect }
+    }
+}
+
+// Observation invalidates before the write. Coalesce related slice changes on
+// the main queue and keep the enclosing scroll view and its position intact.
+final class LiveSection: FormStack {
+    private let build: () -> NSView
+    var onResize: (() -> Void)?
+    init(_ build: @escaping () -> NSView) {
+        self.build = build
+        super.init()
+        refresh()
+    }
+    private func refresh() {
+        let content = withObservationTracking {
+            build()
+        } onChange: { [weak self] in
+            DispatchQueue.main.async { [weak self] in self?.refresh() }
+        }
+        // AppKit shares a field editor across controls. Keep its insertion
+        // point when a search or draft command replaces this section.
+        let editor = window?.firstResponder as? NSTextView
+        let field = editor?.delegate as? InputField
+        let selection = editor?.selectedRange()
+        let replacement = field.flatMap { current in
+            current.isDescendant(of: self) ? current.matchingField(in: content) : nil
+        }
+        subviews = [content]
+        invalidateForm()
+        if let replacement, let selection {
+            window?.layoutIfNeeded()
+            window?.makeFirstResponder(replacement)
+            // Becoming first responder selects the whole field on the next
+            // run-loop turn. Restore only if the user has not edited again.
+            let text = replacement.stringValue
+            DispatchQueue.main.async { [weak replacement] in
+                guard let editor = replacement?.currentEditor() as? NSTextView,
+                    editor.string == text, !editor.hasMarkedText()
+                else { return }
+                let length = (text as NSString).length
+                let start = min(selection.location, length)
+                editor.setSelectedRange(NSRange(location: start, length: min(selection.length, length - start)))
+            }
+        }
+        onResize?()
+    }
+}
+
+class ActionButton: NSButton {
+    var perform: () -> Void
+    var keycap: CodexKeycapId?
+    var valueText: String?
+    var minimumWidth: CGFloat = 28
+    var buttonHeight: CGFloat = 32
+    var selected = false { didSet { needsDisplay = true } }
+    var plain = false
+    private var hovered = false
+    private var tracking: NSTrackingArea?
+
+    init(
+        _ title: String, _ id: String? = nil, symbol: String? = nil, enabled: Bool = true,
+        selected: Bool = false, action: @escaping () -> Void
+    ) {
+        perform = action
+        super.init(frame: .zero)
+        self.title = title
+        self.selected = selected
+        isBordered = false
+        isEnabled = enabled
+        font = UITheme.captionMedium
+        lineBreakMode = .byTruncatingTail
+        target = self
+        self.action = #selector(invoke)
+        if let id { setAccessibilityIdentifier(id) }
+        if let symbol {
+            image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+            imagePosition = title.isEmpty ? .imageOnly : .imageLeading
+        }
+    }
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+    @objc private func invoke() { perform() }
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        super.hitTest(point) == nil ? nil : self
+    }
+    override func accessibilityValue() -> Any? { valueText ?? super.accessibilityValue() }
+    override var intrinsicContentSize: NSSize {
+        NSSize(
+            width: max(
+                minimumWidth,
+                ceil(title.size(withAttributes: [.font: font ?? UITheme.caption]).width) + 22 + (image == nil ? 0 : 20)),
+            height: buttonHeight)
+    }
+    override var fittingSize: NSSize { intrinsicContentSize }
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let tracking { removeTrackingArea(tracking) }
+        let area = NSTrackingArea(
+            rect: .zero, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self,
+            userInfo: nil)
+        addTrackingArea(area)
+        tracking = area
+    }
+    override func mouseEntered(with event: NSEvent) {
+        hovered = true
+        needsDisplay = true
+    }
+    override func mouseExited(with event: NSEvent) {
+        hovered = false
+        needsDisplay = true
+    }
+    override func draw(_ dirtyRect: NSRect) {
+        let active = selected && isEnabled
+        let fill =
+            active
+            ? UITheme.controlPrimaryFill
+            : (isHighlighted || hovered && isEnabled
+                ? UITheme.controlHoverFill : plain ? .clear : UITheme.subtleSurface)
+        UITheme.drawCard(in: bounds, radius: 8, fill: fill, border: plain ? .clear : UITheme.hairlineBorder)
+        let color = isEnabled ? (active ? UITheme.controlPrimaryText : UITheme.textPrimary) : UITheme.textMuted
+        let style = NSMutableParagraphStyle()
+        style.alignment = alignment == .left ? .left : .center
+        style.lineBreakMode = .byTruncatingTail
+        let text = NSAttributedString(
+            string: title,
+            attributes: [.font: font ?? UITheme.captionMedium, .foregroundColor: color, .paragraphStyle: style])
+        var rect = bounds.insetBy(dx: 8, dy: 0)
+        if let image {
+            let x = title.isEmpty ? bounds.midX - 8 : rect.minX
+            let symbol = image.withSymbolConfiguration(.init(paletteColors: [color])) ?? image
+            symbol.draw(
+                in: NSRect(x: x, y: bounds.midY - 8, width: 16, height: 16), from: .zero, operation: .sourceOver,
+                fraction: 1, respectFlipped: true, hints: nil)
+            rect.origin.x += 20
+            rect.size.width -= 20
+        }
+        rect.origin.y = floor((bounds.height - text.size().height) / 2)
+        if let keycap {
+            CodexKeycapGlyphView.draw(keycap, in: NSRect(x: bounds.midX - 9, y: 6, width: 18, height: 18), color: color)
+            rect.origin.y += 11
+        }
+        if rect.width > 0 { text.draw(in: rect) }
+    }
+}
+
+final class CheckButton: NSButton {
+    let change: (Bool) -> Void
+    let focusable: Bool
+    init(_ title: String = "", on: Bool, focusable: Bool = true, enabled: Bool = true, change: @escaping (Bool) -> Void)
+    {
+        self.change = change
+        self.focusable = focusable
+        super.init(frame: .zero)
+        self.title = title
+        setButtonType(.switch)
+        state = on ? .on : .off
+        isEnabled = enabled
+        target = self
+        action = #selector(toggle)
+    }
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+    override var acceptsFirstResponder: Bool { focusable && super.acceptsFirstResponder }
+    override var canBecomeKeyView: Bool { focusable && super.canBecomeKeyView }
+    @objc private func toggle() { change(state == .on) }
+}
+
+// Finish the AX press before installing new accessible children. Constructing
+// nested native controls synchronously can reenter the current AX request.
+private final class DisclosureButton: ActionButton {
+    override func accessibilityPerformPress() -> Bool {
+        guard isEnabled else { return false }
+        DispatchQueue.main.async { [weak self] in self?.perform() }
+        return true
+    }
+}
+
+final class DisclosureSection: FormStack {
+    init(
+        _ title: String, id: String, expanded: Bool = false, changed: @escaping (Bool) -> Void = { _ in },
+        content: @escaping () -> NSView
+    ) {
+        super.init()
+        let button = DisclosureButton(title, id) {}
+        button.alignment = .left
+        button.plain = true
+        var open = expanded
+        func update(_ button: ActionButton) {
+            button.title = (open ? "▾  " : "▸  ") + title
+            button.valueText = open ? "expanded" : "collapsed"
+        }
+        update(button)
+        addSubview(button)
+        if open { addSubview(content()) }
+        button.perform = { [weak self, weak button] in
+            guard let self, let button else { return }
+            open.toggle()
+            update(button)
+            self.subviews = open ? [button, content()] : [button]
+            self.invalidateForm()
+            changed(open)
+        }
+    }
+}
+
+final class InputField: NSTextField, NSTextFieldDelegate {
+    var submit: (() -> Void)?
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        guard commandSelector == #selector(NSResponder.insertNewline(_:)), let submit else { return false }
+        submit()
+        return true
+    }
+    private let change: (String) -> Void
+    init(_ placeholder: String, text: String, id: String, change: @escaping (String) -> Void) {
+        self.change = change
+        super.init(frame: .zero)
+        placeholderString = placeholder
+        stringValue = text
+        bezelStyle = .roundedBezel
+        delegate = self
+        identifier = NSUserInterfaceItemIdentifier(id)
+        setAccessibilityIdentifier(id)
+        setAccessibilityLabel(placeholder)
+    }
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+    override var intrinsicContentSize: NSSize { NSSize(width: 180, height: 26) }
+    func controlTextDidChange(_ obj: Notification) {
+        if (currentEditor() as? NSTextView)?.hasMarkedText() == true { return }
+        change(stringValue)
+    }
+
+    func matchingField(in view: NSView) -> InputField? {
+        if let field = view as? InputField, field.identifier == identifier {
+            return field
+        }
+        for child in view.subviews {
+            if let match = matchingField(in: child) { return match }
+        }
+        return nil
+    }
+}
+
+final class DropdownMenuCardView<Value: Hashable>: FormStack {
+    let onSelect: (Value) -> Void
+    init(
+        options: [SelectOption<Value>], selectedValue: Value, minWidth: CGFloat = 176, hostedInPanel: Bool = false,
         onSelect: @escaping (Value) -> Void
     ) {
-        self.options = options
-        self.selectedValue = selectedValue
-        self.minWidth = minWidth
-        self.hostedInPanel = hostedInPanel
         self.onSelect = onSelect
-    }
-
-    private var hasSubtitles: Bool { options.contains { $0.subtitle?.isEmpty == false } }
-    private var resolvedWidth: CGFloat { hasSubtitles ? 280 : min(max(minWidth, 176), 260) }
-
-    @ViewBuilder
-    private var optionList: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            ForEach(Array(options.enumerated()), id: \.element.id) { index, option in
-                let isSelected = (option.value == selectedValue)
-                let isHovered = (hoveredValue == option.value)
-                Button {
-                    onSelect(option.value)
-                } label: {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(option.title)
-                            .font(.system(
-                                size: hasSubtitles ? 14 : 13.5,
-                                weight: hasSubtitles ? .medium : (isSelected ? .medium : .regular)
-                            ))
-                            .foregroundStyle(SwiftTheme.textPrimary)
-                            .fixedSize(horizontal: false, vertical: true)
-                        if let subtitle = option.subtitle, !subtitle.isEmpty {
-                            Text(subtitle)
-                                .font(.system(size: 13, weight: .regular))
-                                .foregroundStyle(SwiftTheme.textSecondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                    }
-                    .multilineTextAlignment(.leading)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, hasSubtitles ? 8.5 : 8)
-                    .background(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .fill(isHovered ? SwiftTheme.controlHoverFill : (isSelected ? SwiftTheme.accentSoft : Color.clear))
-                    )
-                    .contentShape(Rectangle())
+        super.init()
+        let hasSubtitles = options.contains { $0.subtitle?.isEmpty == false }
+        let width = hasSubtitles ? 280 : min(max(minWidth, 176), 260)
+        let list = FormStack([], spacing: 2, inset: 6)
+        list.fill = UITheme.surface
+        list.identified(AccessibilityID.dropdownMenu)
+        for (index, option) in options.enumerated() {
+            let button = ActionButton(
+                option.title, AccessibilityID.dropdownOption(value: String(describing: option.value), index: index),
+                selected: option.value == selectedValue
+            ) { onSelect(option.value) }
+            button.plain = true
+            button.alignment = .left
+            if let subtitle = option.subtitle, !subtitle.isEmpty {
+                let detail = caption(subtitle)
+                let height = MicroInputUI.measure(detail, width: width - 36).height
+                button.buttonHeight = 38 + height
+                button.title = ""
+                let lines = column(spacing: 2) {
+                    UITheme.label(option.title, font: UITheme.bodyMedium)
+                    detail
                 }
-                .buttonStyle(.plain)
-                .focusEffectDisabled()
-                .accessibilityIdentifier(
-                    AccessibilityID.dropdownOption(value: String(describing: option.value), index: index)
-                )
-                .accessibilityAddTraits(isSelected ? .isSelected : [])
-                .onHover { inside in
-                    hoveredValue = inside ? option.value : (hoveredValue == option.value ? nil : hoveredValue)
+                if button.selected {
+                    for case let field as NSTextField in lines.subviews { field.textColor = UITheme.controlPrimaryText }
                 }
+                lines.frame = NSRect(x: 10, y: 8, width: width - 36, height: height + 22)
+                button.addSubview(lines)
+                button.setAccessibilityLabel(option.title)
+                button.setAccessibilityHelp(subtitle)
             }
+            list.addSubview(button)
         }
-    }
-
-    public var body: some View {
-        Group {
-            if options.count > 8 {
-                ScrollView(.vertical, showsIndicators: true) {
-                    optionList
-                }
-                .frame(maxHeight: 320)
-            } else {
-                optionList
-            }
+        let height = list.measure(width).height
+        if height > 340 {
+            let scroll = FormScrollView(list)
+            scroll.viewportHeight = 340
+            addSubview(scroll)
+        } else {
+            addSubview(list)
         }
-        .padding(6)
-        .frame(width: resolvedWidth)
-        .background(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(SwiftTheme.surface)
-                .shadow(color: Color.black.opacity(0.10), radius: 18, x: 0, y: 8)
-        )
-        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(SwiftTheme.hairlineBorder, lineWidth: 1))
-        .padding(.horizontal, hostedInPanel ? 22 : 0)
-        .padding(.top, hostedInPanel ? 12 : 0)
-        .padding(.bottom, hostedInPanel ? 28 : 0)
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier(AccessibilityID.dropdownMenu)
+        inset = hostedInPanel ? DropdownPanelController.horizontalInset : 0
+        preferredWidth = width + 2 * inset
     }
 }
 
-private struct TriggerAnchorProbe: NSViewRepresentable {
-    @Binding var anchorView: NSView?
-
-    func makeNSView(context: Context) -> NSView {
-        let view = NSView(frame: .zero)
-        DispatchQueue.main.async { anchorView = view }
-        return view
-    }
-
-    func updateNSView(_ nsView: NSView, context: Context) {
-        if anchorView !== nsView {
-            DispatchQueue.main.async { anchorView = nsView }
-        }
-    }
-}
-
-public struct SelectDropdown<Value: Hashable>: View {
-    public let options: [SelectOption<Value>]
-    public let selection: Value
-    public let overrideLabel: String?
-    public let minTriggerWidth: CGFloat
-    public let onSelect: (Value) -> Void
-
-    @Environment(\.isEnabled) private var isEnabled
-    @State private var anchorView: NSView?
-    @State private var isHovered = false
-    @State private var isOpen = false
-    @State private var controller = DropdownPanelController()
-
-    public init(
-        options: [SelectOption<Value>],
-        selection: Value,
-        overrideLabel: String? = nil,
-        minTriggerWidth: CGFloat = 0,
+final class SelectDropdown<Value: Hashable>: ActionButton {
+    private let panel = DropdownPanelController()
+    init(
+        options: [SelectOption<Value>], selection: Value, overrideLabel: String? = nil, minTriggerWidth: CGFloat = 0,
         onSelect: @escaping (Value) -> Void
     ) {
-        self.options = options
-        self.selection = selection
-        self.overrideLabel = overrideLabel
-        self.minTriggerWidth = minTriggerWidth
-        self.onSelect = onSelect
-    }
-
-    public init(
-        options: [SelectOption<Value>],
-        selection: Binding<Value>,
-        overrideLabel: String? = nil,
-        minTriggerWidth: CGFloat = 0
-    ) {
-        self.init(options: options, selection: selection.wrappedValue, overrideLabel: overrideLabel, minTriggerWidth: minTriggerWidth) {
-            selection.wrappedValue = $0
-        }
-    }
-
-    private var currentTitle: String {
-        if let overrideLabel, !overrideLabel.isEmpty { return overrideLabel }
-        return options.first(where: { $0.value == selection })?.title ?? ""
-    }
-
-    public var body: some View {
-        let minTextWidth = max(0, minTriggerWidth - 46)
-        Button(action: toggleMenu) {
-            HStack(spacing: 8) {
-                Text(currentTitle)
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(SwiftTheme.textPrimary)
-                    .lineLimit(1)
-                    .frame(minWidth: minTextWidth > 0 ? minTextWidth : nil, alignment: .leading)
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(SwiftTheme.textSecondary)
-            }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 7)
-            .background(Capsule().fill((isHovered || isOpen) ? SwiftTheme.controlHoverFill : SwiftTheme.surface))
-            .overlay(Capsule().stroke(SwiftTheme.hairlineBorder, lineWidth: 1))
-            .background(TriggerAnchorProbe(anchorView: $anchorView))
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .focusEffectDisabled()
-        .opacity(isEnabled ? 1.0 : 0.42)
-        .accessibilityValue(currentTitle)
-        .onHover { isHovered = $0 }
-        .onDisappear { controller.close() }
-    }
-
-    private func toggleMenu() {
-        if controller.isOpen {
-            controller.close()
-            isOpen = false
-            return
-        }
-        guard let anchorView else { return }
-        let triggerWidth = max(anchorView.bounds.width, minTriggerWidth)
-        controller.onClose = { isOpen = false }
-        isOpen = true
-        let menuCard = DropdownMenuCardView(options: options, selectedValue: selection, minWidth: triggerWidth, hostedInPanel: true) { chosen in
-            onSelect(chosen)
-            controller.close()
-        }
-        controller.present(from: anchorView, content: NSHostingView(rootView: menuCard))
-    }
-}
-
-public enum SurfaceButtonVariant {
-    case primary, secondary, ghost, icon
-}
-
-public struct SurfaceButtonStyle: ButtonStyle {
-    public let variant: SurfaceButtonVariant
-    public init(_ variant: SurfaceButtonVariant = .secondary) { self.variant = variant }
-    public func makeBody(configuration: Configuration) -> some View {
-        SurfaceButtonBody(variant: variant, configuration: configuration)
-    }
-}
-
-private struct SurfaceButtonBody: View {
-    let variant: SurfaceButtonVariant
-    let configuration: ButtonStyle.Configuration
-    @Environment(\.isEnabled) private var isEnabled
-    @State private var isHovered = false
-
-    var body: some View {
-        Group {
-            switch variant {
-            case .primary:
-                configuration.label
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(SwiftTheme.controlPrimaryText)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 7)
-                    .background(Capsule().fill(SwiftTheme.controlPrimaryFill.opacity(configuration.isPressed ? 0.82 : (isHovered ? 0.90 : 1.0))))
-            case .secondary:
-                configuration.label
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(SwiftTheme.textPrimary)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 6.5)
-                    .background(Capsule().fill((configuration.isPressed || isHovered) ? SwiftTheme.controlHoverFill : SwiftTheme.surface))
-                    .overlay(Capsule().stroke(SwiftTheme.hairlineBorder, lineWidth: 1))
-            case .ghost:
-                configuration.label
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(isHovered ? SwiftTheme.textPrimary : SwiftTheme.textSecondary)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(Capsule().fill((configuration.isPressed || isHovered) ? SwiftTheme.controlHoverFill : Color.clear))
-            case .icon:
-                configuration.label
-                    .font(.system(size: 12.5, weight: .medium))
-                    .foregroundStyle(SwiftTheme.textPrimary)
-                    .frame(width: 28, height: 28)
-                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill((configuration.isPressed || isHovered) ? SwiftTheme.controlHoverFill : SwiftTheme.surface))
-                    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(SwiftTheme.hairlineBorder, lineWidth: 1))
-            }
-        }
-        .contentShape(Rectangle())
-        .opacity(isEnabled ? 1.0 : 0.42)
-        .onHover { isHovered = $0 }
-    }
-}
-
-public extension View {
-    func surfaceButton(_ variant: SurfaceButtonVariant = .secondary) -> some View {
-        buttonStyle(SurfaceButtonStyle(variant)).focusEffectDisabled()
-    }
-}
-
-public struct CapsuleMenuLabel: View {
-    public let title: String
-    public let icon: String?
-
-    public init(_ title: String, icon: String? = nil) {
-        self.title = title
-        self.icon = icon
-    }
-
-    public var body: some View {
-        HStack(spacing: 6) {
-            if let icon {
-                Image(systemName: icon)
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(SwiftTheme.textSecondary)
-            }
-            Text(title)
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(SwiftTheme.textPrimary)
-                .lineLimit(1)
-            Image(systemName: "chevron.down")
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(SwiftTheme.textSecondary)
-        }
-        .padding(.horizontal, 13)
-        .padding(.vertical, 6.5)
-        .background(Capsule().fill(SwiftTheme.surface))
-        .overlay(Capsule().stroke(SwiftTheme.hairlineBorder, lineWidth: 1))
-        .contentShape(Rectangle())
-    }
-}
-
-public struct NeutralSwitchToggleStyle: ToggleStyle {
-    public let showsLabel: Bool
-    public let allowsKeyboardFocus: Bool
-    public init(showsLabel: Bool = false, allowsKeyboardFocus: Bool = true) {
-        self.showsLabel = showsLabel
-        self.allowsKeyboardFocus = allowsKeyboardFocus
-    }
-    public func makeBody(configuration: Configuration) -> some View {
-        NeutralSwitchBody(showsLabel: showsLabel, allowsKeyboardFocus: allowsKeyboardFocus, configuration: configuration)
-    }
-}
-
-private struct NeutralSwitchBody: View {
-    let showsLabel: Bool
-    let allowsKeyboardFocus: Bool
-    let configuration: ToggleStyle.Configuration
-    @Environment(\.isEnabled) private var isEnabled
-
-    private var switchContent: some View {
-        HStack(spacing: 8) {
-            if showsLabel {
-                configuration.label
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(SwiftTheme.textPrimary)
-            }
-            ZStack(alignment: configuration.isOn ? .trailing : .leading) {
-                Capsule()
-                    .fill(configuration.isOn ? SwiftTheme.controlPrimaryFill : SwiftTheme.switchOffFill)
-                    .frame(width: 40, height: 24)
-                Circle()
-                    .fill(configuration.isOn ? SwiftTheme.switchThumbOnFill : SwiftTheme.switchThumbOffFill)
-                    .frame(width: 20, height: 20)
-                    .shadow(color: Color.black.opacity(0.14), radius: 1.5, x: 0, y: 0.5)
-                    .padding(2)
-            }
-            .animation(.easeInOut(duration: 0.15), value: configuration.isOn)
-        }
-        .contentShape(Rectangle())
-    }
-
-    var body: some View {
-        let stateValue = configuration.isOn ? "on" : "off"
-        Group {
-            if allowsKeyboardFocus {
-                Button { configuration.isOn.toggle() } label: { switchContent }
-                    .buttonStyle(.plain)
-                    .focusEffectDisabled()
-                    .contentShape(Rectangle())
-                    .accessibilityValue(stateValue)
-                    .accessibilityAddTraits(.isToggle)
-            } else {
-                switchContent
-                    .contentShape(Rectangle())
-                    .onTapGesture { if isEnabled { configuration.isOn.toggle() } }
-                    .accessibilityElement(children: .combine)
-                    .accessibilityAddTraits([.isButton, .isToggle])
-                    .accessibilityValue(stateValue)
-                    .accessibilityAction { if isEnabled { configuration.isOn.toggle() } }
-            }
-        }
-        .opacity(isEnabled ? 1.0 : 0.42)
-    }
-}
-
-public struct NeutralDisclosureSection<Content: View>: View {
-    private let title: String
-    @Binding private var isExpanded: Bool
-    private let disclosure: AccessibilityID.Disclosure
-    private let content: Content
-
-    public init(
-        _ title: String,
-        isExpanded: Binding<Bool>,
-        disclosure: AccessibilityID.Disclosure,
-        @ViewBuilder content: () -> Content
-    ) {
-        self.title = title
-        self._isExpanded = isExpanded
-        self.disclosure = disclosure
-        self.content = content()
-    }
-
-    public var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Button {
-                isExpanded.toggle()
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(SwiftTheme.textSecondary)
-                        .rotationEffect(.degrees(isExpanded ? 90 : 0))
-                        .frame(width: 12, height: 12)
-                    Text(title)
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(SwiftTheme.textPrimary)
-                    Spacer(minLength: 0)
+        let label = overrideLabel ?? options.first { $0.value == selection }?.title ?? String(describing: selection)
+        super.init(label + "  ▾", enabled: !options.isEmpty) {}
+        valueText = label
+        minimumWidth = minTriggerWidth
+        setAccessibilityRole(.popUpButton)
+        perform = { [weak self] in
+            guard let self else { return }
+            let card = DropdownMenuCardView(
+                options: options, selectedValue: selection, minWidth: self.bounds.width, hostedInPanel: true
+            ) { [weak self] value in
+                self?.panel.close()
+                if let option = options.first(where: { $0.value == value }) {
+                    self?.title = option.title + "  ▾"
+                    self?.valueText = option.title
+                    self?.invalidateForm()
                 }
-                .contentShape(Rectangle())
+                onSelect(value)
             }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier(AccessibilityID.disclosure(disclosure))
-            .accessibilityValue(isExpanded ? "expanded" : "collapsed")
-
-            if isExpanded {
-                content
-            }
+            self.panel.present(from: self, content: card)
         }
+    }
+    override var intrinsicContentSize: NSSize { NSSize(width: min(230, super.intrinsicContentSize.width), height: 32) }
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if newWindow == nil { panel.close() }
+        super.viewWillMove(toWindow: newWindow)
     }
 }
 
-public struct NeutralTrackSlider: View {
-    @Binding public var value: Double
-    public let range: ClosedRange<Double>
-    public let step: Double
-    public let trackWidth: CGFloat
-    public let showsPercentage: Bool
-    public let onEditingChanged: ((Bool) -> Void)?
-    @Environment(\.isEnabled) private var isEnabled
-    @State private var isDragging = false
-
-    public init(
-        value: Binding<Double>,
-        in range: ClosedRange<Double> = 0...100,
-        step: Double? = nil,
-        trackWidth: CGFloat = 156,
-        showsPercentage: Bool = true,
-        onEditingChanged: ((Bool) -> Void)? = nil
+final class NeutralTrackSlider: NSSlider {
+    private let range: ClosedRange<Double>
+    private let step: Double
+    private let trackWidth: CGFloat
+    private let showsPercentage: Bool
+    private let editing: ((Bool) -> Void)?
+    private let change: (Double) -> Void
+    private var dragging = false
+    init(
+        value: Double, in range: ClosedRange<Double> = 0...100, step: Double? = nil, trackWidth: CGFloat = 156,
+        showsPercentage: Bool = true, onEditingChanged: ((Bool) -> Void)? = nil, onChange: @escaping (Double) -> Void
     ) {
-        self._value = value
         self.range = range
         self.step = Self.resolvedStep(for: range, explicitStep: step)
         self.trackWidth = trackWidth
         self.showsPercentage = showsPercentage
-        self.onEditingChanged = onEditingChanged
+        editing = onEditingChanged
+        change = onChange
+        super.init(frame: .zero)
+        minValue = range.lowerBound
+        maxValue = range.upperBound
+        doubleValue = value
+        isContinuous = true
+        target = self
+        action = #selector(commit)
     }
-
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+    override var intrinsicContentSize: NSSize { NSSize(width: trackWidth, height: 24) }
+    override func mouseDown(with event: NSEvent) {
+        guard isEnabled else { return }
+        dragging = true
+        editing?(true)
+        super.mouseDown(with: event)
+        dragging = false
+        editing?(false)
+    }
+    @objc private func commit() {
+        if !dragging { editing?(true) }
+        doubleValue = min(maxValue, minValue + ((doubleValue - minValue) / step).rounded() * step)
+        change(doubleValue)
+        if !dragging { editing?(false) }
+    }
+    private func advance(_ delta: Double) -> Bool {
+        guard isEnabled else { return false }
+        doubleValue = Self.steppedValue(from: doubleValue, delta: delta, in: range)
+        commit()
+        return true
+    }
+    override func accessibilityPerformIncrement() -> Bool { advance(step) }
+    override func accessibilityPerformDecrement() -> Bool { advance(-step) }
+    override func accessibilityValueDescription() -> String? {
+        Self.formattedAccessibilityValue(doubleValue, in: range, step: step, showsPercentage: showsPercentage)
+    }
     nonisolated public static func resolvedStep(for range: ClosedRange<Double>, explicitStep: Double?) -> Double {
         if let explicitStep, explicitStep.isFinite, explicitStep > 0 {
             return explicitStep
@@ -452,7 +599,9 @@ public struct NeutralTrackSlider: View {
         return span <= 2.0 ? 0.01 : 1.0
     }
 
-    nonisolated public static func steppedValue(from current: Double, delta: Double, in range: ClosedRange<Double>) -> Double {
+    nonisolated public static func steppedValue(from current: Double, delta: Double, in range: ClosedRange<Double>)
+        -> Double
+    {
         let clampedCurrent = min(max(current, range.lowerBound), range.upperBound)
         let candidate = clampedCurrent + delta
         if candidate >= range.upperBound {
@@ -484,251 +633,5 @@ public struct NeutralTrackSlider: View {
             return "\(Int(clamped.rounded()))"
         }
         return String(format: "%.2f", clamped)
-    }
-
-    private var normalized: CGFloat {
-        let span = max(0.0001, range.upperBound - range.lowerBound)
-        let clamped = min(max(value, range.lowerBound), range.upperBound)
-        return CGFloat((clamped - range.lowerBound) / span)
-    }
-
-    private var formattedValue: String {
-        Self.formattedAccessibilityValue(value, in: range, step: step, showsPercentage: showsPercentage)
-    }
-
-    public var body: some View {
-        HStack(spacing: 12) {
-            GeometryReader { geo in
-                let width = max(1, geo.size.width)
-                let thumbSize: CGFloat = 18
-                let usable = max(0, width - thumbSize)
-                let thumbX = usable * normalized
-
-                ZStack(alignment: .leading) {
-                    Capsule().fill(SwiftTheme.mutedSurface).frame(height: 3)
-                    Capsule().fill(SwiftTheme.controlPrimaryFill).frame(width: thumbX + thumbSize * 0.5, height: 3)
-                    Circle().fill(SwiftTheme.controlPrimaryFill).frame(width: thumbSize, height: thumbSize).offset(x: thumbX)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
-                .gesture(
-                    DragGesture(minimumDistance: 0)
-                        .onChanged { drag in
-                            guard isEnabled else { return }
-                            if !isDragging {
-                                isDragging = true
-                                onEditingChanged?(true)
-                            }
-                            let fraction = min(max((drag.location.x - thumbSize * 0.5) / max(1, usable), 0), 1)
-                            value = range.lowerBound + Double(fraction) * (range.upperBound - range.lowerBound)
-                        }
-                        .onEnded { _ in
-                            if isDragging {
-                                isDragging = false
-                                onEditingChanged?(false)
-                            }
-                        }
-                )
-            }
-            .frame(width: trackWidth, height: 22)
-
-            if showsPercentage {
-                Text("\(Int(value.rounded()))%")
-                    .font(.system(size: 13, weight: .regular).monospacedDigit())
-                    .foregroundStyle(SwiftTheme.textSecondary)
-                    .frame(width: 40, alignment: .trailing)
-            }
-        }
-        .opacity(isEnabled ? 1.0 : 0.40)
-        .accessibilityElement(children: .ignore)
-        .accessibilityRepresentation {
-            let safeUpper = max(range.upperBound, range.lowerBound + max(step, 0.01))
-            Slider(
-                value: Binding(
-                    get: { min(max(value, range.lowerBound), safeUpper) },
-                    set: { newValue in
-                        guard isEnabled else { return }
-                        value = min(max(newValue, range.lowerBound), range.upperBound)
-                    }
-                ),
-                in: range.lowerBound...safeUpper,
-                step: step,
-                onEditingChanged: { editing in
-                    onEditingChanged?(editing)
-                }
-            )
-            .accessibilityValue(formattedValue)
-            .accessibilityAdjustableAction { direction in
-                guard isEnabled else { return }
-                onEditingChanged?(true)
-                switch direction {
-                case .increment:
-                    value = Self.steppedValue(from: value, delta: step, in: range)
-                case .decrement:
-                    value = Self.steppedValue(from: value, delta: -step, in: range)
-                @unknown default:
-                    break
-                }
-                onEditingChanged?(false)
-            }
-        }
-    }
-}
-
-public struct SettingsSectionHeader<Trailing: View>: View {
-    public let title: String
-    @ViewBuilder public let trailing: () -> Trailing
-
-    public init(_ title: String, @ViewBuilder trailing: @escaping () -> Trailing) {
-        self.title = title
-        self.trailing = trailing
-    }
-
-    public var body: some View {
-        HStack(alignment: .center, spacing: 12) {
-            Text(title).font(SwiftTheme.sectionHeader).foregroundStyle(SwiftTheme.textPrimary)
-            Spacer(minLength: 8)
-            trailing()
-        }
-    }
-}
-
-public extension SettingsSectionHeader where Trailing == EmptyView {
-    init(_ title: String) { self.init(title) { EmptyView() } }
-}
-
-public struct SettingsCard<Content: View>: View {
-    @ViewBuilder public let content: () -> Content
-    public init(@ViewBuilder content: @escaping () -> Content) { self.content = content }
-
-    public var body: some View {
-        VStack(alignment: .leading, spacing: 0) { content() }
-            .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(SwiftTheme.surface))
-            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(SwiftTheme.hairlineBorder, lineWidth: 1))
-    }
-}
-
-public struct SettingsRow<Trailing: View>: View {
-    public let title: String
-    public let subtitle: String?
-    public let showsDivider: Bool
-    @ViewBuilder public let trailing: () -> Trailing
-
-    public init(_ title: String, subtitle: String? = nil, showsDivider: Bool = false, @ViewBuilder trailing: @escaping () -> Trailing) {
-        self.title = title
-        self.subtitle = subtitle
-        self.showsDivider = showsDivider
-        self.trailing = trailing
-    }
-
-    public var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(alignment: .center, spacing: 16) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(title)
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(SwiftTheme.textPrimary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    if let subtitle, !subtitle.isEmpty {
-                        Text(subtitle)
-                            .font(.system(size: 13, weight: .regular))
-                            .foregroundStyle(SwiftTheme.textSecondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-                Spacer(minLength: 16)
-                trailing()
-            }
-            .padding(.horizontal, 20)
-            .padding(.vertical, 14)
-
-            if showsDivider {
-                Rectangle().fill(SwiftTheme.rowDivider).frame(height: 1).padding(.horizontal, 20)
-            }
-        }
-    }
-}
-
-public extension SettingsRow where Trailing == EmptyView {
-    init(_ title: String, subtitle: String? = nil, showsDivider: Bool = false) {
-        self.init(title, subtitle: subtitle, showsDivider: showsDivider) { EmptyView() }
-    }
-}
-
-public struct PopoverActionRow: View {
-    public let icon: String
-    public let title: String
-    public let shortcut: String?
-    public let action: () -> Void
-    @State private var isHovered = false
-
-    public init(icon: String, title: String, shortcut: String? = nil, action: @escaping () -> Void) {
-        self.icon = icon
-        self.title = title
-        self.shortcut = shortcut
-        self.action = action
-    }
-
-    public var body: some View {
-        Button(action: action) {
-            HStack(spacing: 10) {
-                Image(systemName: icon)
-                    .font(.system(size: 13.5, weight: .regular))
-                    .foregroundStyle(SwiftTheme.textSecondary)
-                    .frame(width: 18, alignment: .center)
-                Text(title)
-                    .font(.system(size: 13, weight: .regular))
-                    .foregroundStyle(SwiftTheme.textPrimary)
-                Spacer(minLength: 8)
-                if let shortcut, !shortcut.isEmpty {
-                    Text(shortcut)
-                        .font(.system(size: 12, weight: .regular, design: .monospaced))
-                        .foregroundStyle(SwiftTheme.textMuted)
-                }
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 7)
-            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(isHovered ? SwiftTheme.controlHoverFill : Color.clear))
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .focusEffectDisabled()
-        .onHover { isHovered = $0 }
-    }
-}
-
-public struct AgentBadge: View {
-    @MainActor private static var iconCache: [String: NSImage?] = [:]
-    public let name: String
-    public var size: CGFloat = 28
-
-    public init(name: String, size: CGFloat = 28) {
-        self.name = name
-        self.size = size
-    }
-
-    @MainActor
-    private static func cachedIcon(for bundleID: String) -> NSImage? {
-        if bundleID == DesktopAgent.otherAppsWildcardBundleID { return nil }
-        if let existing = iconCache[bundleID] { return existing }
-        let resolved: NSImage? = DesktopAgent.cachedAppURL(for: bundleID).map { NSWorkspace.shared.icon(forFile: $0.path) }
-        iconCache[bundleID] = resolved
-        return resolved
-    }
-
-    public var body: some View {
-        Group {
-            if let agent = DesktopAgent.named(name), let icon = Self.cachedIcon(for: agent.bundleID) {
-                Image(nsImage: icon).resizable().interpolation(.high)
-            } else {
-                Image(systemName: DesktopAgent.named(name)?.symbol ?? "square.stack")
-                    .resizable()
-                    .scaledToFit()
-                    .padding(5)
-                    .foregroundStyle(.secondary)
-            }
-        }
-        .frame(width: size, height: size)
-        .accessibilityHidden(true)
     }
 }

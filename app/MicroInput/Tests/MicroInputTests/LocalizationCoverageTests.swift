@@ -1,5 +1,4 @@
 import AppKit
-import SwiftUI
 import XCTest
 @testable import MicroInputUI
 
@@ -134,7 +133,7 @@ final class LocalizationCoverageTests: XCTestCase {
         XCTAssertEqual(store.canvas.joystickMode, "logical_sectors")
         store.send(.canvas(.selectLogicalSlot(6)))
 
-        let workbench = NSHostingView(rootView: ClassicWorkbenchView(store: store).frame(width: 1180, height: 740))
+        let workbench = ClassicWorkbenchView(store: store).sizedForTest(width: 1180, height: 740)
         workbench.layoutSubtreeIfNeeded()
 
         for query in ["t", "te", "ter", "term", ""] {

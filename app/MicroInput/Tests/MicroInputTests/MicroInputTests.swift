@@ -2,7 +2,6 @@ import AppKit
 import Foundation
 import MicroInputCoreFFI
 import Observation
-import SwiftUI
 import XCTest
 @testable import MicroInputUI
 
@@ -343,9 +342,9 @@ final class MicroInputTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: dir) }
 
         let store = CoreStore(isolatedDirectory: dir.path)
-        let mainHosting = NSHostingView(rootView: WorkbenchRootView(store: store))
+        let mainHosting = WorkbenchRootView(store: store)
         mainHosting.frame = NSRect(x: 0, y: 0, width: 1180, height: 740)
-        let statusHosting = NSHostingView(rootView: StatusMenuPopoverView(store: store, onOpenMainWindow: {}))
+        let statusHosting = StatusMenuPopoverView(store: store, onOpenMainWindow: {})
         statusHosting.frame = NSRect(x: 0, y: 0, width: 340, height: 480)
         mainHosting.layoutSubtreeIfNeeded()
         statusHosting.layoutSubtreeIfNeeded()
@@ -455,7 +454,7 @@ final class MicroInputTests: XCTestCase {
             updater: updater,
             launchAtLogin: launchAtLogin
         )
-        let mainHosting = NSHostingView(rootView: rootView)
+        let mainHosting = rootView
         mainHosting.frame = NSRect(x: 0, y: 0, width: 1180, height: 740)
         mainHosting.layoutSubtreeIfNeeded()
 
@@ -1133,7 +1132,7 @@ final class MicroInputTests: XCTestCase {
                 onOpenFullActionLibrary: {},
                 onOpenMacroLibrary: {}
             )
-            let host = NSHostingView(rootView: view.frame(width: 340, height: 640))
+            let host = view.sizedForTest(width: 340, height: 640)
             host.layoutSubtreeIfNeeded()
             XCTAssertGreaterThan(host.fittingSize.height, 200)
             XCTAssertLessThanOrEqual(host.fittingSize.width, 340.5)
@@ -1240,26 +1239,22 @@ final class MicroInputTests: XCTestCase {
         XCTAssertEqual(mutated.overlay, baseOverlay)
         XCTAssertEqual(mutated.footer, baseFooter)
 
-        let stripHost = NSHostingView(
-            rootView: StatusMenuHardwareStrip(
-                powerStatus: parsed.header.powerStatus,
-                candidates: parsed.header.candidateDevices,
-                onSelect: { _ in }
-            )
-            .frame(width: 320)
+        let stripHost = StatusMenuHardwareStrip(
+            powerStatus: parsed.header.powerStatus,
+            candidates: parsed.header.candidateDevices,
+            onSelect: { _ in }
         )
+            .sizedForTest(width: 320)
         stripHost.layoutSubtreeIfNeeded()
         XCTAssertLessThanOrEqual(stripHost.fittingSize.width, 320.5)
         XCTAssertGreaterThan(stripHost.fittingSize.height, 20)
 
-        let narrowStripHost = NSHostingView(
-            rootView: StatusMenuHardwareStrip(
-                powerStatus: parsed.header.powerStatus,
-                candidates: parsed.header.candidateDevices,
-                onSelect: { _ in }
-            )
-            .frame(width: 240)
+        let narrowStripHost = StatusMenuHardwareStrip(
+            powerStatus: parsed.header.powerStatus,
+            candidates: parsed.header.candidateDevices,
+            onSelect: { _ in }
         )
+            .sizedForTest(width: 240)
         narrowStripHost.layoutSubtreeIfNeeded()
         XCTAssertLessThanOrEqual(narrowStripHost.fittingSize.width, 240.5)
         XCTAssertGreaterThan(narrowStripHost.fittingSize.height, 44)
@@ -1729,9 +1724,7 @@ final class MicroInputTests: XCTestCase {
         XCTAssertTrue(store.statusMenu.canRetryHostCleanup)
         XCTAssertTrue(store.header.canRetryHostCleanup)
 
-        let popoverHost = NSHostingView(
-            rootView: StatusMenuPopoverView(store: store, onOpenMainWindow: {}).frame(width: 348)
-        )
+        let popoverHost = StatusMenuPopoverView(store: store, onOpenMainWindow: {}).sizedForTest(width: 348)
         popoverHost.layoutSubtreeIfNeeded()
         XCTAssertLessThanOrEqual(popoverHost.fittingSize.width, 348.5)
         XCTAssertGreaterThan(popoverHost.fittingSize.height, 260)
@@ -1930,7 +1923,7 @@ final class MicroInputTests: XCTestCase {
         XCTAssertTrue(store.canvas.keycapCells.isEmpty)
         XCTAssertTrue(store.sidebar.sidebarRows.isEmpty)
 
-        // WorkbenchWindowHost lazily constructs NSWindow + NSHostingController, rehydrates frame 1,
+        // WorkbenchWindowHost lazily constructs NSWindow + NSViewController, rehydrates frame 1,
         // and tears down contentViewController + NSWindow cleanly on close.
         let host = WorkbenchWindowHost(
             store: store,
@@ -1960,7 +1953,7 @@ final class MicroInputTests: XCTestCase {
             XCTAssertTrue(store.sidebar.sidebarRows.isEmpty)
             XCTAssertTrue(store.inspector.editableInspector?.filteredKeycaps.isEmpty ?? true)
         }
-        XCTAssertNil(weakHosting, "Closing main window must release NSHostingController")
+        XCTAssertNil(weakHosting, "Closing main window must release NSViewController")
         XCTAssertNil(weakWindow, "Closing main window must release NSWindow")
 
         // Reopening restores full editor slices and remembers previous window frame.

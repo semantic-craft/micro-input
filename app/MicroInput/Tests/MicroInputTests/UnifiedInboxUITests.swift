@@ -1,7 +1,6 @@
 import AppKit
 import ApplicationServices
 import Foundation
-import SwiftUI
 import XCTest
 @testable import MicroInputUI
 
@@ -232,7 +231,7 @@ final class UnifiedInboxUITests: XCTestCase {
         let unifiedPayload = try JSONDecoder().decode(WorkbenchSlicesPayload.self, from: Data(unifiedJSON.utf8))
         store.commitDomainSlices(from: unifiedPayload)
 
-        let headerHost = NSHostingView(rootView: WorkbenchHeaderBarView(store: store))
+        let headerHost = WorkbenchHeaderBarView(store: store)
         headerHost.layoutSubtreeIfNeeded()
         XCTAssertLessThanOrEqual(
             headerHost.fittingSize.width,
@@ -240,7 +239,7 @@ final class UnifiedInboxUITests: XCTestCase {
             "WorkbenchHeaderBarView with IntentBoundAgentPill must still fit inside 820pt minimum width"
         )
 
-        let wbHost = NSHostingView(rootView: ClassicWorkbenchView(store: store).frame(width: 820, height: 640))
+        let wbHost = ClassicWorkbenchView(store: store).sizedForTest(width: 820, height: 640)
         wbHost.layoutSubtreeIfNeeded()
         XCTAssertLessThanOrEqual(
             wbHost.fittingSize.width,
@@ -248,7 +247,7 @@ final class UnifiedInboxUITests: XCTestCase {
             "ClassicWorkbenchView with 6 unified inbox slot badges must fit 820pt width"
         )
 
-        let popoverHost = NSHostingView(rootView: StatusMenuPopoverView(store: store, onOpenMainWindow: {}))
+        let popoverHost = StatusMenuPopoverView(store: store, onOpenMainWindow: {})
         popoverHost.frame = NSRect(x: 0, y: 0, width: 348, height: 10)
         popoverHost.layoutSubtreeIfNeeded()
         let popHeight = ceil(popoverHost.fittingSize.height)
@@ -284,9 +283,9 @@ final class UnifiedInboxUITests: XCTestCase {
         app.setActivationPolicy(.accessory)
         app.finishLaunching()
 
-        func hostedAXIdentifiers<V: View>(_ view: V, width: CGFloat, height: CGFloat) throws -> Set<String> {
+        func hostedAXIdentifiers(_ view: NSView, width: CGFloat, height: CGFloat) throws -> Set<String> {
             let title = "mi-inbox-ax-\(UUID().uuidString)"
-            let host = NSHostingView(rootView: view)
+            let host = view
             host.frame = NSRect(x: 0, y: 0, width: width, height: height)
             let window = NSWindow(
                 contentRect: NSRect(x: 0, y: 0, width: width, height: height),

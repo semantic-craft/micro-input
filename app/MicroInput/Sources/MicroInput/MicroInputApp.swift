@@ -4,7 +4,7 @@ import MicroInputCoreFFI
 import MicroInputUI
 import ServiceManagement
 import Sparkle
-import SwiftUI
+import Observation
 
 @MainActor
 private final class SMAppServiceLaunchAtLoginDriver: LaunchAtLoginDriver {
@@ -511,31 +511,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSM
         popover.delegate = self
     }
 
-    private func ensurePopoverHostingController() -> NSHostingController<StatusMenuPopoverView> {
-        if let existing = popover.contentViewController as? NSHostingController<StatusMenuPopoverView> {
-            return existing
-        }
-        let hosting = NSHostingController(
-            rootView: StatusMenuPopoverView(
-                store: store,
-                updater: updater,
-                onOpenMainWindow: { [weak self] in
-                    self?.popover.performClose(nil)
-                    self?.openMainWindow()
-                },
-                onOpenSettings: { [weak self] in
-                    self?.popover.performClose(nil)
-                    self?.openGeneralSettings()
-                },
-                onCheckForUpdates: { [weak self] in
-                    self?.popover.performClose(nil)
-                    self?.updater.checkForUpdates()
-                }
-            )
+    private func preparePopover() {
+        guard popover.contentViewController == nil else { return }
+        let controller = NSViewController()
+        let menu = StatusMenuPopoverView(
+            store: store,
+            updater: updater,
+            onOpenMainWindow: { [weak self] in
+                self?.popover.performClose(nil)
+                self?.openMainWindow()
+            },
+            onOpenSettings: { [weak self] in
+                self?.popover.performClose(nil)
+                self?.openGeneralSettings()
+            },
+            onCheckForUpdates: { [weak self] in
+                self?.popover.performClose(nil)
+                self?.updater.checkForUpdates()
+            }
         )
-        hosting.sizingOptions = [.preferredContentSize]
-        popover.contentViewController = hosting
-        return hosting
+        menu.onResize = { [weak self] in self?.syncPopoverContentSize() }
+        controller.view = menu
+        popover.contentViewController = controller
     }
 
     func popoverWillShow(_ notification: Notification) {
@@ -547,13 +544,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSM
     }
 
     private func syncPopoverContentSize() {
-        guard let hosting = popover.contentViewController as? NSHostingController<StatusMenuPopoverView> else {
-            return
-        }
-        hosting.view.layoutSubtreeIfNeeded()
-        popover.contentSize = hosting.sizeThatFits(
-            in: NSSize(width: CGFloat(348), height: .greatestFiniteMagnitude)
-        )
+        guard let view = popover.contentViewController?.view else { return }
+        popover.contentSize = view.fittingSize
     }
 
     @objc private func toggleStatusPopover(_ sender: AnyObject?) {
@@ -562,7 +554,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSM
             popover.performClose(sender)
         } else {
             cautionHUD.dismiss()
-            _ = ensurePopoverHostingController()
+            preparePopover()
             syncPopoverContentSize()
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         }
@@ -611,6 +603,6 @@ struct MicroInputMain {
         let app = NSApplication.shared
         let delegate = MainActor.assumeIsolated { AppDelegate() }
         app.delegate = delegate
-        app.run()
+        withExtendedLifetime(delegate) { app.run() }
     }
 }

@@ -2,7 +2,6 @@ import AppKit
 import ApplicationServices
 import Darwin
 import Foundation
-import SwiftUI
 import XCTest
 @testable import MicroInputUI
 
@@ -28,14 +27,14 @@ final class AccessibilityRegistryTests: XCTestCase {
     }
 
     @MainActor
-    private func makeHostedWindow<V: View>(
-        _ rootView: V,
+    private func makeHostedWindow(
+        _ rootView: NSView,
         width: CGFloat,
         height: CGFloat
-    ) -> (NSWindow, NSHostingView<V>, String) {
+    ) -> (NSWindow, NSView, String) {
         ensureAppKitReady()
         let title = "mi-ax-test-\(UUID().uuidString)"
-        let host = NSHostingView(rootView: rootView)
+        let host = rootView
         host.frame = NSRect(x: 0, y: 0, width: width, height: height)
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: width, height: height),
@@ -255,39 +254,31 @@ final class AccessibilityRegistryTests: XCTestCase {
         var editingEvents: [Bool] = []
         var selectedOption = "stable"
 
-        let panel = VStack(spacing: 12) {
-            Toggle(
-                "Focusable",
-                isOn: Binding(get: { focusableOn }, set: { focusableOn = $0 })
-            )
-            .toggleStyle(NeutralSwitchToggleStyle(showsLabel: true, allowsKeyboardFocus: true))
-            .accessibilityIdentifier(AccessibilityID.settingsLaunchAtLogin)
+        let panel = column(spacing: 12) {
+            CheckButton("Focusable", on: focusableOn, focusable: true) { focusableOn = $0 }
+            .identified(AccessibilityID.settingsLaunchAtLogin)
 
-            Toggle(
-                "NonFocusable",
-                isOn: Binding(get: { nonFocusableOn }, set: { nonFocusableOn = $0 })
-            )
-            .toggleStyle(NeutralSwitchToggleStyle(showsLabel: true, allowsKeyboardFocus: false))
-            .accessibilityIdentifier(AccessibilityID.headerExecutionToggle)
+            CheckButton("NonFocusable", on: nonFocusableOn, focusable: false) { nonFocusableOn = $0 }
+            .identified(AccessibilityID.headerExecutionToggle)
 
             NeutralTrackSlider(
-                value: Binding(get: { deadzone }, set: { deadzone = $0 }),
+                value: deadzone,
                 in: 0.02...0.45,
                 step: 0.01,
                 trackWidth: 132,
                 showsPercentage: false,
-                onEditingChanged: { editingEvents.append($0) }
+                onEditingChanged: { editingEvents.append($0) }, onChange: { deadzone = $0 }
             )
-            .accessibilityIdentifier(AccessibilityID.deviceV070DeadzoneSlider)
+            .identified(AccessibilityID.deviceV070DeadzoneSlider)
 
             SelectDropdown(
                 options: [
                     SelectOption(value: "stable", title: "Stable"),
                     SelectOption(value: "prerelease", title: "Prerelease"),
                 ],
-                selection: Binding(get: { selectedOption }, set: { selectedOption = $0 })
+                selection: selectedOption, onSelect: { selectedOption = $0 }
             )
-            .accessibilityIdentifier(AccessibilityID.firmwareChannel)
+            .identified(AccessibilityID.firmwareChannel)
 
             DropdownMenuCardView(
                 options: [
@@ -297,7 +288,7 @@ final class AccessibilityRegistryTests: XCTestCase {
                 selectedValue: selectedOption
             ) { selectedOption = $0 }
         }
-        .padding(16)
+        .insetBy(16)
 
         let (window, _, title) = makeHostedWindow(panel, width: 320, height: 340)
         defer { window.orderOut(nil) }
@@ -516,26 +507,12 @@ final class AccessibilityRegistryTests: XCTestCase {
 
     @MainActor
     func testDisclosureSectionsExposePressableToggleValueAndPreserveChildIdentifiers() throws {
-        struct StatefulDisclosureHost: View {
-            @State var expanded = false
-            @State var legacyOn = false
-
-            var body: some View {
-                NeutralDisclosureSection(
-                    "硬件与脱机层（高级）",
-                    isExpanded: $expanded,
-                    disclosure: .deviceAdvancedLayers
-                ) {
-                    Toggle("Legacy", isOn: $legacyOn)
-                        .toggleStyle(NeutralSwitchToggleStyle())
-                        .accessibilityIdentifier(AccessibilityID.deviceLegacyBoardLayersToggle)
-                }
-                .padding(16)
-            }
+        let disclosure = DisclosureSection("硬件与脱机层（高级）", id: AccessibilityID.deviceAdvancedLayersDisclosure) {
+            CheckButton("Legacy", on: false) { _ in }
+                .identified(AccessibilityID.deviceLegacyBoardLayersToggle)
         }
-
         let (discWin, discHost, discTitle) = makeHostedWindow(
-            StatefulDisclosureHost(),
+            disclosure,
             width: 380,
             height: 220
         )
@@ -580,9 +557,7 @@ final class AccessibilityRegistryTests: XCTestCase {
         v070Model.supported = true
         v070Model.synced = true
         let (v070Win, v070Host, v070Title) = makeHostedWindow(
-            ScrollView {
-                V070HardwareSettingsSection(model: v070Model, locale: .zhHans) { _ in }
-            },
+            FormScrollView(V070HardwareSettingsSection(model: v070Model, locale: .zhHans) { _ in }),
             width: 640,
             height: 980
         )
