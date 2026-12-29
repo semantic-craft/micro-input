@@ -2,7 +2,6 @@ import AppKit
 import Foundation
 import MicroInputCoreFFI
 import Observation
-import SwiftUI
 
 private final class CoreWakeRelay: @unchecked Sendable {
     private let lock = NSLock()
@@ -381,7 +380,10 @@ public final class CoreStore {
             if sidebar != next.sidebar { sidebar = next.sidebar }
             if canvas != next.canvas { canvas = next.canvas }
             if inspector != next.inspector { inspector = next.inspector }
-            if v070Hardware != next.v070Hardware { v070Hardware = next.v070Hardware }
+            var hardware = next.v070Hardware
+            // The remembered serial can stay unchanged when a different device connects.
+            hardware.connectedSelector = next.header.candidateDevices.first(where: \.isConnected)?.selectorKey
+            if v070Hardware != hardware { v070Hardware = hardware }
             if activeModal != next.activeModal { activeModal = next.activeModal }
         } else {
             releaseEditorSlices()

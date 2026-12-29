@@ -72,6 +72,10 @@ _ACTIVE_CHAT_TURNS_ROWID_RE = re.compile(
     r'active_chat_turns[^;]{0,240}\browid\b|\browid\b[^;]{0,240}active_chat_turns',
     re.IGNORECASE | re.DOTALL,
 )
+_SWIFTUI_RE = re.compile(
+    r'import\s+(?:(?:typealias|struct|class|enum|protocol|let|var|func)\s+)?`?SwiftUI'
+    r'|NSHostingView|NSHostingController|NSViewRepresentable'
+)
 _SUBSECOND_REPEATING_TIMER_RE = re.compile(
     r'\bTimer\s*(?:\(\s*timeInterval\s*:|\.scheduledTimer\s*\(\s*withTimeInterval\s*:)\s*'
     r'(0?\.\d+)\s*,[^)\n]{0,120}\brepeats\s*:\s*true\b'
@@ -737,6 +741,24 @@ def find_forbidden_active_chat_turns_rowid(rel_path: str, rust_src: str) -> list
     return violations
 
 
+def find_swiftui_violations(rel_path: str, text: str) -> list[str]:
+    if not rel_path.startswith(('app/MicroInput/Sources/', 'app/MicroInput/Tests/')):
+        return []
+    # Preserve raw grep hits in comments and fixtures. Blanking preserves
+    # offsets, so an import and its module identifier count as a single hit.
+    hits = {m.end(): m for m in _SWIFTUI_RE.finditer(text)}
+    if 'SwiftUI' in text:
+        for match in _SWIFTUI_RE.finditer(_blank_swift_comments(text)):
+            hits.setdefault(match.end(), match)
+        for match in re.finditer(r'\bSwiftUI\b', _blank_swift_comments_and_strings(text)):
+            hits.setdefault(match.end(), match)
+    violations = []
+    for _, match in sorted(hits.items()):
+        lineno = text.count('\n', 0, match.start()) + 1
+        violations.append(f'{rel_path}:{lineno}: {match.group()} is forbidden; use native AppKit')
+    return violations
+
+
 def find_forbidden_repeating_subsecond_timer(rel_path: str, swift_src: str) -> list[str]:
     clean_src = _blank_swift_comments(swift_src)
     violations: list[str] = []
@@ -782,33 +804,45 @@ def find_raw_accessibility_identifier(rel_path: str, swift_src: str) -> list[str
 
 
 def run_boundary_checks(root: Path = ROOT) -> None:
-    assert not (root / 'crates/mi-gpui').exists(), 'Retired crates/mi-gpui directory still exists'
-    assert not (root / 'crates/mi-bridge').exists(), 'Retired crates/mi-bridge directory still exists'
-    assert not (root / 'crates/mi-ffi/src/bin/uniffi-bindgen.rs').exists(), 'UniFFI bindgen is forbidden in mi-ffi'
+    if (root / 'crates/mi-gpui').exists():
+        raise AssertionError('Retired crates/mi-gpui directory still exists')
+    if (root / 'crates/mi-bridge').exists():
+        raise AssertionError('Retired crates/mi-bridge directory still exists')
+    if (root / 'crates/mi-ffi/src/bin/uniffi-bindgen.rs').exists():
+        raise AssertionError('UniFFI bindgen is forbidden in mi-ffi')
 
     for ui_file in sorted((root / 'app/MicroInput/Sources/MicroInputUI').glob('*.swift')):
         ui_text = ui_file.read_text(encoding='utf-8')
-        assert not re.search(r'^\s*import\s+(?:Sparkle|ServiceManagement)\b', ui_text, re.MULTILINE), (
-            f'{ui_file.relative_to(root)} must not import Sparkle or ServiceManagement'
-        )
+        if re.search(r'^\s*import\s+(?:Sparkle|ServiceManagement)\b', ui_text, re.MULTILINE):
+            raise AssertionError(
+                f'{ui_file.relative_to(root)} must not import Sparkle or ServiceManagement'
+            )
 
     ui_and_bridge = '\n'.join(
         p.read_text(encoding='utf-8')
         for crate in ('crates/mi-macos/src', 'crates/mi-core/src', 'crates/mi-ffi/src')
         for p in (root / crate).rglob('*.rs')
     )
-    assert not re.search(r'pub async fn (?:request|rpc|send_report)\b', ui_and_bridge), (
-        'raw RPC exposed in UI/bridge crates'
-    )
+    if re.search(r'pub async fn (?:request|rpc|send_report)\b', ui_and_bridge):
+        raise AssertionError(
+            'raw RPC exposed in UI/bridge crates'
+        )
 
     tracked = subprocess.check_output(
-        ['git', 'ls-files', '--cached', '--others', '--exclude-standard'],
+        ['git', 'ls-files', '-z', '--cached', '--others', '--exclude-standard'],
         cwd=root,
         text=True,
-    ).splitlines()
+    ).split('\0')
     home_violations: list[str] = []
     clean_room_leaks: list[str] = []
-    for rel in tracked:
+    swiftui_violations: list[str] = []
+    # SwiftPM also compiles ignored files inside its target directories.
+    swift_paths = {
+        path.relative_to(root).as_posix()
+        for directory in ('Sources', 'Tests')
+        for path in (root / 'app/MicroInput' / directory).rglob('*.swift')
+    }
+    for rel in sorted(swift_paths.union(tracked)):
         if rel.startswith('.audit/'):
             continue
         path = root / rel
@@ -819,14 +853,20 @@ def run_boundary_checks(root: Path = ROOT) -> None:
         except UnicodeDecodeError:
             continue
         home_violations.extend(find_hardcoded_user_paths(rel, text))
+        swiftui_violations.extend(find_swiftui_violations(rel, text))
         if rel not in ('scripts/check-boundaries.py', 'scripts/tests/test_boundaries_launcher.py'):
             clean_room_leaks.extend(find_clean_room_leaks(rel, text))
 
-    assert not home_violations, 'Hardcoded user home path found:\n  ' + '\n  '.join(home_violations)
-    assert not clean_room_leaks, 'Clean-room leak found:\n  ' + '\n  '.join(clean_room_leaks)
+    if home_violations:
+        raise AssertionError('Hardcoded user home path found:\n  ' + '\n  '.join(home_violations))
+    if clean_room_leaks:
+        raise AssertionError('Clean-room leak found:\n  ' + '\n  '.join(clean_room_leaks))
+    if swiftui_violations:
+        raise AssertionError('MicroInput is AppKit-only:\n  ' + '\n  '.join(swiftui_violations))
 
     gitignore_lines = {line.strip() for line in (root / '.gitignore').read_text(encoding='utf-8').splitlines()}
-    assert '.scratch/' in gitignore_lines, '.gitignore must contain .scratch/ clean-room exclusion'
+    if '.scratch/' not in gitignore_lines:
+        raise AssertionError('.gitignore must contain .scratch/ clean-room exclusion')
 
     unix_connect_violations: list[str] = []
     tcp_violations: list[str] = []
@@ -839,13 +879,17 @@ def run_boundary_checks(root: Path = ROOT) -> None:
         tcp_violations.extend(find_forbidden_tcp_listener(rel, rust_text))
         lsappinfo_violations.extend(find_forbidden_lsappinfo_spawn(rel, rust_text))
         rowid_violations.extend(find_forbidden_active_chat_turns_rowid(rel, rust_text))
-    assert not unix_connect_violations, (
-        'Non-test UnixStream::connect( is confined to crates/mi-ipc/src/lib.rs:\n  '
-        + '\n  '.join(unix_connect_violations)
-    )
-    assert not tcp_violations, 'Production TcpListener::bind violation:\n  ' + '\n  '.join(tcp_violations)
-    assert not lsappinfo_violations, 'Production lsappinfo spawn violation:\n  ' + '\n  '.join(lsappinfo_violations)
-    assert not rowid_violations, 'WITHOUT ROWID SQL regression:\n  ' + '\n  '.join(rowid_violations)
+    if unix_connect_violations:
+        raise AssertionError(
+            'Non-test UnixStream::connect( is confined to crates/mi-ipc/src/lib.rs:\n  '
+            + '\n  '.join(unix_connect_violations)
+        )
+    if tcp_violations:
+        raise AssertionError('Production TcpListener::bind violation:\n  ' + '\n  '.join(tcp_violations))
+    if lsappinfo_violations:
+        raise AssertionError('Production lsappinfo spawn violation:\n  ' + '\n  '.join(lsappinfo_violations))
+    if rowid_violations:
+        raise AssertionError('WITHOUT ROWID SQL regression:\n  ' + '\n  '.join(rowid_violations))
 
     ffi_sources = {
         ffi_path.relative_to(root).as_posix(): ffi_path.read_text(encoding='utf-8')
@@ -856,22 +900,25 @@ def run_boundary_checks(root: Path = ROOT) -> None:
         for rel, ffi_text in sorted(ffi_sources.items())
         for fn_name in find_unguarded_ffi_entrypoints(rel, ffi_text)
     ]
-    assert not ffi_guard_violations, (
-        'Every extern "C" entrypoint in crates/mi-ffi/src must wrap its body with ffi_guard(:\n  '
-        + '\n  '.join(ffi_guard_violations)
-    )
+    if ffi_guard_violations:
+        raise AssertionError(
+            'Every extern "C" entrypoint in crates/mi-ffi/src must wrap its body with ffi_guard(:\n  '
+            + '\n  '.join(ffi_guard_violations)
+        )
     ffi_surface_violations = find_ffi_export_surface_violations(ffi_sources)
-    assert not ffi_surface_violations, (
-        'crates/mi-ffi/src C-ABI export allowlist mismatch:\n  ' + '\n  '.join(ffi_surface_violations)
-    )
+    if ffi_surface_violations:
+        raise AssertionError(
+            'crates/mi-ffi/src C-ABI export allowlist mismatch:\n  ' + '\n  '.join(ffi_surface_violations)
+        )
 
     transport_dep_violations = find_transport_dependency_violations(
         (root / 'crates/mi-transport/Cargo.toml').read_text(encoding='utf-8')
     )
-    assert not transport_dep_violations, (
-        'Crate isolation violation in crates/mi-transport/Cargo.toml:\n  '
-        + '\n  '.join(transport_dep_violations)
-    )
+    if transport_dep_violations:
+        raise AssertionError(
+            'Crate isolation violation in crates/mi-transport/Cargo.toml:\n  '
+            + '\n  '.join(transport_dep_violations)
+        )
 
     all_swift_sources = {
         p.relative_to(root).as_posix(): p.read_text(encoding='utf-8')
@@ -881,25 +928,28 @@ def run_boundary_checks(root: Path = ROOT) -> None:
         all_swift_sources,
         (root / 'app/MicroInput/Info.plist').read_text(encoding='utf-8'),
     )
-    assert not app_capability_violations, (
-        'App capability boundary violation:\n  ' + '\n  '.join(app_capability_violations)
-    )
+    if app_capability_violations:
+        raise AssertionError(
+            'App capability boundary violation:\n  ' + '\n  '.join(app_capability_violations)
+        )
     timer_violations = [
         v
         for rel, swift_text in sorted(all_swift_sources.items())
         for v in find_forbidden_repeating_subsecond_timer(rel, swift_text)
     ]
-    assert not timer_violations, (
-        'Hardcoded sub-second repeating Swift Timer violation:\n  ' + '\n  '.join(timer_violations)
-    )
+    if timer_violations:
+        raise AssertionError(
+            'Hardcoded sub-second repeating Swift Timer violation:\n  ' + '\n  '.join(timer_violations)
+        )
     raw_ax_id_violations = [
         v
         for rel, swift_text in sorted(all_swift_sources.items())
         for v in find_raw_accessibility_identifier(rel, swift_text)
     ]
-    assert not raw_ax_id_violations, (
-        'Raw SwiftUI/AppKit accessibilityIdentifier literal violation:\n  ' + '\n  '.join(raw_ax_id_violations)
-    )
+    if raw_ax_id_violations:
+        raise AssertionError(
+            'Raw SwiftUI/AppKit accessibilityIdentifier literal violation:\n  ' + '\n  '.join(raw_ax_id_violations)
+        )
 
     ffi_tree_output = subprocess.check_output(
         ['cargo', 'tree', '-p', 'mi-ffi', '--edges', 'normal', '-e', 'features', '--locked', '--offline'],
@@ -911,9 +961,10 @@ def run_boundary_checks(root: Path = ROOT) -> None:
         (root / 'crates/mi-ffi/Cargo.toml').read_text(encoding='utf-8'),
         ffi_tree_output,
     )
-    assert not crate_isolation_violations, (
-        'Crate isolation violation:\n  ' + '\n  '.join(crate_isolation_violations)
-    )
+    if crate_isolation_violations:
+        raise AssertionError(
+            'Crate isolation violation:\n  ' + '\n  '.join(crate_isolation_violations)
+        )
 
     print('boundaries: PASS')
 

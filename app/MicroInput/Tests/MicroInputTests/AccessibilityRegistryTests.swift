@@ -2,58 +2,15 @@ import AppKit
 import ApplicationServices
 import Darwin
 import Foundation
-import SwiftUI
 import XCTest
 @testable import MicroInputUI
 
 final class AccessibilityRegistryTests: XCTestCase {
-    @MainActor
-    private static var didFinishAppKitLaunch = false
-
     private func makeIsolatedTempDir(_ name: String) throws -> URL {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("mi-ax-test-\(name)-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
-    }
-
-    @MainActor
-    private func ensureAppKitReady() {
-        if !Self.didFinishAppKitLaunch {
-            let app = NSApplication.shared
-            app.setActivationPolicy(.accessory)
-            app.finishLaunching()
-            Self.didFinishAppKitLaunch = true
-        }
-    }
-
-    @MainActor
-    private func makeHostedWindow<V: View>(
-        _ rootView: V,
-        width: CGFloat,
-        height: CGFloat
-    ) -> (NSWindow, NSHostingView<V>, String) {
-        ensureAppKitReady()
-        let title = "mi-ax-test-\(UUID().uuidString)"
-        let host = NSHostingView(rootView: rootView)
-        host.frame = NSRect(x: 0, y: 0, width: width, height: height)
-        let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: width, height: height),
-            styleMask: [.titled],
-            backing: .buffered,
-            defer: false
-        )
-        window.title = title
-        window.alphaValue = 0
-        window.contentView = host
-        window.orderFrontRegardless()
-        host.layoutSubtreeIfNeeded()
-        if let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) {
-            host.cacheDisplay(in: host.bounds, to: rep)
-        }
-        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
-        host.layoutSubtreeIfNeeded()
-        return (window, host, title)
     }
 
     private func axAttribute(_ element: AXUIElement, _ attribute: String) -> AnyObject? {
@@ -255,39 +212,31 @@ final class AccessibilityRegistryTests: XCTestCase {
         var editingEvents: [Bool] = []
         var selectedOption = "stable"
 
-        let panel = VStack(spacing: 12) {
-            Toggle(
-                "Focusable",
-                isOn: Binding(get: { focusableOn }, set: { focusableOn = $0 })
-            )
-            .toggleStyle(NeutralSwitchToggleStyle(showsLabel: true, allowsKeyboardFocus: true))
-            .accessibilityIdentifier(AccessibilityID.settingsLaunchAtLogin)
+        let panel = column(spacing: 12) {
+            CheckButton("Focusable", on: focusableOn, focusable: true) { focusableOn = $0 }
+            .identified(AccessibilityID.settingsLaunchAtLogin)
 
-            Toggle(
-                "NonFocusable",
-                isOn: Binding(get: { nonFocusableOn }, set: { nonFocusableOn = $0 })
-            )
-            .toggleStyle(NeutralSwitchToggleStyle(showsLabel: true, allowsKeyboardFocus: false))
-            .accessibilityIdentifier(AccessibilityID.headerExecutionToggle)
+            CheckButton("NonFocusable", on: nonFocusableOn, focusable: false) { nonFocusableOn = $0 }
+            .identified(AccessibilityID.headerExecutionToggle)
 
             NeutralTrackSlider(
-                value: Binding(get: { deadzone }, set: { deadzone = $0 }),
+                value: deadzone,
                 in: 0.02...0.45,
                 step: 0.01,
                 trackWidth: 132,
                 showsPercentage: false,
-                onEditingChanged: { editingEvents.append($0) }
+                onEditingChanged: { editingEvents.append($0) }, onChange: { deadzone = $0 }
             )
-            .accessibilityIdentifier(AccessibilityID.deviceV070DeadzoneSlider)
+            .identified(AccessibilityID.deviceV070DeadzoneSlider)
 
             SelectDropdown(
                 options: [
                     SelectOption(value: "stable", title: "Stable"),
                     SelectOption(value: "prerelease", title: "Prerelease"),
                 ],
-                selection: Binding(get: { selectedOption }, set: { selectedOption = $0 })
+                selection: selectedOption, onSelect: { selectedOption = $0 }
             )
-            .accessibilityIdentifier(AccessibilityID.firmwareChannel)
+            .identified(AccessibilityID.firmwareChannel)
 
             DropdownMenuCardView(
                 options: [
@@ -297,9 +246,9 @@ final class AccessibilityRegistryTests: XCTestCase {
                 selectedValue: selectedOption
             ) { selectedOption = $0 }
         }
-        .padding(16)
+        .insetBy(16)
 
-        let (window, _, title) = makeHostedWindow(panel, width: 320, height: 340)
+        let (window, _, title) = makeAccessibilityWindow(panel, width: 320, height: 340)
         defer { window.orderOut(nil) }
 
         let axWindow = try XCTUnwrap(findAXWindow(titled: title))
@@ -347,7 +296,7 @@ final class AccessibilityRegistryTests: XCTestCase {
         let store = CoreStore(isolatedDirectory: dir.path)
         defer { store.stopEventLoops() }
 
-        let (wbWin, _, wbTitle) = makeHostedWindow(
+        let (wbWin, _, wbTitle) = makeAccessibilityWindow(
             WorkbenchRootView(store: store),
             width: 1180,
             height: 740
@@ -376,7 +325,7 @@ final class AccessibilityRegistryTests: XCTestCase {
             XCTAssertTrue(wbIds.contains(required), "Workbench missing AX identifier: \(required)")
         }
 
-        let (popWin, _, popTitle) = makeHostedWindow(
+        let (popWin, _, popTitle) = makeAccessibilityWindow(
             StatusMenuPopoverView(store: store, onOpenMainWindow: {}),
             width: 348,
             height: 640
@@ -400,7 +349,7 @@ final class AccessibilityRegistryTests: XCTestCase {
 
         store.send(.overlay(.toggleCheatSheet))
         let sheet = try XCTUnwrap(store.overlay.cheatSheet)
-        let (csWin, _, csTitle) = makeHostedWindow(
+        let (csWin, _, csTitle) = makeAccessibilityWindow(
             CheatSheetOverlayView(store: store, sheet: sheet),
             width: 860,
             height: 640
@@ -411,7 +360,7 @@ final class AccessibilityRegistryTests: XCTestCase {
         XCTAssertTrue(csIds.contains(AccessibilityID.overlayCheatsheet))
         XCTAssertTrue(csIds.contains(AccessibilityID.overlayCheatsheetClose))
 
-        let (actionWin, _, actionTitle) = makeHostedWindow(
+        let (actionWin, _, actionTitle) = makeAccessibilityWindow(
             ClassicActionLibrarySheet(store: store),
             width: 640,
             height: 520
@@ -423,7 +372,7 @@ final class AccessibilityRegistryTests: XCTestCase {
         XCTAssertTrue(actionIds.contains(AccessibilityID.modalClose))
         XCTAssertFalse(actionIds.contains(AccessibilityID.modalCancel))
 
-        let (libWin, _, libTitle) = makeHostedWindow(
+        let (libWin, _, libTitle) = makeAccessibilityWindow(
             ClassicMacroAndMultiLibrarySheet(store: store),
             width: 640,
             height: 520
@@ -442,7 +391,7 @@ final class AccessibilityRegistryTests: XCTestCase {
         guard case .macroEditor(let macroModel) = store.activeModal else {
             return XCTFail("Expected active macroEditor modal")
         }
-        let (macroWin, _, macroTitle) = makeHostedWindow(
+        let (macroWin, _, macroTitle) = makeAccessibilityWindow(
             MacroEditorSheet(store: store, model: macroModel),
             width: 640,
             height: 560
@@ -463,7 +412,7 @@ final class AccessibilityRegistryTests: XCTestCase {
 
         store.send(.editor(.macroSave(bindToSelectedSlot: false)))
         let savedMacroId = try XCTUnwrap(store.inspector.editableInspector?.macros.first?.id)
-        let (savedLibWin, _, savedLibTitle) = makeHostedWindow(
+        let (savedLibWin, _, savedLibTitle) = makeAccessibilityWindow(
             ClassicMacroAndMultiLibrarySheet(store: store),
             width: 640,
             height: 520
@@ -476,7 +425,7 @@ final class AccessibilityRegistryTests: XCTestCase {
 
         store.send(.canvas(.selectLogicalSlot(6)))
         store.send(.inspector(.startShortcutRecording))
-        let (recWin, _, recTitle) = makeHostedWindow(
+        let (recWin, _, recTitle) = makeAccessibilityWindow(
             WorkbenchRootView(store: store),
             width: 1180,
             height: 740
@@ -491,7 +440,7 @@ final class AccessibilityRegistryTests: XCTestCase {
         store.send(.inspector(.cancelShortcutRecording))
 
         store.send(.canvas(.selectSurface(.encoderCw)))
-        let (encWin, _, encTitle) = makeHostedWindow(
+        let (encWin, _, encTitle) = makeAccessibilityWindow(
             WorkbenchRootView(store: store),
             width: 1180,
             height: 740
@@ -503,7 +452,7 @@ final class AccessibilityRegistryTests: XCTestCase {
         XCTAssertTrue(encIds.contains(AccessibilityID.inspectorPresetMousePointerAndScroll))
 
         store.send(.canvas(.selectSurface(.joystick)))
-        let (joyWin, _, joyTitle) = makeHostedWindow(
+        let (joyWin, _, joyTitle) = makeAccessibilityWindow(
             WorkbenchRootView(store: store),
             width: 1180,
             height: 740
@@ -516,26 +465,12 @@ final class AccessibilityRegistryTests: XCTestCase {
 
     @MainActor
     func testDisclosureSectionsExposePressableToggleValueAndPreserveChildIdentifiers() throws {
-        struct StatefulDisclosureHost: View {
-            @State var expanded = false
-            @State var legacyOn = false
-
-            var body: some View {
-                NeutralDisclosureSection(
-                    "硬件与脱机层（高级）",
-                    isExpanded: $expanded,
-                    disclosure: .deviceAdvancedLayers
-                ) {
-                    Toggle("Legacy", isOn: $legacyOn)
-                        .toggleStyle(NeutralSwitchToggleStyle())
-                        .accessibilityIdentifier(AccessibilityID.deviceLegacyBoardLayersToggle)
-                }
-                .padding(16)
-            }
+        let disclosure = DisclosureSection("硬件与脱机层（高级）", id: AccessibilityID.deviceAdvancedLayersDisclosure) {
+            CheckButton("Legacy", on: false) { _ in }
+                .identified(AccessibilityID.deviceLegacyBoardLayersToggle)
         }
-
-        let (discWin, discHost, discTitle) = makeHostedWindow(
-            StatefulDisclosureHost(),
+        let (discWin, discHost, discTitle) = makeAccessibilityWindow(
+            disclosure,
             width: 380,
             height: 220
         )
@@ -559,7 +494,7 @@ final class AccessibilityRegistryTests: XCTestCase {
         var firmwareModel = FirmwareSliceModel()
         firmwareModel.releaseTag = "v0.7.0"
         firmwareModel.releaseNotes = "Release notes body"
-        let (fwWin, fwHost, fwTitle) = makeHostedWindow(
+        let (fwWin, fwHost, fwTitle) = makeAccessibilityWindow(
             FirmwareUpdateSettingsSection(model: firmwareModel, locale: .zhHans, onConnectKeyboard: nil) { _ in },
             width: 560,
             height: 620
@@ -579,10 +514,8 @@ final class AccessibilityRegistryTests: XCTestCase {
         var v070Model = V070HardwareSliceModel()
         v070Model.supported = true
         v070Model.synced = true
-        let (v070Win, v070Host, v070Title) = makeHostedWindow(
-            ScrollView {
-                V070HardwareSettingsSection(model: v070Model, locale: .zhHans) { _ in }
-            },
+        let (v070Win, v070Host, v070Title) = makeAccessibilityWindow(
+            FormScrollView(V070HardwareSettingsSection(model: v070Model, locale: .zhHans) { _ in }),
             width: 640,
             height: 980
         )

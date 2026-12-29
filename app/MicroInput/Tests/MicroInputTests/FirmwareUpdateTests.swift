@@ -1,5 +1,4 @@
 import AppKit
-import SwiftUI
 import XCTest
 @testable import MicroInputUI
 
@@ -51,7 +50,7 @@ final class FirmwareUpdateTests: XCTestCase {
             "device_reserved": true, "backup_path": "/tmp/firmware-backup"
         ])
         let view = FirmwareUpdateSettingsSection(model: model) { _ in actions += 1 }
-        let host = NSHostingView(rootView: view.frame(width: 680))
+        let host = view.sizedForTest(width: 680)
         host.layoutSubtreeIfNeeded()
         XCTAssertGreaterThan(host.fittingSize.height, 200)
         XCTAssertEqual(actions, 0)
@@ -70,7 +69,7 @@ final class FirmwareUpdateTests: XCTestCase {
             model: disconnected,
             onConnectKeyboard: { connectClicks += 1 }
         ) { _ in }
-        let host = NSHostingView(rootView: view.frame(width: 680))
+        let host = view.sizedForTest(width: 680)
         host.layoutSubtreeIfNeeded()
         XCTAssertGreaterThan(host.fittingSize.height, 120)
         XCTAssertEqual(connectClicks, 0)
@@ -197,10 +196,8 @@ final class FirmwareUpdateTests: XCTestCase {
                 "status_message": "当前版本不支持 0.7.0",
                 "last_error": "设备未连接",
             ])
-            let host = NSHostingView(
-                rootView: V070HardwareSettingsSection(model: unsupported) { _ in dispatched += 1 }
-                    .frame(width: 520)
-            )
+            let host = V070HardwareSettingsSection(model: unsupported) { _ in dispatched += 1 }
+                .sizedForTest(width: 520)
             host.layoutSubtreeIfNeeded()
             XCTAssertGreaterThan(host.fittingSize.height, 60)
         }
@@ -216,10 +213,8 @@ final class FirmwareUpdateTests: XCTestCase {
             "device_name": ["name": "Pad07", "factory_name": "MicroInput", "max_length": 15],
             "sa_rgb": ["sa": 7057, "color_hex": "#33AAFF", "brightness": 0.9, "speed": 0.5, "effect": 0],
         ])
-        let supportedHost = NSHostingView(
-            rootView: V070HardwareSettingsSection(model: supported) { _ in dispatched += 1 }
-                .frame(width: 520)
-        )
+        let supportedHost = V070HardwareSettingsSection(model: supported) { _ in dispatched += 1 }
+            .sizedForTest(width: 520)
         supportedHost.layoutSubtreeIfNeeded()
         XCTAssertGreaterThan(supportedHost.fittingSize.height, 400)
         XCTAssertLessThanOrEqual(supportedHost.fittingSize.width, 520.5)
@@ -233,6 +228,9 @@ final class FirmwareUpdateTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: dir) }
 
         let store = CoreStore(isolatedDirectory: dir.path)
+        var payload = WorkbenchSlicesPayload()
+        payload.v070Hardware.supported = true
+        store.commitDomainSlices(from: payload)
         let updater = SoftwareUpdateController(
             bundlePath: "/Applications/Micro Input.app",
             environment: ["MI_DISABLE_UPDATER": "1"]
@@ -244,10 +242,9 @@ final class FirmwareUpdateTests: XCTestCase {
                     navigation: WorkbenchNavigationModel(destination: destination),
                     updater: updater
                 )
-                let host = NSHostingView(rootView: root.frame(width: width, height: height))
-                host.layoutSubtreeIfNeeded()
-                XCTAssertGreaterThan(host.fittingSize.height, 200)
-                XCTAssertLessThanOrEqual(host.fittingSize.width, width + 0.5)
+                let (window, host, _) = makeAccessibilityWindow(root, width: width, height: height)
+                defer { window.orderOut(nil) }
+                try assertWorkbenchLayout(host)
             }
         }
     }
@@ -356,10 +353,8 @@ final class FirmwareUpdateTests: XCTestCase {
                 "deadzone": 0.18,
             ],
         ])
-        let host = NSHostingView(
-            rootView: V070HardwareSettingsSection(model: unusualMouse) { _ in dispatched += 1 }
-                .frame(width: 560)
-        )
+        let host = V070HardwareSettingsSection(model: unusualMouse) { _ in dispatched += 1 }
+            .sizedForTest(width: 560)
         host.layoutSubtreeIfNeeded()
         XCTAssertGreaterThan(host.fittingSize.height, 400)
         XCTAssertLessThanOrEqual(host.fittingSize.width, 560.5)
@@ -456,10 +451,8 @@ final class FirmwareUpdateTests: XCTestCase {
             "auto_layer_sync_enabled": true,
             "preferred_device_serial": "CM2-ALPHA",
         ])
-        let host = NSHostingView(
-            rootView: V070HardwareSettingsSection(model: withSerial) { _ in dispatched += 1 }
-                .frame(width: 520)
-        )
+        let host = V070HardwareSettingsSection(model: withSerial) { _ in dispatched += 1 }
+            .sizedForTest(width: 520)
         host.layoutSubtreeIfNeeded()
         XCTAssertGreaterThan(host.fittingSize.height, 140)
         XCTAssertLessThanOrEqual(host.fittingSize.width, 520.5)

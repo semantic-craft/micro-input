@@ -1,6 +1,5 @@
 import AppKit
 import Carbon
-import SwiftUI
 import XCTest
 @testable import MicroInputUI
 
@@ -363,6 +362,39 @@ final class LaunchAtLoginTests: XCTestCase {
     }
 
     @MainActor
+    func testStartupSettingsReflectLoginApprovalAndDispatchNativeActions() async throws {
+        _ = NSApplication.shared
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = CoreStore(isolatedDirectory: dir.path)
+        let driver = RecordingLaunchAtLoginDriver()
+        driver.statusAfterRegister = .requiresApproval
+        let controller = LaunchAtLoginController(
+            bundleIdentifier: Self.prodBundleId, bundlePath: Self.prodBundlePath,
+            environment: [:], arguments: [], driver: driver
+        )
+        let section = StartupAndLanguageSettingsSection(store: store, launchAtLogin: controller)
+        let toggle = try XCTUnwrap(section.button(withID: AccessibilityID.settingsLaunchAtLogin))
+        XCTAssertEqual(toggle.state, .off)
+        XCTAssertNil(section.button(withID: AccessibilityID.settingsOpenLoginItems))
+
+        toggle.performClick(nil)
+        await drainProjection()
+        XCTAssertEqual(controller.state, .requiresApproval)
+        let pending = try XCTUnwrap(section.button(withID: AccessibilityID.settingsLaunchAtLogin))
+        XCTAssertEqual(pending.state, .on)
+        let settings = try XCTUnwrap(section.button(withID: AccessibilityID.settingsOpenLoginItems))
+        settings.performClick(nil)
+        XCTAssertEqual(driver.openSettingsCount, 1)
+
+        pending.performClick(nil)
+        await drainProjection()
+        XCTAssertEqual(controller.state, .disabled)
+        XCTAssertEqual(section.button(withID: AccessibilityID.settingsLaunchAtLogin)?.state, .off)
+        XCTAssertNil(section.button(withID: AccessibilityID.settingsOpenLoginItems))
+    }
+
+    @MainActor
     func testSilentAtLoginPreferencePersistsAcrossCoreStoreReload() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("mi-login-pref-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -382,7 +414,12 @@ final class LaunchAtLoginTests: XCTestCase {
         let store = CoreStore(isolatedDirectory: dir.path)
         XCTAssertTrue(store.header.silentAtLogin)
 
-        store.setSilentAtLogin(false)
+        let section = StartupAndLanguageSettingsSection(store: store, launchAtLogin: LaunchAtLoginController(driver: nil))
+        let login = try XCTUnwrap(section.button(withID: AccessibilityID.settingsLaunchAtLogin))
+        XCTAssertFalse(login.isEnabled)
+        let silent = try XCTUnwrap(section.button(withID: AccessibilityID.settingsSilentAtLogin))
+        XCTAssertEqual(silent.state, .on)
+        silent.performClick(nil)
         XCTAssertFalse(store.header.silentAtLogin)
 
         let reloaded = CoreStore(isolatedDirectory: dir.path)

@@ -1,7 +1,6 @@
 import AppKit
 import ApplicationServices
 import Foundation
-import SwiftUI
 import XCTest
 @testable import MicroInputUI
 
@@ -232,7 +231,21 @@ final class UnifiedInboxUITests: XCTestCase {
         let unifiedPayload = try JSONDecoder().decode(WorkbenchSlicesPayload.self, from: Data(unifiedJSON.utf8))
         store.commitDomainSlices(from: unifiedPayload)
 
-        let headerHost = NSHostingView(rootView: WorkbenchHeaderBarView(store: store))
+        for compact in [true, false] {
+            let badges = inboxBadges(store, compact: compact)
+            try captureLayout(badges.sizedForTest(width: compact ? 312 : 620), name: compact ? "compact" : "full")
+            let buttons = badges.visibleSubviews(ofType: ActionButton.self)
+            XCTAssertEqual(buttons.compactMap { $0.accessibilityValue() as? String },
+                           ["待回应", "执行异常", "进行中", "已完成", "就绪", "就绪"])
+            let dots = buttons.compactMap { $0.visibleSubviews(ofType: NSTextField.self).first }
+            XCTAssertEqual(dots.map(\.stringValue), Array(repeating: "●", count: 6))
+            XCTAssertEqual(dots.compactMap(\.textColor), [
+                UITheme.statusWarningText, UITheme.statusErrorText, UITheme.statusSuccess,
+                UITheme.textPrimary, UITheme.textMuted, UITheme.textMuted,
+            ])
+        }
+
+        let headerHost = WorkbenchHeaderBarView(store: store)
         headerHost.layoutSubtreeIfNeeded()
         XCTAssertLessThanOrEqual(
             headerHost.fittingSize.width,
@@ -240,7 +253,7 @@ final class UnifiedInboxUITests: XCTestCase {
             "WorkbenchHeaderBarView with IntentBoundAgentPill must still fit inside 820pt minimum width"
         )
 
-        let wbHost = NSHostingView(rootView: ClassicWorkbenchView(store: store).frame(width: 820, height: 640))
+        let wbHost = ClassicWorkbenchView(store: store).sizedForTest(width: 820, height: 640)
         wbHost.layoutSubtreeIfNeeded()
         XCTAssertLessThanOrEqual(
             wbHost.fittingSize.width,
@@ -248,7 +261,7 @@ final class UnifiedInboxUITests: XCTestCase {
             "ClassicWorkbenchView with 6 unified inbox slot badges must fit 820pt width"
         )
 
-        let popoverHost = NSHostingView(rootView: StatusMenuPopoverView(store: store, onOpenMainWindow: {}))
+        let popoverHost = StatusMenuPopoverView(store: store, onOpenMainWindow: {})
         popoverHost.frame = NSRect(x: 0, y: 0, width: 348, height: 10)
         popoverHost.layoutSubtreeIfNeeded()
         let popHeight = ceil(popoverHost.fittingSize.height)
@@ -280,26 +293,8 @@ final class UnifiedInboxUITests: XCTestCase {
 
     @MainActor
     func testAccessibilityTreeExposesUnifiedInboxGatingByUnifiedProfileMode() throws {
-        let app = NSApplication.shared
-        app.setActivationPolicy(.accessory)
-        app.finishLaunching()
-
-        func hostedAXIdentifiers<V: View>(_ view: V, width: CGFloat, height: CGFloat) throws -> Set<String> {
-            let title = "mi-inbox-ax-\(UUID().uuidString)"
-            let host = NSHostingView(rootView: view)
-            host.frame = NSRect(x: 0, y: 0, width: width, height: height)
-            let window = NSWindow(
-                contentRect: NSRect(x: 0, y: 0, width: width, height: height),
-                styleMask: [.titled],
-                backing: .buffered,
-                defer: false
-            )
-            window.title = title
-            window.alphaValue = 0
-            window.contentView = host
-            window.orderFrontRegardless()
-            host.layoutSubtreeIfNeeded()
-            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        func windowAXIdentifiers(_ view: NSView, width: CGFloat, height: CGFloat) throws -> Set<String> {
+            let (window, _, title) = makeAccessibilityWindow(view, width: width, height: height)
             defer { window.orderOut(nil) }
 
             let appEl = AXUIElementCreateApplication(ProcessInfo.processInfo.processIdentifier)
@@ -326,7 +321,7 @@ final class UnifiedInboxUITests: XCTestCase {
         }
         """
         store.commitDomainSlices(from: try JSONDecoder().decode(WorkbenchSlicesPayload.self, from: Data(enabledJSON.utf8)))
-        let unifiedPopoverIds = try hostedAXIdentifiers(
+        let unifiedPopoverIds = try windowAXIdentifiers(
             StatusMenuPopoverView(store: store, onOpenMainWindow: {}),
             width: 348,
             height: 680
@@ -347,7 +342,7 @@ final class UnifiedInboxUITests: XCTestCase {
         }
         """
         store.commitDomainSlices(from: try JSONDecoder().decode(WorkbenchSlicesPayload.self, from: Data(legacyJSON.utf8)))
-        let legacyPopoverIds = try hostedAXIdentifiers(
+        let legacyPopoverIds = try windowAXIdentifiers(
             StatusMenuPopoverView(store: store, onOpenMainWindow: {}),
             width: 348,
             height: 680

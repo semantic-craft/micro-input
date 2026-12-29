@@ -2,7 +2,6 @@ import AppKit
 import CoreServices
 import Foundation
 import Observation
-import SwiftUI
 
 public struct AppReleaseIdentity: Equatable, Sendable {
     public static let defaultRepositoryURL = URL(string: "https://github.com/semantic-craft/micro-input")!
@@ -541,218 +540,118 @@ public enum LaunchOriginDetector {
     }
 }
 
-public struct StartupAndLanguageSettingsSection: View {
-    let store: CoreStore
-    let launchAtLogin: LaunchAtLoginController
-
-    public init(store: CoreStore, launchAtLogin: LaunchAtLoginController) {
-        self.store = store
-        self.launchAtLogin = launchAtLogin
-    }
-
-    public var body: some View {
-        let locale = store.locale
-        let h = store.header
-        let languageOptions = UiLanguagePreference.allCases.map { pref in
-            SelectOption(
-                value: pref,
-                title: pref.displayTitle(locale),
-                subtitle: pref.displaySubtitle(locale)
-            )
-        }
-        let loginSubtitle: String = {
-            switch launchAtLogin.state {
-            case .unavailable(let reason):
-                return reason.localizedDescription(locale)
-            case .requiresApproval:
-                return store.tr("需要在「系统设置 → 通用 → 登录项」中批准后台运行")
-            case .enabled, .disabled:
-                return store.tr("开机登录后自动在后台驻留菜单栏并就绪键盘控制")
-            }
-        }()
-
-        VStack(alignment: .leading, spacing: 10) {
-            SettingsSectionHeader(store.tr("启动与语言"))
-            SettingsCard {
-                SettingsRow(
-                    store.tr("界面语言"),
-                    subtitle: store.tr("实时切换工作台、菜单栏弹层与按键速查的显示语言"),
-                    showsDivider: true
-                ) {
-                    SelectDropdown(
-                        options: languageOptions,
-                        selection: Binding(
-                            get: { h.uiLanguage },
-                            set: { store.setUiLanguage($0) }
-                        ),
-                        minTriggerWidth: 132
+final class StartupAndLanguageSettingsSection: FormStack {
+    init(store: CoreStore, launchAtLogin: LaunchAtLoginController) {
+        super.init()
+        addSubview(
+            LiveSection {
+                let locale = store.locale
+                let h = store.header
+                let languageOptions = UiLanguagePreference.allCases.map { pref in
+                    SelectOption(
+                        value: pref,
+                        title: pref.displayTitle(locale),
+                        subtitle: pref.displaySubtitle(locale)
                     )
-                    .accessibilityIdentifier(AccessibilityID.settingsUiLanguage)
                 }
-
-                SettingsRow(
-                    store.tr("登录时打开 Micro Input"),
-                    subtitle: loginSubtitle,
-                    showsDivider: true
-                ) {
-                    HStack(spacing: 8) {
-                        if launchAtLogin.state == .requiresApproval {
-                            Button(store.tr("打开登录项设置…")) {
-                                launchAtLogin.openLoginItemsSettings()
-                            }
-                            .surfaceButton(.secondary)
-                            .accessibilityIdentifier(AccessibilityID.settingsOpenLoginItems)
+                let loginSubtitle: String = {
+                    switch launchAtLogin.state {
+                    case .unavailable(let reason):
+                        return reason.localizedDescription(locale)
+                    case .requiresApproval:
+                        return store.tr("需要在「系统设置 → 通用 → 登录项」中批准后台运行")
+                    case .enabled, .disabled:
+                        return store.tr("开机登录后自动在后台驻留菜单栏并就绪键盘控制")
+                    }
+                }()
+                return column {
+                    sectionTitle(store.tr("启动与语言"))
+                    settingsCard {
+                        settingsRow(store.tr("界面语言"), subtitle: store.tr("实时切换工作台、菜单栏弹层与按键速查的显示语言"), showsDivider: true)
+                        {
+                            SelectDropdown(
+                                options: languageOptions, selection: h.uiLanguage, minTriggerWidth: 132,
+                                onSelect: store.setUiLanguage
+                            ).identified(AccessibilityID.settingsUiLanguage)
                         }
-                        Toggle(
-                            "",
-                            isOn: Binding(
-                                get: { launchAtLogin.isToggleOn },
-                                set: { launchAtLogin.setEnabled($0) }
-                            )
-                        )
-                        .labelsHidden()
-                        .toggleStyle(NeutralSwitchToggleStyle())
-                        .disabled(launchAtLogin.isUnavailable)
-                        .accessibilityIdentifier(AccessibilityID.settingsLaunchAtLogin)
+                        settingsRow(store.tr("登录时打开 Micro Input"), subtitle: loginSubtitle, showsDivider: true) {
+                            let controls = row([])
+                            if launchAtLogin.state == .requiresApproval {
+                                controls.addSubview(
+                                    ActionButton(
+                                        store.tr("打开登录项设置…"), AccessibilityID.settingsOpenLoginItems,
+                                        action: launchAtLogin.openLoginItemsSettings))
+                            }
+                            controls.addSubview(
+                                CheckButton(
+                                    on: launchAtLogin.isToggleOn, enabled: !launchAtLogin.isUnavailable,
+                                    change: launchAtLogin.setEnabled
+                                ).identified(AccessibilityID.settingsLaunchAtLogin))
+                            return controls
+                        }
+                        if let err = launchAtLogin.lastError { caption(store.tr("登录项变更失败：") + err).insetBy(12) }
+                        settingsRow(store.tr("登录时静默驻留菜单栏"), subtitle: store.tr("由系统登录项拉起时不弹出主窗口，仅驻留右上角菜单栏")) {
+                            CheckButton(on: h.silentAtLogin, change: store.setSilentAtLogin).identified(
+                                AccessibilityID.settingsSilentAtLogin)
+                        }
                     }
                 }
-
-                if let err = launchAtLogin.lastError {
-                    HStack(spacing: 6) {
-                        Image(systemName: "exclamationmark.triangle")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(UITheme.textSecondary)
-                        Text(store.tr("登录项变更失败：") + err)
-                            .font(UITheme.micro)
-                            .foregroundStyle(UITheme.textPrimary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 8)
-                    Rectangle().fill(UITheme.rowDivider).frame(height: 1).padding(.leading, 16)
-                }
-
-                SettingsRow(
-                    store.tr("登录时静默驻留菜单栏"),
-                    subtitle: store.tr("由系统登录项拉起时不弹出主窗口，仅驻留右上角菜单栏")
-                ) {
-                    Toggle(
-                        "",
-                        isOn: Binding(
-                            get: { h.silentAtLogin },
-                            set: { store.setSilentAtLogin($0) }
-                        )
-                    )
-                    .labelsHidden()
-                    .toggleStyle(NeutralSwitchToggleStyle())
-                    .accessibilityIdentifier(AccessibilityID.settingsSilentAtLogin)
-                }
-            }
-        }
+            })
     }
 }
 
-public struct AboutAndUpdatesSettingsSection: View {
-    let updater: SoftwareUpdateController
-    let engineVersion: String
-    let locale: ResolvedLocale
-    let openURLHandler: (URL) -> Void
-
-    @MainActor
-    public init(
+final class AboutAndUpdatesSettingsSection: FormStack {
+    init(
         updater: SoftwareUpdateController,
         engineVersion: String,
         locale: ResolvedLocale = .zhHans,
         openURLHandler: @escaping (URL) -> Void = { NSWorkspace.shared.open($0) }
     ) {
-        self.updater = updater
-        self.engineVersion = engineVersion
-        self.locale = locale
-        self.openURLHandler = openURLHandler
-    }
-
-    public var body: some View {
-        let kernelSubtitle = locale == .en ? "Rust Core v\(engineVersion)" : "Rust 内核 v\(engineVersion)"
-        let licenseSubtitle = locale == .en
-            ? "Distributed as open source under the \(updater.identity.licenseName) License"
-            : "基于 \(updater.identity.licenseName) License 开放源代码分发"
-
-        VStack(alignment: .leading, spacing: 28) {
-            VStack(alignment: .leading, spacing: 10) {
-                SettingsSectionHeader(L10n.tr("版本与软件更新", locale))
-                SettingsCard {
-                    SettingsRow(
-                        L10n.tr("当前应用版本", locale),
-                        subtitle: kernelSubtitle,
-                        showsDivider: true
-                    ) {
-                        HStack(spacing: 10) {
-                            Text(updater.identity.displayVersionLabel)
-                                .font(UITheme.monoBadge)
-                                .foregroundStyle(UITheme.textSecondary)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 4)
-                                .background(Capsule().fill(UITheme.subtleSurface))
-                                .overlay(Capsule().stroke(UITheme.hairlineBorder, lineWidth: 1))
-
-                            Button(L10n.tr("检查更新…", locale)) {
-                                updater.checkForUpdates()
-                            }
-                            .surfaceButton(.primary)
-                            .disabled(!updater.canCheckForUpdates)
-                            .accessibilityIdentifier(AccessibilityID.settingsCheckForUpdates)
+        super.init()
+        addSubview(
+            LiveSection {
+                let kernelSubtitle = locale == .en ? "Rust Core v\(engineVersion)" : "Rust 内核 v\(engineVersion)"
+                let licenseSubtitle =
+                    locale == .en
+                    ? "Distributed as open source under the \(updater.identity.licenseName) License"
+                    : "基于 \(updater.identity.licenseName) License 开放源代码分发"
+                func tr(_ text: String) -> String { L10n.tr(text, locale) }
+                return column {
+                    sectionTitle(tr("版本与软件更新"))
+                    settingsCard {
+                        settingsRow(tr("当前应用版本"), subtitle: kernelSubtitle, showsDivider: true) {
+                            row([
+                                caption(updater.identity.displayVersionLabel),
+                                ActionButton(
+                                    tr("检查更新…"), AccessibilityID.settingsCheckForUpdates,
+                                    enabled: updater.canCheckForUpdates, selected: true
+                                ) { updater.checkForUpdates() },
+                            ])
+                        }
+                        settingsRow(tr("自动检查更新"), subtitle: updater.lastCheckSummary(locale)) {
+                            CheckButton(
+                                on: updater.automaticallyChecksForUpdates, enabled: updater.serviceStatus == .ready,
+                                change: updater.setAutomaticallyChecks
+                            ).identified(AccessibilityID.settingsAutoCheckUpdates)
                         }
                     }
-
-                    SettingsRow(L10n.tr("自动检查更新", locale), subtitle: updater.lastCheckSummary(locale)) {
-                        Toggle(
-                            "",
-                            isOn: Binding(
-                                get: { updater.automaticallyChecksForUpdates },
-                                set: { updater.setAutomaticallyChecks($0) }
-                            )
-                        )
-                        .labelsHidden()
-                        .toggleStyle(NeutralSwitchToggleStyle())
-                        .disabled(updater.serviceStatus != .ready)
-                        .accessibilityIdentifier(AccessibilityID.settingsAutoCheckUpdates)
-                    }
-                }
-            }
-
-            VStack(alignment: .leading, spacing: 10) {
-                SettingsSectionHeader(L10n.tr("关于与开源", locale))
-                SettingsCard {
-                    SettingsRow(
-                        L10n.tr("开源许可证", locale),
-                        subtitle: licenseSubtitle,
-                        showsDivider: true
-                    ) {
-                        Text("\(updater.identity.licenseName) License")
-                            .font(UITheme.monoBadge)
-                            .foregroundStyle(UITheme.textSecondary)
-                    }
-
-                    SettingsRow(
-                        L10n.tr("源码仓库与更新日志", locale),
-                        subtitle: L10n.tr("查看公开代码仓库、构建说明与历史发行记录", locale)
-                    ) {
-                        HStack(spacing: 8) {
-                            Button(L10n.tr("GitHub 仓库", locale)) {
-                                openURLHandler(updater.identity.repositoryURL)
-                            }
-                            .surfaceButton(.secondary)
-                            .accessibilityIdentifier(AccessibilityID.settingsOpenRepository)
-
-                            Button(L10n.tr("发行说明", locale)) {
-                                openURLHandler(updater.identity.releasesURL)
-                            }
-                            .surfaceButton(.secondary)
-                            .accessibilityIdentifier(AccessibilityID.settingsOpenReleases)
+                    sectionTitle(tr("关于与开源"))
+                    settingsCard {
+                        settingsRow(tr("开源许可证"), subtitle: licenseSubtitle, showsDivider: true) {
+                            caption("\(updater.identity.licenseName) License")
+                        }
+                        settingsRow(tr("源码仓库与更新日志"), subtitle: tr("查看公开代码仓库、构建说明与历史发行记录")) {
+                            row([
+                                ActionButton(tr("GitHub 仓库"), AccessibilityID.settingsOpenRepository) {
+                                    openURLHandler(updater.identity.repositoryURL)
+                                },
+                                ActionButton(tr("发行说明"), AccessibilityID.settingsOpenReleases) {
+                                    openURLHandler(updater.identity.releasesURL)
+                                },
+                            ])
                         }
                     }
                 }
-            }
-        }
+            })
     }
 }

@@ -22,7 +22,6 @@ let rustLibDir = ProcessInfo.processInfo.environment["CARGO_TARGET_DIR"]
 let commonLinkerSettings: [LinkerSetting] = [
     .unsafeFlags(["-L\(rustLibDir)", "-lmi_ffi"]),
     .linkedFramework("AppKit"),
-    .linkedFramework("SwiftUI"),
     .linkedFramework("IOKit"),
     .linkedFramework("CoreFoundation"),
     .linkedFramework("CoreGraphics"),

@@ -1,15 +1,8 @@
 import AppKit
-import SwiftUI
 
-public struct StatusMenuPopoverView: View {
-    let store: CoreStore
-    var updater: SoftwareUpdateController?
-    var onOpenMainWindow: () -> Void
-    var onOpenSettings: (() -> Void)?
-    var onCheckForUpdates: (() -> Void)?
-    var canCheckForUpdates: Bool
-
-    @MainActor
+public final class StatusMenuPopoverView: NSView {
+    private let content: LiveSection
+    public var onResize: (() -> Void)?
     public init(
         store: CoreStore,
         updater: SoftwareUpdateController? = nil,
@@ -18,329 +11,145 @@ public struct StatusMenuPopoverView: View {
         onCheckForUpdates: (() -> Void)? = nil,
         canCheckForUpdates: Bool = false
     ) {
-        self.store = store
-        self.updater = updater
-        self.onOpenMainWindow = onOpenMainWindow
-        self.onOpenSettings = onOpenSettings
-        self.onCheckForUpdates = onCheckForUpdates
-        self.canCheckForUpdates = canCheckForUpdates
-    }
-
-    public var body: some View {
-        let sm = store.statusMenu
-        let ss = store.sessionStrip
-        let locale = store.locale
-        let effectiveUnifiedInbox = sm.unifiedProfileMode && ss.unifiedInboxMode
-        let intentBoundSlug = ss.intentBoundAgent?.trimmingCharacters(in: .whitespacesAndNewlines)
-
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .center, spacing: 12) {
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 6) {
-                        Text(DesktopAgent.displayName(sm.activeProfileName, locale: locale))
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(UITheme.textPrimary)
-                        if sm.showsLockControls && sm.isProfileLocked {
-                            Image(systemName: "lock.fill")
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(UITheme.textPrimary)
-                        }
-                        if effectiveUnifiedInbox, let boundSlug = intentBoundSlug, !boundSlug.isEmpty {
-                            IntentBoundAgentPill(agentSlug: boundSlug, locale: locale, compact: true)
-                        }
-                    }
-                    Text(sm.displaySubtitle(locale: locale))
-                        .font(.system(size: 12.5, weight: .regular))
-                        .foregroundStyle(UITheme.textSecondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                Spacer(minLength: 8)
-                Toggle(
-                    store.tr("按键映射"),
-                    isOn: Binding(
-                        get: { sm.hostExecutionEnabled },
-                        set: { store.send(.statusMenu(.setHostExecutionEnabled($0))) }
-                    )
-                )
-                .toggleStyle(NeutralSwitchToggleStyle(showsLabel: true, allowsKeyboardFocus: false))
-                .fixedSize()
-                .accessibilityIdentifier(AccessibilityID.popoverExecutionToggle)
+        content = LiveSection {
+            let sm = store.statusMenu
+            let ss = store.sessionStrip
+            let locale = store.locale
+            let effectiveUnifiedInbox = sm.unifiedProfileMode && ss.unifiedInboxMode
+            let intentBoundSlug = ss.intentBoundAgent?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let stack = FormStack([], spacing: 7, inset: 14)
+            stack.fill = UITheme.surface
+            stack.radius = 0
+            let name = DesktopAgent.displayName(sm.activeProfileName, locale: locale)
+            let title = UITheme.label(
+                name + (sm.showsLockControls && sm.isProfileLocked ? "  🔒" : ""), font: UITheme.heading)
+            let heading = row([title], stretch: 0)
+            if effectiveUnifiedInbox, let slug = intentBoundSlug, !slug.isEmpty {
+                heading.addSubview(intentBadge(slug))
             }
-
-            if effectiveUnifiedInbox {
-                UnifiedInboxSlotBadgesRow(
-                    slots: ss.sessionSlots,
-                    urgentCount: ss.inboxUrgentCount,
-                    compact: true,
-                    locale: locale
-                ) { slotIndex in
-                    guard let index = UInt(exactly: slotIndex) else { return }
-                    store.send(.sessionStrip(.activateSlot(index)))
-                }
+            heading.addSubview(
+                CheckButton(store.tr("按键映射"), on: sm.hostExecutionEnabled, focusable: false) {
+                    store.send(.statusMenu(.setHostExecutionEnabled($0)))
+                }.identified(AccessibilityID.popoverExecutionToggle))
+            stack.addSubview(heading)
+            stack.addSubview(caption(sm.displaySubtitle(locale: locale)))
+            if effectiveUnifiedInbox { stack.addSubview(inboxBadges(store, compact: true)) }
+            if sm.powerStatus != nil || sm.candidateDevices.count > 1 {
+                stack.addSubview(
+                    StatusMenuHardwareStrip(
+                        powerStatus: sm.powerStatus, candidates: sm.candidateDevices, locale: locale,
+                        onSelect: store.selectStatusMenuCandidateDevice))
             }
-
-            StatusMenuHardwareStrip(
-                powerStatus: sm.powerStatus,
-                candidates: sm.candidateDevices,
-                locale: locale
-            ) {
-                store.selectStatusMenuCandidateDevice($0)
-            }
-
             if !sm.accessibilityTrusted {
-                HStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(UITheme.textSecondary)
-                    Text(store.tr("缺少 macOS 辅助功能权限，按键动作已被系统拦截"))
-                        .font(UITheme.micro)
-                        .foregroundStyle(UITheme.textPrimary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 4)
-                    Button(store.tr("打开辅助功能设置")) { store.send(.statusMenu(.openAccessibilitySettings)) }
-                        .surfaceButton(.primary)
-                        .accessibilityIdentifier(AccessibilityID.popoverAccessibilityButton)
-                }
-                .padding(10)
-                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(UITheme.subtleSurface))
-                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(UITheme.hairlineBorder, lineWidth: 1))
+                stack.addSubview(
+                    row(
+                        [
+                            caption(store.tr("缺少 macOS 辅助功能权限，按键动作已被系统拦截")),
+                            ActionButton(store.tr("打开辅助功能设置"), AccessibilityID.popoverAccessibilityButton) {
+                                store.send(.statusMenu(.openAccessibilitySettings))
+                            },
+                        ], stretch: 0))
             }
-
             if let notice = sm.hostCautionNotice {
-                HStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.circle")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(UITheme.textSecondary)
-                    Text(notice)
-                        .font(UITheme.micro)
-                        .foregroundStyle(UITheme.textPrimary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 4)
-                    if sm.canRetryHostCleanup {
-                        Button(store.tr("重试清理")) { store.send(.statusMenu(.retryHostCleanup)) }
-                            .surfaceButton(.secondary)
-                            .accessibilityIdentifier(AccessibilityID.popoverRetryCleanup)
-                    }
+                let warning = row([caption(notice)], stretch: 0)
+                if sm.canRetryHostCleanup {
+                    warning.addSubview(
+                        ActionButton(store.tr("重试清理"), AccessibilityID.popoverRetryCleanup) {
+                            store.send(.statusMenu(.retryHostCleanup))
+                        })
                 }
-                .padding(10)
-                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(UITheme.subtleSurface))
-                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(UITheme.hairlineBorder, lineWidth: 1))
+                stack.addSubview(warning)
             }
-
-            Rectangle().fill(UITheme.rowDivider).frame(height: 1)
-
             if sm.showsLockControls {
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 8) {
-                        Text(store.tr("锁定当前方案"))
-                            .font(UITheme.captionMedium)
-                            .foregroundStyle(UITheme.textPrimary)
-                        Spacer()
-                        Toggle("", isOn: Binding(
-                            get: { sm.isProfileLocked },
-                            set: { store.send(.statusMenu(.setProfileLocked($0))) }
-                        ))
-                        .labelsHidden()
-                        .toggleStyle(NeutralSwitchToggleStyle())
-                        .accessibilityIdentifier(AccessibilityID.popoverProfileLock)
-                    }
-                    if let notice = sm.competingHostNotice {
-                        Text(notice).font(UITheme.micro).foregroundStyle(UITheme.textSecondary)
-                    } else if sm.isProfileLocked {
-                        Text(store.tr("固定响应当前方案，屏蔽外部切档与干扰")).font(UITheme.micro).foregroundStyle(UITheme.textSecondary)
-                    }
-                }
-            } else if let notice = sm.competingHostNotice {
-                HStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(UITheme.statusWarningText)
-                    Text(notice)
-                        .font(UITheme.micro)
-                        .foregroundStyle(UITheme.textPrimary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .padding(10)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(UITheme.subtleSurface))
-                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(UITheme.hairlineBorder, lineWidth: 1))
+                stack.addSubview(
+                    CheckButton(store.tr("锁定当前方案"), on: sm.isProfileLocked) {
+                        store.send(.statusMenu(.setProfileLocked($0)))
+                    }.identified(AccessibilityID.popoverProfileLock))
             }
-
-            VStack(alignment: .leading, spacing: 6) {
-                Text(store.tr("常用软件"))
-                    .font(UITheme.micro)
-                    .foregroundStyle(UITheme.textSecondary)
-
-                LazyVGrid(columns: [GridItem(.flexible(), spacing: 6), GridItem(.flexible(), spacing: 6)], spacing: 6) {
-                    ForEach(sm.favorites2x2) { fav in
-                        Button {
-                            guard let slot = UInt8(exactly: fav.slotIndex) else { return }
-                            store.send(.statusMenu(.activateFavoriteSlot(slot)))
-                        } label: {
-                            HStack(spacing: 8) {
-                                AgentBadge(name: fav.title, size: 18)
-                                Text(DesktopAgent.displayName(fav.title, locale: locale))
-                                    .font(.system(size: 12.5, weight: fav.isActive ? .semibold : .medium))
-                                    .foregroundStyle(UITheme.textPrimary)
-                                    .lineLimit(1)
-                                Spacer(minLength: 2)
-                                if fav.isActive {
-                                    Circle()
-                                        .fill(UITheme.statusSuccess)
-                                        .frame(width: 6, height: 6)
-                                }
-                            }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 8)
-                            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(UITheme.surface))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .stroke(fav.isActive ? UITheme.textPrimary : UITheme.hairlineBorder, lineWidth: fav.isActive ? 1.5 : 1)
-                            )
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .focusEffectDisabled()
-                        .accessibilityIdentifier(AccessibilityID.popoverFavorite(fav.slotIndex))
-                        .accessibilityAddTraits(fav.isActive ? .isSelected : [])
-                        .accessibilityValue(fav.isActive ? "active" : "inactive")
-                    }
-                }
-            }
-
-            if let sheet = sm.cheatSheetPreview {
-                PopoverMiniCheatSheetView(sheet: sheet, locale: locale)
-            } else {
-                PopoverCheatSheetEmptyCard(locale: locale)
-            }
-
-            Rectangle().fill(UITheme.rowDivider).frame(height: 1)
-
-            VStack(spacing: 6) {
-                if sm.unifiedProfileMode {
-                    HStack {
-                        HStack(spacing: 6) {
-                            Text(store.tr("统一收件箱"))
-                                .font(UITheme.captionMedium)
-                                .foregroundStyle(UITheme.textPrimary)
-                            if ss.unifiedInboxMode && ss.inboxUrgentCount > 0 {
-                                Text("\(ss.inboxUrgentCount)")
-                                    .font(UITheme.monoBadge)
-                                    .foregroundStyle(UITheme.textPrimary)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 1)
-                                    .background(Capsule().fill(UITheme.subtleSurface))
-                                    .overlay(Capsule().stroke(UITheme.hairlineBorder, lineWidth: 1))
-                            }
-                        }
-                        Spacer()
-                        Toggle(
-                            "",
-                            isOn: Binding(
-                                get: { ss.unifiedInboxMode },
-                                set: { store.send(.sessionStrip(.setUnifiedInboxMode($0))) }
-                            )
-                        )
-                        .labelsHidden()
-                        .toggleStyle(NeutralSwitchToggleStyle(allowsKeyboardFocus: false))
-                        .accessibilityIdentifier(AccessibilityID.sessionsUnifiedInboxToggle)
-                    }
-                }
-
-                HStack {
-                    Text(L10n.destinationTitle(WorkbenchDestination.radial.rawValue, locale))
-                        .font(UITheme.captionMedium)
-                        .foregroundStyle(UITheme.textPrimary)
-                    Spacer()
-                    Toggle(
-                        "",
-                        isOn: Binding(
-                            get: { sm.radialMenuEnabled },
-                            set: { store.send(.statusMenu(.setRadialMenuEnabled($0))) }
-                        )
-                    )
-                    .labelsHidden()
-                    .toggleStyle(NeutralSwitchToggleStyle())
-                    .accessibilityIdentifier(AccessibilityID.popoverRadialToggle)
-                }
-
-                HStack {
-                    Text(store.tr("状态灯效"))
-                        .font(UITheme.captionMedium)
-                        .foregroundStyle(UITheme.textPrimary)
-                    Spacer()
-                    Toggle(
-                        "",
-                        isOn: Binding(
-                            get: { sm.lightingEnabled },
-                            set: { store.send(.sessionStrip(.setLightingEnabled($0))) }
-                        )
-                    )
-                    .labelsHidden()
-                    .toggleStyle(NeutralSwitchToggleStyle())
-                    .accessibilityIdentifier(AccessibilityID.popoverLightingToggle)
-                }
-            }
-
-            Rectangle().fill(UITheme.rowDivider).frame(height: 1)
-
-            VStack(spacing: 2) {
-                PopoverActionRow(
-                    icon: "macwindow",
-                    title: store.tr("打开主配置台")
+            if let notice = sm.competingHostNotice { stack.addSubview(caption(notice)) }
+            stack.addSubview(UITheme.label(store.tr("常用软件"), font: UITheme.captionMedium))
+            let favorites = sm.favorites2x2.map { fav in
+                let button = ActionButton(
+                    DesktopAgent.displayName(fav.title, locale: locale), AccessibilityID.popoverFavorite(fav.slotIndex),
+                    selected: fav.isActive
                 ) {
+                    guard let slot = UInt8(exactly: fav.slotIndex) else { return }
+                    store.send(.statusMenu(.activateFavoriteSlot(slot)))
+                }
+                button.valueText = fav.isActive ? "active" : "inactive"
+                button.setAccessibilitySelected(fav.isActive)
+                button.buttonHeight = 27
+                return button
+            }
+            stack.addSubview(gridRows(favorites, columns: 2))
+            if let sheet = sm.cheatSheetPreview {
+                stack.addSubview(PopoverMiniCheatSheetView(sheet: sheet, locale: locale))
+            } else {
+                stack.addSubview(caption(store.tr("尚未选择应用方案")))
+            }
+            if sm.unifiedProfileMode {
+                let count = ss.inboxUrgentCount > 0 ? " · \(ss.inboxUrgentCount)" : ""
+                stack.addSubview(
+                    CheckButton(store.tr("统一收件箱") + count, on: ss.unifiedInboxMode) {
+                        store.send(.sessionStrip(.setUnifiedInboxMode($0)))
+                    }.identified(AccessibilityID.sessionsUnifiedInboxToggle))
+            }
+            stack.addSubview(
+                row(
+                    [
+                        CheckButton(
+                            L10n.destinationTitle(WorkbenchDestination.radial.rawValue, locale),
+                            on: sm.radialMenuEnabled
+                        ) { store.send(.statusMenu(.setRadialMenuEnabled($0))) }.identified(
+                            AccessibilityID.popoverRadialToggle),
+                        CheckButton(store.tr("状态灯效"), on: sm.lightingEnabled) {
+                            store.send(.sessionStrip(.setLightingEnabled($0)))
+                        }.identified(AccessibilityID.popoverLightingToggle),
+                    ], equal: true))
+            let actions = FormStack([], spacing: 0)
+            @MainActor func add(
+                _ label: String, _ symbol: String, _ id: String, enabled: Bool = true, _ perform: @escaping () -> Void
+            ) {
+                let button = ActionButton(store.tr(label), id, symbol: symbol, enabled: enabled, action: perform)
+                button.plain = true
+                button.buttonHeight = 28
+                button.alignment = .left
+                actions.addSubview(button)
+            }
+            add("打开主配置台", "macwindow", AccessibilityID.popoverOpenWorkbench) {
+                store.send(.statusMenu(.openMainWorkbenchWindow))
+                onOpenMainWindow()
+            }
+            add("通用设置…", "gearshape", AccessibilityID.popoverOpenSettings) {
+                if let onOpenSettings {
+                    onOpenSettings()
+                } else {
                     store.send(.statusMenu(.openMainWorkbenchWindow))
                     onOpenMainWindow()
                 }
-                .accessibilityIdentifier(AccessibilityID.popoverOpenWorkbench)
-
-                PopoverActionRow(
-                    icon: "gearshape",
-                    title: store.tr("通用设置…"),
-                    shortcut: "⌘,"
-                ) {
-                    if let onOpenSettings {
-                        onOpenSettings()
-                    } else {
-                        store.send(.statusMenu(.openMainWorkbenchWindow))
-                        onOpenMainWindow()
-                    }
-                }
-                .accessibilityIdentifier(AccessibilityID.popoverOpenSettings)
-
-                let effectiveCanCheck = updater?.canCheckForUpdates ?? canCheckForUpdates
-                PopoverActionRow(
-                    icon: "arrow.triangle.2.circlepath",
-                    title: store.tr("检查更新…")
-                ) {
-                    if let onCheckForUpdates {
-                        onCheckForUpdates()
-                    } else {
-                        updater?.checkForUpdates()
-                    }
-                }
-                .disabled(!effectiveCanCheck)
-                .opacity(effectiveCanCheck ? 1.0 : 0.45)
-                .accessibilityIdentifier(AccessibilityID.popoverCheckUpdates)
-
-                PopoverActionRow(
-                    icon: "power",
-                    title: store.tr("退出 Micro Input"),
-                    shortcut: "⌘Q"
-                ) {
-                    NSApplication.shared.terminate(nil)
-                }
-                .accessibilityIdentifier(AccessibilityID.popoverQuit)
             }
+            add(
+                "检查更新…", "arrow.triangle.2.circlepath", AccessibilityID.popoverCheckUpdates,
+                enabled: updater?.canCheckForUpdates ?? canCheckForUpdates
+            ) {
+                if let onCheckForUpdates { onCheckForUpdates() } else { updater?.checkForUpdates() }
+            }
+            add("退出 Micro Input", "power", AccessibilityID.popoverQuit) { NSApp.terminate(nil) }
+            stack.addSubview(actions)
+            return stack
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 11)
-        .frame(width: 348)
-        .fixedSize(horizontal: false, vertical: true)
-        .background(UITheme.pageBackground)
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier(AccessibilityID.popoverRoot)
+        super.init(frame: .zero)
+        identified(AccessibilityID.popoverRoot)
+        addSubview(content)
+        content.onResize = { [weak self] in self?.onResize?() }
+        frame.size = fittingSize
+    }
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+    public override var fittingSize: NSSize { NSSize(width: 348, height: content.measure(348).height) }
+    public override func layout() {
+        super.layout()
+        content.frame = bounds
     }
 }
 
@@ -383,451 +192,206 @@ public enum UnifiedInboxAgentPresenter {
     }
 }
 
-public struct IntentBoundAgentPill: View {
-    public let agentSlug: String
-    public var locale: ResolvedLocale
-    public var compact: Bool
-
-    public init(agentSlug: String, locale: ResolvedLocale = .zhHans, compact: Bool = false) {
-        self.agentSlug = agentSlug
-        self.locale = locale
-        self.compact = compact
-    }
-
-    public var body: some View {
-        let badge = UnifiedInboxAgentPresenter.badge(for: agentSlug)
-        let name = UnifiedInboxAgentPresenter.displayName(for: agentSlug, locale: locale)
-        HStack(spacing: 4) {
-            Image(systemName: "scope")
-                .font(.system(size: compact ? 9.5 : 10, weight: .semibold))
-                .foregroundStyle(UITheme.textSecondary)
-            Text("[\(badge)]")
-                .font(.system(size: compact ? 10 : 10.5, weight: .semibold, design: .monospaced))
-                .foregroundStyle(UITheme.textPrimary)
-            if !compact && !name.isEmpty {
-                Text(name)
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(UITheme.textSecondary)
-                    .lineLimit(1)
-            }
-        }
-        .padding(.horizontal, compact ? 6 : 8)
-        .padding(.vertical, compact ? 2 : 4)
-        .background(Capsule().fill(UITheme.subtleSurface))
-        .overlay(Capsule().strokeBorder(UITheme.hairlineBorder, lineWidth: 1))
-        .clipShape(Capsule())
-        .fixedSize()
-        .help(L10n.tr("当前按键意图锁定目标代理", locale))
-        .accessibilityElement(children: .combine)
-        .accessibilityIdentifier(AccessibilityID.sessionsIntentBoundBadge)
-        .accessibilityValue(agentSlug)
-    }
+@MainActor func intentBadge(_ slug: String) -> NSView {
+    let label = UITheme.label("[\(UnifiedInboxAgentPresenter.badge(for:slug))]", font: UITheme.monoBadge)
+    label.setAccessibilityValue(slug)
+    label.toolTip = slug
+    return label.identified(AccessibilityID.sessionsIntentBoundBadge)
 }
 
-public struct UnifiedInboxSlotBadgesRow: View {
-    public let slots: [SessionSlotModel]
-    public let urgentCount: Int
-    public var compact: Bool
-    public var locale: ResolvedLocale
-    public var onActivateSlot: (Int) -> Void
-
-    public init(
-        slots: [SessionSlotModel],
-        urgentCount: Int = 0,
-        compact: Bool = false,
-        locale: ResolvedLocale = .zhHans,
-        onActivateSlot: @escaping (Int) -> Void
-    ) {
-        self.slots = slots
-        self.urgentCount = urgentCount
-        self.compact = compact
-        self.locale = locale
-        self.onActivateSlot = onActivateSlot
+@MainActor func gridRows(_ views: [NSView], columns: Int) -> FormStack {
+    let rows = stride(from: 0, to: views.count, by: columns).map { start in
+        row(Array(views[start..<min(start + columns, views.count)]), spacing: 5, equal: true)
     }
+    return FormStack(rows, spacing: 5)
+}
 
-    private func indicatorColor(for slot: SessionSlotModel) -> Color {
+@MainActor func inboxBadges(_ store: CoreStore, compact: Bool) -> NSView {
+    let sessions = store.sessionStrip
+    let slots = sessions.sessionSlots.prefix(6).filter { !$0.effectiveAgentBadge.isEmpty || $0.hasAssignedPlace }
+    if slots.isEmpty { return caption(store.tr("等待跨代理会话接入")) }
+    let buttons = slots.map { slot in
+        let badge = slot.effectiveAgentBadge.isEmpty ? "AI" : slot.effectiveAgentBadge
+        let title = "\(slot.slotIndex+1) \(badge)" + (compact ? "" : " " + slot.title)
+        let button = ActionButton(title) {
+            if let index = UInt(exactly: slot.slotIndex) { store.send(.sessionStrip(.activateSlot(index))) }
+        }
+        button.font = NSFont.systemFont(ofSize: compact ? 10 : 12, weight: .medium)
+        button.buttonHeight = 24
+        let color: NSColor
         switch slot.kind {
-        case "Error":
-            return UITheme.statusErrorText
-        case "NeedsAttention":
-            return UITheme.statusWarningText
-        case "Working":
-            return UITheme.statusSuccess
-        case "BlueDotCompleted":
-            return UITheme.textPrimary
-        default:
-            return UITheme.textMuted
+        case "Error": color = UITheme.statusErrorText
+        case "NeedsAttention": color = UITheme.statusWarningText
+        case "Working": color = UITheme.statusSuccess
+        case "BlueDotCompleted": color = UITheme.textPrimary
+        default: color = UITheme.textMuted
         }
+        let dot = UITheme.label("●", font: .systemFont(ofSize: compact ? 7 : 8), color: color)
+        dot.setAccessibilityElement(false)
+        dot.frame = NSRect(x: 3, y: 6, width: 10, height: 12)
+        button.titleLeadingInset = 6
+        button.addSubview(dot)
+        button.valueText = SessionKeycapContent.label(for: slot, locale: store.locale)
+        button.toolTip = slot.title
+        button.setAccessibilityLabel(compact ? title + " " + slot.title : title)
+        return button
     }
-
-    public var body: some View {
-        let populated = slots.prefix(6).filter { !$0.effectiveAgentBadge.isEmpty || $0.hasAssignedPlace }
-        HStack(spacing: compact ? 4 : 6) {
-            if !compact {
-                HStack(spacing: 5) {
-                    Text(L10n.tr("统一收件箱", locale))
-                        .font(UITheme.micro)
-                        .foregroundStyle(UITheme.textSecondary)
-                    if urgentCount > 0 {
-                        Text("\(urgentCount)")
-                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(UITheme.textPrimary)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1)
-                            .background(Capsule().fill(UITheme.surface))
-                            .overlay(Capsule().stroke(UITheme.strongBorder, lineWidth: 1))
-                    }
-                }
-                .fixedSize()
-            }
-
-            if populated.isEmpty {
-                Text(L10n.tr("等待跨代理会话接入", locale))
-                    .font(UITheme.micro)
-                    .foregroundStyle(UITheme.textMuted)
-                    .lineLimit(1)
-            } else {
-                ForEach(populated) { slot in
-                    let badge = slot.effectiveAgentBadge.isEmpty ? "AI" : slot.effectiveAgentBadge
-                    Button {
-                        onActivateSlot(slot.slotIndex)
-                    } label: {
-                        HStack(spacing: compact ? 2.5 : 4) {
-                            Circle()
-                                .fill(indicatorColor(for: slot))
-                                .frame(width: compact ? 4.5 : 5, height: compact ? 4.5 : 5)
-                            Text("\(slot.slotIndex + 1)")
-                                .font(.system(size: compact ? 9 : 10, weight: .medium, design: .monospaced))
-                                .foregroundStyle(UITheme.textMuted)
-                                .fixedSize()
-                            Text("[\(badge)]")
-                                .font(.system(size: compact ? 9.5 : 10.5, weight: .semibold, design: .monospaced))
-                                .foregroundStyle(UITheme.textPrimary)
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.82)
-                                .fixedSize()
-                            if !compact && !slot.title.isEmpty {
-                                Text(slot.title)
-                                    .font(.system(size: 11.5, weight: .regular))
-                                    .foregroundStyle(UITheme.textSecondary)
-                                    .lineLimit(1)
-                                    .truncationMode(.tail)
-                                    .frame(minWidth: 0, maxWidth: 84, alignment: .leading)
-                                    .layoutPriority(-1)
-                            }
-                        }
-                        .padding(.horizontal, compact ? 4 : 7)
-                        .padding(.vertical, compact ? 3 : 4)
-                        .background(
-                            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                .fill(UITheme.surface)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                .strokeBorder(
-                                    (slot.kind == "NeedsAttention" || slot.kind == "Error")
-                                        ? UITheme.strongBorder
-                                        : UITheme.hairlineBorder,
-                                    lineWidth: 1
-                                )
-                        )
-                        .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .focusEffectDisabled()
-                    .help(slot.title.isEmpty ? "[\(badge)]" : "[\(badge)] \(slot.title)")
-                }
-            }
-
-            Spacer(minLength: 0)
-        }
-    }
+    let badges = row(buttons, spacing: 4, equal: true)
+    if compact { return badges }
+    return row([caption(store.tr("统一收件箱") + " \(sessions.inboxUrgentCount)"), badges], stretch: 1)
 }
 
-private struct PopoverCheatSheetEmptyCard: View {
-    var locale: ResolvedLocale = .zhHans
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(L10n.tr("按键速查", locale))
-                .font(UITheme.micro)
-                .foregroundStyle(UITheme.textSecondary)
-            Text(L10n.tr("当前未选择可展示的应用方案", locale))
-                .font(UITheme.caption)
-                .foregroundStyle(UITheme.textMuted)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 14)
-                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(UITheme.surface))
-                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(UITheme.hairlineBorder, lineWidth: 1))
-        }
-    }
+@MainActor
+final class EditorOptions {
+    var bindOnSave = true
 }
 
-public struct ActiveModalSheetView: View {
-    let store: CoreStore
-    let modal: ActiveModalModel
-
-    public init(store: CoreStore, modal: ActiveModalModel) {
-        self.store = store
-        self.modal = modal
-    }
-
-    public var body: some View {
+final class ActiveModalSheetView: FormStack {
+    init(store: CoreStore, modal: ActiveModalModel, options: EditorOptions) {
+        super.init()
         switch modal {
-        case .macroEditor(let mac):
-            MacroEditorSheet(store: store, model: mac)
-        case .multiEditor(let mul):
-            MultiEditorSheet(store: store, model: mul)
-        case .lightingEditor(let lit):
-            LightingEditorSheet(store: store, model: lit)
-        case .reconnectComparison(let cmp):
-            ReconnectComparisonSheet(store: store, model: cmp)
-        case .applyPreparation(let app):
-            ApplyPreparationSheet(store: store, model: app)
+        case .macroEditor(let model): addSubview(MacroEditorSheet(store: store, model: model, options: options))
+        case .multiEditor(let model): addSubview(MultiEditorSheet(store: store, model: model, options: options))
+        case .lightingEditor(let model): addSubview(LightingEditorSheet(store: store, model: model))
+        case .reconnectComparison(let model): addSubview(ReconnectComparisonSheet(store: store, model: model))
+        case .applyPreparation(let model): addSubview(ApplyPreparationSheet(store: store, model: model))
         }
     }
 }
 
-struct MacroEditorSheet: View {
-    let store: CoreStore
-    let model: MacroEditorModel
-    @State private var bindOnSave: Bool = true
+class EditorSheet: FormStack {
+    init(_ title: String, id: String, close: @escaping () -> Void) {
+        super.init([], spacing: 14, inset: 20)
+        identified(id)
+        let button = ActionButton("×", AccessibilityID.modalClose, action: close)
+        button.keyEquivalent = "\u{1b}"
+        addSubview(row([UITheme.label(title, font: UITheme.heading), button], stretch: 0))
+    }
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Text(store.tr(model.macroId == nil ? "新建键盘宏序列" : "编辑键盘宏序列"))
-                    .font(UITheme.heading)
-                    .foregroundStyle(UITheme.textPrimary)
-                Spacer()
-                Button {
-                    store.send(.editor(.closeModal))
-                } label: {
-                    Image(systemName: "xmark")
-                }
-                .surfaceButton(.icon)
-                .accessibilityIdentifier(AccessibilityID.modalClose)
-            }
-
-            SettingsCard {
-                SettingsRow(store.tr("宏名称"), showsDivider: true) {
-                    TextField(
-                        store.tr("输入宏名称…"),
-                        text: Binding(
-                            get: { model.name },
-                            set: { store.send(.editor(.macroSetName($0))) }
-                        )
-                    )
-                    .textFieldStyle(.roundedBorder)
-                    .frame(width: 240)
-                    .accessibilityIdentifier(AccessibilityID.modalMacroName)
-                }
-                SettingsRow(store.tr("添加单击步骤"), subtitle: store.tr("输入键名（如 a, return, space）与间隔毫秒数")) {
-                    HStack(spacing: 8) {
-                        TextField(
-                            store.tr("键名"),
-                            text: Binding(
-                                get: { model.draftKeyInput },
-                                set: { store.send(.editor(.macroSetDraftKeyInput($0))) }
-                            )
-                        )
-                        .textFieldStyle(.roundedBorder)
-                        .frame(width: 96)
-                        .accessibilityIdentifier(AccessibilityID.modalMacroKey)
-
-                        TextField(
-                            "30",
-                            value: Binding(
-                                get: { model.draftDelayMs },
-                                set: {
-                                    guard let milliseconds = UInt32(exactly: max(1, $0)) else { return }
-                                    store.send(.editor(.macroSetDraftDelayMs(milliseconds)))
-                                }
-                            ),
-                            format: .number
-                        )
-                        .textFieldStyle(.roundedBorder)
-                        .frame(width: 60)
-                        .accessibilityIdentifier(AccessibilityID.modalMacroDelay)
-
-                        Button(store.tr("+ 添加")) {
-                            guard let delay = UInt32(exactly: model.draftDelayMs) else { return }
-                            store.send(.editor(.macroAddTapKey(key: model.draftKeyInput, delayMs: delay)))
-                        }
-                        .surfaceButton(.secondary)
-                        .accessibilityIdentifier(AccessibilityID.modalMacroAddStep)
-
-                        Button(store.tr("清空")) {
-                            store.send(.editor(.macroClearSteps))
-                        }
-                        .surfaceButton(.ghost)
-                        .accessibilityIdentifier(AccessibilityID.modalMacroClearSteps)
-                    }
-                }
-            }
-
-            ScrollView {
-                SettingsCard {
-                    if model.steps.isEmpty {
-                        SettingsRow(store.tr("尚未添加步骤"), subtitle: store.tr("在上方输入键名后点击「添加」生成敲击与等待序列"))
-                    } else {
-                        ForEach(Array(model.steps.enumerated()), id: \.element.id) { idx, step in
-                            SettingsRow(
-                                step.summaryLabel,
-                                subtitle: store.locale == .en ? "Step #\(step.index + 1)" : "步骤 #\(step.index + 1)",
-                                showsDivider: idx + 1 < model.steps.count
-                            ) {
-                                HStack(spacing: 6) {
-                                    if step.index > 0 {
-                                        Button {
-                                            guard let index = UInt(exactly: step.index) else { return }
-                                            store.send(.editor(.macroMoveStep(from: index, to: index - 1)))
-                                        } label: {
-                                            Image(systemName: "arrow.up")
-                                        }
-                                        .surfaceButton(.icon)
-                                        .accessibilityLabel(store.tr("上移步骤"))
-                                        .accessibilityIdentifier(AccessibilityID.modalMacroStepMoveUp(step.index))
-                                    }
-                                    if step.index + 1 < model.steps.count {
-                                        Button {
-                                            guard let index = UInt(exactly: step.index) else { return }
-                                            store.send(.editor(.macroMoveStep(from: index, to: index + 1)))
-                                        } label: {
-                                            Image(systemName: "arrow.down")
-                                        }
-                                        .surfaceButton(.icon)
-                                        .accessibilityLabel(store.tr("下移步骤"))
-                                        .accessibilityIdentifier(AccessibilityID.modalMacroStepMoveDown(step.index))
-                                    }
-                                    Button(store.tr("删除")) {
-                                        guard let index = UInt(exactly: step.index) else { return }
-                                        store.send(.editor(.macroRemoveStep(index)))
-                                    }
-                                    .surfaceButton(.ghost)
-                                    .accessibilityIdentifier(AccessibilityID.modalMacroStepRemove(step.index))
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            .frame(height: 210)
-
-            if let err = model.validationError {
-                Text(err)
-                    .font(UITheme.caption)
-                    .foregroundStyle(.red)
-            }
-
-            HStack {
-                Toggle(store.tr("保存后立即绑定到当前选中按键"), isOn: $bindOnSave)
-                    .toggleStyle(NeutralSwitchToggleStyle(showsLabel: true))
-                    .accessibilityIdentifier(AccessibilityID.modalMacroBindOnSave)
-                Spacer()
-                Button(store.tr("取消")) {
-                    store.send(.editor(.closeModal))
-                }
-                .surfaceButton(.ghost)
-                .accessibilityIdentifier(AccessibilityID.modalCancel)
-                Button(store.tr("保存宏序列")) {
-                    store.send(.editor(.macroSave(bindToSelectedSlot: bindOnSave)))
-                }
-                .surfaceButton(.primary)
-                .accessibilityIdentifier(AccessibilityID.modalConfirm)
-            }
-        }
-        .padding(20)
-        .frame(width: 600)
-        .background(UITheme.pageBackground)
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier(AccessibilityID.modalMacro)
+    func saveBar(
+        _ store: CoreStore, _ title: String, _ id: String, options: EditorOptions, save: @escaping (Bool) -> Void
+    ) {
+        addSubview(
+            row(
+                [
+                    CheckButton(store.tr("保存后立即绑定到当前按键"), on: options.bindOnSave) { options.bindOnSave = $0 }
+                        .identified(id),
+                    ActionButton(store.tr("取消"), AccessibilityID.modalCancel) { store.send(.editor(.closeModal)) },
+                    ActionButton(store.tr(title), AccessibilityID.modalConfirm, selected: true) {
+                        save(options.bindOnSave)
+                    },
+                ], stretch: 0))
     }
 }
 
-struct MultiEditorSheet: View {
-    let store: CoreStore
-    let model: MultiEditorModel
-    @State private var bindOnSave: Bool = true
-
-    private var branchOptions: [SelectOption<String>] {
-        var opts: [SelectOption<String>] = [
-            .init(value: "__none__", title: store.tr("不设置"), subtitle: store.tr("清空此触发分支动作"))
-        ]
-        for option in model.availableActions.prefix(24) {
-            opts.append(.init(value: "action:\(option.id)", title: option.label))
+final class MacroEditorSheet: EditorSheet {
+    init(store: CoreStore, model: MacroEditorModel, options: EditorOptions? = nil) {
+        super.init(store.tr(model.macroId == nil ? "新建键盘宏序列" : "编辑键盘宏序列"), id: AccessibilityID.modalMacro) {
+            store.send(.editor(.closeModal))
         }
-        for option in model.availableMacros {
-            let prefix = store.locale == .en ? "Macro: " : "宏："
-            opts.append(.init(value: "macro:\(option.id)", title: "\(prefix)\(option.label)"))
-        }
-        return opts
-    }
-
-    private func selectedValue(for branch: MultiBranchModel) -> String {
-        guard let kind = branch.targetKind, let id = branch.targetId else { return "__none__" }
-        if kind == "Action" { return "action:\(id)" }
-        if kind == "Macro" { return "macro:\(id)" }
-        return "__none__"
-    }
-
-    var body: some View {
-        let options = branchOptions
-        VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Text(store.tr(model.multiId == nil ? "新建四分支复用动作" : "编辑四分支复用动作"))
-                    .font(UITheme.heading)
-                    .foregroundStyle(UITheme.textPrimary)
-                Spacer()
-                Button {
-                    store.send(.editor(.closeModal))
-                } label: {
-                    Image(systemName: "xmark")
-                }
-                .surfaceButton(.icon)
-                .accessibilityIdentifier(AccessibilityID.modalClose)
-            }
-
-            SettingsCard {
-                SettingsRow(store.tr("动作名称"), showsDivider: true) {
-                    TextField(
-                        store.tr("四分支动作名称…"),
-                        text: Binding(
-                            get: { model.name },
-                            set: { store.send(.editor(.multiSetName($0))) }
-                        )
-                    )
-                    .textFieldStyle(.roundedBorder)
-                    .frame(width: 220)
-                    .accessibilityIdentifier(AccessibilityID.modalMultiName)
-                }
-                SettingsRow(store.tr("双击判定窗口 (ms)"), subtitle: store.tr("区分单击与连续双击的时间窗口")) {
-                    TextField(
-                        "200",
-                        value: Binding(
-                            get: { model.termMs },
-                            set: {
-                                guard let milliseconds = UInt32(exactly: max(50, $0)) else { return }
-                                store.send(.editor(.multiSetTermMs(milliseconds)))
+        addSubview(
+            InputField(store.tr("宏名称"), text: model.name, id: AccessibilityID.modalMacroName) {
+                store.send(.editor(.macroSetName($0)))
+            })
+        addSubview(
+            row(
+                [
+                    InputField(store.tr("键名"), text: model.draftKeyInput, id: AccessibilityID.modalMacroKey) {
+                        store.send(.editor(.macroSetDraftKeyInput($0)))
+                    },
+                    InputField("ms", text: String(model.draftDelayMs), id: AccessibilityID.modalMacroDelay) {
+                        if let delay = UInt32($0) { store.send(.editor(.macroSetDraftDelayMs(max(1, delay)))) }
+                    },
+                    ActionButton(store.tr("+ 添加"), AccessibilityID.modalMacroAddStep) {
+                        guard case .macroEditor(let model) = store.activeModal,
+                            let delay = UInt32(exactly: model.draftDelayMs) else { return }
+                        store.send(.editor(.macroAddTapKey(key: model.draftKeyInput, delayMs: delay)))
+                    },
+                    ActionButton(store.tr("清空"), AccessibilityID.modalMacroClearSteps) {
+                        store.send(.editor(.macroClearSteps))
+                    },
+                ], stretch: 0))
+        addSubview(
+            settingsCard {
+                if model.steps.isEmpty { settingsRow(store.tr("尚未添加步骤")) }
+                for step in model.steps {
+                    settingsRow("\(step.index+1) · " + step.summaryLabel, showsDivider: true) {
+                        let controls = row([])
+                        if let index = UInt(exactly: step.index) {
+                            if index > 0 {
+                                controls.addSubview(
+                                    ActionButton("↑", AccessibilityID.modalMacroStepMoveUp(step.index)) {
+                                        store.send(.editor(.macroMoveStep(from: index, to: index - 1)))
+                                    })
                             }
-                        ),
-                        format: .number
-                    )
-                    .textFieldStyle(.roundedBorder)
-                    .frame(width: 84)
-                    .accessibilityIdentifier(AccessibilityID.modalMultiTerm)
+                            if step.index + 1 < model.steps.count {
+                                controls.addSubview(
+                                    ActionButton("↓", AccessibilityID.modalMacroStepMoveDown(step.index)) {
+                                        store.send(.editor(.macroMoveStep(from: index, to: index + 1)))
+                                    })
+                            }
+                            controls.addSubview(
+                                ActionButton(store.tr("删除"), AccessibilityID.modalMacroStepRemove(step.index)) {
+                                    store.send(.editor(.macroRemoveStep(index)))
+                                })
+                        }
+                        return controls
+                    }
                 }
-            }
+            })
+        if let err = model.validationError { addSubview(caption(err)) }
+        saveBar(store, "保存宏序列", AccessibilityID.modalMacroBindOnSave, options: options ?? EditorOptions()) {
+            store.send(.editor(.macroSave(bindToSelectedSlot: $0)))
+        }
+    }
+}
 
-            SettingsCard {
-                ForEach(Array(model.branches.enumerated()), id: \.element.id) { idx, br in
-                    SettingsRow(br.title, subtitle: br.targetDisplayName, showsDivider: idx + 1 < model.branches.count) {
+final class MultiEditorSheet: EditorSheet {
+    init(store: CoreStore, model: MultiEditorModel, options: EditorOptions) {
+        super.init(store.tr(model.multiId == nil ? "新建四分支复用动作" : "编辑四分支复用动作"), id: AccessibilityID.modalMulti) {
+            store.send(.editor(.closeModal))
+        }
+        var branchOptions: [SelectOption<String>] {
+            var opts: [SelectOption<String>] = [
+                .init(value: "__none__", title: store.tr("不设置"), subtitle: store.tr("清空此触发分支动作"))
+            ]
+            for option in model.availableActions.prefix(24) {
+                opts.append(.init(value: "action:\(option.id)", title: option.label))
+            }
+            for option in model.availableMacros {
+                let prefix = store.locale == .en ? "Macro: " : "宏："
+                opts.append(.init(value: "macro:\(option.id)", title: "\(prefix)\(option.label)"))
+            }
+            return opts
+        }
+
+        func selectedValue(for branch: MultiBranchModel) -> String {
+            guard let kind = branch.targetKind, let id = branch.targetId else { return "__none__" }
+            if kind == "Action" { return "action:\(id)" }
+            if kind == "Macro" { return "macro:\(id)" }
+            return "__none__"
+        }
+        addSubview(
+            InputField(store.tr("动作名称"), text: model.name, id: AccessibilityID.modalMultiName) {
+                store.send(.editor(.multiSetName($0)))
+            })
+        let term = InputField("200", text: String(model.termMs), id: AccessibilityID.modalMultiTerm)
+        term.commit = { text in
+            guard case .multiEditor(let current) = store.activeModal else { return text }
+            guard let ms = UInt32(text) else { return String(current.termMs) }
+            let value = max(50, ms)
+            if value != current.termMs { store.send(.editor(.multiSetTermMs(value))) }
+            return String(value)
+        }
+        addSubview(
+            settingsRow(store.tr("双击判定窗口 (ms)"), subtitle: store.tr("区分单击与连续双击的时间窗口")) { term })
+        let choices = branchOptions
+        addSubview(
+            settingsCard {
+                for br in model.branches {
+                    settingsRow(br.title, subtitle: br.targetDisplayName, showsDivider: true) {
                         SelectDropdown(
-                            options: options,
-                            selection: selectedValue(for: br),
-                            overrideLabel: br.targetDisplayName,
+                            options: choices, selection: selectedValue(for: br), overrideLabel: br.targetDisplayName,
                             minTriggerWidth: 164
                         ) { chosen in
                             guard let branch = CoreCommand.MultiBranchKind(rawValue: br.branch) else { return }
@@ -840,52 +404,25 @@ struct MultiEditorSheet: View {
                                 let macId = String(chosen.dropFirst("macro:".count))
                                 store.send(.editor(.multiSetBranch(branch: branch, target: .macro(actionId: macId))))
                             }
-                        }
-                        .accessibilityIdentifier(AccessibilityID.modalMultiBranch(br.branch))
+                        }.identified(AccessibilityID.modalMultiBranch(br.branch))
                     }
                 }
-            }
-
-            if let err = model.validationError {
-                Text(err)
-                    .font(UITheme.caption)
-                    .foregroundStyle(.red)
-            }
-
-            HStack {
-                Toggle(store.tr("保存后立即绑定到当前按键"), isOn: $bindOnSave)
-                    .toggleStyle(NeutralSwitchToggleStyle(showsLabel: true))
-                    .accessibilityIdentifier(AccessibilityID.modalMultiBindOnSave)
-                Spacer()
-                Button(store.tr("取消")) {
-                    store.send(.editor(.closeModal))
-                }
-                .surfaceButton(.ghost)
-                .accessibilityIdentifier(AccessibilityID.modalCancel)
-                Button(store.tr("保存四分支动作")) {
-                    store.send(.editor(.multiSave(bindToSelectedSlot: bindOnSave)))
-                }
-                .surfaceButton(.primary)
-                .accessibilityIdentifier(AccessibilityID.modalConfirm)
-            }
+            })
+        if let err = model.validationError { addSubview(caption(err)) }
+        saveBar(store, "保存四分支动作", AccessibilityID.modalMultiBindOnSave, options: options) {
+            if term.currentEditor() != nil { term.window?.makeFirstResponder(nil) }
+            store.send(.editor(.multiSave(bindToSelectedSlot: $0)))
         }
-        .padding(20)
-        .frame(width: 600)
-        .background(UITheme.pageBackground)
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier(AccessibilityID.modalMulti)
     }
 }
 
-struct LightingEditorSheet: View {
-    let store: CoreStore
-    let model: LightingEditorModel
-
+final class LightingEditorSheet: EditorSheet {
     private func effectOptions(_ locale: ResolvedLocale) -> [SelectOption<String>] {
         [
             .init(value: "off", title: L10n.tr("关闭 (Off)", locale), subtitle: L10n.tr("完全熄灭当前分区的硬件 LED", locale)),
             .init(value: "solid", title: L10n.tr("常亮 (Solid)", locale), subtitle: L10n.tr("保持均匀稳定的静态单色背光", locale)),
-            .init(value: "gradient", title: L10n.tr("渐变 (Gradient)", locale), subtitle: L10n.tr("柔和过渡的环境双色渐变光效", locale)),
+            .init(
+                value: "gradient", title: L10n.tr("渐变 (Gradient)", locale), subtitle: L10n.tr("柔和过渡的环境双色渐变光效", locale)),
             .init(value: "snake", title: L10n.tr("追光 (Snake)", locale), subtitle: L10n.tr("沿键位轨迹依次流动的动态光效", locale)),
             .init(value: "rainbow", title: L10n.tr("光谱 (Rainbow)", locale), subtitle: L10n.tr("连续循环的全彩柔和色相过渡", locale)),
             .init(value: "breath", title: L10n.tr("呼吸 (Breath)", locale), subtitle: L10n.tr("随节奏明暗起伏的低干扰呼吸光", locale)),
@@ -893,380 +430,198 @@ struct LightingEditorSheet: View {
     }
 
     private static let presetColors = ["#FFFFFF", "#3B82F6", "#14C76B", "#FFAA00", "#EF4444", "#A855F7"]
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack(spacing: 12) {
-                Text("\(store.tr("按键层双区 RGB 灯效")) · \(model.layerName)")
-                    .font(UITheme.heading)
-                    .foregroundStyle(UITheme.textPrimary)
-                Spacer()
-                Toggle(
-                    store.tr("同步应用到所有可编辑层"),
-                    isOn: Binding(
-                        get: { model.applyToAllLayers },
-                        set: { store.send(.editor(.lightingSetApplyToAllLayers($0))) }
-                    )
-                )
-                .toggleStyle(NeutralSwitchToggleStyle(showsLabel: true))
-                .accessibilityIdentifier(AccessibilityID.modalLightingApplyAll)
-                Button {
-                    store.send(.editor(.closeModal))
-                } label: {
-                    Image(systemName: "xmark")
-                }
-                .surfaceButton(.icon)
-                .accessibilityIdentifier(AccessibilityID.modalClose)
-            }
-
-            if !model.hasLighting {
-                SettingsCard {
-                    SettingsRow(
-                        store.tr("尚未启用自定义硬件 RGB 配置"),
-                        subtitle: store.tr("初始化后可独立配置当前层的键帽背光与底盘环绕光效。")
-                    ) {
-                        Button(store.tr("初始化默认双区灯效")) {
-                            store.send(.editor(.lightingAddDefault))
-                        }
-                        .surfaceButton(.primary)
-                        .accessibilityIdentifier(AccessibilityID.modalLightingInitDefault)
-                    }
-                }
-            } else {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 20) {
-                        if let bl = model.backlight {
-                            zoneCard(zone: bl)
-                        }
-                        if let ug = model.underglow {
-                            zoneCard(zone: ug)
-                        }
-                    }
-                    .padding(.vertical, 2)
-                }
-                .frame(maxHeight: 480)
-            }
-
-            if let err = model.validationError {
-                Text(err)
-                    .font(UITheme.caption)
-                    .foregroundStyle(.red)
-            }
-
-            HStack(spacing: 8) {
-                Button(store.tr("重置当前层灯效")) {
-                    store.send(.editor(.lightingResetLayer))
-                }
-                .surfaceButton(.ghost)
-                .accessibilityIdentifier(AccessibilityID.modalLightingReset)
-                Spacer()
-                if model.hasLighting {
-                    Button(
-                        model.previewActive
-                            ? (store.locale == .en
-                                ? "Stop Preview (\(model.previewRemainingSecs)s)"
-                                : "停止预览 (\(model.previewRemainingSecs)s)")
-                            : store.tr("在键盘上预览")
-                    ) {
-                        store.send(.editor(model.previewActive ? .lightingEndPreview : .lightingBeginPreview))
-                    }
-                    .surfaceButton(.secondary)
-                    .accessibilityIdentifier(AccessibilityID.modalLightingPreview)
-                    .accessibilityValue(model.previewActive ? "active" : "inactive")
-                    Button(store.tr("完成")) {
-                        store.send(.editor(.closeModal))
-                    }
-                    .surfaceButton(.primary)
-                    .accessibilityIdentifier(AccessibilityID.modalConfirm)
-                } else {
-                    Button(store.tr("关闭")) {
-                        store.send(.editor(.closeModal))
-                    }
-                    .surfaceButton(.secondary)
-                    .accessibilityIdentifier(AccessibilityID.modalCancel)
-                }
-            }
+    init(store: CoreStore, model: LightingEditorModel) {
+        let close = { store.send(.editor(.closeModal)) }
+        super.init(store.tr("按键层双区 RGB 灯效") + " · " + model.layerName, id: AccessibilityID.modalLighting, close: close)
+        addSubview(
+            CheckButton(store.tr("同步应用到所有可编辑层"), on: model.applyToAllLayers) {
+                store.send(.editor(.lightingSetApplyToAllLayers($0)))
+            }.identified(AccessibilityID.modalLightingApplyAll))
+        if !model.hasLighting {
+            addSubview(
+                ActionButton(
+                    store.tr("初始化默认双区灯效"), AccessibilityID.modalLightingInitDefault, enabled: model.canAddLighting
+                ) { store.send(.editor(.lightingAddDefault)) })
         }
-        .padding(20)
-        .frame(width: 640)
-        .background(UITheme.pageBackground)
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier(AccessibilityID.modalLighting)
-    }
-
-    @ViewBuilder
-    private func zoneCard(zone: LightingZoneModel) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            SettingsSectionHeader(zone.zoneTitle)
-            SettingsCard {
-                SettingsRow(store.tr("灯效模式"), subtitle: store.tr("选择此分区的发光方式"), showsDivider: true) {
-                    SelectDropdown(
-                        options: effectOptions(store.locale),
-                        selection: Binding(
-                            get: { zone.effect },
-                            set: { newEff in
-                                guard let zoneId = CoreCommand.Zone(rawValue: zone.zone),
-                                      let effect = CoreCommand.Effect(rawValue: newEff) else { return }
-                                store.send(.editor(.lightingEditEffect(zone: zoneId, effect: effect, allLayers: model.applyToAllLayers)))
-                            }
-                        ),
-                        minTriggerWidth: 148
-                    )
-                    .accessibilityIdentifier(AccessibilityID.modalLightingZoneEffect(zone.zone))
-                }
-
-                SettingsRow(store.tr("颜色"), subtitle: store.tr("选择静态背光或动态呼吸主色"), showsDivider: true) {
-                    HStack(spacing: 8) {
-                        ForEach(Self.presetColors, id: \.self) { hex in
-                            let isSelected = zone.colorHex.uppercased() == hex
-                            Button {
-                                guard let zoneId = CoreCommand.Zone(rawValue: zone.zone) else { return }
-                                store.send(.editor(.lightingEditColorHex(zone: zoneId, colorHex: hex, allLayers: model.applyToAllLayers)))
-                            } label: {
-                                Circle()
-                                    .fill(Color(hex: hex))
-                                    .frame(width: 20, height: 20)
-                                    .overlay(
-                                        Circle()
-                                            .strokeBorder(
-                                                isSelected ? UITheme.textPrimary : UITheme.hairlineBorder,
-                                                lineWidth: isSelected ? 2 : 1
-                                            )
-                                    )
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .focusEffectDisabled()
-                            .disabled(!zone.canEditColor)
-                            .opacity(zone.canEditColor ? 1.0 : 0.38)
-                            .accessibilityIdentifier(AccessibilityID.modalLightingZoneColor(zone.zone, hex))
-                            .accessibilityAddTraits(isSelected ? .isSelected : [])
-                            .accessibilityValue(hex)
-                        }
+        for zone in [model.backlight, model.underglow].compactMap({ $0 }) {
+            guard let zoneID = CoreCommand.Zone(rawValue: zone.zone.capitalized) else { continue }
+            let all = model.applyToAllLayers
+            addSubview(
+                settingsCard {
+                    settingsRow(zone.zoneTitle, showsDivider: true) {
+                        SelectDropdown(options: effectOptions(store.locale), selection: zone.effect) {
+                            guard let effect = CoreCommand.Effect(rawValue: $0) else { return }
+                            store.send(.editor(.lightingEditEffect(zone: zoneID, effect: effect, allLayers: all)))
+                        }.identified(AccessibilityID.modalLightingZoneEffect(zone.zone))
                     }
-                }
-
-                SettingsRow(store.tr("亮度"), subtitle: store.tr("调节此分区的整体发光亮度"), showsDivider: true) {
-                    NeutralTrackSlider(value: Binding(
-                        get: { Double(zone.brightnessPercent) },
-                        set: { val in
-                            guard let zoneId = CoreCommand.Zone(rawValue: zone.zone),
-                                  let percent = UInt8(exactly: val.rounded()) else { return }
-                            store.send(.editor(.lightingEditBrightness(
-                                zone: zoneId, brightnessPercent: percent, allLayers: model.applyToAllLayers
-                            )))
-                        }
-                    ), in: 0...100)
-                    .disabled(!zone.canEditBrightness)
-                    .accessibilityIdentifier(AccessibilityID.modalLightingZoneBrightness(zone.zone))
-                }
-
-                SettingsRow(store.tr("速度"), subtitle: store.tr("调节呼吸或追光灯效的循环速率"), showsDivider: true) {
-                    NeutralTrackSlider(value: Binding(
-                        get: { Double(zone.speedPercent) },
-                        set: { val in
-                            guard let zoneId = CoreCommand.Zone(rawValue: zone.zone),
-                                  let percent = UInt8(exactly: val.rounded()) else { return }
-                            store.send(.editor(.lightingEditSpeed(
-                                zone: zoneId, speedPercent: percent, allLayers: model.applyToAllLayers
-                            )))
-                        }
-                    ), in: 0...100)
-                    .disabled(!zone.canEditSpeed)
-                    .accessibilityIdentifier(AccessibilityID.modalLightingZoneSpeed(zone.zone))
-                }
-
-                SettingsRow(store.tr("渐变跨度"), subtitle: store.tr("调节渐变跨度与动态光效细节")) {
-                    NeutralTrackSlider(value: Binding(
-                        get: { Double(zone.magicPercent) },
-                        set: { val in
-                            guard let zoneId = CoreCommand.Zone(rawValue: zone.zone),
-                                  let percent = UInt8(exactly: val.rounded()) else { return }
-                            store.send(.editor(.lightingEditMagic(
-                                zone: zoneId, magicPercent: percent, allLayers: model.applyToAllLayers
-                            )))
-                        }
-                    ), in: 0...100)
-                    .disabled(!zone.canEditMagic)
-                    .accessibilityIdentifier(AccessibilityID.modalLightingZoneMagic(zone.zone))
-                }
+                    settingsRow(store.tr("颜色"), subtitle: zone.colorHex, showsDivider: true) {
+                        row(
+                            Self.presetColors.map { hex in
+                                let button = ColorButton(
+                                    "", enabled: zone.canEditColor, selected: zone.colorHex.uppercased() == hex
+                                ) {
+                                    store.send(
+                                        .editor(.lightingEditColorHex(zone: zoneID, colorHex: hex, allLayers: all)))
+                                }
+                                button.swatch = UITheme.color(hex: hex)
+                                button.setAccessibilityLabel(hex)
+                                button.valueText = hex
+                                button.setAccessibilitySelected(button.selected)
+                                return button.identified(AccessibilityID.modalLightingZoneColor(zone.zone, hex))
+                            })
+                    }
+                    percentRow(
+                        store.tr("亮度"), zone.brightnessPercent, zone.canEditBrightness,
+                        AccessibilityID.modalLightingZoneBrightness(zone.zone)
+                    ) {
+                        store.send(
+                            .editor(.lightingEditBrightness(zone: zoneID, brightnessPercent: $0, allLayers: all)))
+                    }
+                    percentRow(
+                        store.tr("速度"), zone.speedPercent, zone.canEditSpeed,
+                        AccessibilityID.modalLightingZoneSpeed(zone.zone)
+                    ) {
+                        store.send(.editor(.lightingEditSpeed(zone: zoneID, speedPercent: $0, allLayers: all)))
+                    }
+                    percentRow(
+                        store.tr("渐变跨度"), zone.magicPercent, zone.canEditMagic,
+                        AccessibilityID.modalLightingZoneMagic(zone.zone)
+                    ) {
+                        store.send(.editor(.lightingEditMagic(zone: zoneID, magicPercent: $0, allLayers: all)))
+                    }
+                })
+        }
+        if let err = model.validationError { addSubview(caption(err)) }
+        let controls = row([
+            ActionButton(store.tr("重置当前层灯效"), AccessibilityID.modalLightingReset) {
+                store.send(.editor(.lightingResetLayer))
             }
+        ])
+        if model.hasLighting {
+            let preview = ActionButton(
+                model.previewActive
+                    ? (store.locale == .en ? "Stop Preview" : "停止预览") + " (\(model.previewRemainingSecs)s)"
+                    : store.tr("在键盘上预览"), AccessibilityID.modalLightingPreview
+            ) {
+                store.send(.editor(model.previewActive ? .lightingEndPreview : .lightingBeginPreview))
+            }
+            preview.valueText = model.previewActive ? "active" : "inactive"
+            controls.addSubview(preview)
+        }
+        controls.addSubview(
+            ActionButton(
+                store.tr(model.hasLighting ? "完成" : "关闭"),
+                model.hasLighting ? AccessibilityID.modalConfirm : AccessibilityID.modalCancel, selected: true,
+                action: close))
+        addSubview(controls)
+    }
+}
+
+private final class ColorButton: ActionButton {
+    var swatch = NSColor.clear
+    override func draw(_ dirtyRect: NSRect) {
+        let path = NSBezierPath(ovalIn: bounds.insetBy(dx: 4, dy: 6))
+        swatch.withAlphaComponent(isEnabled ? 1 : 0.4).setFill()
+        path.fill()
+        UITheme.strongBorder.setStroke()
+        path.stroke()
+        if selected || isHighlighted {
+            UITheme.textPrimary.setStroke()
+            let ring = NSBezierPath(ovalIn: bounds.insetBy(dx: 1, dy: 3))
+            ring.lineWidth = 2
+            ring.stroke()
         }
     }
 }
 
-struct ReconnectComparisonSheet: View {
-    let store: CoreStore
-    let model: ReconnectComparisonModel
+@MainActor
+func percentRow(_ title: String, _ value: Int, _ enabled: Bool, _ id: String, change: @escaping (UInt8) -> Void)
+    -> NSView
+{
+    settingsRow(title, showsDivider: true) {
+        let label = caption("\(value)%")
+        let slider = NeutralTrackSlider(value: Double(value)) { next in
+            label.stringValue = "\(Int(next))%"
+            if let percent = UInt8(exactly: next.rounded()) { change(percent) }
+        }
+        slider.setAccessibilityLabel(title)
+        slider.isEnabled = enabled
+        return row([slider.identified(id), label])
+    }
+}
 
-    var body: some View {
-        let needsIdentityConfirm = model.identityConfirmationRequired && !model.identityUserConfirmed
-        VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Text(store.tr("设备重连三方比较"))
-                    .font(UITheme.heading)
-                    .foregroundStyle(UITheme.textPrimary)
-                Spacer()
-                Button {
-                    store.send(.editor(.closeModal))
-                } label: {
-                    Image(systemName: "xmark")
-                }
-                .surfaceButton(.icon)
-                .accessibilityIdentifier(AccessibilityID.modalClose)
-            }
-
-            if needsIdentityConfirm {
-                SettingsCard {
-                    SettingsRow(store.tr("检测到 USB 接口路径变化"), subtitle: store.tr("请先确认当前连接设备与原基线为同一台 Creator Micro。")) {
-                        Button(store.tr("确认是同一台设备")) {
+final class ReconnectComparisonSheet: EditorSheet {
+    init(store: CoreStore, model: ReconnectComparisonModel) {
+        super.init(store.tr("设备重连三方比较"), id: AccessibilityID.modalReconnect) { store.send(.editor(.closeModal)) }
+        if model.identityConfirmationRequired && !model.identityUserConfirmed {
+            addSubview(
+                settingsCard {
+                    settingsRow(store.tr("检测到 USB 接口路径变化"),
+                                subtitle: store.tr("请先确认当前连接设备与原基线为同一台 Creator Micro。")) {
+                        ActionButton(store.tr("确认是同一台设备"), AccessibilityID.modalReconnectConfirmIdentity) {
                             store.send(.device(.confirmComparisonIdentity))
                         }
-                        .surfaceButton(.primary)
-                        .accessibilityIdentifier(AccessibilityID.modalReconnectConfirmIdentity)
                     }
-                }
-            }
-
-            ScrollView {
-                SettingsCard {
-                    if model.rows.isEmpty {
-                        SettingsRow(store.tr("配置完全一致"), subtitle: store.tr("基线、本地草稿与设备端配置无差异"))
-                    } else {
-                        ForEach(Array(model.rows.enumerated()), id: \.element.id) { idx, row in
-                            SettingsRow(
-                                row.label,
-                                subtitle: store.locale == .en
-                                    ? "Base: \(row.baseSummary) → Local: \(row.localSummary) | Device: \(row.deviceSummary)"
-                                    : "基线：\(row.baseSummary) → 本地：\(row.localSummary) ｜ 设备：\(row.deviceSummary)",
-                                showsDivider: idx + 1 < model.rows.count
-                            ) {
-                                Text(store.tr(row.resultBadge))
-                                    .font(UITheme.micro)
-                                    .foregroundStyle(row.isConflict ? Color.red : UITheme.statusSuccess)
-                            }
-                        }
-                    }
-                }
-            }
-            .frame(height: 230)
-
-            HStack(spacing: 8) {
-                Button(store.tr("保留本地草稿")) {
-                    store.send(.device(.resolveComparison(.keepLocal)))
-                }
-                .surfaceButton(.secondary)
-                .accessibilityIdentifier(AccessibilityID.modalReconnectKeepLocal)
-                Button(store.tr("采用设备配置")) {
-                    store.send(.device(.resolveComparison(.useDevice)))
-                }
-                .surfaceButton(.secondary)
-                .accessibilityIdentifier(AccessibilityID.modalReconnectUseDevice)
-                Spacer()
-                Button(store.tr("自动合并")) {
-                    store.send(.device(.resolveComparison(.merge)))
-                }
-                .surfaceButton(needsIdentityConfirm ? .secondary : .primary)
-                .disabled(!model.canMerge)
-                .accessibilityIdentifier(AccessibilityID.modalConfirm)
-            }
+                })
         }
-        .padding(20)
-        .frame(width: 620)
-        .background(UITheme.pageBackground)
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier(AccessibilityID.modalReconnect)
+        if let error = model.errorMessage { addSubview(caption(error)) }
+        addSubview(
+            settingsCard {
+                if model.rows.isEmpty {
+                    settingsRow(store.tr("配置完全一致"), subtitle: store.tr("基线、本地草稿与设备端配置无差异"))
+                }
+                for (index, item) in model.rows.enumerated() {
+                    let summary = store.locale == .en
+                        ? "Base: \(item.baseSummary) → Local: \(item.localSummary) | Device: \(item.deviceSummary)"
+                        : "基线：\(item.baseSummary) → 本地：\(item.localSummary) ｜ 设备：\(item.deviceSummary)"
+                    settingsRow(item.label, subtitle: summary, showsDivider: index + 1 < model.rows.count) {
+                        UITheme.label(store.tr(item.resultBadge), font: UITheme.micro,
+                                      color: item.isConflict ? UITheme.statusErrorText : UITheme.statusSuccess)
+                    }
+                }
+            })
+        addSubview(
+            row([
+                ActionButton(store.tr("保留本地草稿"), AccessibilityID.modalReconnectKeepLocal) {
+                    store.send(.device(.resolveComparison(.keepLocal)))
+                },
+                ActionButton(store.tr("采用设备配置"), AccessibilityID.modalReconnectUseDevice) {
+                    store.send(.device(.resolveComparison(.useDevice)))
+                },
+                ActionButton(store.tr("自动合并"), AccessibilityID.modalConfirm, enabled: model.canMerge) {
+                    store.send(.device(.resolveComparison(.merge)))
+                },
+            ]))
     }
 }
 
-struct ApplyPreparationSheet: View {
-    let store: CoreStore
-    let model: ApplyPreparationModel
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Text(store.tr("配置应用预检与备份"))
-                    .font(UITheme.heading)
-                    .foregroundStyle(UITheme.textPrimary)
-                Spacer()
-                Button {
-                    store.send(.device(.cancelApplyPreview))
-                } label: {
-                    Image(systemName: "xmark")
+final class ApplyPreparationSheet: EditorSheet {
+    init(store: CoreStore, model: ApplyPreparationModel) {
+        let close = { store.send(.device(.cancelApplyPreview)) }
+        super.init(store.tr("配置应用预检与备份"), id: AccessibilityID.modalApply, close: close)
+        addSubview(caption(model.beforeSummary + " → " + model.afterSummary))
+        addSubview(
+            settingsCard {
+                if model.changes.isEmpty { settingsRow(store.tr("暂无待应用变更"), subtitle: store.tr("当前本地草稿与基线一致")) }
+                for change in model.changes {
+                    settingsRow(
+                        change.locationLabel, subtitle: change.before + " → " + change.after, showsDivider: true)
                 }
-                .surfaceButton(.icon)
-                .accessibilityIdentifier(AccessibilityID.modalClose)
-            }
-
-            Text(
-                store.locale == .en
-                    ? "Before: \(model.beforeSummary) → After: \(model.afterSummary)"
-                    : "变更前：\(model.beforeSummary) → 变更后：\(model.afterSummary)"
-            )
-            .font(UITheme.caption)
-            .foregroundStyle(UITheme.textSecondary)
-
-            ScrollView {
-                SettingsCard {
-                    if model.changes.isEmpty {
-                        SettingsRow(store.tr("暂无待应用变更"), subtitle: store.tr("当前本地草稿与基线一致"))
-                    } else {
-                        ForEach(Array(model.changes.enumerated()), id: \.element.id) { idx, ch in
-                            SettingsRow(ch.locationLabel, showsDivider: idx + 1 < model.changes.count) {
-                                Text("\(ch.before) → \(ch.after)")
-                                    .font(UITheme.monoBadge)
-                                    .foregroundStyle(UITheme.textSecondary)
-                            }
-                        }
-                    }
-                }
-            }
-            .frame(height: 200)
-
-            if let path = model.backupPath {
-                Text(store.locale == .en ? "Rollback backup created: \(path)" : "已生成本地回滚备份：\(path)")
-                    .font(UITheme.micro)
-                    .foregroundStyle(UITheme.statusSuccess)
-            }
-            if let opId = model.candidateOperationId {
-                Text(
-                    store.locale == .en
-                        ? "Candidate operation confirmed: \(opId) (\(model.unavailableReason))"
-                        : "已确认写入候选记录：\(opId)（\(model.unavailableReason)）"
-                )
-                .font(UITheme.micro)
-                .foregroundStyle(UITheme.textSecondary)
-            }
-
-            HStack(spacing: 8) {
-                Button(store.tr("1. 生成本地回滚备份")) {
-                    store.send(.device(.prepareApplyBackup))
-                }
-                .surfaceButton(.secondary)
-                .disabled(model.backupPrepared)
-                .accessibilityIdentifier(AccessibilityID.modalApplyBackup)
-
-                Button(store.tr("2. 确认候选配置")) {
-                    store.send(.device(.takePreparedCandidate))
-                }
-                .surfaceButton(.primary)
-                .disabled(!model.backupPrepared || model.candidateTaken)
-                .accessibilityIdentifier(AccessibilityID.modalConfirm)
-
-                Spacer()
-
-                Button(store.tr("完成")) {
-                    store.send(.device(.cancelApplyPreview))
-                }
-                .surfaceButton(.ghost)
-                .accessibilityIdentifier(AccessibilityID.modalCancel)
-            }
+            })
+        if let path = model.backupPath {
+            addSubview(caption((store.locale == .en ? "Rollback backup created: " : "已生成本地回滚备份：") + path))
         }
-        .padding(20)
-        .frame(width: 620)
-        .background(UITheme.pageBackground)
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier(AccessibilityID.modalApply)
+        if let opId = model.candidateOperationId { addSubview(caption(opId + " · " + model.unavailableReason)) }
+        if let error = model.errorMessage { addSubview(caption(error)) }
+        addSubview(
+            row([
+                ActionButton(store.tr("1. 生成本地回滚备份"), AccessibilityID.modalApplyBackup, enabled: !model.backupPrepared)
+                { store.send(.device(.prepareApplyBackup)) },
+                ActionButton(
+                    store.tr("2. 确认候选配置"), AccessibilityID.modalConfirm,
+                    enabled: model.backupPrepared && !model.candidateTaken
+                ) { store.send(.device(.takePreparedCandidate)) },
+                ActionButton(store.tr("完成"), AccessibilityID.modalCancel, action: close),
+            ]))
     }
 }

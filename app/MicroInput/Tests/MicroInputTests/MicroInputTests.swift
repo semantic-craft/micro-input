@@ -2,7 +2,6 @@ import AppKit
 import Foundation
 import MicroInputCoreFFI
 import Observation
-import SwiftUI
 import XCTest
 @testable import MicroInputUI
 
@@ -338,17 +337,42 @@ final class MicroInputTests: XCTestCase {
     }
 
     @MainActor
-    func testRenderInvalidationAndLatencyProfile() throws {
+    func testWorkbenchShowsAndRemovesCheatSheetWithoutReplacingStatusPreview() async throws {
+        let dir = try makeIsolatedTempDir("cheat-sheet")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = CoreStore(isolatedDirectory: dir.path)
+        let mainView = WorkbenchRootView(store: store)
+        let statusView = StatusMenuPopoverView(store: store, onOpenMainWindow: {})
+        let preview = try XCTUnwrap(statusView.visibleSubviews(ofType: PopoverMiniCheatSheetView.self).first)
+        XCTAssertTrue(mainView.visibleSubviews(ofType: CheatSheetOverlayView.self).isEmpty)
+
+        store.send(.overlay(.toggleCheatSheet))
+        await drainProjection()
+        mainView.layoutSubtreeIfNeeded()
+        let overlay = try XCTUnwrap(mainView.visibleSubviews(ofType: CheatSheetOverlayView.self).first)
+        XCTAssertEqual(overlay.frame, mainView.bounds)
+        XCTAssertTrue(preview.isDescendant(of: statusView))
+
+        store.send(.overlay(.closeCheatSheet))
+        await drainProjection()
+        XCTAssertNil(overlay.superview)
+        XCTAssertTrue(mainView.visibleSubviews(ofType: CheatSheetOverlayView.self).isEmpty)
+        XCTAssertTrue(preview.isDescendant(of: statusView))
+    }
+
+    @MainActor
+    func testRenderInvalidationAndLatencyProfile() async throws {
         let dir = try makeIsolatedTempDir("perf")
         defer { try? FileManager.default.removeItem(at: dir) }
 
         let store = CoreStore(isolatedDirectory: dir.path)
-        let mainHosting = NSHostingView(rootView: WorkbenchRootView(store: store))
-        mainHosting.frame = NSRect(x: 0, y: 0, width: 1180, height: 740)
-        let statusHosting = NSHostingView(rootView: StatusMenuPopoverView(store: store, onOpenMainWindow: {}))
-        statusHosting.frame = NSRect(x: 0, y: 0, width: 340, height: 480)
-        mainHosting.layoutSubtreeIfNeeded()
-        statusHosting.layoutSubtreeIfNeeded()
+        store.send(.canvas(.selectLogicalSlot(6)))
+        let mainView = WorkbenchRootView(store: store)
+        mainView.frame = NSRect(x: 0, y: 0, width: 1180, height: 740)
+        let statusView = StatusMenuPopoverView(store: store, onOpenMainWindow: {})
+        statusView.frame = NSRect(x: 0, y: 0, width: 340, height: 480)
+        mainView.layoutSubtreeIfNeeded()
+        statusView.layoutSubtreeIfNeeded()
 
         var searchInvalidations: [Set<String>] = []
         let searchStart = DispatchTime.now().uptimeNanoseconds
@@ -357,8 +381,13 @@ final class MicroInputTests: XCTestCase {
                 store.send(.inspector(.setActionSearchQuery(query)))
             }
             searchInvalidations.append(invalidated)
-            mainHosting.layoutSubtreeIfNeeded()
-            statusHosting.layoutSubtreeIfNeeded()
+            await drainProjection()
+            let field = mainView.visibleSubviews(ofType: InputField.self).first {
+                $0.accessibilityIdentifier() == AccessibilityID.inspectorActionSearch
+            }
+            XCTAssertEqual(field?.stringValue, query)
+            mainView.layoutSubtreeIfNeeded()
+            statusView.layoutSubtreeIfNeeded()
         }
         let searchElapsedMs = Double(DispatchTime.now().uptimeNanoseconds - searchStart) / 1_000_000.0
         print("PERF_METRIC inspector_search_5_steps ms=\(String(format: "%.2f", searchElapsedMs))")
@@ -378,8 +407,11 @@ final class MicroInputTests: XCTestCase {
                 store.send(.canvas(.selectLogicalSlot(UInt32(slot))))
             }
             slotInvalidations.append(invalidated)
-            mainHosting.layoutSubtreeIfNeeded()
-            statusHosting.layoutSubtreeIfNeeded()
+            await drainProjection()
+            let key = try XCTUnwrap(mainView.button(withID: AccessibilityID.boardKey(slot)))
+            XCTAssertTrue(key.isAccessibilitySelected(), "Board did not render slot \(slot)")
+            mainView.layoutSubtreeIfNeeded()
+            statusView.layoutSubtreeIfNeeded()
         }
         let slotElapsedMs = Double(DispatchTime.now().uptimeNanoseconds - slotStart) / 1_000_000.0
         print("PERF_METRIC canvas_slot_select_4_steps ms=\(String(format: "%.2f", slotElapsedMs))")
@@ -399,8 +431,9 @@ final class MicroInputTests: XCTestCase {
             store.send(.mainWindowActiveChanged(active: true))
             store.pollHardware()
         }
-        mainHosting.layoutSubtreeIfNeeded()
-        statusHosting.layoutSubtreeIfNeeded()
+        await drainProjection()
+        mainView.layoutSubtreeIfNeeded()
+        statusView.layoutSubtreeIfNeeded()
         let noopElapsedMs = Double(DispatchTime.now().uptimeNanoseconds - noopStart) / 1_000_000.0
         print("PERF_METRIC noop_events_4_steps ms=\(String(format: "%.2f", noopElapsedMs))")
         XCTAssertLessThan(noopElapsedMs, 5_000.0)
@@ -409,8 +442,8 @@ final class MicroInputTests: XCTestCase {
             "No-op dispatches and idle hardware polls must invalidate 0 domain slices, got \(noopInvalidated)"
         )
 
-        mainHosting.layoutSubtreeIfNeeded()
-        statusHosting.layoutSubtreeIfNeeded()
+        mainView.layoutSubtreeIfNeeded()
+        statusView.layoutSubtreeIfNeeded()
         XCTAssertNotNil(store.statusMenu.cheatSheetPreview)
 
         let liveAndOverlayInvalidated = trackSliceInvalidations(on: store) {
@@ -422,12 +455,12 @@ final class MicroInputTests: XCTestCase {
             store.send(.canvas(.selectLogicalSlot(3)))
             store.send(.overlay(.toggleCheatSheet))
             XCTAssertTrue(store.overlay.cheatSheetVisible)
-            mainHosting.layoutSubtreeIfNeeded()
-            statusHosting.layoutSubtreeIfNeeded()
+            mainView.layoutSubtreeIfNeeded()
+            statusView.layoutSubtreeIfNeeded()
             store.send(.overlay(.closeCheatSheet))
             XCTAssertFalse(store.overlay.cheatSheetVisible)
-            mainHosting.layoutSubtreeIfNeeded()
-            statusHosting.layoutSubtreeIfNeeded()
+            mainView.layoutSubtreeIfNeeded()
+            statusView.layoutSubtreeIfNeeded()
         }
         XCTAssertTrue(liveAndOverlayInvalidated.contains("overlay"))
         XCTAssertTrue(liveAndOverlayInvalidated.contains("canvas"))
@@ -449,25 +482,24 @@ final class MicroInputTests: XCTestCase {
         let nav = WorkbenchNavigationModel()
         let updater = SoftwareUpdateController()
         let launchAtLogin = LaunchAtLoginController()
-        let rootView = WorkbenchRootView(
+        let mainView = WorkbenchRootView(
             store: store,
             navigation: nav,
             updater: updater,
             launchAtLogin: launchAtLogin
         )
-        let mainHosting = NSHostingView(rootView: rootView)
-        mainHosting.frame = NSRect(x: 0, y: 0, width: 1180, height: 740)
-        mainHosting.layoutSubtreeIfNeeded()
+        mainView.frame = NSRect(x: 0, y: 0, width: 1180, height: 740)
+        mainView.layoutSubtreeIfNeeded()
 
         store.send(.canvas(.selectLogicalSlot(0)))
-        mainHosting.layoutSubtreeIfNeeded()
+        mainView.layoutSubtreeIfNeeded()
 
         let idleInvalidated = trackSliceInvalidations(on: store) {
             for _ in 0..<5 {
                 store.pollHardware()
             }
         }
-        mainHosting.layoutSubtreeIfNeeded()
+        mainView.layoutSubtreeIfNeeded()
         XCTAssertTrue(
             idleInvalidated.isEmpty,
             "Idle pollHardware() calls must invalidate 0 domain slices, got \(idleInvalidated)"
@@ -484,7 +516,7 @@ final class MicroInputTests: XCTestCase {
             XCTAssertEqual(store.statusMenu.lightingEnabled, !initialLighting)
             store.send(.statusMenu(.setRadialMenuEnabled(!store.statusMenu.radialMenuEnabled)))
         }
-        mainHosting.layoutSubtreeIfNeeded()
+        mainView.layoutSubtreeIfNeeded()
         XCTAssertTrue(statusMenuInvalidated.contains("statusMenu"))
         XCTAssertFalse(
             statusMenuInvalidated.contains("inspector"),
@@ -511,7 +543,7 @@ final class MicroInputTests: XCTestCase {
             store.send(.sessionStrip(.triggerTestLighting(nil)))
         }
         XCTAssertNotEqual(store.sessionStrip, beforeSessionStrip)
-        mainHosting.layoutSubtreeIfNeeded()
+        mainView.layoutSubtreeIfNeeded()
         XCTAssertTrue(sessionStripInvalidated.contains("sessionStrip"))
         XCTAssertFalse(
             sessionStripInvalidated.contains("inspector"),
@@ -531,7 +563,7 @@ final class MicroInputTests: XCTestCase {
             store.send(.sidebar(.setShowOtherProfiles(!beforeShowOtherProfiles)))
         }
         XCTAssertEqual(store.sidebar.showOtherProfiles, !beforeShowOtherProfiles)
-        mainHosting.layoutSubtreeIfNeeded()
+        mainView.layoutSubtreeIfNeeded()
         XCTAssertEqual(
             sidebarInvalidated,
             ["sidebar"],
@@ -550,6 +582,14 @@ final class MicroInputTests: XCTestCase {
         XCTAssertEqual(store.sidebar.boardLayers.layers.map(\.displayName), ["Codex", "Antigravity", "DeepSeek Coder (DSH)", "Cursor", "未分配", "未分配"])
         XCTAssertEqual(store.sidebar.boardLayers.layers[0].owner, "Codex")
         XCTAssertEqual(store.sidebar.boardLayers.layers[3].owner, "MicroInput")
+        let panel = BoardLayersPanel(store: store, board: store.sidebar.boardLayers)
+        for slot in [4, 5, 6] {
+            let picker = try XCTUnwrap(panel.button(withID: AccessibilityID.deviceBoardAssignment(slot)))
+            let row = try XCTUnwrap(picker.superview?.superview)
+            let labels = row.visibleSubviews(ofType: NSTextField.self).map(\.stringValue)
+            XCTAssertEqual(labels.contains("切到此档位时由 Micro Input 接管"), slot == 4)
+            if slot != 4 { XCTAssertTrue(labels.contains("未分配")) }
+        }
         for (layer, leds) in [(4, [true,true,false]), (5, [false,true,true]), (6, [true,true,true])] {
             store.send(.sidebar(.previewBoardLayer(try XCTUnwrap(CoreCommand.BoardLayer(rawValue: layer)))))
             XCTAssertEqual(store.canvas.boardPreviewLayer, layer)
@@ -1133,7 +1173,7 @@ final class MicroInputTests: XCTestCase {
                 onOpenFullActionLibrary: {},
                 onOpenMacroLibrary: {}
             )
-            let host = NSHostingView(rootView: view.frame(width: 340, height: 640))
+            let host = view.sizedForTest(width: 340, height: 640)
             host.layoutSubtreeIfNeeded()
             XCTAssertGreaterThan(host.fittingSize.height, 200)
             XCTAssertLessThanOrEqual(host.fittingSize.width, 340.5)
@@ -1240,26 +1280,22 @@ final class MicroInputTests: XCTestCase {
         XCTAssertEqual(mutated.overlay, baseOverlay)
         XCTAssertEqual(mutated.footer, baseFooter)
 
-        let stripHost = NSHostingView(
-            rootView: StatusMenuHardwareStrip(
-                powerStatus: parsed.header.powerStatus,
-                candidates: parsed.header.candidateDevices,
-                onSelect: { _ in }
-            )
-            .frame(width: 320)
+        let stripHost = StatusMenuHardwareStrip(
+            powerStatus: parsed.header.powerStatus,
+            candidates: parsed.header.candidateDevices,
+            onSelect: { _ in }
         )
+            .sizedForTest(width: 320)
         stripHost.layoutSubtreeIfNeeded()
         XCTAssertLessThanOrEqual(stripHost.fittingSize.width, 320.5)
         XCTAssertGreaterThan(stripHost.fittingSize.height, 20)
 
-        let narrowStripHost = NSHostingView(
-            rootView: StatusMenuHardwareStrip(
-                powerStatus: parsed.header.powerStatus,
-                candidates: parsed.header.candidateDevices,
-                onSelect: { _ in }
-            )
-            .frame(width: 240)
+        let narrowStripHost = StatusMenuHardwareStrip(
+            powerStatus: parsed.header.powerStatus,
+            candidates: parsed.header.candidateDevices,
+            onSelect: { _ in }
         )
+            .sizedForTest(width: 240)
         narrowStripHost.layoutSubtreeIfNeeded()
         XCTAssertLessThanOrEqual(narrowStripHost.fittingSize.width, 240.5)
         XCTAssertGreaterThan(narrowStripHost.fittingSize.height, 44)
@@ -1729,9 +1765,7 @@ final class MicroInputTests: XCTestCase {
         XCTAssertTrue(store.statusMenu.canRetryHostCleanup)
         XCTAssertTrue(store.header.canRetryHostCleanup)
 
-        let popoverHost = NSHostingView(
-            rootView: StatusMenuPopoverView(store: store, onOpenMainWindow: {}).frame(width: 348)
-        )
+        let popoverHost = StatusMenuPopoverView(store: store, onOpenMainWindow: {}).sizedForTest(width: 348)
         popoverHost.layoutSubtreeIfNeeded()
         XCTAssertLessThanOrEqual(popoverHost.fittingSize.width, 348.5)
         XCTAssertGreaterThan(popoverHost.fittingSize.height, 260)
@@ -1930,7 +1964,7 @@ final class MicroInputTests: XCTestCase {
         XCTAssertTrue(store.canvas.keycapCells.isEmpty)
         XCTAssertTrue(store.sidebar.sidebarRows.isEmpty)
 
-        // WorkbenchWindowHost lazily constructs NSWindow + NSHostingController, rehydrates frame 1,
+        // WorkbenchWindowHost lazily constructs NSWindow + NSViewController, rehydrates frame 1,
         // and tears down contentViewController + NSWindow cleanly on close.
         let host = WorkbenchWindowHost(
             store: store,
@@ -1939,12 +1973,14 @@ final class MicroInputTests: XCTestCase {
             launchAtLogin: LaunchAtLoginController()
         )
         weak var weakWindow: NSWindow?
-        weak var weakHosting: NSViewController?
+        weak var weakController: NSViewController?
         autoreleasepool {
             let win = host.openWindow(activateApp: false)
             weakWindow = win
-            weakHosting = win.contentViewController
-            XCTAssertNotNil(weakHosting)
+            weakController = win.contentViewController
+            XCTAssertNotNil(weakController)
+            XCTAssertTrue(weakController?.view is WorkbenchRootView)
+            XCTAssertTrue(win.contentView === weakController?.view)
             XCTAssertTrue(store.isWorkbenchWindowVisible)
             XCTAssertEqual(store.canvas.keycapCells.count, 13)
             XCTAssertEqual(store.sidebar.sidebarRows.count, 6)
@@ -1960,7 +1996,7 @@ final class MicroInputTests: XCTestCase {
             XCTAssertTrue(store.sidebar.sidebarRows.isEmpty)
             XCTAssertTrue(store.inspector.editableInspector?.filteredKeycaps.isEmpty ?? true)
         }
-        XCTAssertNil(weakHosting, "Closing main window must release NSHostingController")
+        XCTAssertNil(weakController, "Closing main window must release NSViewController")
         XCTAssertNil(weakWindow, "Closing main window must release NSWindow")
 
         // Reopening restores full editor slices and remembers previous window frame.

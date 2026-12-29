@@ -1,5 +1,4 @@
 import AppKit
-import SwiftUI
 
 public struct FirmwarePortModel: Equatable, Identifiable {
     public var id: String { path }
@@ -90,13 +89,7 @@ public struct FirmwareSliceModel: Equatable, Decodable {
     }
 }
 
-public struct FirmwareUpdateSettingsSection: View {
-    let model: FirmwareSliceModel
-    let locale: ResolvedLocale
-    let onConnectKeyboard: (() -> Void)?
-    let send: (CoreCommand.Firmware) -> Void
-    @State private var confirmation: Confirmation?
-    @State private var showReleaseNotes = false
+final class FirmwareUpdateSettingsSection: FormStack {
     private enum Confirmation: String, Identifiable {
         case prepare
         case install
@@ -112,190 +105,159 @@ public struct FirmwareUpdateSettingsSection: View {
         }
     }
 
-    public init(
+    init(
         model: FirmwareSliceModel,
         locale: ResolvedLocale = .zhHans,
         onConnectKeyboard: (() -> Void)? = nil,
         send: @escaping (CoreCommand.Firmware) -> Void
     ) {
-        self.model = model
-        self.locale = locale
-        self.onConnectKeyboard = onConnectKeyboard
-        self.send = send
-    }
 
-    private func tr(_ zh: String) -> String { L10n.tr(zh, locale) }
-
-    private func checkFirmware(_ rawChannel: String) {
-        guard let channel = CoreCommand.FirmwareChannel(rawValue: rawChannel) else { return }
-        send(.check(channel: channel))
-    }
-
-    public var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            SettingsSectionHeader(tr("设备固件"))
-            SettingsCard {
-                SettingsRow(
+        super.init()
+        identified(AccessibilityID.firmwareSection)
+        func tr(_ text: String) -> String { L10n.tr(text, locale) }
+        func checkFirmware(_ rawChannel: String) {
+            guard let channel = CoreCommand.FirmwareChannel(rawValue: rawChannel) else { return }
+            send(.check(channel: channel))
+        }
+        func confirm(_ kind: Confirmation) {
+            let alert = NSAlert()
+            alert.messageText = kind.title(locale)
+            if kind == .prepare {
+                alert.informativeText = tr("Micro Input 将暂停宿主按键映射并请求键盘进入引导模式，键盘会暂时停止工作。下载的固件不会在此步骤写入。")
+            } else if locale == .en {
+                let port = model.selectedPort ?? "none"
+                let tag = model.releaseTag ?? "firmware"
+                let tail =
+                    model.prerelease
+                    ? "Prerelease compatibility with the current config protocol has not been verified."
+                    : "Verify the running firmware version and keymap after reboot."
+                alert.informativeText =
+                    "Confirm serial port \(port) belongs to your Creator Micro 2. A full Flash backup will be saved before installing \(tag). Interrupted writes may require recovery. \(tail)"
+            } else {
+                alert.informativeText =
+                    "请确认串口 \(model.selectedPort ?? "未选择") 属于你的 Creator Micro 2。将先保存完整 Flash 备份，再安装 \(model.releaseTag ?? "固件")。写入中断可能需要恢复，备份不代表已验证恢复成功。\(model.prerelease ? "预发布固件与当前配置协议的兼容性尚未验证。" : "更新后仍需核对运行版本和原键位。")"
+            }
+            alert.addButton(withTitle: tr("取消"))
+            alert.addButton(withTitle: kind.actionTitle(locale))
+            guard alert.runModal() == .alertSecondButtonReturn else { return }
+            if kind == .prepare, model.canPrepare { send(.prepareDevice) }
+            if kind == .install, model.canInstall { send(.install) }
+        }
+        addSubview(sectionTitle(tr("设备固件")))
+        addSubview(
+            settingsCard {
+                settingsRow(
                     "Creator Micro 2",
-                    subtitle: locale == .en
-                        ? "Current firmware: \(model.currentVersionLabel(locale))"
-                        : "当前固件：\(model.currentVersionLabel(locale))",
+                    subtitle: (locale == .en ? "Current firmware: " : "当前固件：") + model.currentVersionLabel(locale),
                     showsDivider: true
                 ) {
-                    HStack(spacing: 8) {
-                        if !model.deviceReserved && model.currentVersion == nil, let onConnectKeyboard {
-                            Button(tr("连接有线键盘")) { onConnectKeyboard() }
-                                .surfaceButton(.secondary)
-                                .accessibilityIdentifier(AccessibilityID.firmwareConnect)
-                        }
-                        Button(tr("检查固件更新")) { checkFirmware(model.channel) }
-                            .surfaceButton(.secondary)
-                            .disabled(!model.canCheck)
-                            .accessibilityIdentifier(AccessibilityID.firmwareCheck)
+                    let controls = row([])
+                    if !model.deviceReserved && model.currentVersion == nil, let onConnectKeyboard {
+                        controls.addSubview(
+                            ActionButton(tr("连接有线键盘"), AccessibilityID.firmwareConnect, action: onConnectKeyboard))
                     }
+                    controls.addSubview(
+                        ActionButton(tr("检查固件更新"), AccessibilityID.firmwareCheck, enabled: model.canCheck) {
+                            checkFirmware(model.channel)
+                        })
+                    return controls
                 }
-                SettingsRow(
-                    tr("更新通道"),
-                    subtitle: tr(model.channel == "prerelease" ? "预发布固件与现有键位和配置协议的兼容性尚未验证。" : "只检查官方稳定版。"),
+                settingsRow(
+                    tr("更新通道"), subtitle: tr(model.channel == "prerelease" ? "预发布固件与现有键位和配置协议的兼容性尚未验证。" : "只检查官方稳定版。"),
                     showsDivider: true
                 ) {
-                    SelectDropdown(
-                        options: [SelectOption(value: "stable", title: tr("稳定版")), SelectOption(value: "prerelease", title: tr("预发布版"))],
-                        selection: model.channel
-                    ) { checkFirmware($0) }
-                    .disabled(!model.canCheck)
-                    .accessibilityIdentifier(AccessibilityID.firmwareChannel)
+                    let picker = SelectDropdown(
+                        options: [
+                            SelectOption(value: "stable", title: tr("稳定版")),
+                            SelectOption(value: "prerelease", title: tr("预发布版")),
+                        ], selection: model.channel, onSelect: checkFirmware)
+                    picker.isEnabled = model.canCheck
+                    return picker.identified(AccessibilityID.firmwareChannel)
                 }
                 if !model.versionStatus.isEmpty {
-                    SettingsRow(tr("版本比较"), subtitle: model.versionStatus, showsDivider: true)
+                    settingsRow(tr("版本比较"), subtitle: model.versionStatus, showsDivider: true)
                 }
                 if let tag = model.releaseTag {
-                    SettingsRow(
+                    settingsRow(
                         locale == .en ? "Available release: \(tag)" : "可下载版本：\(tag)",
-                        subtitle: tr(model.downloaded ? (model.digestVerified ? "下载完成，官方 SHA-256 摘要核对通过。" : "官方未提供摘要；可下载查看，不能自动安装。") : "从 Work Louder 官方 GitHub 发布下载。"),
-                        showsDivider: true
+                        subtitle: tr(
+                            model.downloaded
+                                ? (model.digestVerified ? "下载完成，官方 SHA-256 摘要核对通过。" : "官方未提供摘要；可下载查看，不能自动安装。")
+                                : "从 Work Louder 官方 GitHub 发布下载。"), showsDivider: true
                     ) {
-                        Button(tr(model.downloaded ? "重新下载" : "下载并校验")) { send(.download) }
-                            .surfaceButton(.secondary)
-                            .disabled(!model.canDownload)
-                            .accessibilityIdentifier(AccessibilityID.firmwareDownload)
+                        ActionButton(
+                            tr(model.downloaded ? "重新下载" : "下载并校验"), AccessibilityID.firmwareDownload,
+                            enabled: model.canDownload
+                        ) { send(.download) }
                     }
                     if !model.releaseNotes.isEmpty {
-                        NeutralDisclosureSection(
-                            tr("发行说明"),
-                            isExpanded: $showReleaseNotes,
-                            disclosure: .firmwareReleaseNotes
-                        ) {
-                            Text(model.releaseNotes)
-                                .font(UITheme.caption)
-                                .foregroundStyle(UITheme.textSecondary)
-                                .textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(.top, 8)
+                        DisclosureSection(tr("发行说明"), id: AccessibilityID.firmwareReleaseNotes) {
+                            caption(model.releaseNotes).insetBy(12)
                         }
-                        .padding(20)
                     }
                 }
-                SettingsRow(
+                settingsRow(
                     tr("准备设备"),
                     subtitle: tr(model.deviceReserved ? "按键映射已暂停。选择这把键盘对应的引导模式串口。" : "会暂停按键映射并请求进入引导模式，键盘暂时不可用。"),
                     showsDivider: true
                 ) {
-                    Button(tr("准备更新")) { confirmation = .prepare }
-                        .surfaceButton(.secondary)
-                        .disabled(!model.canPrepare)
-                        .accessibilityIdentifier(AccessibilityID.firmwarePrepare)
+                    ActionButton(tr("准备更新"), AccessibilityID.firmwarePrepare, enabled: model.canPrepare) {
+                        confirm(.prepare)
+                    }
                 }
                 if model.deviceReserved {
-                    SettingsRow(
-                        tr("引导模式设备"),
-                        subtitle: tr("Espressif 名称不能确认键盘型号。请确认所选串口属于这把 Creator Micro 2。"),
+                    settingsRow(
+                        tr("引导模式设备"), subtitle: tr("Espressif 名称不能确认键盘型号。请确认所选串口属于这把 Creator Micro 2。"),
                         showsDivider: true
                     ) {
-                        VStack(alignment: .trailing, spacing: 8) {
-                            SelectDropdown(
-                                options: model.ports.map {
-                                    SelectOption(value: $0.path, title: "\(tr($0.product)) · \($0.path)")
-                                },
-                                selection: model.selectedPort ?? "",
-                                overrideLabel: model.selectedPort ?? tr("请选择设备串口")
-                            ) { send(.selectPort(path: $0)) }
-                            .disabled(model.busy || model.ports.isEmpty)
-                            .accessibilityIdentifier(AccessibilityID.firmwarePort)
-                            Button(tr("查找串口")) { send(.scanPorts) }
-                                .surfaceButton(.secondary)
-                                .disabled(model.busy)
-                                .accessibilityIdentifier(AccessibilityID.firmwareScan)
-                        }
+                        let picker = SelectDropdown(
+                            options: model.ports.map {
+                                SelectOption(value: $0.path, title: "\(tr($0.product)) · \($0.path)")
+                            }, selection: model.selectedPort ?? "", overrideLabel: model.selectedPort ?? tr("请选择设备串口")
+                        ) { send(.selectPort(path: $0)) }
+                        picker.isEnabled = !model.busy && !model.ports.isEmpty
+                        return FormStack([
+                            picker.identified(AccessibilityID.firmwarePort),
+                            ActionButton(tr("查找串口"), AccessibilityID.firmwareScan, enabled: !model.busy) {
+                                send(.scanPorts)
+                            },
+                        ])
                     }
-                    SettingsRow(
-                        tr("安装固件"),
-                        subtitle: tr("先保存完整 Flash 备份，再写入并校验。期间请勿断开 USB 或退出应用。"),
-                        showsDivider: true
-                    ) {
-                        Button(tr("安装固件…")) { confirmation = .install }
-                            .surfaceButton(.secondary)
-                            .disabled(!model.canInstall)
-                            .accessibilityIdentifier(AccessibilityID.firmwareInstall)
+                    settingsRow(tr("安装固件"), subtitle: tr("先保存完整 Flash 备份，再写入并校验。期间请勿断开 USB 或退出应用。"), showsDivider: true)
+                    {
+                        ActionButton(tr("安装固件…"), AccessibilityID.firmwareInstall, enabled: model.canInstall) {
+                            confirm(.install)
+                        }
                     }
                 }
-                SettingsRow(tr(model.phase == "flash_verified" ? "写入校验通过" : "更新状态"), subtitle: tr(model.message)) {
-                    if model.busy {
-                        if let progress = model.progress {
-                            ProgressView(value: progress).frame(width: 100)
-                        } else {
-                            ProgressView().controlSize(.small)
-                        }
-                    }
+                settingsRow(tr(model.phase == "flash_verified" ? "写入校验通过" : "更新状态"), subtitle: tr(model.message)) {
+                    guard model.busy else { return nil }
+                    let progress = NSProgressIndicator()
+                    progress.isIndeterminate = model.progress == nil
+                    progress.maxValue = 1
+                    progress.doubleValue = model.progress ?? 0
+                    if progress.isIndeterminate { progress.startAnimation(nil) }
+                    return progress
                 }
                 if model.backupPath != nil || model.deviceReserved {
-                    SettingsRow(tr("结束与备份"), subtitle: tr("完成后需重新连接并核对运行版本与原键位；写入校验不代表运行验收。")) {
-                        HStack(spacing: 8) {
-                            if let path = model.backupPath {
-                                Button(tr("显示备份")) {
+                    settingsRow(tr("结束与备份"), subtitle: tr("完成后需重新连接并核对运行版本与原键位；写入校验不代表运行验收。")) {
+                        let controls = row([])
+                        if let path = model.backupPath {
+                            controls.addSubview(
+                                ActionButton(tr("显示备份"), AccessibilityID.firmwareRevealBackup) {
                                     NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
-                                }
-                                .surfaceButton(.secondary)
-                                .accessibilityIdentifier(AccessibilityID.firmwareRevealBackup)
-                            }
-                            if model.deviceReserved {
-                                Button(tr("结束更新")) { send(.finish) }
-                                    .surfaceButton(.ghost)
-                                    .disabled(model.busy)
-                                    .accessibilityIdentifier(AccessibilityID.firmwareFinish)
-                            }
+                                })
                         }
+                        if model.deviceReserved {
+                            controls.addSubview(
+                                ActionButton(tr("结束更新"), AccessibilityID.firmwareFinish, enabled: !model.busy) {
+                                    send(.finish)
+                                })
+                        }
+                        return controls
                     }
                 }
-            }
-        }
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier(AccessibilityID.firmwareSection)
-        .alert(
-            confirmation?.title(locale) ?? "",
-            isPresented: Binding(get: { confirmation != nil }, set: { if !$0 { confirmation = nil } }),
-            presenting: confirmation
-        ) { kind in
-            Button(tr("取消"), role: .cancel) { confirmation = nil }
-            Button(kind.actionTitle(locale), role: kind == .install ? .destructive : nil) {
-                if kind == .prepare, model.canPrepare { send(.prepareDevice) }
-                if kind == .install, model.canInstall { send(.install) }
-                confirmation = nil
-            }
-        } message: { kind in
-            if kind == .prepare {
-                Text(tr("Micro Input 将暂停宿主按键映射并请求键盘进入引导模式，键盘会暂时停止工作。下载的固件不会在此步骤写入。"))
-            } else if locale == .en {
-                let port = model.selectedPort ?? "none"
-                let tag = model.releaseTag ?? "firmware"
-                let tail = model.prerelease
-                    ? "Prerelease compatibility with the current config protocol has not been verified."
-                    : "Verify the running firmware version and keymap after reboot."
-                Text("Confirm serial port \(port) belongs to your Creator Micro 2. A full Flash backup will be saved before installing \(tag). Interrupted writes may require recovery. \(tail)")
-            } else {
-                Text("请确认串口 \(model.selectedPort ?? "未选择") 属于你的 Creator Micro 2。将先保存完整 Flash 备份，再安装 \(model.releaseTag ?? "固件")。写入中断可能需要恢复，备份不代表已验证恢复成功。\(model.prerelease ? "预发布固件与当前配置协议的兼容性尚未验证。" : "更新后仍需核对运行版本和原键位。")")
-            }
-        }
+            })
     }
 }
 
@@ -426,11 +388,17 @@ public struct V070HardwareSliceModel: Equatable, Decodable {
     public var autoLayerSyncEnabled = false
     public var sessionSaRgbSyncEnabled = false
     public var preferredDeviceSerial: String?
+    var connectedSelector: String?
     public var mouse = V070MouseConfigModel()
     public var pmConfig = V070PmConfigModel()
     public var pmState = V070PmStateModel()
     public var deviceName = V070DeviceNameModel()
     public var saRgb = V070SaRgbModel()
+
+    func sharesDrafts(with other: Self) -> Bool {
+        preferredDeviceSerial == other.preferredDeviceSerial && connectedSelector == other.connectedSelector
+            && supported == other.supported
+    }
 
     private enum CodingKeys: String, CodingKey {
         case supported, busy, synced, activeProfile = "active_profile", activeLayer = "active_layer"
@@ -502,337 +470,406 @@ struct V070MouseDraft: Equatable {
     }
 }
 
-private struct V070Badge: View {
-    let text: String
-    var accentDot = false
-    var body: some View {
-        HStack(spacing: 5) {
-            if accentDot { Circle().fill(UITheme.statusSuccess).frame(width: 6, height: 6) }
-            Text(text).font(UITheme.monoBadge).foregroundStyle(UITheme.textSecondary).lineLimit(1)
+
+final class V070HardwareSettingsSection: FormStack {
+    private let form: HardwareForm
+    private var showMode: Bool
+    private let overview = FormStack()
+    private let mouse = FormStack()
+    private let power = FormStack()
+
+    init(
+        model: V070HardwareSliceModel, locale: ResolvedLocale = .zhHans, showJoystickFirmwareModeRow: Bool = true,
+        send: @escaping (CoreCommand.V070Hardware) -> Void
+    ) {
+        form = HardwareForm(model: model, locale: locale, send: send)
+        showMode = showJoystickFirmwareModeRow
+        super.init()
+        identified(AccessibilityID.deviceV070Section)
+        update(model, showMode: showMode)
+    }
+
+    func update(_ model: V070HardwareSliceModel, showMode: Bool) {
+        let previous = form.model
+        let resetDrafts = form.sync(model)
+        let rebuild = subviews.isEmpty || resetDrafts
+        let controlsChanged = rebuild || previous.busy != model.busy
+        if rebuild || !model.supported {
+            overview.subviews = [form.overview]
+        } else {
+            if controlsChanged || previous.deviceName != model.deviceName {
+                form.refreshNameControls(in: overview)
+            }
+            if previous.statusMessage != model.statusMessage || previous.lastError != model.lastError
+                || previous.synced != model.synced {
+                form.refreshStatus()
+            }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 4)
-        .background(Capsule().fill(UITheme.subtleSurface))
-        .overlay(Capsule().stroke(UITheme.hairlineBorder, lineWidth: 1))
+        if model.supported {
+            if controlsChanged || previous.mouse != model.mouse || self.showMode != showMode
+                || (showMode && previous.activeJoystickMode != model.activeJoystickMode) {
+                mouse.subviews = [form.mouse(showMode: showMode)]
+            }
+            if controlsChanged || previous.pmConfig != model.pmConfig {
+                power.subviews = [form.power]
+            }
+        }
+        self.showMode = showMode
+        if rebuild { subviews = model.supported ? [overview, mouse, power] : [overview] }
     }
 }
 
-public struct V070HardwareSettingsSection: View {
-    let model: V070HardwareSliceModel
+@MainActor
+final class HardwareForm {
+    private(set) var model: V070HardwareSliceModel
+    private weak var statusRow: NSView?
+    private weak var nameField: InputField?
+    private weak var renameButton: ActionButton?
+    private weak var refreshButton: ActionButton?
+    private var advancedExpanded: Bool
+    private var showSpeed: ((Int) -> Void)?
+    private var showAdvancedSpeed: ((Int) -> Void)?
     let locale: ResolvedLocale
-    let showJoystickFirmwareModeRow: Bool
+
     let send: (CoreCommand.V070Hardware) -> Void
 
-    @State private var deviceNameDraft: String
-    @State private var deadzoneDraft: Double
-    @State private var mouseCurveDraft: V070MouseDraft
-    @State private var showAdvancedMouseParams: Bool
-    @State private var pmAutoSleepDraft: Bool
-    @State private var pmHostSleepDraft: Bool
-    @State private var pmSleepAfterMinDraft: Int
+    private var deviceNameDraft: String
+    private var deadzoneDraft: Double
+    private var mouseCurveDraft: V070MouseDraft
+
+    private var pmAutoSleepDraft: Bool
+    private var pmHostSleepDraft: Bool
+    private var pmSleepAfterMinDraft: Int
 
     private static let mousePresets: [(id: String, title: String)] = [
         ("slow", "慢速"), ("standard", "标准"), ("fast", "快速"), ("precise", "精准"),
     ]
     private static let baseSleepMinutes = [1, 5, 10, 15, 30, 60, 120, 240, 480, 1440]
-
-    public init(
-        model: V070HardwareSliceModel,
-        locale: ResolvedLocale = .zhHans,
-        showJoystickFirmwareModeRow: Bool = true,
-        send: @escaping (CoreCommand.V070Hardware) -> Void
-    ) {
+    init(model: V070HardwareSliceModel, locale: ResolvedLocale, send: @escaping (CoreCommand.V070Hardware) -> Void) {
+        advancedExpanded = model.mouse.preset == "custom"
         self.model = model
         self.locale = locale
-        self.showJoystickFirmwareModeRow = showJoystickFirmwareModeRow
         self.send = send
-        _deviceNameDraft = State(initialValue: model.deviceName.name)
-        _deadzoneDraft = State(initialValue: model.mouse.deadzone)
-        _mouseCurveDraft = State(initialValue: V070MouseDraft(from: model.mouse))
-        _showAdvancedMouseParams = State(initialValue: model.mouse.preset == "custom")
-        _pmAutoSleepDraft = State(initialValue: model.pmConfig.autoSleep)
-        _pmHostSleepDraft = State(initialValue: model.pmConfig.hostSleep)
-        _pmSleepAfterMinDraft = State(initialValue: model.pmConfig.sleepAfterMin)
+        deviceNameDraft = model.deviceName.name
+        deadzoneDraft = model.mouse.deadzone
+        mouseCurveDraft = V070MouseDraft(from: model.mouse)
+        pmAutoSleepDraft = model.pmConfig.autoSleep
+        pmHostSleepDraft = model.pmConfig.hostSleep
+        pmSleepAfterMinDraft = model.pmConfig.sleepAfterMin
+    }
+
+    // Merge device changes against the previous projection, never against
+    // unsaved edits. Each curve parameter can change independently.
+    @discardableResult
+    func sync(_ next: V070HardwareSliceModel) -> Bool {
+        let previous = model
+        model = next
+        let reset = !next.sharesDrafts(with: previous)
+        let editor = nameField?.currentEditor() as? NSTextView
+        let editingDraft = editor != nil && deviceNameDraft != previous.deviceName.name
+        if reset || (next.deviceName.name != previous.deviceName.name && !editingDraft) {
+            deviceNameDraft = next.deviceName.name
+            if !reset, let editor, !editor.hasMarkedText() {
+                editor.string = deviceNameDraft
+            }
+        }
+        if reset || next.mouse.deadzone != previous.mouse.deadzone { deadzoneDraft = next.mouse.deadzone }
+        let old = V070MouseDraft(from: previous.mouse)
+        let new = V070MouseDraft(from: next.mouse)
+        for key in [\V070MouseDraft.moveDelta, \.maxSpeed, \.wheelDelta, \.wheelMaxSpeed, \.stickSpeed, \.stickScroll]
+            where reset || old[keyPath: key] != new[keyPath: key] {
+            mouseCurveDraft[keyPath: key] = new[keyPath: key]
+        }
+        if reset || next.pmConfig.autoSleep != previous.pmConfig.autoSleep { pmAutoSleepDraft = next.pmConfig.autoSleep }
+        if reset || next.pmConfig.hostSleep != previous.pmConfig.hostSleep { pmHostSleepDraft = next.pmConfig.hostSleep }
+        if reset || next.pmConfig.sleepAfterMin != previous.pmConfig.sleepAfterMin {
+            pmSleepAfterMinDraft = next.pmConfig.sleepAfterMin
+        }
+        return reset
+    }
+
+    func refreshNameControls(in overview: FormStack) {
+        guard let nameField, nameField.currentEditor() != nil else {
+            overview.subviews = [self.overview]
+            return
+        }
+        // Keep the field editor (including marked text), but gate commands immediately.
+        renameButton?.isEnabled = canApplyDeviceName
+        renameButton?.toolTip = deviceNameSubtitle
+        refreshButton?.isEnabled = model.supported && !model.busy
+        nameField.pendingRefresh = { [weak self, weak overview, weak nameField] in
+            guard let self, let overview, let nameField, self.nameField === nameField else { return }
+            self.refreshNameControls(in: overview)
+            overview.invalidateForm()
+        }
+    }
+
+    private func makeStatusRow() -> NSView {
+        let status = settingsRow(tr("状态同步"), subtitle: tr(model.lastError ?? model.statusMessage)) {
+            caption(tr(model.lastError != nil ? "异常" : model.synced ? "已同步" : "待同步"))
+        }
+        statusRow = status
+        return status
+    }
+
+    func refreshStatus() {
+        guard let statusRow else { return }
+        statusRow.superview?.replaceSubview(statusRow, with: makeStatusRow())
     }
 
     private func tr(_ zh: String) -> String { L10n.tr(zh, locale) }
-
-    public var body: some View {
-        VStack(alignment: .leading, spacing: 20) {
-            overviewSection
-            if model.supported {
-                mouseSection
-                pmSection
-            }
-        }
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier(AccessibilityID.deviceV070Section)
-        .onChange(of: model.synced) { _, synced in
-            guard synced else { return }
-            deviceNameDraft = model.deviceName.name
-            deadzoneDraft = model.mouse.deadzone
-            mouseCurveDraft = V070MouseDraft(from: model.mouse)
-            pmAutoSleepDraft = model.pmConfig.autoSleep
-            pmHostSleepDraft = model.pmConfig.hostSleep
-            pmSleepAfterMinDraft = model.pmConfig.sleepAfterMin
-        }
-        .onChange(of: model.deviceName.name) { _, next in deviceNameDraft = next }
-        .onChange(of: model.mouse.deadzone) { _, next in deadzoneDraft = next }
-        .onChange(of: V070MouseDraft(from: model.mouse)) { _, next in mouseCurveDraft = next }
-        .onChange(of: model.pmConfig) { _, next in
-            pmAutoSleepDraft = next.autoSleep
-            pmHostSleepDraft = next.hostSleep
-            pmSleepAfterMinDraft = next.sleepAfterMin
-        }
-    }
-
-    private var overviewSection: some View {
-        let hasSerial = !(model.preferredDeviceSerial?.isEmpty ?? true)
-        return VStack(alignment: .leading, spacing: 10) {
-            SettingsSectionHeader(tr("设备识别与状态同步")) {
-                HStack(spacing: 8) {
-                    if model.busy { ProgressView().controlSize(.small) }
-                    Button(tr("刷新状态")) { send(.refresh) }
-                        .surfaceButton(.secondary)
-                        .disabled(!model.supported || model.busy)
-                        .accessibilityIdentifier(AccessibilityID.deviceV070Refresh)
-                }
-            }
-            SettingsCard {
+    var overview: NSView {
+        let refresh = ActionButton(
+            tr("刷新状态"), AccessibilityID.deviceV070Refresh, enabled: model.supported && !model.busy
+        ) { [send] in send(.refresh) }
+        refreshButton = refresh
+        return column {
+            row([sectionTitle(tr("设备识别与状态同步")), refresh], stretch: 0)
+            settingsCard {
                 if !model.supported {
-                    SettingsRow(unavailableTitle, subtitle: unavailableSubtitle, showsDivider: hasSerial) { V070Badge(text: hostSleepBadgeText) }
+                    settingsRow(unavailableTitle, subtitle: unavailableSubtitle) { caption(hostSleepBadgeText) }
                 } else {
-                    SettingsRow(tr("设备名称"), subtitle: deviceNameSubtitle, showsDivider: true) {
-                        HStack(spacing: 8) {
-                            TextField(tr("设备名称"), text: $deviceNameDraft)
-                                .textFieldStyle(.roundedBorder).controlSize(.small).frame(width: 136).disabled(model.busy)
-                                .accessibilityIdentifier(AccessibilityID.deviceV070NameField)
-                            Button(tr("应用名称")) { send(.renameDevice(name: trimmedDeviceName)) }
-                                .surfaceButton(.secondary).disabled(!canApplyDeviceName).accessibilityIdentifier(AccessibilityID.deviceV070Rename)
+                    settingsRow(tr("设备名称"), subtitle: deviceNameSubtitle, showsDivider: true) {
+                        let apply = ActionButton(
+                            tr("应用名称"), AccessibilityID.deviceV070Rename, enabled: canApplyDeviceName
+                        ) { [self] in
+                            if canApplyDeviceName { send(.renameDevice(name: trimmedDeviceName)) }
                         }
-                    }
-                    SettingsRow(tr("状态同步"), subtitle: tr(model.lastError ?? model.statusMessage), showsDivider: hasSerial) {
-                        if let err = model.lastError, !err.isEmpty {
-                            Text(tr("异常")).font(UITheme.micro).foregroundStyle(.red)
-                        } else {
-                            V070Badge(text: tr(model.synced ? "已同步" : "待同步"), accentDot: model.synced)
+                        let field = InputField(
+                            tr("设备名称"), text: deviceNameDraft, id: AccessibilityID.deviceV070NameField
+                        ) { [self] text in
+                            deviceNameDraft = text
+                            apply.isEnabled = canApplyDeviceName
+                            apply.toolTip = deviceNameSubtitle
                         }
+                        nameField = field
+                        renameButton = apply
+                        field.isEnabled = !model.busy
+                        return row([field, apply])
                     }
+                    makeStatusRow()
                 }
                 if let serial = model.preferredDeviceSerial, !serial.isEmpty {
-                    SettingsRow(tr("已记忆设备序列号"), subtitle: tr("多台 Creator Micro 2 同时接入时将优先匹配此设备"), showsDivider: false) {
-                        V070Badge(text: serial)
+                    settingsRow(tr("已记忆设备序列号"), subtitle: tr("多台 Creator Micro 2 同时接入时将优先匹配此设备")) { caption(serial) }
+                }
+            }
+        }
+    }
+
+    var modeRow: NSView {
+        let subtitle =
+            locale == .en
+            ? "Active firmware mode: \(joystickModeDisplayName(model.activeJoystickMode))"
+            : "当前键盘固件：\(joystickModeDisplayName(model.activeJoystickMode))"
+        return settingsRow(tr("摇杆固件模式"), subtitle: subtitle, showsDivider: true) {
+            row(
+                Self.joystickModes.map { item in
+                    ActionButton(
+                        tr(item.title), AccessibilityID.deviceV070JoystickMode(item.id),
+                        enabled: model.supported && !model.busy, selected: model.activeJoystickMode == item.id
+                    ) { [send] in send(.applyJoystickHardwareMode(mode: item.id)) }
+                })
+        }
+    }
+
+    func mouse(showMode: Bool) -> NSView {
+        column {
+            sectionTitle(tr("鼠标速度与摇杆死区"))
+            caption(tr("速度参数仅对绑定了硬件鼠标或滚轮的按键层生效；摇杆死区同时影响轮盘菜单离中阈值。"))
+            settingsCard {
+                if showMode { modeRow }
+                settingsRow(tr("速度预设"), subtitle: presetDisplayName(model.mouse.preset), showsDivider: true) {
+                    row(
+                        Self.mousePresets.map { item in
+                            ActionButton(
+                                tr(item.title), AccessibilityID.deviceV070MousePreset(item.id), enabled: !model.busy,
+                                selected: model.mouse.preset == item.id
+                            ) { [send] in send(.applyMousePreset(preset: item.id)) }
+                        })
+                }
+                speedRow(inspector: false)
+                deadzoneRow(inspector: false)
+                DisclosureSection(
+                    tr("高级曲线参数"), id: AccessibilityID.deviceV070AdvancedCurvesDisclosure,
+                    expanded: advancedExpanded, changed: { [self] in advancedExpanded = $0 }
+                ) { [self] in
+                    column(spacing: 0) {
+                        mouseSliderRow(
+                            tr("指针初速"), subtitle: tr("按键鼠标单步位移（推荐 4–32，固件上限 127）"), text: \.moveDelta,
+                            defaultRange: 1...32, unit: "px/tick", curve: .moveDelta)
+                        mouseSliderRow(
+                            tr("指针上限"), subtitle: tr("按键鼠标加速上限（推荐 4–40，固件上限 100）"), text: \.maxSpeed,
+                            defaultRange: 1...40, unit: "px/tick", curve: .maxSpeed)
+                        mouseSliderRow(
+                            tr("滚轮步进"), subtitle: tr("旋钮或按键单步滚动（推荐 1–16，固件上限 127）"), text: \.wheelDelta,
+                            defaultRange: 1...16, unit: "x/tick", curve: .wheelDelta)
+                        mouseSliderRow(
+                            tr("滚轮上限"), subtitle: tr("旋钮或按键滚轮上限（推荐 1–32，固件上限 100）"), text: \.wheelMaxSpeed,
+                            defaultRange: 1...32, unit: "x/tick", curve: .wheelMaxSpeed)
+                        mouseSliderRow(
+                            tr("摇杆指针"), subtitle: tr("模拟摇杆满偏转步长（推荐 8–40，固件上限 255）"), text: \.stickSpeed,
+                            defaultRange: 1...40, unit: "px/tick", curve: .stickSpeed)
+                        mouseSliderRow(
+                            tr("摇杆滚轮"), subtitle: tr("模拟摇杆滚轮分频间隔（10–120，越小越快；上限 255）"), text: \.stickScroll,
+                            defaultRange: 10...120, unit: "ticks", curve: .stickScroll)
+                        settingsRow(
+                            tr("自定义参数"), subtitle: mouseCurveDraft.validationHint(locale) ?? tr("仅将上方 6 项自定义曲线参数写入设备")
+                        ) {
+                            ActionButton(
+                                tr("应用鼠标参数"), AccessibilityID.deviceV070MouseApply,
+                                enabled: !model.busy && mouseCurveDraft.validated != nil, action: applyMouseCurveDraft)
+                        }
                     }
                 }
             }
         }
     }
 
-    private var mouseSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            SettingsSectionHeader(tr("鼠标速度与摇杆死区"))
-            Text(tr("速度参数仅对绑定了硬件鼠标或滚轮的按键层生效；摇杆死区同时影响轮盘菜单离中阈值。"))
-                .font(UITheme.caption)
-                .foregroundStyle(UITheme.textSecondary)
-            SettingsCard {
-                if showJoystickFirmwareModeRow {
-                    V070JoystickFirmwareModeRow(
-                        model: model,
-                        locale: locale,
-                        showsDivider: true,
-                        send: send
-                    )
+    private func mouseSliderRow(
+        _ title: String, subtitle: String, text: WritableKeyPath<V070MouseDraft, String>,
+        defaultRange: ClosedRange<Int>, unit: String, curve: AccessibilityID.V070CurveSlider
+    ) -> NSView {
+        let current = Int(mouseCurveDraft[keyPath: text]) ?? defaultRange.lowerBound
+        let bounds = curve == .stickSpeed
+            ? speedBounds
+            : Double(min(defaultRange.lowerBound, current))...Double(max(defaultRange.upperBound, current))
+        return settingsRow(title, subtitle: subtitle, showsDivider: true) {
+            let value = caption("\(current) \(unit)")
+            let slider = NeutralTrackSlider(value: Double(current), in: bounds, step: 1, showsPercentage: false) {
+                [self] number in
+                if curve == .stickSpeed {
+                    setSpeed(Int(number))
+                    return
                 }
-                SettingsRow(
-                    tr("速度预设"),
-                    subtitle: locale == .en
-                        ? "Current preset: \(presetDisplayName(model.mouse.preset)) (applies immediately)"
-                        : "当前档位：\(presetDisplayName(model.mouse.preset))（立即生效）",
-                    showsDivider: true
-                ) {
-                    HStack(spacing: 6) {
-                        ForEach(Self.mousePresets, id: \.id) { item in
-                            Button(tr(item.title)) { send(.applyMousePreset(preset: item.id)) }
-                                .surfaceButton(model.mouse.preset == item.id ? .primary : .secondary)
-                                .disabled(model.busy)
-                                .accessibilityIdentifier(AccessibilityID.deviceV070MousePreset(item.id))
-                                .accessibilityAddTraits(model.mouse.preset == item.id ? .isSelected : [])
-                        }
-                    }
-                }
-                let currentStickSpeed = Int(mouseCurveDraft.stickSpeed.trimmingCharacters(in: .whitespacesAndNewlines)) ?? model.mouse.stickSpeed
-                let stickBounds = Double(min(1, currentStickSpeed))...Double(max(40, currentStickSpeed))
-                SettingsRow(
-                    tr("摇杆速度"),
-                    subtitle: tr("无级微调摇杆指针满偏速度（标准默认 24，越小越慢）"),
-                    showsDivider: true
-                ) {
-                    HStack(spacing: 10) {
-                        NeutralTrackSlider(
-                            value: intStringBinding($mouseCurveDraft.stickSpeed, fallback: model.mouse.stickSpeed),
-                            in: stickBounds,
-                            trackWidth: 132,
-                            showsPercentage: false
-                        )
-                        .disabled(model.busy)
-                        .accessibilityIdentifier(AccessibilityID.deviceV070StickSpeedSlider)
-                        Text("\(currentStickSpeed)")
-                            .font(UITheme.monoBadge)
-                            .foregroundStyle(UITheme.textSecondary)
-                            .frame(width: 42, alignment: .trailing)
-                        if currentStickSpeed != model.mouse.stickSpeed {
-                            Button(tr("保存速度")) { applyMouseCurveDraft() }
-                                .surfaceButton(.secondary)
-                                .disabled(model.busy || mouseCurveDraft.validated == nil)
-                                .accessibilityIdentifier(AccessibilityID.deviceV070StickSpeedSave)
-                        }
-                    }
-                }
-                SettingsRow(tr("摇杆死区"), subtitle: tr("防漂移盲区（出厂默认 0.15，UI 范围 0.02–0.45）"), showsDivider: true) {
-                    HStack(spacing: 10) {
-                        NeutralTrackSlider(
-                            value: Binding(get: { deadzoneDraft }, set: { deadzoneDraft = (($0 * 100.0).rounded() / 100.0) }),
-                            in: 0.02...0.45, step: 0.01, trackWidth: 132, showsPercentage: false
-                        ).disabled(model.busy).accessibilityIdentifier(AccessibilityID.deviceV070DeadzoneSlider)
-                        Text(String(format: "%.2f", deadzoneDraft)).font(UITheme.monoBadge).foregroundStyle(UITheme.textSecondary).frame(width: 42, alignment: .trailing)
-                        if abs(deadzoneDraft - model.mouse.deadzone) > 0.001 {
-                            Button(tr("保存死区")) { send(.applyJoystickDeadzone(deadzone: deadzoneDraft)) }
-                                .surfaceButton(.secondary)
-                                .disabled(model.busy || !V070MouseDraft.isValidDeadzone(deadzoneDraft))
-                                .accessibilityIdentifier(AccessibilityID.deviceV070DeadzoneSave)
-                        }
-                    }
-                }
-                NeutralDisclosureSection(
-                    tr("高级曲线参数"),
-                    isExpanded: $showAdvancedMouseParams,
-                    disclosure: .deviceV070AdvancedCurves
-                ) {
-                    VStack(spacing: 0) {
-                        Rectangle().fill(UITheme.rowDivider).frame(height: 1).padding(.top, 10)
-                        mouseSliderRow(tr("指针初速"), subtitle: tr("按键鼠标单步位移（推荐 4–32，固件上限 127）"), text: $mouseCurveDraft.moveDelta, defaultRange: 1...32, unit: "px/tick", curve: .moveDelta)
-                        mouseSliderRow(tr("指针上限"), subtitle: tr("按键鼠标加速上限（推荐 4–40，固件上限 100）"), text: $mouseCurveDraft.maxSpeed, defaultRange: 1...40, unit: "px/tick", curve: .maxSpeed)
-                        mouseSliderRow(tr("滚轮步进"), subtitle: tr("旋钮或按键单步滚动（推荐 1–16，固件上限 127）"), text: $mouseCurveDraft.wheelDelta, defaultRange: 1...16, unit: "x/tick", curve: .wheelDelta)
-                        mouseSliderRow(tr("滚轮上限"), subtitle: tr("旋钮或按键滚轮上限（推荐 1–32，固件上限 100）"), text: $mouseCurveDraft.wheelMaxSpeed, defaultRange: 1...32, unit: "x/tick", curve: .wheelMaxSpeed)
-                        mouseSliderRow(tr("摇杆指针"), subtitle: tr("模拟摇杆满偏转步长（推荐 8–40，固件上限 255）"), text: $mouseCurveDraft.stickSpeed, defaultRange: 1...40, unit: "px/tick", curve: .stickSpeed)
-                        mouseSliderRow(tr("摇杆滚轮"), subtitle: tr("模拟摇杆滚轮分频间隔（10–120，越小越快；上限 255）"), text: $mouseCurveDraft.stickScroll, defaultRange: 10...120, unit: "ticks", curve: .stickScroll)
-                        SettingsRow(tr("自定义参数"), subtitle: mouseCurveDraft.validationHint(locale) ?? tr("仅将上方 6 项自定义曲线参数写入设备"), showsDivider: false) {
-                            Button(tr("应用鼠标参数")) { applyMouseCurveDraft() }
-                                .surfaceButton(.secondary).disabled(model.busy || mouseCurveDraft.validated == nil).accessibilityIdentifier(AccessibilityID.deviceV070MouseApply)
-                        }
-                    }
-                }
-                .padding(.horizontal, 20)
-                .padding(.vertical, 14)
+                mouseCurveDraft[keyPath: text] = String(Int(number))
+                value.stringValue = "\(Int(number)) \(unit)"
+                value.invalidateForm()
             }
+            if curve == .stickSpeed {
+                showAdvancedSpeed = { [weak slider, weak value] speed in
+                    slider?.doubleValue = Double(speed)
+                    value?.stringValue = "\(speed) \(unit)"
+                    value?.invalidateForm()
+                }
+            }
+            slider.isEnabled = !model.busy
+            slider.setAccessibilityLabel(title)
+            return row([slider.identified(AccessibilityID.deviceV070CurveSlider(curve)), value])
         }
     }
 
-    private var pmSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            SettingsSectionHeader(tr("休眠跟随与电源策略"))
-            SettingsCard {
-                toggleRow(
-                    tr("自动休眠"),
-                    subtitle: tr("空闲达到设定时长后自动进入低功耗待机"),
-                    isOn: Binding(
-                        get: { pmAutoSleepDraft },
-                        set: { next in
-                            pmAutoSleepDraft = next
-                            sendPmConfig(autoSleep: next, hostSleep: pmHostSleepDraft, sleepAfterMin: pmSleepAfterMinDraft)
-                        }
-                    ),
-                    control: .autoSleep
-                )
-                toggleRow(
-                    tr("跟随宿主休眠"),
-                    subtitle: tr("随 Mac USB 挂起与唤醒动态调整设备电源地板"),
-                    isOn: Binding(
-                        get: { pmHostSleepDraft },
-                        set: { next in
-                            pmHostSleepDraft = next
-                            sendPmConfig(autoSleep: pmAutoSleepDraft, hostSleep: next, sleepAfterMin: pmSleepAfterMinDraft)
-                        }
-                    ),
-                    control: .hostSleep
-                )
-                SettingsRow(
-                    tr("休眠等待时长"),
-                    subtitle: locale == .en
-                        ? "Valid range 1–1440 min (currently \(pmSleepAfterMinDraft) min)"
-                        : "有效范围 1–1440 分钟（当前选中 \(pmSleepAfterMinDraft) 分钟）",
-                    showsDivider: false
-                ) {
-                    SelectDropdown(
-                        options: sleepDurationOptions,
-                        selection: Binding(
-                            get: { pmSleepAfterMinDraft },
-                            set: { next in
-                                pmSleepAfterMinDraft = next
-                                sendPmConfig(autoSleep: pmAutoSleepDraft, hostSleep: pmHostSleepDraft, sleepAfterMin: next)
-                            }
-                        ),
-                        minTriggerWidth: 120
-                    )
-                    .disabled(model.busy).accessibilityIdentifier(AccessibilityID.deviceV070PmSleepAfter)
+    // Both sliders must keep the same range even when the disclosure opens
+    // after the user has moved a high firmware value into the standard range.
+    private var speedBounds: ClosedRange<Double> {
+        let current = Int(mouseCurveDraft.stickSpeed) ?? model.mouse.stickSpeed
+        return Double(min(1, current, model.mouse.stickSpeed))...Double(max(40, current, model.mouse.stickSpeed))
+    }
+
+    private func setSpeed(_ speed: Int) {
+        mouseCurveDraft.stickSpeed = String(speed)
+        showSpeed?(speed)
+        showAdvancedSpeed?(speed)
+    }
+
+    private var canSaveSpeed: Bool {
+        !model.busy && Int(mouseCurveDraft.stickSpeed) != model.mouse.stickSpeed && mouseCurveDraft.validated != nil
+    }
+
+    func speedRow(inspector: Bool) -> NSView {
+        let current = Int(mouseCurveDraft.stickSpeed) ?? model.mouse.stickSpeed
+        let save = ActionButton(
+            tr("保存速度"), inspector ? AccessibilityID.inspectorStickSpeedSave : AccessibilityID.deviceV070StickSpeedSave,
+            enabled: canSaveSpeed, action: applyMouseCurveDraft)
+        let value = caption(String(current))
+        let slider = NeutralTrackSlider(
+            value: Double(current), in: speedBounds, step: 1, trackWidth: 132, showsPercentage: false
+        ) { [self] next in setSpeed(Int(next)) }
+        showSpeed = { [weak self, weak slider, weak value, weak save] speed in
+            slider?.doubleValue = Double(speed)
+            value?.stringValue = String(speed)
+            save?.isEnabled = self?.canSaveSpeed == true
+            value?.invalidateForm()
+        }
+        slider.isEnabled = !model.busy
+        slider.setAccessibilityLabel(tr("摇杆速度"))
+        return settingsRow(tr("摇杆速度"), subtitle: tr("无级微调摇杆指针满偏速度（标准默认 24，越小越慢）"), showsDivider: true) {
+            row([
+                slider.identified(
+                    inspector ? AccessibilityID.inspectorStickSpeedSlider : AccessibilityID.deviceV070StickSpeedSlider),
+                value, save,
+            ])
+        }
+    }
+
+    func deadzoneRow(inspector: Bool) -> NSView {
+        let save = ActionButton(
+            tr("保存死区"), inspector ? AccessibilityID.inspectorDeadzoneSave : AccessibilityID.deviceV070DeadzoneSave,
+            enabled: !model.busy && abs(deadzoneDraft - model.mouse.deadzone) > 0.001
+                && V070MouseDraft.isValidDeadzone(deadzoneDraft)
+        ) { [self] in
+            if V070MouseDraft.isValidDeadzone(deadzoneDraft) { send(.applyJoystickDeadzone(deadzone: deadzoneDraft)) }
+        }
+        let value = caption(String(format: "%.2f", deadzoneDraft))
+        let slider = NeutralTrackSlider(
+            value: deadzoneDraft, in: 0.02...0.45, step: 0.01, trackWidth: 132, showsPercentage: false
+        ) { [self] next in
+            deadzoneDraft = (next * 100).rounded() / 100
+            value.stringValue = String(format: "%.2f", deadzoneDraft)
+            save.isEnabled =
+                abs(deadzoneDraft - model.mouse.deadzone) > 0.001 && V070MouseDraft.isValidDeadzone(deadzoneDraft)
+        }
+        slider.isEnabled = !model.busy
+        slider.setAccessibilityLabel(tr("摇杆死区"))
+        return settingsRow(tr("摇杆死区"), subtitle: tr("防漂移盲区（出厂默认 0.15，UI 范围 0.02–0.45）"), showsDivider: true) {
+            row([
+                slider.identified(
+                    inspector ? AccessibilityID.inspectorDeadzoneSlider : AccessibilityID.deviceV070DeadzoneSlider),
+                value, save,
+            ])
+        }
+    }
+
+    var power: NSView {
+        column {
+            sectionTitle(tr("休眠跟随与电源策略"))
+            settingsCard {
+                settingsRow(tr("自动休眠"), subtitle: tr("空闲达到设定时长后自动进入低功耗待机"), showsDivider: true) {
+                    CheckButton(on: pmAutoSleepDraft, enabled: !model.busy) { [self] in
+                        pmAutoSleepDraft = $0
+                        sendPmConfig(autoSleep: $0, hostSleep: pmHostSleepDraft, sleepAfterMin: pmSleepAfterMinDraft)
+                    }.identified(AccessibilityID.deviceV070PowerToggle(.autoSleep))
+                }
+                settingsRow(tr("跟随宿主休眠"), subtitle: tr("随 Mac USB 挂起与唤醒动态调整设备电源地板"), showsDivider: true) {
+                    CheckButton(on: pmHostSleepDraft, enabled: !model.busy) { [self] in
+                        pmHostSleepDraft = $0
+                        sendPmConfig(autoSleep: pmAutoSleepDraft, hostSleep: $0, sleepAfterMin: pmSleepAfterMinDraft)
+                    }.identified(AccessibilityID.deviceV070PowerToggle(.hostSleep))
+                }
+                settingsRow(tr("休眠等待时长")) {
+                    let picker = SelectDropdown(options: sleepDurationOptions, selection: pmSleepAfterMinDraft) {
+                        [self] in
+                        pmSleepAfterMinDraft = $0
+                        sendPmConfig(autoSleep: pmAutoSleepDraft, hostSleep: pmHostSleepDraft, sleepAfterMin: $0)
+                    }
+                    picker.isEnabled = !model.busy
+                    return picker.identified(AccessibilityID.deviceV070PmSleepAfter)
                 }
             }
         }
     }
-
     private func applyMouseCurveDraft() {
         if let v = mouseCurveDraft.validated {
-            send(.applyMouseConfig(
-                moveDelta: UInt16(v.0), maxSpeed: UInt16(v.1), wheelDelta: UInt16(v.2),
-                wheelMaxSpeed: UInt16(v.3), stickSpeed: UInt16(v.4), stickScroll: UInt16(v.5)
-            ))
+            send(
+                .applyMouseConfig(
+                    moveDelta: UInt16(v.0), maxSpeed: UInt16(v.1), wheelDelta: UInt16(v.2),
+                    wheelMaxSpeed: UInt16(v.3), stickSpeed: UInt16(v.4), stickScroll: UInt16(v.5)
+                ))
         }
     }
 
     private func sendPmConfig(autoSleep: Bool, hostSleep: Bool, sleepAfterMin: Int) {
         guard (1...1440).contains(sleepAfterMin) else { return }
         send(.applyPmConfig(autoSleep: autoSleep, hostSleep: hostSleep, sleepAfterMin: UInt16(sleepAfterMin)))
-    }
-
-    private func toggleRow(_ title: String, subtitle: String, isOn: Binding<Bool>, control: AccessibilityID.V070PowerToggle) -> some View {
-        SettingsRow(title, subtitle: subtitle, showsDivider: true) {
-            Toggle("", isOn: isOn).labelsHidden().toggleStyle(NeutralSwitchToggleStyle()).disabled(model.busy).accessibilityIdentifier(AccessibilityID.deviceV070PowerToggle(control))
-        }
-    }
-
-    private func intStringBinding(_ text: Binding<String>, fallback: Int) -> Binding<Double> {
-        Binding(
-            get: { Double(Int(text.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines)) ?? fallback) },
-            set: { text.wrappedValue = String(Int($0.rounded())) }
-        )
-    }
-
-    private func mouseSliderRow(
-        _ title: String,
-        subtitle: String,
-        text: Binding<String>,
-        defaultRange: ClosedRange<Int>,
-        unit: String,
-        curve: AccessibilityID.V070CurveSlider
-    ) -> some View {
-        let current = Int(text.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines)) ?? defaultRange.lowerBound
-        let bounds = Double(min(defaultRange.lowerBound, current))...Double(max(defaultRange.upperBound, current))
-        return SettingsRow(title, subtitle: subtitle, showsDivider: true) {
-            HStack(spacing: 10) {
-                NeutralTrackSlider(
-                    value: intStringBinding(text, fallback: defaultRange.lowerBound),
-                    in: bounds,
-                    trackWidth: 132,
-                    showsPercentage: false
-                )
-                .disabled(model.busy)
-                .accessibilityIdentifier(AccessibilityID.deviceV070CurveSlider(curve))
-                Text("\(current) \(unit)")
-                    .font(UITheme.monoBadge)
-                    .foregroundStyle(UITheme.textSecondary)
-                    .frame(minWidth: 78, alignment: .trailing)
-            }
-        }
     }
 
     private var unavailableTitle: String {
@@ -874,11 +911,13 @@ public struct V070HardwareSettingsSection: View {
         let bytes = trimmedDeviceName.utf8.count
         let hint: String
         if locale == .en {
-            hint = bytes > maxDeviceNameBytes
+            hint =
+                bytes > maxDeviceNameBytes
                 ? "Exceeds limit (\(bytes)/\(maxDeviceNameBytes) bytes)"
                 : "\(bytes)/\(maxDeviceNameBytes) bytes"
         } else {
-            hint = bytes > maxDeviceNameBytes
+            hint =
+                bytes > maxDeviceNameBytes
                 ? "超出上限（\(bytes)/\(maxDeviceNameBytes) 字节）"
                 : "\(bytes)/\(maxDeviceNameBytes) 字节"
         }
@@ -886,7 +925,8 @@ public struct V070HardwareSettingsSection: View {
     }
 
     private var sleepDurationOptions: [SelectOption<Int>] {
-        let values = Set(Self.baseSleepMinutes + ((1...1440).contains(pmSleepAfterMinDraft) ? [pmSleepAfterMinDraft] : []))
+        let values = Set(
+            Self.baseSleepMinutes + ((1...1440).contains(pmSleepAfterMinDraft) ? [pmSleepAfterMinDraft] : []))
         return values.sorted().map { mins in
             let title: String
             if locale == .en {
@@ -907,22 +947,11 @@ public struct V070HardwareSettingsSection: View {
         default: return tr("自定义")
         }
     }
-}
-
-struct V070JoystickFirmwareModeRow: View {
-    let model: V070HardwareSliceModel
-    let locale: ResolvedLocale
-    var showsDivider: Bool = false
-    var insetHorizontally: Bool = true
-    let send: (CoreCommand.V070Hardware) -> Void
-
     private static let joystickModes: [(id: String, title: String)] = [
         ("mouse", "硬件 MOUSE"),
         ("scroll", "硬件 SCROLL"),
         ("logical_sectors", "宿主扇区"),
     ]
-
-    private func tr(_ zh: String) -> String { L10n.tr(zh, locale) }
 
     private func joystickModeDisplayName(_ raw: String?) -> String {
         switch raw {
@@ -931,139 +960,5 @@ struct V070JoystickFirmwareModeRow: View {
         case "logical_sectors": return tr("宿主逻辑扇区")
         default: return tr("待同步")
         }
-    }
-
-    var body: some View {
-        let subtitle = locale == .en
-            ? "Active firmware mode: \(joystickModeDisplayName(model.activeJoystickMode))"
-            : "当前键盘固件：\(joystickModeDisplayName(model.activeJoystickMode))"
-        if insetHorizontally {
-            SettingsRow(tr("摇杆固件模式"), subtitle: subtitle, showsDivider: showsDivider) {
-                modeButtons
-            }
-        } else {
-            VStack(alignment: .leading, spacing: 0) {
-                HStack(alignment: .center, spacing: 12) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(tr("摇杆固件模式"))
-                            .font(.system(size: 14, weight: .medium))
-                            .foregroundStyle(UITheme.textPrimary)
-                            .fixedSize(horizontal: false, vertical: true)
-                        Text(subtitle)
-                            .font(.system(size: 13, weight: .regular))
-                            .foregroundStyle(UITheme.textSecondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    Spacer(minLength: 12)
-                    modeButtons
-                }
-                .padding(.vertical, 12)
-                if showsDivider {
-                    Rectangle().fill(UITheme.rowDivider).frame(height: 1)
-                }
-            }
-        }
-    }
-
-    private var modeButtons: some View {
-        HStack(spacing: 6) {
-            ForEach(Self.joystickModes, id: \.id) { item in
-                Button(tr(item.title)) { send(.applyJoystickHardwareMode(mode: item.id)) }
-                    .surfaceButton(model.activeJoystickMode == item.id ? .primary : .secondary)
-                    .disabled(!model.supported || model.busy)
-                    .accessibilityIdentifier(AccessibilityID.deviceV070JoystickMode(item.id))
-                    .accessibilityAddTraits(model.activeJoystickMode == item.id ? .isSelected : [])
-            }
-        }
-    }
-}
-
-struct InspectorJoystickDeadzoneRow: View {
-    let store: CoreStore
-    let hw: V070HardwareSliceModel
-    @State private var deadzoneDraft: Double
-
-    init(store: CoreStore, hw: V070HardwareSliceModel) {
-        self.store = store
-        self.hw = hw
-        _deadzoneDraft = State(initialValue: hw.mouse.deadzone)
-    }
-
-    var body: some View {
-        HStack(spacing: 8) {
-            Text(store.tr("摇杆死区")).font(UITheme.micro).foregroundStyle(UITheme.textSecondary)
-            Spacer(minLength: 4)
-            NeutralTrackSlider(
-                value: Binding(
-                    get: { deadzoneDraft },
-                    set: { deadzoneDraft = (($0 * 100.0).rounded() / 100.0) }
-                ),
-                in: 0.02...0.45,
-                step: 0.01,
-                trackWidth: 112,
-                showsPercentage: false
-            )
-            .disabled(hw.busy)
-            .accessibilityIdentifier(AccessibilityID.inspectorDeadzoneSlider)
-            Text(String(format: "%.2f", deadzoneDraft))
-                .font(UITheme.monoBadge)
-                .foregroundStyle(UITheme.textSecondary)
-                .frame(minWidth: 32, alignment: .trailing)
-            if abs(deadzoneDraft - hw.mouse.deadzone) > 0.001 {
-                Button(store.tr("保存死区")) {
-                    store.send(.v070Hardware(.applyJoystickDeadzone(deadzone: deadzoneDraft)))
-                }
-                .surfaceButton(.secondary)
-                .disabled(hw.busy || !V070MouseDraft.isValidDeadzone(deadzoneDraft))
-                .accessibilityIdentifier(AccessibilityID.inspectorDeadzoneSave)
-            }
-        }
-        .onChange(of: hw.mouse.deadzone) { _, next in deadzoneDraft = next }
-    }
-}
-
-struct InspectorJoystickStickSpeedRow: View {
-    let store: CoreStore
-    let hw: V070HardwareSliceModel
-    @State private var stickSpeedDraft: Int
-
-    init(store: CoreStore, hw: V070HardwareSliceModel) {
-        self.store = store
-        self.hw = hw
-        _stickSpeedDraft = State(initialValue: hw.mouse.stickSpeed)
-    }
-
-    var body: some View {
-        let bounds = Double(min(1, stickSpeedDraft))...Double(max(40, stickSpeedDraft))
-        HStack(spacing: 8) {
-            Text(store.tr("摇杆速度")).font(UITheme.micro).foregroundStyle(UITheme.textSecondary)
-            Spacer(minLength: 4)
-            NeutralTrackSlider(
-                value: Binding(get: { Double(stickSpeedDraft) }, set: { stickSpeedDraft = Int($0.rounded()) }),
-                in: bounds, trackWidth: 112, showsPercentage: false
-            )
-            .disabled(hw.busy)
-            .accessibilityIdentifier(AccessibilityID.inspectorStickSpeedSlider)
-            Text("\(stickSpeedDraft)").font(UITheme.monoBadge).foregroundStyle(UITheme.textSecondary).frame(minWidth: 26, alignment: .trailing)
-            if stickSpeedDraft != hw.mouse.stickSpeed {
-                Button(store.tr("保存速度")) {
-                    guard let moveDelta = UInt16(exactly: hw.mouse.moveDelta),
-                          let maxSpeed = UInt16(exactly: hw.mouse.maxSpeed),
-                          let wheelDelta = UInt16(exactly: hw.mouse.wheelDelta),
-                          let wheelMaxSpeed = UInt16(exactly: hw.mouse.wheelMaxSpeed),
-                          let stickSpeed = UInt16(exactly: stickSpeedDraft),
-                          let stickScroll = UInt16(exactly: hw.mouse.stickScroll) else { return }
-                    store.send(.v070Hardware(.applyMouseConfig(
-                        moveDelta: moveDelta, maxSpeed: maxSpeed,
-                        wheelDelta: wheelDelta, wheelMaxSpeed: wheelMaxSpeed,
-                        stickSpeed: stickSpeed, stickScroll: stickScroll
-                    )))
-                }
-                .surfaceButton(.secondary)
-                .disabled(hw.busy || !(1...255).contains(stickSpeedDraft))
-                .accessibilityIdentifier(AccessibilityID.inspectorStickSpeedSave)
-            }
-        }
-        .onChange(of: hw.mouse.stickSpeed) { _, next in stickSpeedDraft = next }
     }
 }
