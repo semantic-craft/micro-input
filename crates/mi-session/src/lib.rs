@@ -145,14 +145,23 @@ impl Drop for PendingLease {
         }
     }
 }
-struct Sending<'a> {
-    session: &'a DeviceSession,
-    complete: bool,
+/// Runs the cancellation action unless a write reaches its completion boundary.
+struct IncompleteWrite<F: FnOnce()>(Option<F>);
+
+impl<F: FnOnce()> IncompleteWrite<F> {
+    fn new(on_abort: F) -> Self {
+        Self(Some(on_abort))
+    }
+
+    fn complete(&mut self) {
+        self.0 = None;
+    }
 }
-impl Drop for Sending<'_> {
+
+impl<F: FnOnce()> Drop for IncompleteWrite<F> {
     fn drop(&mut self) {
-        if !self.complete {
-            self.session.disconnect();
+        if let Some(on_abort) = self.0.take() {
+            on_abort();
         }
     }
 }
@@ -360,6 +369,19 @@ impl DeviceSession {
         })
     }
 
+    fn uses_backend(&self, expected: mi_transport::LinkBackend) -> bool {
+        self.link.backend() == expected
+    }
+
+    // Keep the request sequence exclusive through readback, including slow writes.
+    async fn begin_exchange(&self) -> tokio::sync::MutexGuard<'_, Queue> {
+        self.queue.lock().await
+    }
+
+    pub fn next_write_at(&self, now: Instant, priority: WritePriority) -> Option<Instant> {
+        self.write_budget.next_ready_at(now, priority)
+    }
+
     pub fn write_budget(&self) -> &Arc<DeviceWriteBudget> {
         &self.write_budget
     }
@@ -387,17 +409,22 @@ impl DeviceSession {
         Ok(())
     }
 
+    // Budget admission and sleep_until must agree on the same Tokio clock.
+    fn budget_now() -> Instant {
+        tokio::time::Instant::now().into_std()
+    }
+
     pub(crate) async fn acquire_write_budget(
         &self,
         method: &'static str,
         priority: WritePriority,
     ) -> Result<(), SessionError> {
-        let deadline = Instant::now() + self.config.timeout;
+        let deadline = Self::budget_now() + self.config.timeout;
         loop {
             if self.is_disconnected() {
                 return Err(self.disconnection_error());
             }
-            let now = Instant::now();
+            let now = Self::budget_now();
             match self.write_budget.try_acquire(now, priority) {
                 Ok(_) => return Ok(()),
                 Err(BudgetAcquireError::SpacingWait { ready_at }) => {
@@ -434,12 +461,12 @@ impl DeviceSession {
         method: &'static str,
         priority: WritePriority,
     ) -> Result<(), SessionError> {
-        let deadline = Instant::now() + self.config.timeout;
+        let deadline = Self::budget_now() + self.config.timeout;
         loop {
             if self.is_disconnected() {
                 return Err(self.disconnection_error());
             }
-            let now = Instant::now();
+            let now = Self::budget_now();
             match self.write_budget.check_batch_capacity(now, 1, priority) {
                 Ok(()) => return Ok(()),
                 Err(BudgetAcquireError::SpacingWait { ready_at }) => {
@@ -475,7 +502,7 @@ impl DeviceSession {
         &self,
         method: &'static str,
     ) -> Result<(), SessionError> {
-        let now = Instant::now();
+        let now = Self::budget_now();
         self.write_budget
             .try_acquire(now, WritePriority::Normal)
             .map(|_| ())
@@ -751,17 +778,14 @@ impl DeviceSession {
             id,
         };
         let deadline = tokio::time::Instant::now() + self.config.timeout;
-        let mut sending = Sending {
-            session: self,
-            complete: false,
-        };
+        let mut sending = IncompleteWrite::new(|| self.disconnect());
         let result = tokio::time::timeout_at(deadline, async {
             self.link.write_batch(&reports).await?;
             Ok::<_, TransportError>(())
         })
         .await;
         match result {
-            Ok(Ok(())) => sending.complete = true,
+            Ok(Ok(())) => sending.complete(),
             error => {
                 let error = match error {
                     Ok(Err(error)) => SessionError::Transport(error),

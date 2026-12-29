@@ -89,7 +89,7 @@ fn codex_profile_hardware_joystick_mode(
         .profiles
         .iter()
         .find(|(_, profile)| {
-            profile.name == crate::preset::LOCAL_CODEX_PROFILE_NAME
+            profile.name == crate::host_router::LOCAL_CODEX_PROFILE_NAME
                 && !profile
                     .layer_order
                     .iter()

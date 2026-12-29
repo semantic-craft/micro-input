@@ -45,20 +45,6 @@ pub(crate) struct SessionKeymapCache {
     parsed: Option<(Option<u8>, [Option<String>; 6])>,
 }
 
-struct V070KeymapMutationGuard<'a> {
-    session: &'a DeviceSession,
-    sent: bool,
-    verified: bool,
-}
-
-impl Drop for V070KeymapMutationGuard<'_> {
-    fn drop(&mut self) {
-        if self.sent && !self.verified {
-            self.session.disconnect();
-        }
-    }
-}
-
 fn read_verified_file_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
     let file = open_verified_readonly_file(path)?;
     read_open_file_bounded(file, max_bytes)
@@ -578,11 +564,7 @@ impl DeviceSession {
                 }
                 self.charge_logical_config_write("fs.txbegin")?;
                 self.invalidate_keymap();
-                let mut guard = V070KeymapMutationGuard {
-                    session: self,
-                    sent: true,
-                    verified: false,
-                };
+                let mut guard = crate::IncompleteWrite::new(|| self.disconnect());
                 let tx = self.exchange_tx_begin(&mut q).await?;
                 for offset in (0..patched_bytes.len()).step_by(KEYMAP_CHUNK_BYTES) {
                     let expected_id = q.next_id;
@@ -602,7 +584,7 @@ impl DeviceSession {
                     ));
                 }
                 self.cache_verified_keymap(&actual.keymap);
-                guard.verified = true;
+                guard.complete();
             }
 
             let resolved_mode = self.cached_joystick_hardware_mode(active_profile, active_layer);

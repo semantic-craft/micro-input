@@ -840,7 +840,7 @@ mod tests {
     fn timed_and_release_holds_use_the_same_press_context_and_transition() {
         for timed in [true, false] {
             let mut picker = EncoderModelPicker::<u64>::default();
-            let start = Instant::now();
+            let start = mi_test_support::epoch();
             let now = start + ENCODER_HOLD_THRESHOLD;
             picker.enter_active_session("codex", EncoderOverlayKind::ModelPicker, start);
             let search = ResolvedHostAction::AgentCommand {
@@ -880,7 +880,7 @@ mod tests {
     #[test]
     fn immediate_slot_scroll_accelerates_only_until_release_or_cancel() {
         let mut picker = EncoderModelPicker::new();
-        let now = Instant::now();
+        let now = mi_test_support::epoch();
         let scroll = |picker: &mut EncoderModelPicker| {
             let action = ResolvedHostAction::AgentCommand {
                 adapter: "host".into(),
@@ -915,7 +915,7 @@ mod tests {
     #[test]
     fn failed_closed_confirm_is_reported_without_replaying_short_press() {
         let mut picker = EncoderModelPicker::new();
-        let now = Instant::now();
+        let now = mi_test_support::epoch();
         for marker in [
             "model-picker-already-closed",
             "subagent-picker-already-closed",
@@ -941,7 +941,7 @@ mod tests {
     #[test]
     fn hold_timer_fires_while_still_held_and_consumes_subsequent_release_without_short_press() {
         let mut picker = EncoderModelPicker::new();
-        let t0 = Instant::now();
+        let t0 = mi_test_support::epoch();
         let gen = picker.on_encoder_press(7, t0);
         assert_eq!(gen, 1);
 
@@ -1024,7 +1024,7 @@ mod tests {
     #[test]
     fn turn_before_hold_threshold_cancels_hold_into_fast_scroll_and_consumes_release() {
         let mut picker = EncoderModelPicker::new();
-        let t0 = Instant::now();
+        let t0 = mi_test_support::epoch();
         let gen = picker.on_encoder_press(3, t0);
 
         assert_eq!(
@@ -1049,7 +1049,7 @@ mod tests {
     #[test]
     fn synchronous_release_fallback_and_short_tap_confirm_or_slot_dispatch() {
         let mut picker = EncoderModelPicker::new();
-        let t0 = Instant::now();
+        let t0 = mi_test_support::epoch();
 
         picker.on_encoder_press(1, t0);
         assert_eq!(
@@ -1106,7 +1106,7 @@ mod tests {
     #[test]
     fn idle_timeout_and_cancel_behave_deterministically() {
         let mut picker = EncoderModelPicker::new();
-        let t0 = Instant::now();
+        let t0 = mi_test_support::epoch();
 
         let gen = picker.on_encoder_press(5, t0);
         picker.on_hold_timer(
@@ -1157,7 +1157,7 @@ mod tests {
     #[test]
     fn search_conversations_overlay_routes_turns_and_confirm() {
         let mut picker = EncoderModelPicker::new();
-        let t0 = Instant::now();
+        let t0 = mi_test_support::epoch();
 
         picker.enter_active_session("antigravity", EncoderOverlayKind::SearchConversations, t0);
         assert!(picker.is_active(t0));
@@ -1209,7 +1209,7 @@ mod tests {
     #[test]
     fn model_picker_to_search_long_hold_transition_signals_escape() {
         let mut picker = EncoderModelPicker::new();
-        let t0 = Instant::now();
+        let t0 = mi_test_support::epoch();
 
         picker.enter_active_session("antigravity", EncoderOverlayKind::ModelPicker, t0);
         assert!(picker.is_active(t0));
@@ -1245,7 +1245,7 @@ mod tests {
     #[test]
     fn idle_turn_actions_activate_model_picker_and_reopened_confirm_restores_session() {
         let mut picker = EncoderModelPicker::new();
-        let t0 = Instant::now();
+        let t0 = mi_test_support::epoch();
 
         for cmd in ["model-picker-prev", "model-picker-next"] {
             picker.cancel();

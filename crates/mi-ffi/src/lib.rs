@@ -190,7 +190,7 @@ pub unsafe extern "C" fn mi_core_project_json(ptr: *mut WorkbenchStore) -> *mut 
         }
         // SAFETY: Caller guarantees `ptr` is live and not concurrently mutated.
         let store = &*ptr;
-        match serde_json::to_string(store.projection()) {
+        match store.projection_json() {
             Ok(json) => {
                 mi_macos::perf::inc_ffi_projection_serializes();
                 string_to_c_char(json)
@@ -242,7 +242,7 @@ pub unsafe extern "C" fn mi_core_dispatch_json(
         if store.projection_generation() == before_gen {
             return ptr::null_mut();
         }
-        match serde_json::to_string(store.projection()) {
+        match store.projection_json() {
             Ok(json) => {
                 mi_macos::perf::inc_ffi_projection_serializes();
                 string_to_c_char(json)
@@ -261,7 +261,7 @@ pub unsafe extern "C" fn mi_core_poll_json(ptr: *mut WorkbenchStore) -> *mut c_c
         // SAFETY: Caller guarantees `ptr` is live and exclusively accessed by this thread.
         let store = &mut *ptr;
         if store.poll_hardware_events() {
-            match serde_json::to_string(store.projection()) {
+            match store.projection_json() {
                 Ok(json) => {
                     mi_macos::perf::inc_ffi_projection_serializes();
                     string_to_c_char(json)
@@ -356,16 +356,11 @@ pub unsafe extern "C" fn mi_core_string_free(s: *mut c_char) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
     fn ffi_roundtrip_projects_and_dispatches_commands() {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let temp_dir = std::env::temp_dir().join(format!("mi-ffi-test-{nanos}"));
-        let dir_cstr = CString::new(temp_dir.to_string_lossy().to_string()).unwrap();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let dir_cstr = CString::new(temp_dir.path().to_string_lossy().to_string()).unwrap();
 
         unsafe {
             let lock = mi_core_acquire_instance_lock(dir_cstr.as_ptr());
@@ -425,7 +420,6 @@ mod tests {
             mi_core_free(store);
             mi_core_release_instance_lock(lock);
         }
-        let _ = std::fs::remove_dir_all(&temp_dir);
     }
     #[test]
     fn ffi_board_intent_never_activates_a_host() {

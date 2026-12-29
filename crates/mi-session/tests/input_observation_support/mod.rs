@@ -8,7 +8,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex,
 };
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use tokio::sync::{Mutex as TokioMutex, Notify};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -449,41 +449,40 @@ impl MicroInput {
 }
 
 pub fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
+    mi_session::observation_timestamp_ms().unwrap_or_default()
 }
 
 pub async fn capture(sub: &InputSubscription, duration: Duration) -> Value {
     let started = now_ms();
-    let deadline = tokio::time::Instant::now() + duration.min(Duration::from_secs(45));
     let mut events = Vec::new();
-    let terminal = loop {
-        match tokio::time::timeout_at(deadline, sub.next_event()).await {
-            Err(_) => break "window_elapsed",
-            Ok(None) => break "stream_closed",
-            Ok(Some(event)) => {
-                let class = match event.kind {
-                    InputKind::CandidatePressed => "candidate_pressed",
-                    InputKind::CandidateReleased => "candidate_released",
-                    InputKind::UnknownNotification => "unknown_notification",
-                    InputKind::InputStreamGap => "input_stream_gap",
-                    _ => "unverified_input",
-                };
-                let gap = event.kind == InputKind::InputStreamGap;
-                events.push(json!({"class":class,"binding_id":event.binding_id,
+    let terminal = tokio::time::timeout(duration.min(Duration::from_secs(45)), async {
+        loop {
+            match sub.next_event().await {
+                None => break "stream_closed",
+                Some(event) => {
+                    let class = match event.kind {
+                        InputKind::CandidatePressed => "candidate_pressed",
+                        InputKind::CandidateReleased => "candidate_released",
+                        InputKind::UnknownNotification => "unknown_notification",
+                        InputKind::InputStreamGap => "input_stream_gap",
+                        _ => "unverified_input",
+                    };
+                    let gap = event.kind == InputKind::InputStreamGap;
+                    events.push(json!({"class":class,"binding_id":event.binding_id,
                     "session_id":event.session_id,"sequence":event.sequence,
                     "timestamp_ms":event.timestamp_ms,"lost_count":event.lost_count}));
-                if gap {
-                    break "input_stream_gap";
-                }
-                if events.len() == 2048 {
-                    break "event_limit";
+                    if gap {
+                        break "input_stream_gap";
+                    }
+                    if events.len() == 2048 {
+                        break "event_limit";
+                    }
                 }
             }
         }
-    };
+    })
+    .await
+    .unwrap_or("window_elapsed");
     sub.close();
     let count = events.len();
     json!({"capture_started_ms":started,"capture_finished_ms":now_ms(),

@@ -3,12 +3,7 @@
 use mi_transport::{
     ActivationPayload, EventDrivenMacLinkHarness, HidTransport, MacTransport, UserCommandReceiver,
 };
-use std::{
-    os::unix::net::UnixDatagram,
-    sync::Arc,
-    thread,
-    time::{Duration, Instant},
-};
+use std::{os::unix::net::UnixDatagram, sync::Arc, thread, time::Duration};
 
 const PROC_PIDTASKINFO: i32 = 4;
 
@@ -75,25 +70,42 @@ fn idle_transport_link_and_command_receiver_stay_within_csw_and_cpu_budget() {
     //    at 50 Hz active / 4 Hz idle via hid_read_timeout).
     let harness = Arc::new(EventDrivenMacLinkHarness::new());
     let link = harness.link();
-    let read_task = runtime.spawn(async move { link.read().await });
+    let (exited, completion) = std::sync::mpsc::channel();
+    let read_exit = exited.clone();
+    let read_task = runtime.spawn(async move {
+        let result = link.read().await;
+        let _ = read_exit.send("HID read");
+        result
+    });
 
     // 2. Real armed UserCommandReceiver blocking in poll(2) + Condvar::wait (previously
     //    woke on 5s socket/condvar timeouts).
     let receiver = Arc::new(UserCommandReceiver::bind().unwrap());
     receiver.arm().unwrap();
     let waiter_receiver = Arc::clone(&receiver);
-    let waiter = thread::spawn(move || waiter_receiver.next_wait(None));
+    let waiter = thread::spawn(move || {
+        let result = waiter_receiver.next_wait(None);
+        let _ = exited.send("command receiver");
+        result
+    });
 
     // 3. Real MacTransport IOHIDManager watcher running its CFRunLoop.
     let transport = MacTransport::new();
     let _hotplug_rx = transport.subscribe();
 
-    // Let all blocking threads enter their kernel wait states.
-    thread::sleep(Duration::from_millis(120));
+    // Measure real kernel scheduling. Both readers must remain blocked throughout
+    // watcher startup and the entire CPU / context-switch sampling window.
+    let assert_blocked = |duration| {
+        assert_eq!(
+            completion.recv_timeout(duration),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        )
+    };
+    assert_blocked(Duration::from_millis(120));
 
     let before = sample_self_task_info();
     let window = Duration::from_millis(1000);
-    thread::sleep(window);
+    assert_blocked(window);
     let after = sample_self_task_info();
 
     let csw_delta = after.pti_csw.saturating_sub(before.pti_csw);
@@ -120,7 +132,7 @@ fn idle_transport_link_and_command_receiver_stay_within_csw_and_cpu_budget() {
     );
 
     // Verify immediate event-driven wakeups after the idle window.
-    let wake_start = Instant::now();
+    let wake_start = mi_test_support::Latency::start();
     let expected_report = vec![0x06, 0x02, 0x04, b'p', b'i', b'n', b'g'];
     harness.inject_report(expected_report.clone());
     let received_report = runtime
@@ -135,7 +147,7 @@ fn idle_transport_link_and_command_receiver_stay_within_csw_and_cpu_budget() {
         wake_start.elapsed()
     );
 
-    let cmd_start = Instant::now();
+    let cmd_start = mi_test_support::Latency::start();
     let payload = serde_json::to_vec(&ActivationPayload::new(receiver.generation(), 7)).unwrap();
     UnixDatagram::unbound()
         .unwrap()
@@ -154,7 +166,7 @@ fn idle_transport_link_and_command_receiver_stay_within_csw_and_cpu_budget() {
     );
 
     // Clean teardown must complete promptly without waiting on long runloop timeouts.
-    let close_start = Instant::now();
+    let close_start = mi_test_support::Latency::start();
     harness.close();
     transport.stop_discovery();
     drop(receiver);

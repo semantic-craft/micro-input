@@ -11,7 +11,7 @@ use mi_macos::{
     ScreenRect, StatusIconPrimitive, StatusItemIconSpec, MAX_PRESET_FILE_BYTES,
 };
 use mi_model::navigation_history::NavigationPlace;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tempfile::tempdir;
 
 fn open_test_store() -> (tempfile::TempDir, WorkbenchStore) {
@@ -26,7 +26,7 @@ fn open_test_store() -> (tempfile::TempDir, WorkbenchStore) {
 #[test]
 fn radial_8_way_selection_and_four_app_prompt_preview() {
     let (_dir, mut store) = open_test_store();
-    let now = Instant::now();
+    let now = mi_test_support::epoch();
     let screen = ScreenGeometry::single(ScreenRect::new(0.0, 0.0, 1440.0, 900.0));
     store.update_screen_context(screen, ScreenPoint::new(100.0, 120.0), false, now);
 
@@ -253,7 +253,7 @@ fn radial_8_way_selection_and_four_app_prompt_preview() {
 #[test]
 fn radial_center_cancel_zero_side_effects_and_enc_clk_confirm_capture() {
     let (_dir, mut store) = open_test_store();
-    let now = Instant::now();
+    let now = mi_test_support::epoch();
     let antigravity_id = store
         .find_canonical_profile_id(CanonicalAgent::Antigravity)
         .expect("Antigravity profile exists");
@@ -424,7 +424,7 @@ fn radial_center_cancel_zero_side_effects_and_enc_clk_confirm_capture() {
 #[test]
 fn passive_hud_suppressed_when_main_workbench_active_and_cheat_sheet_refreshes_in_place() {
     let (_dir, mut store) = open_test_store();
-    let now = Instant::now();
+    let now = mi_test_support::epoch();
     let screen = ScreenGeometry::single(ScreenRect::new(0.0, 0.0, 1440.0, 900.0));
     let cursor = ScreenPoint::new(720.0, 450.0);
 
@@ -532,7 +532,7 @@ fn passive_hud_suppressed_when_main_workbench_active_and_cheat_sheet_refreshes_i
 #[test]
 fn status_menu_quick_switch_2x2_favorites_swap_and_icon_and_preset_bounds() {
     let (_dir, mut store) = open_test_store();
-    let now = Instant::now();
+    let now = mi_test_support::epoch();
     store.update_screen_context(
         ScreenGeometry::single(ScreenRect::new(0.0, 0.0, 1440.0, 900.0)),
         ScreenPoint::new(720.0, 450.0),
@@ -894,7 +894,7 @@ fn popover_cheat_sheet_preview_tracks_active_profile_merges_wide_key_and_isolate
 fn overlay_hide_cheat_sheet_only_closes_active_cheat_sheet_without_clobbering_toast_or_suppression()
 {
     let (_dir, mut store) = open_test_store();
-    let now = Instant::now();
+    let now = mi_test_support::epoch();
     let screen = ScreenGeometry::single(ScreenRect::new(0.0, 0.0, 1440.0, 900.0));
     let cursor = ScreenPoint::new(500.0, 400.0);
 

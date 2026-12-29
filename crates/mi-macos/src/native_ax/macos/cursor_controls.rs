@@ -40,6 +40,54 @@ struct CursorComposer {
 }
 
 impl CursorComposer {
+    fn stop_transcription(&self) -> Result<(), String> {
+        let window = &self.window;
+        if unsafe { libc::kill(window.pid, 0) } == -1
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        {
+            return Ok(());
+        }
+        if crate::platform::find_pid_for_bundle_id(CURSOR_BUNDLE_ID) != Some(window.pid) {
+            return Err("unconfirmed:cursor_dictation_process_identity".into());
+        }
+        let idle = |snapshot: &CursorWindow| {
+            !snapshot.is_transcribing() && self.control(snapshot, is_start_voice).is_ok()
+        };
+        let ready = |snapshot: &CursorWindow| {
+            idle(snapshot) || self.control(snapshot, is_dictation_stop).is_ok()
+        };
+        let current = match CursorWindow::read(window.clone()) {
+            Ok(current) => current,
+            Err(error) => {
+                let windows = window
+                    .application
+                    .attr("AXWindows")
+                    .and_then(|value| value.map(|value| value.array()).transpose());
+                if windows.is_ok_and(|windows| {
+                    windows.is_some_and(|windows| {
+                        windows.iter().all(|other| !same(other, &window.element))
+                    })
+                }) {
+                    return Ok(());
+                }
+                return Err(unconfirmed(error));
+            }
+        };
+        let current = if ready(&current) {
+            current
+        } else {
+            current.wait_for("cursor_dictation_release_readback", ready)?
+        };
+        if !idle(&current) {
+            let stop = self
+                .control(&current, is_dictation_stop)
+                .map_err(unconfirmed)?;
+            current.press(stop, &|| true).map_err(unconfirmed)?;
+            current.wait_for("cursor_transcription_readback", idle)?;
+        }
+        Ok(())
+    }
+
     fn capture(current: &CursorWindow, input: &Owned) -> Result<Self, String> {
         let selected = current.selected_tab()?;
         Ok(Self {
@@ -1042,7 +1090,7 @@ fn key_event(key: u16, modifiers: &[String], down: bool) -> Result<Owned, String
     unsafe {
         CGEventSetFlags(
             event.0.cast_mut(),
-            crate::executor::modifiers_to_cg_flags(modifiers),
+            crate::platform::modifiers_to_cg_flags(modifiers),
         )
     };
     Ok(event)
@@ -1130,52 +1178,7 @@ impl CursorControls {
         let Some(lease) = self.dictation.as_ref() else {
             return Ok(());
         };
-        let window = &lease.window;
-        if unsafe { libc::kill(window.pid, 0) } == -1
-            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-        {
-            self.pending_submission = self.dictation.take();
-            return Ok(());
-        }
-        if crate::executor::find_pid_for_bundle_id(CURSOR_BUNDLE_ID) != Some(window.pid) {
-            return Err("unconfirmed:cursor_dictation_process_identity".into());
-        }
-        let idle = |snapshot: &CursorWindow| {
-            !snapshot.is_transcribing() && lease.control(snapshot, is_start_voice).is_ok()
-        };
-        let ready = |snapshot: &CursorWindow| {
-            idle(snapshot) || lease.control(snapshot, is_dictation_stop).is_ok()
-        };
-        let current = match CursorWindow::read(window.clone()) {
-            Ok(current) => current,
-            Err(error) => {
-                let windows = window
-                    .application
-                    .attr("AXWindows")
-                    .and_then(|value| value.map(|value| value.array()).transpose());
-                if windows.is_ok_and(|windows| {
-                    windows.is_some_and(|windows| {
-                        windows.iter().all(|other| !same(other, &window.element))
-                    })
-                }) {
-                    self.pending_submission = self.dictation.take();
-                    return Ok(());
-                }
-                return Err(unconfirmed(error));
-            }
-        };
-        let current = if ready(&current) {
-            current
-        } else {
-            current.wait_for("cursor_dictation_release_readback", ready)?
-        };
-        if !idle(&current) {
-            let stop = lease
-                .control(&current, is_dictation_stop)
-                .map_err(unconfirmed)?;
-            current.press(stop, &|| true).map_err(unconfirmed)?;
-            current.wait_for("cursor_transcription_readback", idle)?;
-        }
+        lease.stop_transcription()?;
         self.pending_submission = self.dictation.take();
         Ok(())
     }

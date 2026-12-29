@@ -970,7 +970,7 @@ fn host_mouse_commands_preserve_host_adapter_and_execute_cleanly_in_physical_dis
             action_eligible: true,
         };
         let receipt = store
-            .consume_physical_input_event(event, std::time::Instant::now())
+            .consume_physical_input_event(event, mi_test_support::epoch())
             .expect("host mouse speed cycle must emit receipt");
         assert_eq!(receipt.target, "host", "{target_agent:?}");
         assert_eq!(receipt.outcome, "executed", "{target_agent:?}");
@@ -982,7 +982,7 @@ fn host_mouse_commands_preserve_host_adapter_and_execute_cleanly_in_physical_dis
 fn encoder_hold_model_picker_effort_presets_and_inspector_roundtrip() {
     use mi_core::{InspectorAction, JoystickControlMode};
     use mi_session::{InputEvent, InputEventKind};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     let temp = TempDir::new().unwrap();
     let mut store = WorkbenchStore::open_isolated(temp.path()).unwrap();
@@ -1045,7 +1045,7 @@ fn encoder_hold_model_picker_effort_presets_and_inspector_roundtrip() {
         action_eligible: true,
     };
 
-    let t0 = Instant::now();
+    let t0 = mi_test_support::epoch();
     let first_open = store
         .consume_physical_input_event(mk_ev(1, "AG14", InputEventKind::Pressed), t0)
         .expect("idle turn opens native model picker");
@@ -1115,14 +1115,11 @@ fn encoder_hold_model_picker_effort_presets_and_inspector_roundtrip() {
     store.system_will_sleep();
     assert!(store.encoder_model_picker.active_session().is_none());
     store.system_did_wake();
-    for _ in 0..50 {
+    let wake = mi_test_support::Wake::register(|hook| store.set_wake_callback(Some(hook)));
+    wake.until(Duration::from_secs(3), || {
         store.poll_at(t0 + Duration::from_millis(1400));
-        if store.projection().v070_hardware.host_sleep_status == "awake" {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-
+        store.projection().v070_hardware.host_sleep_status == "awake"
+    });
     assert!(store
         .consume_physical_input_event(
             mk_ev(13, "ENC_CLK", InputEventKind::Pressed),

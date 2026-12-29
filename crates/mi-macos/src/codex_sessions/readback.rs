@@ -204,23 +204,24 @@ pub fn read_codex_thread_fingerprint(
         return Err("blocked:empty_codex_host_id".into());
     }
     let dbs = CodexDbs::open(codex_home)?;
-    read_codex_thread_fingerprint_with_dbs(&dbs, thread_id, host_id)
+    dbs.thread_fingerprint(thread_id, host_id)
 }
 
-fn read_codex_thread_fingerprint_with_dbs(
-    dbs: &CodexDbs,
-    thread_id: &str,
-    host_id: &str,
-) -> Result<CodexThreadFingerprint, String> {
-    if !is_valid_uuid(thread_id) {
-        return Err(format!("blocked:invalid_codex_thread_id:{thread_id}"));
-    }
-    if host_id.trim().is_empty() {
-        return Err("blocked:empty_codex_host_id".into());
-    }
+impl CodexDbs {
+    fn thread_fingerprint(
+        &self,
+        thread_id: &str,
+        host_id: &str,
+    ) -> Result<CodexThreadFingerprint, String> {
+        if !is_valid_uuid(thread_id) {
+            return Err(format!("blocked:invalid_codex_thread_id:{thread_id}"));
+        }
+        if host_id.trim().is_empty() {
+            return Err("blocked:empty_codex_host_id".into());
+        }
 
-    let mut target_stmt = dbs.core.codex.prepare(
-        "SELECT c.display_title, COALESCE(c.cwd, '') \
+        let mut target_stmt = self.core.codex.prepare(
+            "SELECT c.display_title, COALESCE(c.cwd, '') \
          FROM local_thread_catalog c \
          LEFT JOIN local_thread_catalog_hosts h ON c.host_id = h.host_id \
          WHERE c.thread_id = ?1 \
@@ -229,30 +230,30 @@ fn read_codex_thread_fingerprint_with_dbs(
            AND COALESCE(h.host_kind, '') != 'chatgpt' \
            AND COALESCE(c.source_kind, '') != 'chatgpt' \
          LIMIT 1",
-    )?;
-    target_stmt.bind_text(1, thread_id)?;
-    target_stmt.bind_text(2, host_id)?;
-    if !target_stmt.step()? {
-        return Err(format!(
-            "blocked:codex_thread_missing:{host_id}:{thread_id}"
-        ));
-    }
-    if dbs.is_thread_archived(thread_id)? {
-        return Err(format!(
-            "blocked:codex_thread_archived:{host_id}:{thread_id}"
-        ));
-    }
-    let display_title = target_stmt.col_text(0)?;
-    let cwd = target_stmt.col_text(1)?;
-    let project_name = (!cwd.trim().is_empty())
-        .then(|| Path::new(&cwd).file_name().and_then(|s| s.to_str()))
-        .flatten()
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
+        )?;
+        target_stmt.bind_text(1, thread_id)?;
+        target_stmt.bind_text(2, host_id)?;
+        if !target_stmt.step()? {
+            return Err(format!(
+                "blocked:codex_thread_missing:{host_id}:{thread_id}"
+            ));
+        }
+        if self.is_thread_archived(thread_id)? {
+            return Err(format!(
+                "blocked:codex_thread_archived:{host_id}:{thread_id}"
+            ));
+        }
+        let display_title = target_stmt.col_text(0)?;
+        let cwd = target_stmt.col_text(1)?;
+        let project_name = (!cwd.trim().is_empty())
+            .then(|| Path::new(&cwd).file_name().and_then(|s| s.to_str()))
+            .flatten()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
 
-    let target_index = dbs.thread_snippets(thread_id, 256)?;
-    let mut sibling_stmt = dbs.core.codex.prepare(
-        "SELECT c.thread_id \
+        let target_index = self.thread_snippets(thread_id, 256)?;
+        let mut sibling_stmt = self.core.codex.prepare(
+            "SELECT c.thread_id \
          FROM local_thread_catalog c \
          LEFT JOIN local_thread_catalog_hosts h ON c.host_id = h.host_id \
          WHERE c.display_title = ?1 \
@@ -261,68 +262,68 @@ fn read_codex_thread_fingerprint_with_dbs(
            AND COALESCE(c.source_kind, '') != 'chatgpt' \
            AND NOT (c.thread_id = ?2 AND c.host_id = ?3) \
          ORDER BY COALESCE(c.source_updated_at, c.source_recency_at, 0) DESC LIMIT 24",
-    )?;
-    sibling_stmt.bind_text(1, &display_title)?;
-    sibling_stmt.bind_text(2, thread_id)?;
-    sibling_stmt.bind_text(3, host_id)?;
+        )?;
+        sibling_stmt.bind_text(1, &display_title)?;
+        sibling_stmt.bind_text(2, thread_id)?;
+        sibling_stmt.bind_text(3, host_id)?;
 
-    let mut sibling_candidates = Vec::new();
-    let mut sibling_corpus = String::new();
-    let max_sibling_corpus_bytes = MAX_THREAD_CORPUS_BYTES * 4;
-    while sibling_stmt.step()? {
-        let sib_id = sibling_stmt.col_text(0)?;
-        if !is_valid_uuid(&sib_id) || dbs.is_thread_archived(&sib_id)? {
-            continue;
+        let mut sibling_candidates = Vec::new();
+        let mut sibling_corpus = String::new();
+        let max_sibling_corpus_bytes = MAX_THREAD_CORPUS_BYTES * 4;
+        while sibling_stmt.step()? {
+            let sib_id = sibling_stmt.col_text(0)?;
+            if !is_valid_uuid(&sib_id) || self.is_thread_archived(&sib_id)? {
+                continue;
+            }
+            let sib_index = self.thread_snippets(&sib_id, 256)?;
+            sibling_candidates.extend(sib_index.snippets);
+            if sibling_corpus.len() < max_sibling_corpus_bytes && !sib_index.corpus.is_empty() {
+                let _ = push_bounded_corpus(
+                    &mut sibling_corpus,
+                    &sib_index.corpus,
+                    max_sibling_corpus_bytes,
+                );
+            }
         }
-        let sib_index = dbs.thread_snippets(&sib_id, 256)?;
-        sibling_candidates.extend(sib_index.snippets);
-        if sibling_corpus.len() < max_sibling_corpus_bytes && !sib_index.corpus.is_empty() {
-            let _ = push_bounded_corpus(
-                &mut sibling_corpus,
-                &sib_index.corpus,
-                max_sibling_corpus_bytes,
-            );
-        }
+
+        let target_set: BTreeSet<&str> = target_index.snippets.iter().map(String::as_str).collect();
+        let sibling_set: BTreeSet<&str> = sibling_candidates.iter().map(String::as_str).collect();
+
+        let (long_unique, short_unique): (Vec<String>, Vec<String>) = target_index
+            .snippets
+            .iter()
+            .filter(|s| {
+                !snippet_overlaps_peer(s.as_str(), &sibling_set, &sibling_corpus)
+                    && s.chars().count() >= 2
+            })
+            .cloned()
+            .partition(|s| s.chars().count() >= MIN_SUBSTRING_SNIPPET_CHARS);
+        let target_snippets: Vec<String> = long_unique
+            .into_iter()
+            .chain(short_unique)
+            .take(MAX_SNIPPETS)
+            .collect();
+
+        let mut seen_siblings = BTreeSet::new();
+        let conflicting_sibling_snippets: Vec<String> = sibling_candidates
+            .into_iter()
+            .filter(|snippet| {
+                !snippet_overlaps_peer(snippet.as_str(), &target_set, &target_index.corpus)
+                    && snippet.chars().count() >= 2
+                    && seen_siblings.insert(snippet.clone())
+            })
+            .collect();
+
+        Ok(CodexThreadFingerprint {
+            thread_id: thread_id.to_owned(),
+            host_id: host_id.to_owned(),
+            display_title,
+            project_name,
+            target_snippets,
+            conflicting_sibling_snippets,
+        })
     }
-
-    let target_set: BTreeSet<&str> = target_index.snippets.iter().map(String::as_str).collect();
-    let sibling_set: BTreeSet<&str> = sibling_candidates.iter().map(String::as_str).collect();
-
-    let (long_unique, short_unique): (Vec<String>, Vec<String>) = target_index
-        .snippets
-        .iter()
-        .filter(|s| {
-            !snippet_overlaps_peer(s.as_str(), &sibling_set, &sibling_corpus)
-                && s.chars().count() >= 2
-        })
-        .cloned()
-        .partition(|s| s.chars().count() >= MIN_SUBSTRING_SNIPPET_CHARS);
-    let target_snippets: Vec<String> = long_unique
-        .into_iter()
-        .chain(short_unique)
-        .take(MAX_SNIPPETS)
-        .collect();
-
-    let mut seen_siblings = BTreeSet::new();
-    let conflicting_sibling_snippets: Vec<String> = sibling_candidates
-        .into_iter()
-        .filter(|snippet| {
-            !snippet_overlaps_peer(snippet.as_str(), &target_set, &target_index.corpus)
-                && snippet.chars().count() >= 2
-                && seen_siblings.insert(snippet.clone())
-        })
-        .collect();
-
-    Ok(CodexThreadFingerprint {
-        thread_id: thread_id.to_owned(),
-        host_id: host_id.to_owned(),
-        display_title,
-        project_name,
-        target_snippets,
-        conflicting_sibling_snippets,
-    })
 }
-
 fn percent_encode_query_value(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for byte in raw.as_bytes() {
@@ -641,7 +642,7 @@ pub fn resolve_active_codex_thread_deeplink(
     }
 
     let core = CodexCoreDbs::open(codex_home)?;
-    let (child_thread_ids, _) = core.state.load_parent_hierarchy()?;
+    let (child_thread_ids, _) = super::load_parent_hierarchy(&core.state)?;
 
     let mut target_titles: Vec<&str> = Vec::new();
     if use_sidebar_title {
@@ -710,7 +711,7 @@ pub fn resolve_active_codex_thread_deeplink(
     let dbs = CodexDbs::from_core(codex_home, core)?;
     let mut verified: Vec<(String, String)> = Vec::new();
     for (_, thread_id, host_id) in ranked_candidates {
-        let Ok(fp) = read_codex_thread_fingerprint_with_dbs(&dbs, &thread_id, &host_id) else {
+        let Ok(fp) = dbs.thread_fingerprint(&thread_id, &host_id) else {
             continue;
         };
         if verify_codex_window_readback_inner(&fp, snap, use_sidebar_title).is_ok() {

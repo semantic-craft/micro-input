@@ -1,27 +1,39 @@
-pub mod agent_gateway;
-pub mod agent_inbox_bus;
-pub mod canvas;
-pub mod editors;
-pub mod encoder_model_picker;
-pub mod firmware_catalog;
-pub mod firmware_update;
-pub mod header;
-pub mod i18n;
-pub mod inspector;
-pub mod karabiner;
 pub mod lighting_arbiter;
-pub mod overlay;
+pub mod v070_session_sa_rgb;
+mod presentation {
+    pub mod canvas;
+    pub mod editors;
+    pub mod header;
+    pub mod i18n;
+    pub mod inspector;
+    pub mod overlay;
+    pub mod radial;
+    pub mod session_strip;
+    pub mod sidebar;
+    pub mod status_menu;
+}
+pub use presentation::{
+    canvas, editors, header, i18n, inspector, overlay, radial, session_strip, sidebar, status_menu,
+};
+mod hardware {
+    pub mod firmware_catalog;
+    pub mod firmware_update;
+    pub mod karabiner;
+
+    pub mod v070_hardware;
+}
+pub use hardware::{firmware_catalog, firmware_update, karabiner, v070_hardware};
+mod fingerprint;
+mod runtime;
+mod runtime_inbox;
+pub use store::agent_gateway;
+pub mod agent_inbox_bus;
+pub mod encoder_model_picker;
 pub mod perf_telemetry;
 #[cfg(feature = "qa-runner")]
 pub mod qa_runner;
-pub mod radial;
-pub mod session_strip;
-pub mod sidebar;
 pub mod six_layer_runtime;
-pub mod status_menu;
 pub mod store;
-pub mod v070_hardware;
-pub mod v070_session_sa_rgb;
 
 pub use agent_inbox_bus::{
     agent_badge, canonical_agent_slug, parse_canonical_agent_slug, AgentInboxBus,

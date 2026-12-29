@@ -25,7 +25,7 @@ fn setup(
         r,
     )
 }
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn queue_interval_notifications_and_id_matching() {
     let (s, l, mut rx) = setup(500);
     let mut notices = s.notifications();
@@ -55,7 +55,7 @@ async fn queue_interval_notifications_and_id_matching() {
     let w = l.writes.lock().unwrap();
     assert!(w[1].0.duration_since(w[0].0) >= Duration::from_millis(49));
 }
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn malformed_timeout_disconnect_and_new_connection() {
     let (s, l, mut rx) = setup(25);
     let a = s.clone();
@@ -67,14 +67,15 @@ async fn malformed_timeout_disconnect_and_new_connection() {
         s.request(Method::FsList, json!({"checksum":true})).await,
         Err(SessionError::Protocol(_))
     ));
-    let (s, l, _rx) = setup(25);
+    let (s, l, mut requests) = setup(25);
     assert!(matches!(
         s.request(Method::FsList, json!({"checksum":true})).await,
         Err(SessionError::Timeout)
     ));
     let a = s.clone();
     let f = tokio::spawn(async move { a.request(Method::FsList, json!({"checksum":true})).await });
-    tokio::time::sleep(Duration::from_millis(5)).await;
+    recv_request(&mut requests).await.unwrap();
+    recv_request(&mut requests).await.unwrap();
     let a = s.clone();
     let queued = tokio::spawn(async move { a.read_identity().await });
     s.disconnect();
@@ -92,7 +93,7 @@ async fn malformed_timeout_disconnect_and_new_connection() {
         &l.inject,
         json!({"result":null,"id":req["id"],"old":true}).to_string(),
     );
-    tokio::time::sleep(Duration::from_millis(10)).await;
+    tokio::time::advance(Duration::from_millis(10)).await;
     assert!(!f.is_finished());
     send_frames(
         &new_link.inject,
@@ -276,7 +277,7 @@ async fn exhausted_request_ids_end_the_session_and_require_reconnect() {
     server.abort();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn exhausted_request_preserves_reader_join_for_lifecycle_shutdown() {
     struct DelayedReaderClose {
         link: Arc<MockLink>,
@@ -1402,7 +1403,7 @@ fn rpc_traffic_classification_separates_readonly_config_chunks_and_control_write
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn control_write_exhaustion_returns_device_rate_limited_without_disconnecting_or_blocking_reads(
 ) {
     struct ExclusiveNativeLink(Arc<MockLink>);
@@ -1474,7 +1475,7 @@ async fn control_write_exhaustion_returns_device_rate_limited_without_disconnect
 
     session.read_identity_info().await.unwrap();
     assert_eq!(
-        budget.snapshot(Instant::now()).used_in_window,
+        budget.snapshot(DeviceSession::budget_now()).used_in_window,
         0,
         "read-only device.status must not consume write budget"
     );
@@ -1487,7 +1488,10 @@ async fn control_write_exhaustion_returns_device_rate_limited_without_disconnect
         )])
         .await
         .unwrap();
-    assert_eq!(budget.snapshot(Instant::now()).used_in_window, 2);
+    assert_eq!(
+        budget.snapshot(DeviceSession::budget_now()).used_in_window,
+        2
+    );
 
     let third = session.set_sa_rgb(&update).await;
     assert!(
@@ -1510,13 +1514,16 @@ async fn control_write_exhaustion_returns_device_rate_limited_without_disconnect
         status.is_ok(),
         "read-only RPC must succeed immediately even when write budget is exhausted"
     );
-    assert_eq!(budget.snapshot(Instant::now()).used_in_window, 2);
+    assert_eq!(
+        budget.snapshot(DeviceSession::budget_now()).used_in_window,
+        2
+    );
 
     responder.abort();
     session.shutdown().await;
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn ble_spacing_wait_does_not_block_reads_and_urgent_clear_bypasses_soft_spacing() {
     struct ExclusiveNativeLink(Arc<MockLink>);
     #[async_trait::async_trait]
@@ -1589,34 +1596,37 @@ async fn ble_spacing_wait_does_not_block_reads_and_urgent_clear_bypasses_soft_sp
     let update = mi_proto::v070_capabilities::SaRgbUpdate::reset(vec![7057]);
     session.set_sa_rgb(&update).await.unwrap();
 
-    let urgent_start = Instant::now();
+    let urgent_start = DeviceSession::budget_now();
     session
         .set_sa_rgb_with_priority(&update, mi_transport::budget::WritePriority::UrgentClear)
         .await
         .unwrap();
     assert!(
-        urgent_start.elapsed() < Duration::from_millis(120),
+        DeviceSession::budget_now() - urgent_start < Duration::from_millis(120),
         "UrgentClear must bypass soft 250ms BLE spacing"
     );
 
-    let slow_session = Arc::clone(&session);
-    let slow_update = update.clone();
-    let slow_write = tokio::spawn(async move { slow_session.set_sa_rgb(&slow_update).await });
-    tokio::time::sleep(Duration::from_millis(20)).await;
-
-    let read_start = Instant::now();
+    let slow_write = session.set_sa_rgb(&update);
+    tokio::pin!(slow_write);
+    // Poll the real write until it parks on spacing, then keep it alive during the read.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), &mut slow_write)
+            .await
+            .is_err()
+    );
+    let read_start = DeviceSession::budget_now();
     session.read_identity_info().await.unwrap();
     assert!(
-        read_start.elapsed() < Duration::from_millis(100),
+        DeviceSession::budget_now() - read_start < Duration::from_millis(100),
         "read-only query must not be head-of-line blocked by a write sleeping on BLE spacing"
     );
-
-    slow_write.await.unwrap().unwrap();
+    slow_write.await.unwrap();
+    assert!(DeviceSession::budget_now() - urgent_start >= Duration::from_millis(250));
     responder.abort();
     session.shutdown().await;
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn multi_chunk_config_write_is_not_charged_per_chunk() {
     struct ExclusiveNativeLink(Arc<MockLink>);
     #[async_trait::async_trait]
@@ -1699,7 +1709,7 @@ async fn multi_chunk_config_write_is_not_charged_per_chunk() {
         session.exchange_tx_commit(&mut q, tx).await.unwrap();
     }
     assert_eq!(
-        budget.snapshot(Instant::now()).used_in_window,
+        budget.snapshot(DeviceSession::budget_now()).used_in_window,
         1,
         "multi-chunk txbegin + 4x fs.writebin + txcommit must only charge 1 logical write"
     );

@@ -741,6 +741,7 @@ dependencies = [
  "mi-model",
  "mi-proto",
  "mi-session",
+ "mi-test-support",
  "mi-transport",
  "serde",
  "serde_json",
@@ -765,6 +766,7 @@ name = "mi-ipc"
 version = "0.15.4"
 dependencies = [
  "libc",
+ "mi-test-support",
  "serde",
  "serde_json",
  "tempfile",
@@ -780,6 +782,7 @@ dependencies = [
  "mi-model",
  "mi-proto",
  "mi-session",
+ "mi-test-support",
  "mi-transport",
  "serde",
  "serde_json",
@@ -821,6 +824,7 @@ dependencies = [
  "espflash",
  "mi-model",
  "mi-proto",
+ "mi-test-support",
  "mi-transport",
  "serde",
  "serde_json",
@@ -833,12 +837,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "mi-test-support"
+version = "0.15.4"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "mi-transport"
 version = "0.15.4"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
  "cc",
+ "mi-test-support",
  "serde",
  "serde_json",
  "sha1",

@@ -415,14 +415,9 @@ impl MacTransport {
     pub fn has_vendor_lease(&self) -> bool {
         #[cfg(target_os = "macos")]
         {
-            self.vendor_lease.as_ref().is_some_and(|lease| {
-                lease
-                    .lock()
-                    .unwrap()
-                    .owner
-                    .as_ref()
-                    .is_some_and(|(_, owner)| owner.has_device())
-            })
+            self.vendor_lease
+                .as_ref()
+                .is_some_and(|lease| lease.lock().unwrap().is_open())
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -474,7 +469,7 @@ impl MacTransport {
                                     let result = {
                                         let mut lease = lease.lock().unwrap();
                                         enumerate_mac().and_then(|devices| {
-                                            let path = retained_or_unique_vendor(&lease, &devices);
+                                            let path = lease.retained_or_unique_vendor(&devices);
                                             lease.stage(path, open_vendor)
                                         })
                                     };
@@ -564,19 +559,24 @@ fn unique_vendor(devices: &[HidCandidate]) -> Option<&HidCandidate> {
 }
 
 #[cfg(target_os = "macos")]
-fn retained_or_unique_vendor<'a>(
-    lease: &VendorLease,
-    devices: &'a [HidCandidate],
-) -> Option<&'a str> {
-    if let Some((held_id, _)) = &lease.owner {
-        if let Some(retained) = devices
-            .iter()
-            .find(|d| d.path == *held_id && is_exclusive_vendor_candidate(d))
-        {
-            return Some(retained.path.as_str());
+impl VendorLease {
+    fn retained_or_unique_vendor<'a>(&self, devices: &'a [HidCandidate]) -> Option<&'a str> {
+        if let Some((held_id, _)) = &self.owner {
+            if let Some(retained) = devices
+                .iter()
+                .find(|d| d.path == *held_id && is_exclusive_vendor_candidate(d))
+            {
+                return Some(retained.path.as_str());
+            }
         }
+        unique_vendor(devices).map(|d| d.path.as_str())
     }
-    unique_vendor(devices).map(|d| d.path.as_str())
+
+    fn is_open(&self) -> bool {
+        self.owner
+            .as_ref()
+            .is_some_and(|(_, owner)| owner.has_device())
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -680,7 +680,7 @@ impl HidTransport for MacTransport {
                 .find(|d| d.path == id && is_exclusive_vendor_candidate(d))
                 .map(|d| d.path.as_str());
             if requested != Some(id) {
-                let retained = retained_or_unique_vendor(&lease, &devices);
+                let retained = lease.retained_or_unique_vendor(&devices);
                 lease.retain_stage(retained);
                 return Err(TransportError::ExclusiveVendorInterfaceRequired);
             }
@@ -771,6 +771,34 @@ pub(crate) struct MacReportQueue {
 
 #[cfg(target_os = "macos")]
 impl MacReportQueue {
+    async fn read_until_closed(
+        &self,
+        closed: &AtomicBool,
+        close_notify: &tokio::sync::Notify,
+    ) -> Result<Vec<u8>, TransportError> {
+        loop {
+            let report_notified = self.notify.notified();
+            let close_notified = close_notify.notified();
+            tokio::pin!(report_notified);
+            tokio::pin!(close_notified);
+            report_notified.as_mut().enable();
+            close_notified.as_mut().enable();
+
+            if closed.load(Ordering::Acquire) {
+                return Err(TransportError::Disconnected);
+            }
+            if let Some(report) = self.try_pop()? {
+                return Ok(report);
+            }
+            tokio::select! {
+                _ = close_notified => {
+                    return Err(TransportError::Disconnected);
+                }
+                _ = report_notified => {}
+            }
+        }
+    }
+
     fn new() -> Self {
         Self {
             state: Mutex::new(ReportQueueState::default()),
@@ -1058,6 +1086,11 @@ struct MacLink {
 
 #[cfg(target_os = "macos")]
 impl MacLink {
+    fn disconnect_device(&self) {
+        self.close();
+        self.owner.release();
+    }
+
     fn new(owner: Arc<MacDeviceOwner>) -> Self {
         Self {
             owner,
@@ -1109,27 +1142,10 @@ impl HidLink for MacLink {
         .map_err(|e| TransportError::Unavailable(e.to_string()))?
     }
     async fn read(&self) -> Result<Vec<u8>, TransportError> {
-        loop {
-            let report_notified = self.owner.queue.notify.notified();
-            let close_notified = self.close_notify.notified();
-            tokio::pin!(report_notified);
-            tokio::pin!(close_notified);
-            report_notified.as_mut().enable();
-            close_notified.as_mut().enable();
-
-            if self.closed.load(Ordering::Acquire) {
-                return Err(TransportError::Disconnected);
-            }
-            if let Some(report) = self.owner.queue.try_pop()? {
-                return Ok(report);
-            }
-            tokio::select! {
-                _ = close_notified => {
-                    return Err(TransportError::Disconnected);
-                }
-                _ = report_notified => {}
-            }
-        }
+        self.owner
+            .queue
+            .read_until_closed(&self.closed, &self.close_notify)
+            .await
     }
     fn close(&self) {
         self.closed.store(true, Ordering::Release);
@@ -1180,8 +1196,7 @@ impl EventDrivenMacLinkHarness {
     }
 
     pub fn close(&self) {
-        self.link.close();
-        self.link.owner.release();
+        self.link.disconnect_device();
     }
 }
 
@@ -1225,7 +1240,7 @@ impl HidLink for MockLink {
         self.writes
             .lock()
             .unwrap()
-            .push((std::time::Instant::now(), r.to_vec()));
+            .push((tokio::time::Instant::now().into_std(), r.to_vec()));
         self.outgoing
             .send(r.to_vec())
             .map_err(|_| TransportError::Disconnected)
@@ -1283,1042 +1298,9 @@ impl HidTransport for MockTransport {
         Ok(self.link.clone())
     }
 }
+#[cfg(feature = "synthetic-backend")]
+mod synthetic;
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn hid_open_owner_survives_short_lived_callers_and_failed_opens() {
-        let owner = Arc::new(
-            HidOpenOwner::start(|path, exclusive| {
-                if path.to_bytes() == b"reject" {
-                    return Err(TransportError::Unavailable("open rejected".into()));
-                }
-                Ok((std::thread::current().id(), path.to_owned(), exclusive))
-            })
-            .unwrap(),
-        );
-        let mut worker = None;
-        for (path, exclusive) in [("restore", true), ("reject", false), ("apply", true)] {
-            let owner = owner.clone();
-            let (caller, opened) = std::thread::spawn(move || {
-                (
-                    std::thread::current().id(),
-                    owner.open(std::ffi::CString::new(path).unwrap(), exclusive),
-                )
-            })
-            .join()
-            .unwrap();
-            if path == "reject" {
-                assert!(
-                    matches!(opened, Err(TransportError::Unavailable(reason)) if reason == "open rejected")
-                );
-                continue;
-            }
-            let (actual_worker, actual_path, actual_exclusive) = opened.unwrap();
-            assert_ne!(actual_worker, caller);
-            assert_eq!(*worker.get_or_insert(actual_worker), actual_worker);
-            assert_eq!(actual_path.to_bytes(), path.as_bytes());
-            assert_eq!(actual_exclusive, exclusive);
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn abandoned_hid_open_reply_releases_handle_and_keeps_owner_available() {
-        struct Opened(std::sync::mpsc::Sender<()>);
-        impl Drop for Opened {
-            fn drop(&mut self) {
-                let _ = self.0.send(());
-            }
-        }
-        let (closed, observed) = std::sync::mpsc::channel();
-        let owner = HidOpenOwner::start(move |_, _| Ok(Opened(closed.clone()))).unwrap();
-        let (reply, result) = std::sync::mpsc::sync_channel(1);
-        drop(result);
-        owner
-            .requests
-            .send(HidOpenRequest {
-                path: std::ffi::CString::new("abandoned").unwrap(),
-                exclusive: true,
-                reply,
-            })
-            .unwrap();
-        observed
-            .recv_timeout(std::time::Duration::from_secs(1))
-            .unwrap();
-        drop(
-            owner
-                .open(std::ffi::CString::new("next").unwrap(), true)
-                .unwrap(),
-        );
-        observed
-            .recv_timeout(std::time::Duration::from_secs(1))
-            .unwrap();
-    }
-
-    #[cfg(target_os = "macos")]
-    struct QueuedHidDevice {
-        queue: Arc<MacReportQueue>,
-        writes: Mutex<Vec<Vec<u8>>>,
-        drops: std::sync::atomic::AtomicUsize,
-    }
-
-    #[cfg(target_os = "macos")]
-    impl Default for QueuedHidDevice {
-        fn default() -> Self {
-            Self {
-                queue: Arc::new(MacReportQueue::new()),
-                writes: Mutex::new(Vec::new()),
-                drops: std::sync::atomic::AtomicUsize::new(0),
-            }
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    impl QueuedHidDevice {
-        fn push_report(&self, report: Vec<u8>) {
-            self.queue.push(report);
-        }
-
-        fn is_queue_empty(&self) -> bool {
-            self.queue.state.lock().unwrap().reports.is_empty()
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    struct TestHidDevice(Arc<QueuedHidDevice>);
-
-    #[cfg(target_os = "macos")]
-    impl Drop for TestHidDevice {
-        fn drop(&mut self) {
-            self.0.drops.fetch_add(1, Ordering::AcqRel);
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    impl HidDeviceIo for TestHidDevice {
-        fn write(&self, report: &[u8]) -> Result<usize, TransportError> {
-            self.0.writes.lock().unwrap().push(report.to_vec());
-            Ok(report.len())
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    fn test_vendor_link(_: &str) -> Result<Arc<MacDeviceOwner>, TransportError> {
-        Ok(test_vendor_owner(Arc::new(QueuedHidDevice::default())))
-    }
-
-    #[cfg(target_os = "macos")]
-    fn test_vendor_owner(device: Arc<QueuedHidDevice>) -> Arc<MacDeviceOwner> {
-        let queue = Arc::clone(&device.queue);
-        Arc::new(MacDeviceOwner::from_boxed(
-            Box::new(TestHidDevice(device)),
-            queue,
-            true,
-        ))
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn staged_vendor_is_handed_off_once_without_reopening() {
-        let mut lease = VendorLease::default();
-        let first = test_vendor_link("device-a").unwrap();
-        lease
-            .stage(Some("device-a"), |_| Ok(first.clone()))
-            .unwrap();
-        let handed_off = lease
-            .handoff("device-a", |_| panic!("must reuse the staged link"))
-            .unwrap();
-        assert!(Arc::ptr_eq(&first, &handed_off.owner));
-        lease
-            .stage(Some("device-a"), |_| {
-                panic!("must leave the session link held")
-            })
-            .unwrap();
-        assert!(lease
-            .handoff("device-a", |_| panic!("must not seize a second time"))
-            .is_err());
-        handed_off.close();
-        let replacement = lease
-            .handoff("device-a", |_| panic!("must retain the seized handle"))
-            .unwrap();
-        assert!(Arc::ptr_eq(&first, &replacement.owner));
-        handed_off.close();
-        assert!(!replacement.closed.load(Ordering::Acquire));
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn missing_or_ambiguous_vendor_invalidates_the_staged_link() {
-        let mut lease = VendorLease::default();
-        lease.stage(Some("device-a"), test_vendor_link).unwrap();
-        let old = Arc::downgrade(&lease.owner.as_ref().unwrap().1);
-        lease
-            .stage(None, |_| panic!("must not open an unverified device"))
-            .unwrap();
-        assert!(old.upgrade().is_none());
-        lease.stage(Some("device-b"), test_vendor_link).unwrap();
-        assert!(lease
-            .handoff("device-b", |_| panic!("must use only the new USB instance"))
-            .unwrap()
-            .is_exclusive_vendor());
-    }
-
-    #[cfg(target_os = "macos")]
-    #[tokio::test]
-    async fn vendor_rotation_discards_queued_responses_and_partial_reports_without_releasing_owner()
-    {
-        let device = Arc::new(QueuedHidDevice::default());
-        let owner = test_vendor_owner(device.clone());
-        let mut lease = VendorLease::default();
-        let old = lease.handoff("a", |_| Ok(owner.clone())).unwrap();
-        old.close();
-        device.push_report(b"{\"id\":0,\"result\":\"old\"}\n".to_vec());
-        device.push_report(b"{\"id\":0,\"result\":".to_vec());
-        let next = lease
-            .handoff("a", |_| panic!("must retain USB ownership"))
-            .unwrap();
-        assert!(device.is_queue_empty());
-        assert_eq!(device.drops.load(Ordering::Acquire), 0);
-        assert!(old.write(b"old request").await.is_err());
-        assert!(old.read().await.is_err());
-        old.close();
-        device.push_report(b"new report".to_vec());
-        assert_eq!(next.read().await.unwrap(), b"new report");
-        next.write(b"new request").await.unwrap();
-        assert_eq!(
-            *device.writes.lock().unwrap(),
-            vec![b"new request".to_vec()]
-        );
-        drop(lease);
-        assert_eq!(device.drops.load(Ordering::Acquire), 1);
-        assert!(next.write(b"released").await.is_err());
-    }
-
-    #[cfg(target_os = "macos")]
-    #[tokio::test]
-    async fn removing_a_vendor_generation_cannot_release_its_replacement() {
-        let first = Arc::new(QueuedHidDevice::default());
-        let second = Arc::new(QueuedHidDevice::default());
-        let mut lease = VendorLease::default();
-        let old = lease
-            .handoff("a", |_| Ok(test_vendor_owner(first.clone())))
-            .unwrap();
-        let replacement = lease
-            .handoff("b", |_| Ok(test_vendor_owner(second.clone())))
-            .unwrap();
-        assert_eq!(first.drops.load(Ordering::Acquire), 1);
-        assert_eq!(second.drops.load(Ordering::Acquire), 0);
-        old.close();
-        drop(old);
-        replacement.write(b"new generation").await.unwrap();
-        assert_eq!(second.drops.load(Ordering::Acquire), 0);
-        lease
-            .stage(None, |_| panic!("missing device must not open"))
-            .unwrap();
-        assert_eq!(second.drops.load(Ordering::Acquire), 1);
-        assert!(replacement.read().await.is_err());
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn queued_old_io_cannot_consume_reports_after_logical_close() {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .max_blocking_threads(1)
-            .build()
-            .unwrap();
-        let device = Arc::new(QueuedHidDevice::default());
-        let mut lease = VendorLease::default();
-        let old = lease
-            .handoff("a", |_| Ok(test_vendor_owner(device.clone())))
-            .unwrap();
-        let (occupied, wait_occupied) = std::sync::mpsc::channel();
-        let (release, wait_release) = std::sync::mpsc::channel();
-        let blocker = runtime.spawn_blocking(move || {
-            occupied.send(()).unwrap();
-            wait_release.recv().unwrap();
-        });
-        wait_occupied.recv().unwrap();
-        let (polled, wait_polled) = std::sync::mpsc::channel();
-        let read = old.clone();
-        let reader = runtime.spawn(async move {
-            let mut future = read.read();
-            std::future::poll_fn(|context| {
-                let result = future.as_mut().poll(context);
-                let _ = polled.send(());
-                result
-            })
-            .await
-        });
-        wait_polled.recv().unwrap();
-        old.close();
-        let next = lease.handoff("a", |_| panic!("must not reopen")).unwrap();
-        device.push_report(b"new generation".to_vec());
-        release.send(()).unwrap();
-        runtime.block_on(blocker).unwrap();
-        assert!(matches!(
-            runtime.block_on(reader).unwrap(),
-            Err(TransportError::Disconnected)
-        ));
-        assert_eq!(runtime.block_on(next.read()).unwrap(), b"new generation");
-    }
-
-    #[test]
-    fn vendor_collection_is_found_when_primary_usage_is_keyboard() {
-        let d = HidCandidate {
-            vid: 0x303a,
-            pid: 0x8298,
-            usage_page: 1,
-            usage: 6,
-            usage_pairs: vec![
-                UsagePair { page: 1, usage: 6 },
-                UsagePair {
-                    page: 0xff00,
-                    usage: 1,
-                },
-            ],
-            transport_hint: TransportHint::Usb,
-            product: "Synthetic".into(),
-            path: "interface-a".into(),
-            serial_number: None,
-            location_id: None,
-        };
-        assert!(is_candidate(&d));
-        assert!(!is_exclusive_vendor_candidate(&d));
-    }
-
-    #[test]
-    fn exclusive_access_only_accepts_the_verified_usb_vendor_interface() {
-        let mut d = HidCandidate {
-            vid: 0x303a,
-            pid: 0x8298,
-            usage_page: 0xff00,
-            usage: 1,
-            usage_pairs: vec![UsagePair {
-                page: 0xff00,
-                usage: 1,
-            }],
-            transport_hint: TransportHint::Usb,
-            product: "Synthetic".into(),
-            path: "interface-a".into(),
-            serial_number: None,
-            location_id: None,
-        };
-        assert!(is_exclusive_vendor_candidate(&d));
-        d.usage_pairs.push(UsagePair { page: 1, usage: 6 });
-        assert!(is_candidate(&d));
-        assert!(!is_exclusive_vendor_candidate(&d));
-        d.usage_pairs.clear();
-        assert!(is_exclusive_vendor_candidate(&d));
-        d.pid = 0x8297;
-        assert!(is_candidate(&d));
-        assert!(!is_exclusive_vendor_candidate(&d));
-        d.pid = 0x8298;
-        d.transport_hint = TransportHint::Bluetooth;
-        assert!(!is_exclusive_vendor_candidate(&d));
-    }
-
-    #[test]
-    fn filtering() {
-        let mut d = HidCandidate {
-            vid: 0x303a,
-            pid: 0x8297,
-            usage_page: 0xff00,
-            usage: 1,
-            usage_pairs: vec![],
-            transport_hint: TransportHint::Usb,
-            product: "synthetic".into(),
-            path: "mock".into(),
-            serial_number: None,
-            location_id: None,
-        };
-        assert!(is_candidate(&d));
-        d.usage = 2;
-        assert!(!is_candidate(&d));
-        d.usage = 1;
-        d.transport_hint = TransportHint::Bluetooth;
-        assert!(!is_candidate(&d));
-        d.transport_hint = TransportHint::Usb;
-        d.pid = 0x8360;
-        assert!(!is_candidate(&d));
-        d.pid = 0x8298;
-        d.usage_page = 1;
-        assert!(!is_candidate(&d));
-    }
-
-    #[cfg(target_os = "macos")]
-    fn vendor_candidate(path: &str, serial: Option<&str>) -> HidCandidate {
-        HidCandidate {
-            vid: 0x303a,
-            pid: 0x8298,
-            usage_page: 0xff00,
-            usage: 1,
-            usage_pairs: vec![UsagePair {
-                page: 0xff00,
-                usage: 1,
-            }],
-            transport_hint: TransportHint::Usb,
-            product: "Creator Micro 2".into(),
-            path: path.into(),
-            serial_number: serial.map(str::to_owned),
-            location_id: None,
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    #[tokio::test]
-    async fn vendor_lease_retains_active_device_and_allows_explicit_handoff_across_two_units() {
-        let dev_a = Arc::new(QueuedHidDevice::default());
-        let dev_b = Arc::new(QueuedHidDevice::default());
-        let cand_a = vendor_candidate("unit-a", Some("SER-A"));
-        let cand_b = vendor_candidate("unit-b", Some("SER-B"));
-
-        let mut lease = VendorLease::default();
-        assert_eq!(
-            retained_or_unique_vendor(&lease, &[cand_a.clone(), cand_b.clone()]),
-            None
-        );
-
-        let initial_path = retained_or_unique_vendor(&lease, std::slice::from_ref(&cand_a));
-        assert_eq!(initial_path, Some("unit-a"));
-        lease
-            .stage(initial_path, |_| Ok(test_vendor_owner(dev_a.clone())))
-            .unwrap();
-        let link_a = lease
-            .handoff("unit-a", |_| panic!("must reuse staged unit-a"))
-            .unwrap();
-
-        let both = vec![cand_a.clone(), cand_b.clone()];
-        let retained_path = retained_or_unique_vendor(&lease, &both);
-        assert_eq!(retained_path, Some("unit-a"));
-        lease
-            .stage(retained_path, |_| panic!("must keep existing unit-a owner"))
-            .unwrap();
-        assert_eq!(dev_a.drops.load(Ordering::Acquire), 0);
-        link_a.write(b"still-alive").await.unwrap();
-
-        lease.retain_stage(retained_or_unique_vendor(&lease, &both));
-        assert_eq!(dev_a.drops.load(Ordering::Acquire), 0);
-
-        let requested_b = both
-            .iter()
-            .find(|d| d.path == "unit-b" && is_exclusive_vendor_candidate(d))
-            .map(|d| d.path.as_str());
-        assert_eq!(requested_b, Some("unit-b"));
-        let link_b = lease
-            .handoff(requested_b.unwrap(), |_| {
-                Ok(test_vendor_owner(dev_b.clone()))
-            })
-            .unwrap();
-        assert_eq!(dev_a.drops.load(Ordering::Acquire), 1);
-        assert_eq!(dev_b.drops.load(Ordering::Acquire), 0);
-        assert!(link_a.write(b"stale-a").await.is_err());
-        link_b.write(b"active-b").await.unwrap();
-
-        let remaining_path = retained_or_unique_vendor(&lease, std::slice::from_ref(&cand_a));
-        assert_eq!(remaining_path, Some("unit-a"));
-        lease
-            .stage(remaining_path, |_| Ok(test_vendor_owner(dev_a.clone())))
-            .unwrap();
-        assert_eq!(dev_b.drops.load(Ordering::Acquire), 1);
-    }
-
-    #[test]
-    fn hid_candidate_deserializes_with_and_without_serial_number() {
-        let legacy_json = r#"{
-            "vid": 12346,
-            "pid": 33432,
-            "usage_page": 65280,
-            "usage": 1,
-            "usage_pairs": [{"page": 65280, "usage": 1}],
-            "transport_hint": "Usb",
-            "product": "Creator Micro 2",
-            "path": "DevSrvsID:10"
-        }"#;
-        let legacy: HidCandidate = serde_json::from_str(legacy_json).unwrap();
-        assert_eq!(legacy.serial_number, None);
-
-        let with_serial = r#"{
-            "vid": 12346,
-            "pid": 33432,
-            "usage_page": 65280,
-            "usage": 1,
-            "usage_pairs": [],
-            "transport_hint": "Usb",
-            "product": "Creator Micro 2",
-            "path": "DevSrvsID:11",
-            "serial_number": "SN-001"
-        }"#;
-        let modern: HidCandidate = serde_json::from_str(with_serial).unwrap();
-        assert_eq!(modern.serial_number.as_deref(), Some("SN-001"));
-    }
-
-    #[test]
-    #[ignore = "live USB candidate enumeration"]
-    fn dump_usb_candidates_json() {
-        let transport = MacTransport::new();
-        let candidates = transport.enumerate().unwrap_or_default();
-        println!(
-            "MI_USB_CANDIDATES_JSON={}",
-            serde_json::to_string(&candidates).unwrap()
-        );
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    #[ignore = "requires idle Creator Micro 2 on USB; opens/closes only, no report I/O"]
-    fn native_usb_reopens_after_request_threads_exit() {
-        let devices = MacTransport::new().enumerate().unwrap();
-        let path = unique_vendor(&devices)
-            .expect("expected exactly one Creator Micro 2 USB vendor interface")
-            .path
-            .clone();
-        for _ in 0..3 {
-            let path = path.clone();
-            std::thread::spawn(move || {
-                let transport = MacTransport::exclusive_vendor();
-                let link = transport.open(&path).unwrap();
-                assert!(link.is_exclusive_vendor());
-                link.close();
-            })
-            .join()
-            .unwrap();
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    #[tokio::test]
-    #[ignore = "requires one Creator Micro 2 on USB and Input Monitoring"]
-    async fn native_usb_exclusive_rejects_old_and_new_competitors() {
-        let shared = MacTransport::new();
-        let eligible: Vec<_> = shared
-            .enumerate()
-            .unwrap()
-            .into_iter()
-            .filter(is_exclusive_vendor_candidate)
-            .collect();
-        let [device] = eligible.as_slice() else {
-            panic!("expected exactly one Creator Micro 2 USB vendor interface");
-        };
-        let contender = shared.open(&device.path).unwrap();
-        let request = |id: u16| {
-            let json = format!(r#"{{"id":{id},"method":"sys.version","params":null}}"#);
-            let mut frame = [0_u8; 64];
-            frame[..3].copy_from_slice(&[6, 2, json.len() as u8]);
-            frame[3..3 + json.len()].copy_from_slice(json.as_bytes());
-            frame
-        };
-        contender.write(&request(8401)).await.unwrap();
-        let exclusive = MacTransport::exclusive_vendor();
-        let owner = exclusive.open(&device.path).unwrap();
-        assert!(owner.is_exclusive_vendor());
-        assert!(contender.write(&request(8402)).await.is_err());
-        assert!(shared.open(&device.path).is_err());
-        owner.write(&request(8403)).await.unwrap();
-        owner.close();
-        assert!(contender.write(&request(8404)).await.is_err());
-        assert!(shared.open(&device.path).is_err());
-        let replacement = exclusive.open(&device.path).unwrap();
-        assert!(owner.write(&request(8405)).await.is_err());
-        owner.close();
-        replacement.write(&request(8406)).await.unwrap();
-        exclusive.stop_discovery();
-        assert!(replacement.write(&request(8407)).await.is_err());
-        contender.write(&request(8408)).await.unwrap();
-        contender.close();
-    }
-}
-
+mod tests;
 #[cfg(feature = "synthetic-backend")]
-pub struct SyntheticDiscovery {
-    files: Arc<Mutex<Option<SyntheticFiles>>>,
-    state: Mutex<u8>,
-    identity: std::sync::atomic::AtomicU8,
-    configuration: Arc<std::sync::atomic::AtomicU8>,
-    input_inject: Mutex<Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>>,
-    requests: Arc<Mutex<Vec<String>>>,
-    events: broadcast::Sender<()>,
-}
-#[cfg(feature = "synthetic-backend")]
-impl Default for SyntheticDiscovery {
-    fn default() -> Self {
-        let (events, _) = broadcast::channel(16);
-        Self {
-            state: Mutex::new(0),
-            files: Arc::new(Mutex::new(None)),
-            identity: std::sync::atomic::AtomicU8::new(0),
-            configuration: Arc::new(std::sync::atomic::AtomicU8::new(0)),
-            input_inject: Mutex::new(None),
-            requests: Arc::new(Mutex::new(vec![])),
-            events,
-        }
-    }
-}
-#[cfg(feature = "synthetic-backend")]
-impl HidTransport for SyntheticDiscovery {
-    fn enumerate(&self) -> Result<Vec<HidCandidate>, TransportError> {
-        let state = *self.state.lock().unwrap();
-        match state {
-            0 => Ok(vec![]),
-            1 | 3 => Ok((0..if state == 3 { 1 } else { 2 })
-                .map(|i| HidCandidate {
-                    vid: 0x303a,
-                    pid: if i == 0 { 0x8298 } else { 0x8297 },
-                    usage_page: 1,
-                    usage: 6,
-                    usage_pairs: vec![
-                        UsagePair { page: 1, usage: 6 },
-                        UsagePair {
-                            page: 0xff00,
-                            usage: 1,
-                        },
-                    ],
-                    transport_hint: TransportHint::Usb,
-                    product: "合成 Creator Micro".into(),
-                    path: if state == 3 {
-                        "synthetic-reconnected-interface-0".into()
-                    } else {
-                        format!("synthetic-interface-{i}")
-                    },
-                    serial_number: None,
-                    location_id: None,
-                })
-                .collect()),
-            _ => Err(TransportError::Unavailable("合成枚举失败".into())),
-        }
-    }
-    fn subscribe(&self) -> broadcast::Receiver<()> {
-        self.events.subscribe()
-    }
-    fn open(&self, id: &str) -> Result<Arc<dyn HidLink>, TransportError> {
-        let state = *self.state.lock().unwrap();
-        if !((state == 1 && id == "synthetic-interface-0")
-            || (state == 3 && id == "synthetic-reconnected-interface-0"))
-        {
-            return Err(TransportError::Unsupported);
-        }
-        let (link, mut incoming) = MockLink::new();
-        let scenario = self.identity.load(Ordering::SeqCst);
-        let configuration = self.configuration.clone();
-        let files = self.files.clone();
-        let requests = self.requests.clone();
-        let inject = link.inject.clone();
-        *self.input_inject.lock().unwrap() = Some(inject.clone());
-        tokio::spawn(async move {
-            let mut bytes = vec![];
-            let mut lists = 0;
-            while let Some(report) = incoming.recv().await {
-                if report.len() != 64 || report[0] != 6 || report[1] != 2 || report[2] > 61 {
-                    break;
-                }
-                bytes.extend_from_slice(&report[3..3 + report[2] as usize]);
-                let Ok(request) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-                    continue;
-                };
-                bytes.clear();
-                let method = request["method"].as_str().unwrap_or("");
-                requests.lock().unwrap().push(method.to_owned());
-                let config = configuration.load(Ordering::SeqCst);
-                let mutable_reply = if [
-                    "fs.list",
-                    "fs.readbin",
-                    "fs.writebin",
-                    "synthetic.lights.read",
-                    "synthetic.lights.set",
-                ]
-                .contains(&method)
-                {
-                    files.lock().unwrap().as_mut().map(|f| f.respond(&request))
-                } else {
-                    None
-                };
-                let response = if let Some(reply) = mutable_reply {
-                    let Some(reply) = reply else { continue };
-                    reply
-                } else if method == "fs.writebin" {
-                    serde_json::json!({"id":request["id"],"error":{"code":403,"message":"synthetic writes not enabled"}})
-                } else if method == "fs.list" || method == "fs.readbin" {
-                    use base64::Engine;
-                    let keymap: &[u8] = if config == 4 {
-                        include_bytes!(
-                            "../../mi-model/fixtures/device/synthetic-keymap-reconnected.json"
-                        )
-                    } else {
-                        include_bytes!(
-                            "../../mi-model/fixtures/device/synthetic-keymap-multichunk.json"
-                        )
-                    };
-                    let smart = include_bytes!(
-                        "../../mi-model/fixtures/device/synthetic-smart-actions-object.json"
-                    );
-                    let result = if method == "fs.list" {
-                        lists += 1;
-                        serde_json::json!([
-                            {"name":"keymap.json","size":if config==2 && lists%2==0 {1} else {12466},"checksum":if config==4 {"8629249fa26f62ab5cbe37dbbacf8b6813e6560a"}else{"29982c129d7250b624d483d1bf2a29544271507e"}},
-                            {"name":"smart_actions.json","size":738,"checksum":"e60e82aba8a5f71ba7726febac9310e4007ed2ab"}
-                        ])
-                    } else {
-                        let file: &[u8] = if request["params"]["file"] == "keymap.json" {
-                            keymap
-                        } else {
-                            smart
-                        };
-                        let offset = request["params"]["offset"].as_u64().unwrap_or(0) as usize;
-                        let len = request["params"]["len"].as_u64().unwrap_or(0) as usize;
-                        let chunk = file
-                            .get(offset..offset.saturating_add(len))
-                            .unwrap_or_default();
-                        serde_json::json!({"total_size":file.len(),"data":if config==3 {"!invalid".into()} else {base64::engine::general_purpose::STANDARD.encode(chunk)}})
-                    };
-                    if config == 0 {
-                        serde_json::json!({"id":request["id"],"error":{"code":503,"message":"synthetic configuration unavailable"}})
-                    } else {
-                        serde_json::json!({"id":request["id"],"result":result})
-                    }
-                } else if scenario == 3 {
-                    serde_json::json!({"id":request["id"],"result":{"version":"synthetic-0.6.3","profile_index":0,"layer_index":0}})
-                } else if scenario == 2 {
-                    serde_json::json!({"id":request["id"],"error":{"code":500,"message":"synthetic identity failure"}})
-                } else if method == "device.status" && scenario == 1 {
-                    serde_json::json!({"id":request["id"],"result":{"profile_index":-1,"layer_index":1.5}})
-                } else {
-                    serde_json::json!({"id":request["id"],"result":{"version":"synthetic-0.6.3","profile_index":2,"layer_index":1}})
-                };
-                for part in response.to_string().as_bytes().chunks(61) {
-                    let mut r = vec![0; 64];
-                    r[0] = 6;
-                    r[1] = 2;
-                    r[2] = part.len() as u8;
-                    r[3..3 + part.len()].copy_from_slice(part);
-                    if inject.send(r).is_err() {
-                        return;
-                    }
-                }
-            }
-        });
-        Ok(Arc::new(SyntheticLink(link)))
-    }
-    fn emit_synthetic_input(&self, count: u16) -> Result<(), TransportError> {
-        if count > 1024 {
-            return Err(TransportError::Unsupported);
-        }
-        let inject = self.input_inject.lock().unwrap();
-        let inject = inject.as_ref().ok_or(TransportError::Disconnected)?;
-        let bytes = br#"{"m":"test.synthetic","p":"private payload must not cross FFI"}"#;
-        for _ in 0..count {
-            for part in bytes.chunks(61) {
-                let mut report = vec![0; 64];
-                report[0] = 6;
-                report[1] = 2;
-                report[2] = part.len() as u8;
-                report[3..3 + part.len()].copy_from_slice(part);
-                inject
-                    .send(report)
-                    .map_err(|_| TransportError::Disconnected)?;
-            }
-        }
-        Ok(())
-    }
-    fn emit_synthetic_input_case(&self, input_case: u8) -> Result<(), TransportError> {
-        let messages = match input_case {
-            0 => vec![
-                serde_json::json!({"m":"v.oai.hid","p":{"k":"AG00","act":1}}),
-                serde_json::json!({"m":"v.oai.hid","p":{"k":"AG00","act":0}}),
-                serde_json::json!({"m":"v.oai.hid","p":{"k":"AG13","act":1}}),
-                serde_json::json!({"m":"v.oai.hid","p":{"k":"AG13","act":0}}),
-                serde_json::json!({"m":"v.oai.hid","p":{"k":"AG11","act":1}}),
-                serde_json::json!({"m":"v.oai.hid","p":{"k":"AG10","act":1}}),
-                serde_json::json!({"m":"v.oai.hid","p":{"k":"AG10","act":0}}),
-                serde_json::json!({"m":"v.oai.hid","p":{"k":"AG11","act":0}}),
-            ],
-            1 => vec![
-                serde_json::json!({"m":"v.oai.hid","p":{"k":"AG00","act":2}}),
-                serde_json::json!({"m":"v.oai.hid","p":{"k":"AG19","act":1}}),
-                serde_json::json!({"m":"v.oai.hid","p":{"k":"ENC_CW","act":2}}),
-                serde_json::json!({"m":"v.oai.hid","p":{"k":"AG00","act":true}}),
-                serde_json::json!({"m":"test.synthetic","p":"private payload must not cross FFI"}),
-            ],
-            2 => vec![serde_json::json!({"m":"v.oai.rad","p":{"a":0.0,"d":0.0}})],
-            3..=10 => vec![
-                serde_json::json!({"m":"v.oai.rad","p":{"a":f64::from(input_case - 3) / 8.0,"d":0.9}}),
-            ],
-            11 => vec![serde_json::json!({"m":"v.oai.rad","p":{"a":0.125,"d":0.4}})],
-            12 => vec![
-                serde_json::json!({"m":"v.oai.hid","p":{"k":"ENC_CLK","act":1}}),
-                serde_json::json!({"m":"v.oai.hid","p":{"k":"ENC_CLK","act":0}}),
-            ],
-            _ => return Err(TransportError::Unsupported),
-        };
-        let inject = self.input_inject.lock().unwrap();
-        let inject = inject.as_ref().ok_or(TransportError::Disconnected)?;
-        for message in messages {
-            for part in message.to_string().as_bytes().chunks(61) {
-                let mut report = vec![0; 64];
-                report[0] = 6;
-                report[1] = 2;
-                report[2] = part.len() as u8;
-                report[3..3 + part.len()].copy_from_slice(part);
-                inject
-                    .send(report)
-                    .map_err(|_| TransportError::Disconnected)?;
-            }
-        }
-        Ok(())
-    }
-    fn emit_synthetic_binding(
-        &self,
-        binding_id: &str,
-        pressed: bool,
-    ) -> Result<(), TransportError> {
-        let valid_ag = binding_id.strip_prefix("AG").is_some_and(|digits| {
-            digits.len() == 2
-                && digits.bytes().all(|b| b.is_ascii_digit())
-                && digits.parse::<u8>().is_ok_and(|n| n <= 18)
-        });
-        let valid_enc = matches!(binding_id, "ENC_CLK" | "ENC_CW" | "ENC_CC");
-        if !valid_ag && !valid_enc {
-            return Err(TransportError::Unsupported);
-        }
-        let message = serde_json::json!({"m":"v.oai.hid","p":{"k":binding_id,"act":if pressed { 1 } else { 0 }}});
-        let inject = self.input_inject.lock().unwrap();
-        let inject = inject.as_ref().ok_or(TransportError::Disconnected)?;
-        for part in message.to_string().as_bytes().chunks(61) {
-            let mut report = vec![0; 64];
-            report[0] = 6;
-            report[1] = 2;
-            report[2] = part.len() as u8;
-            report[3..3 + part.len()].copy_from_slice(part);
-            inject
-                .send(report)
-                .map_err(|_| TransportError::Disconnected)?;
-        }
-        Ok(())
-    }
-    fn set_synthetic_identity(&self, scenario: u8) -> Result<(), TransportError> {
-        self.identity.store(scenario, Ordering::SeqCst);
-        Ok(())
-    }
-    fn set_synthetic_config(&self, scenario: u8) -> Result<(), TransportError> {
-        self.configuration.store(scenario, Ordering::SeqCst);
-        Ok(())
-    }
-    fn synthetic_requests(&self) -> Vec<String> {
-        self.requests.lock().unwrap().clone()
-    }
-    fn set_synthetic_discovery(&self, state: u8) -> Result<(), TransportError> {
-        *self.state.lock().unwrap() = state;
-        let _ = self.events.send(());
-        Ok(())
-    }
-}
-
-#[cfg(feature = "synthetic-backend")]
-struct SyntheticLink(Arc<MockLink>);
-#[cfg(feature = "synthetic-backend")]
-#[async_trait::async_trait]
-impl HidLink for SyntheticLink {
-    fn backend(&self) -> LinkBackend {
-        LinkBackend::SyntheticNumbered
-    }
-    async fn write(&self, r: &[u8]) -> Result<(), TransportError> {
-        self.0.write(r).await
-    }
-    async fn read(&self) -> Result<Vec<u8>, TransportError> {
-        self.0.read().await
-    }
-    fn close(&self) {
-        self.0.close();
-    }
-}
-
-#[cfg(feature = "synthetic-backend")]
-#[derive(Clone, Debug)]
-pub enum SyntheticWriteResponse {
-    Result(serde_json::Value),
-    MissingResult,
-    ResultAndError,
-    WrongId,
-    Error,
-}
-
-#[cfg(feature = "synthetic-backend")]
-#[derive(Clone)]
-pub struct SyntheticFiles {
-    pub keymap: Vec<u8>,
-    pub smart_actions: Option<Vec<u8>>,
-    pub reject_offset: Option<usize>,
-    pub lose_ack_offset: Option<usize>,
-    pub ignore_writes: bool,
-    pub write_response: SyntheticWriteResponse,
-    pub corrupt_completed: bool,
-    pub missing_keymap: bool,
-    pub bad_checksum: bool,
-    pub fail_read: bool,
-    pub preview_target: u64,
-    pub preview_lights: serde_json::Value,
-    pub fail_preview: bool,
-    next_offset: usize,
-}
-#[cfg(feature = "synthetic-backend")]
-impl SyntheticFiles {
-    pub fn new(keymap: Vec<u8>, smart_actions: Option<Vec<u8>>) -> Self {
-        Self {
-            keymap,
-            smart_actions,
-            reject_offset: None,
-            lose_ack_offset: None,
-            ignore_writes: false,
-            write_response: SyntheticWriteResponse::Result(serde_json::Value::Null),
-            corrupt_completed: false,
-            missing_keymap: false,
-            bad_checksum: false,
-            fail_read: false,
-            preview_target: 0,
-            preview_lights: serde_json::Value::Null,
-            fail_preview: false,
-            next_offset: 0,
-        }
-    }
-    fn respond(&mut self, request: &serde_json::Value) -> Option<serde_json::Value> {
-        use base64::{engine::general_purpose::STANDARD, Engine};
-        use serde_json::json;
-        use sha1::{Digest, Sha1};
-        let params = &request["params"];
-        let result: Result<serde_json::Value, ()> = (|| match request["method"].as_str() {
-            Some("synthetic.lights.read" | "synthetic.lights.set") => {
-                if self.fail_preview {
-                    return Err(());
-                }
-                if self.preview_lights.is_null() {
-                    let source: serde_json::Value =
-                        serde_json::from_slice(&self.keymap).map_err(|_| ())?;
-                    self.preview_lights = source["profiles"][0]["layers"][0]["lights"].clone();
-                }
-                if request["method"] == "synthetic.lights.set" {
-                    if params["target"].as_u64() != Some(self.preview_target)
-                        || params.get("expected") != Some(&self.preview_lights)
-                    {
-                        return Err(());
-                    }
-                    self.preview_lights = params["lights"].clone();
-                }
-                Ok(json!({"target":self.preview_target,"lights":self.preview_lights}))
-            }
-
-            Some("fs.list") => {
-                let mut files = vec![
-                    json!({"name":"keymap.json","size":self.keymap.len(),"checksum":format!("{:x}",Sha1::digest(&self.keymap))}),
-                ];
-                if self.missing_keymap {
-                    files.clear();
-                } else if self.bad_checksum {
-                    files[0]["checksum"] = json!("0000000000000000000000000000000000000000");
-                }
-                if let Some(smart) = &self.smart_actions {
-                    files.push(json!({"name":"smart_actions.json","size":smart.len(),"checksum":format!("{:x}",Sha1::digest(smart))}));
-                }
-                Ok(json!(files))
-            }
-            Some("fs.readbin") => {
-                if self.fail_read {
-                    return Err(());
-                }
-                let bytes = match params["file"].as_str() {
-                    Some("keymap.json") => &self.keymap,
-                    Some("smart_actions.json") => self.smart_actions.as_ref().ok_or(())?,
-                    _ => return Err(()),
-                };
-                let offset =
-                    usize::try_from(params["offset"].as_u64().ok_or(())?).map_err(|_| ())?;
-                let len = usize::try_from(params["len"].as_u64().ok_or(())?).map_err(|_| ())?;
-                if len == 0 || len > 3072 || offset > bytes.len() {
-                    return Err(());
-                }
-                Ok(
-                    json!({"total_size":bytes.len(),"data":STANDARD.encode(&bytes[offset..offset.saturating_add(len).min(bytes.len())])}),
-                )
-            }
-            Some("fs.writebin") => {
-                if params.as_object().is_none_or(|p| p.len() != 5)
-                    || params["file"] != "keymap.json"
-                    || params["append"] != true
-                {
-                    return Err(());
-                }
-                let offset =
-                    usize::try_from(params["offset"].as_u64().ok_or(())?).map_err(|_| ())?;
-                let complete = params["completed"].as_bool().ok_or(())?;
-                let data = STANDARD
-                    .decode(params["data"].as_str().ok_or(())?)
-                    .map_err(|_| ())?;
-                if self.reject_offset == Some(offset)
-                    || data.is_empty()
-                    || data.len() > 3072
-                    || offset.saturating_add(data.len()) > 4 * 1024 * 1024
-                    || (offset != 0 && offset != self.next_offset)
-                {
-                    return Err(());
-                }
-                if offset == 0 {
-                    if !self.ignore_writes {
-                        self.keymap.clear();
-                    }
-                    self.next_offset = 0;
-                }
-                if !self.ignore_writes {
-                    self.keymap.extend_from_slice(&data);
-                }
-                self.next_offset = offset + data.len();
-                if complete {
-                    self.next_offset = 0;
-                    if self.corrupt_completed && !self.ignore_writes {
-                        self.keymap.push(b'!');
-                    }
-                }
-                Ok(serde_json::Value::Null)
-            }
-            _ => Err(()),
-        })();
-        if request["method"] == "fs.writebin"
-            && result.is_ok()
-            && self.lose_ack_offset == params["offset"].as_u64().map(|n| n as usize)
-        {
-            return None;
-        }
-        if request["method"] == "fs.writebin" && result.is_ok() {
-            return Some(match &self.write_response {
-                SyntheticWriteResponse::Result(result) => {
-                    json!({"id":request["id"],"result":result})
-                }
-                SyntheticWriteResponse::MissingResult => json!({"id":request["id"]}),
-                SyntheticWriteResponse::ResultAndError => {
-                    json!({"id":request["id"],"result":null,"error":{"code":500,"message":"synthetic response fault"}})
-                }
-                SyntheticWriteResponse::WrongId => {
-                    json!({"id":(request["id"].as_u64().unwrap() + 1) % 999,"result":null})
-                }
-                SyntheticWriteResponse::Error => {
-                    json!({"id":request["id"],"error":{"code":500,"message":"synthetic response fault"}})
-                }
-            });
-        }
-        Some(match result {
-            Ok(result) => json!({"id":request["id"],"result":result}),
-            Err(()) => {
-                json!({"id":request["id"],"error":{"code":500,"message":"synthetic file fault"}})
-            }
-        })
-    }
-}
-#[cfg(feature = "synthetic-backend")]
-impl SyntheticDiscovery {
-    pub fn set_files(&self, files: SyntheticFiles) {
-        *self.files.lock().unwrap() = Some(files);
-    }
-    pub fn files(&self) -> Option<SyntheticFiles> {
-        self.files.lock().unwrap().clone()
-    }
-}
+pub use synthetic::{SyntheticDiscovery, SyntheticFiles, SyntheticWriteResponse};

@@ -41,7 +41,7 @@ impl Preview {
         let (state_tx, state) =
             watch::channel(json!({"phase":"Starting","physical_visual":"NOT_RUN"}));
         tokio::spawn(async move {
-            let mut q = session.queue.lock().await;
+            let mut q = session.begin_exchange().await;
             if q.next_id > 995 {
                 let _ = ready_tx.send(Err("request budget insufficient".to_string()));
                 return;
@@ -188,7 +188,7 @@ impl Preview {
                         changed = rx.changed() => {
                             if changed.is_err() || rx.borrow().is_none() { break 'preview; }
                         }
-                        q = session.queue.lock() => break q,
+                        q = session.begin_exchange() => break q,
                     }
                 };
                 if rx.has_changed().is_err()
@@ -280,6 +280,11 @@ impl Preview {
     pub async fn end(&self) -> Value {
         *self.desired.lock().unwrap() = None;
         self.commands.send_replace(None);
+        self.wait_finished().await
+    }
+
+    /// Observe the terminal state without requesting cancellation.
+    pub async fn wait_finished(&self) -> Value {
         let mut state = self.state.clone();
         loop {
             let value = state.borrow_and_update().clone();
@@ -317,13 +322,13 @@ mod tests {
     async fn color(device: &SyntheticDiscovery, expected: u32) {
         tokio::time::timeout(Duration::from_secs(2), async {
             while device.files().unwrap().preview_lights["backlight"]["color"] != expected {
-                tokio::time::sleep(Duration::from_millis(2)).await;
+                tokio::time::advance(Duration::from_millis(2)).await;
             }
         })
         .await
         .unwrap();
     }
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn latest_only_and_restoration_preserve_files_and_unknown_runtime_fields() {
         let (device, session) = setup().await;
         let preview = Preview::begin(session.clone()).await.unwrap();
@@ -352,7 +357,7 @@ mod tests {
         assert_eq!(preview.end().await["phase"], "Restored");
         session.shutdown().await;
     }
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn changed_target_is_not_given_old_restoration_values() {
         let (device, session) = setup().await;
         let preview = Preview::begin(session.clone()).await.unwrap();
@@ -369,7 +374,7 @@ mod tests {
         );
         session.shutdown().await;
     }
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn same_target_external_change_is_never_overwritten() {
         for update_again in [false, true] {
             let (device, session) = setup().await;
@@ -384,7 +389,7 @@ mod tests {
                 preview.update(Zone::Backlight, Edit::Color(66)).unwrap();
                 tokio::time::timeout(Duration::from_secs(2), async {
                     while preview.status()["phase"] == "Active" {
-                        tokio::time::sleep(Duration::from_millis(2)).await;
+                        tokio::time::advance(Duration::from_millis(2)).await;
                     }
                 })
                 .await
@@ -396,7 +401,7 @@ mod tests {
             session.shutdown().await;
         }
     }
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn response_failure_never_claims_restoration_and_keeps_files_untouched() {
         let (device, session) = setup().await;
         let preview = Preview::begin(session.clone()).await.unwrap();
@@ -413,10 +418,10 @@ mod tests {
         );
         session.shutdown().await;
     }
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn reserved_ids_survive_competing_read_and_exhaustion_ends_preview() {
         let (device, session) = setup().await;
-        session.queue.lock().await.next_id = 995;
+        session.begin_exchange().await.next_id = 995;
         let preview = Preview::begin(session.clone()).await.unwrap();
         let other = session.clone();
         let read =
@@ -430,7 +435,7 @@ mod tests {
                 if preview.status()["phase"] == "Restored" {
                     break;
                 }
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                tokio::time::advance(Duration::from_millis(5)).await;
             }
         })
         .await;
@@ -442,13 +447,13 @@ mod tests {
         );
         session.shutdown().await;
     }
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn insufficient_budget_and_unverified_target_send_no_mutations() {
         let (device, session) = setup().await;
-        session.queue.lock().await.next_id = 996;
+        session.begin_exchange().await.next_id = 996;
         assert!(Preview::begin(session.clone()).await.is_err());
         assert!(device.synthetic_requests().is_empty());
-        session.queue.lock().await.next_id = 1;
+        session.begin_exchange().await.next_id = 1;
         let mut files = device.files().unwrap();
         files.preview_target = 7;
         device.set_files(files);
@@ -459,7 +464,7 @@ mod tests {
             .any(|m| m == "synthetic.lights.set"));
         session.shutdown().await;
     }
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn bounded_lifetime_restores_and_disconnect_reports_unknown() {
         let (device, session) = setup().await;
         let preview = Preview::begin_bounded(session.clone(), Duration::from_millis(120))
@@ -469,7 +474,7 @@ mod tests {
         color(&device, 123).await;
         tokio::time::timeout(Duration::from_secs(2), async {
             while preview.status()["phase"] == "Active" {
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                tokio::time::advance(Duration::from_millis(5)).await;
             }
         })
         .await
@@ -483,7 +488,7 @@ mod tests {
         assert_eq!(device.files().unwrap().keymap, RAW);
         session.shutdown().await;
     }
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn dropped_owner_restores_without_a_second_reader() {
         let (device, session) = setup().await;
         let preview = Preview::begin(session.clone()).await.unwrap();
@@ -564,13 +569,13 @@ mod native_tests {
     async fn wait_for(requests: &Mutex<Vec<Value>>, count: usize) {
         tokio::time::timeout(Duration::from_secs(2), async {
             while requests.lock().unwrap().len() < count {
-                tokio::time::sleep(Duration::from_millis(2)).await;
+                tokio::time::advance(Duration::from_millis(2)).await;
             }
         })
         .await
         .unwrap();
     }
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn native_preview_uses_selected_values_and_stop_never_restores_or_writes_files() {
         let (session, requests, _) = setup().await;
         let mut lights = Lighting::creator_micro_2_defaults();
@@ -601,15 +606,15 @@ mod native_tests {
                 || r["method"] == "lights.preview"));
         session.shutdown().await;
     }
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn stopping_while_queue_busy_discards_pending_update() {
         let (session, requests, _) = setup().await;
         let preview = Preview::begin_native(session.clone(), Lighting::creator_micro_2_defaults())
             .await
             .unwrap();
-        let queue = session.queue.lock().await;
+        let queue = session.begin_exchange().await;
         preview.update(Zone::Backlight, Edit::Color(42)).unwrap();
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::advance(Duration::from_millis(100)).await;
         assert_eq!(
             tokio::time::timeout(Duration::from_secs(1), preview.end())
                 .await
@@ -620,10 +625,10 @@ mod native_tests {
         assert_eq!(requests.lock().unwrap().len(), 2);
         session.shutdown().await;
     }
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn cancelling_begin_while_queued_never_sends_an_unowned_preview() {
         let (session, requests, _) = setup().await;
-        let queue = session.queue.lock().await;
+        let queue = session.begin_exchange().await;
         let other = session.clone();
         let begin = tokio::spawn(async move {
             Preview::begin_native_task(
@@ -637,11 +642,11 @@ mod native_tests {
         begin.abort();
         let _ = begin.await;
         drop(queue);
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::advance(Duration::from_millis(100)).await;
         assert!(requests.lock().unwrap().is_empty());
         session.shutdown().await;
     }
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn native_failure_stops_without_retry_and_drop_does_not_restore() {
         let (session, requests, fail) = setup().await;
         let preview = Preview::begin_native(session.clone(), Lighting::creator_micro_2_defaults())
@@ -658,11 +663,11 @@ mod native_tests {
             .await
             .unwrap();
         drop(preview);
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::advance(Duration::from_millis(100)).await;
         assert_eq!(requests.lock().unwrap().len(), 2);
         session.shutdown().await;
     }
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn native_preview_replace_sends_updated_two_zone_lighting_and_rejects_after_end() {
         let (session, requests, _) = setup().await;
         let initial = Lighting::creator_micro_2_defaults();
@@ -694,17 +699,16 @@ mod native_tests {
             assert_eq!(last["params"]["underglow"]["brightness"], 0.4);
             assert_eq!(last["params"]["underglow"]["color"], 0x445566);
         }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-        let started = std::time::Instant::now();
-        assert_eq!(preview.end().await["phase"], "Stopped");
-        assert!(
-            started.elapsed() < Duration::from_millis(60),
-            "idle native preview end must bypass the 80ms coalescing delay"
-        );
+        tokio::time::advance(Duration::from_millis(5)).await;
+
+        let status = tokio::time::timeout(Duration::from_millis(60), preview.end())
+            .await
+            .expect("idle native preview end must bypass the 80ms coalescing delay");
+        assert_eq!(status["phase"], "Stopped");
         assert!(preview.replace(updated).is_err());
         session.shutdown().await;
     }
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn native_preview_bounded_auto_stops_without_restore_claim() {
         let (session, requests, _) = setup().await;
         let preview = Preview::begin_native_bounded(
@@ -718,7 +722,7 @@ mod native_tests {
         assert_eq!(count_after_begin, 2);
         tokio::time::timeout(Duration::from_secs(2), async {
             while preview.status()["phase"] == "Active" {
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                tokio::time::advance(Duration::from_millis(5)).await;
             }
         })
         .await

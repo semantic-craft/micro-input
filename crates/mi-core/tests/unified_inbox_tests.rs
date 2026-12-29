@@ -13,7 +13,6 @@ use mi_model::navigation_history::NavigationPlace;
 use mi_model::slot_table::{SlotEntry, SlotMode};
 use mi_proto::v070_capabilities::SaRgbEffect;
 use std::collections::BTreeMap;
-use std::time::Instant;
 
 fn open_store() -> (tempfile::TempDir, WorkbenchStore) {
     let dir = tempfile::tempdir().unwrap();
@@ -25,7 +24,7 @@ fn dispatch(
     store: &mut WorkbenchStore,
     cmd: WorkbenchCommand,
 ) -> Result<(), mi_core::WorkbenchError> {
-    store.dispatch_at(cmd, Instant::now())
+    store.dispatch_at(cmd, mi_test_support::epoch())
 }
 
 fn make_candidate(
@@ -531,7 +530,7 @@ fn top_key_press_atomically_binds_bottom_keys_encoder_cancels_picker_and_ignores
     assert_eq!(strip.slots[4].agent_badge, "");
 
     // Open an active encoder model picker session to prove top-key binding cancels it.
-    let now = Instant::now();
+    let now = mi_test_support::epoch();
     store.encoder_model_picker.enter_active_session(
         "antigravity",
         EncoderOverlayKind::ModelPicker,

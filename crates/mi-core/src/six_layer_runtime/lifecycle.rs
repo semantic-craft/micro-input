@@ -5,8 +5,7 @@ use crate::karabiner::{self, ConfigPatch, Readiness, ReloadBaseline};
 use mi_model::apply::AppliedSixLayerPlan;
 use mi_session::DeviceSession;
 use mi_transport::{
-    budget::DeviceBudgetRegistry, HidCandidate, HidTransport, MacTransport, TargetKeyboard,
-    UserCommandReceiver,
+    budget::DeviceBudgetRegistry, HidCandidate, MacTransport, TargetKeyboard, UserCommandReceiver,
 };
 use std::{
     fs::{self, OpenOptions},
@@ -21,38 +20,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(super) fn connect(
-    transport: &dyn HidTransport,
-    target: &TargetKeyboard,
-    budget_registry: &DeviceBudgetRegistry,
-) -> Result<(Arc<DeviceSession>, HidCandidate), String> {
-    let candidates = transport.enumerate().map_err(|e| e.to_string())?;
-    let mut candidate = candidates
-        .into_iter()
-        .find(|candidate| {
-            candidate.path == target.vendor_path
-                && mi_transport::is_exclusive_vendor_candidate(candidate)
-        })
-        .ok_or("已确认的专用接口已消失")?;
-    if candidate.location_id.is_none() && target.location_id != 0 {
-        candidate.location_id = Some(target.location_id);
-    }
-    let link = transport.open(&candidate.path).map_err(|e| e.to_string())?;
-    if !link.is_exclusive_vendor() {
-        link.close();
-        return Err("未取得 USB 专用接口独占".into());
-    }
-    let budget = budget_registry.budget_for_candidate(&candidate);
-    let session = DeviceSession::new_with_budget(
-        link,
-        Box::new(mi_proto::NativeFramer::default()),
-        Arc::new(mi_session::ReadOnlySchema),
-        mi_session::SessionConfig::default(),
-        budget,
-    );
-    Ok((session, candidate))
-}
-
+use super::connection::connect;
 pub(super) fn prepare_apply_karabiner_patch(
     saved: &SavedSixLayerState,
     target: &TargetKeyboard,
@@ -329,8 +297,12 @@ pub(super) fn new_running(
         .as_ref()
         .and_then(|s| s.observed_firmware_version());
     let observed_layer = Arc::new(AtomicU8::new(layer));
-    let mut vendor_bridge = VendorBridge::new(initial_session);
-    vendor_bridge.observed_layer = Arc::clone(&observed_layer);
+    let event_destination = Arc::new(Mutex::new(None));
+    let vendor_bridge = VendorBridge::with_runtime(
+        initial_session,
+        Arc::clone(&observed_layer),
+        Arc::clone(&event_destination),
+    );
     RunningSixLayer {
         receiver,
         readiness,
@@ -344,6 +316,7 @@ pub(super) fn new_running(
         routing: Arc::new(Mutex::new(RoutingContext::default())),
         navigation: None,
         vendor_bridge,
+        event_destination,
         firmware_version,
         transport: None,
         budget_registry: Arc::new(DeviceBudgetRegistry::new()),

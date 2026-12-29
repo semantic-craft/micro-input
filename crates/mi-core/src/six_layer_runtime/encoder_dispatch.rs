@@ -1,17 +1,13 @@
 use super::state::{ExecutionAdmission, ExecutionPolicy};
 use super::{activation_to_input_event, RoutingContext};
-use crate::store::session_navigation::{
-    NavigationCommand, NavigationDispatch, PhysicalNavigationIntent,
-};
-use crate::store::LiveSessionSource;
+use crate::runtime::navigation::{NavigationCommand, NavigationDispatch, PhysicalNavigationIntent};
+use crate::runtime::LiveSessionSource;
 use mi_model::apply::AppliedSixLayerPlan;
 use mi_model::{
     direct_controls::{CONTROL_BINDINGS, DIRECT_CONTROLS},
     host_router::ResolvedHostAction,
 };
 use mi_transport::UserCommandReceiver;
-#[cfg(test)]
-use std::thread;
 use std::{
     sync::{
         atomic::{AtomicBool, AtomicU8, Ordering},
@@ -93,6 +89,7 @@ pub(crate) fn navigation_source_for_dispatch(
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn execute_clicks(
+    now: impl Fn() -> Instant,
     receiver: &UserCommandReceiver,
     plan: &AppliedSixLayerPlan,
     stop: &AtomicBool,
@@ -115,7 +112,6 @@ pub(super) fn execute_clicks(
         let event = match next() {
             Ok(Some(event)) => event,
             Ok(None) => {
-                thread::sleep(Duration::from_millis(5));
                 continue;
             }
             Err(_) => return,
@@ -147,7 +143,7 @@ pub(super) fn execute_clicks(
         if stop.load(Ordering::Acquire) || receiver.failure().is_some() {
             return;
         }
-        if event.is_expired_at(Instant::now()) {
+        if event.is_expired_at(now()) {
             continue;
         }
         if let (Some(command), Some(dispatch)) =
@@ -180,6 +176,8 @@ pub(super) fn execute_clicks(
                 receiver.invalidate("会话导航积压，输入已暂停");
                 return;
             }
+            #[cfg(test)]
+            let _ = dispatch.sent.send(());
             continue;
         }
         let receipt = execute(
@@ -208,7 +206,7 @@ fn hold_expired(start: Instant, now: Instant) -> bool {
 
 #[test]
 fn hold_to_talk_expires_at_two_minutes() {
-    let start = Instant::now();
+    let start = mi_test_support::epoch();
     assert!(!hold_expired(start, start + Duration::from_millis(119_999)));
     assert!(hold_expired(start, start + Duration::from_secs(120)));
 }
@@ -301,6 +299,7 @@ pub(super) fn execute_clicks_with_encoder_picker(
     ) -> mi_macos::HostActionReceipt,
 ) {
     execute_clicks_with_encoder_picker_wait(
+        mi_test_support::epoch,
         receiver,
         plan,
         stop,
@@ -310,18 +309,7 @@ pub(super) fn execute_clicks_with_encoder_picker(
         routing,
         receipts,
         navigation,
-        |_, timeout| match next() {
-            Ok(Some(event)) => Ok(Some(event)),
-            Ok(None) => {
-                thread::sleep(
-                    timeout
-                        .unwrap_or(Duration::from_millis(5))
-                        .min(Duration::from_millis(5)),
-                );
-                Ok(None)
-            }
-            Err(err) => Err(err),
-        },
+        |_, _| next(),
         check_connection,
         execute,
         || unreachable!("unexpected dictation release"),
@@ -331,6 +319,7 @@ pub(super) fn execute_clicks_with_encoder_picker(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn execute_clicks_with_encoder_picker_wait(
+    now: impl Fn() -> Instant,
     receiver: &UserCommandReceiver,
     plan: &AppliedSixLayerPlan,
     stop: &AtomicBool,
@@ -447,7 +436,7 @@ pub(super) fn execute_clicks_with_encoder_picker_wait(
             needs_wake = false;
             wake();
         }
-        let loop_now = Instant::now();
+        let loop_now = now();
         if switches.as_ref().is_some_and(|hold| {
             hold_expired(hold.admission.received_at, loop_now)
                 || observed.load(Ordering::Acquire) != hold.layer
@@ -512,8 +501,7 @@ pub(super) fn execute_clicks_with_encoder_picker_wait(
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
-        let wait_timeout =
-            next_deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
+        let wait_timeout = next_deadline.map(|deadline| deadline.saturating_duration_since(now()));
         let event = match next_timeout(wake_epoch, wait_timeout) {
             Ok(Some(event)) => event,
             Ok(None) => continue,
@@ -570,7 +558,7 @@ pub(super) fn execute_clicks_with_encoder_picker_wait(
                 }
             }
         }
-        if !event.released && is_bottom && !event.is_expired_at(Instant::now()) {
+        if !event.released && is_bottom && !event.is_expired_at(now()) {
             if let Some((profile, action)) = context.resolve_control(plan, control_layer, slot) {
                 if action == &cursor_start {
                     if policy.admits(admission, action) && check_connection().is_ok() {
@@ -612,7 +600,7 @@ pub(super) fn execute_clicks_with_encoder_picker_wait(
         let step = if binding == "ENC_CLK" {
             match input_event.kind {
                 mi_session::InputEventKind::Pressed => {
-                    if event.is_expired_at(Instant::now()) {
+                    if event.is_expired_at(now()) {
                         continue;
                     }
                     let (profile_id, action) =
@@ -677,7 +665,7 @@ pub(super) fn execute_clicks_with_encoder_picker_wait(
         if stop.load(Ordering::Acquire) || receiver.failure().is_some() {
             return;
         }
-        if event.is_expired_at(Instant::now()) && binding != "ENC_CLK" {
+        if event.is_expired_at(now()) && binding != "ENC_CLK" {
             continue;
         }
         if let (Some(command), Some(dispatch)) =
@@ -710,6 +698,8 @@ pub(super) fn execute_clicks_with_encoder_picker_wait(
                 receiver.invalidate("会话导航积压，输入已暂停");
                 return;
             }
+            #[cfg(test)]
+            let _ = dispatch.sent.send(());
             continue;
         }
         let (receipt, _) = picker.run_slot(

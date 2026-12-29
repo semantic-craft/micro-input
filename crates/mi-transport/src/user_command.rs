@@ -171,6 +171,8 @@ pub struct UserCommandReceiver {
     wake_pipe: Arc<WakePipe>,
     worker: Option<JoinHandle<()>>,
     arm_requests: std::sync::mpsc::Sender<std::sync::mpsc::SyncSender<Result<(), String>>>,
+    #[cfg(any(test, feature = "test-util"))]
+    sync_requests: std::sync::mpsc::Sender<std::sync::mpsc::SyncSender<()>>,
 }
 
 impl UserCommandReceiver {
@@ -214,6 +216,9 @@ impl UserCommandReceiver {
         let (started_tx, started_rx) = std::sync::mpsc::sync_channel(0);
         let (arm_requests, arm_rx) =
             std::sync::mpsc::channel::<std::sync::mpsc::SyncSender<Result<(), String>>>();
+        #[cfg(any(test, feature = "test-util"))]
+        let (sync_requests, sync_rx) =
+            std::sync::mpsc::channel::<std::sync::mpsc::SyncSender<()>>();
         let worker = {
             let generation = generation.clone();
             let queue = Arc::clone(&queue);
@@ -258,22 +263,31 @@ impl UserCommandReceiver {
                         invalidate(&queue, &wake, "输入接收器已断开");
                         break;
                     }
+                    #[cfg(any(test, feature = "test-util"))]
+                    let mut sync_replies = Vec::new();
                     if (fds[1].revents & POLLIN) != 0 {
                         wake_pipe.drain();
+                        #[cfg(not(any(test, feature = "test-util")))]
                         continue;
-                    }
-                    if (fds[0].revents & POLLIN) == 0 {
+                        #[cfg(any(test, feature = "test-util"))]
+                        {
+                            // A request arriving after WouldBlock needs its own drain.
+                            sync_replies.extend(sync_rx.try_iter());
+                            if sync_replies.is_empty() {
+                                continue;
+                            }
+                        }
+                    } else if (fds[0].revents & POLLIN) == 0 {
                         continue;
                     }
                     loop {
                         let size = match socket.recv(&mut bytes) {
                             Ok(size) => size,
+                            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                             Err(error)
                                 if matches!(
                                     error.kind(),
-                                    io::ErrorKind::WouldBlock
-                                        | io::ErrorKind::TimedOut
-                                        | io::ErrorKind::Interrupted
+                                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                                 ) =>
                             {
                                 break
@@ -320,6 +334,10 @@ impl UserCommandReceiver {
                         });
                         wake.notify_one();
                     }
+                    #[cfg(any(test, feature = "test-util"))]
+                    for reply in sync_replies {
+                        let _ = reply.send(());
+                    }
                 }
             })
         };
@@ -335,6 +353,8 @@ impl UserCommandReceiver {
             wake_pipe,
             worker: Some(worker),
             arm_requests,
+            #[cfg(any(test, feature = "test-util"))]
+            sync_requests,
         })
     }
 
@@ -351,6 +371,16 @@ impl UserCommandReceiver {
         self.wake_pipe.signal();
         rx.recv_timeout(Duration::from_secs(1))
             .map_err(|_| "输入启动屏障超时")?
+    }
+
+    /// Wait until the worker has processed all datagrams sent before this call.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn sync_worker(&self) {
+        let (tx, rx) = std::sync::mpsc::sync_channel(0);
+        self.sync_requests.send(tx).expect("receiver worker exited");
+        self.wake_pipe.signal();
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("receiver did not drain datagrams");
     }
 
     pub fn invalidate(&self, reason: &str) {
@@ -590,8 +620,16 @@ mod tests {
             .send_to(&serde_json::to_vec(&value).unwrap(), receiver.path())
             .unwrap();
     }
-    fn settle() {
-        thread::sleep(Duration::from_millis(30));
+    fn wait_for_queue(receiver: &UserCommandReceiver, count: usize) {
+        let (q, timeout) = receiver
+            .wake
+            .wait_timeout_while(
+                receiver.queue.lock().unwrap(),
+                Duration::from_secs(2),
+                |q| q.failure.is_none() && q.events.len() < count,
+            )
+            .unwrap();
+        assert!(!timeout.timed_out(), "queue length {}", q.events.len());
     }
 
     #[test]
@@ -613,9 +651,9 @@ mod tests {
             0o700
         );
         let valid =
-            serde_json::to_value(ActivationPayload::new(receiver.generation(), 12)).unwrap();
+            serde_json::to_value(ActivationPayload::new(receiver.generation(), 13)).unwrap();
         send(&receiver, valid.clone());
-        settle();
+        receiver.sync_worker();
         assert!(receiver.take().unwrap().is_empty());
         receiver.arm().unwrap();
         for invalid in [
@@ -625,18 +663,15 @@ mod tests {
         ] {
             send(&receiver, invalid);
         }
-        send(&receiver, valid);
-        settle();
+        send(&receiver, valid.clone());
+        receiver.sync_worker();
         let events = receiver.take().unwrap();
         assert_eq!(events.len(), 1);
-        assert_eq!(events[0].control, 12);
+        assert_eq!(events[0].control, 13);
         assert_eq!(events[0].received_sequence, 1);
         receiver.invalidate("test generation ended");
-        send(
-            &receiver,
-            serde_json::to_value(ActivationPayload::new(receiver.generation(), 12)).unwrap(),
-        );
-        settle();
+        send(&receiver, valid);
+        receiver.sync_worker();
         assert!(receiver.take().is_err());
         assert!(receiver.arm().is_err());
     }
@@ -645,13 +680,16 @@ mod tests {
     fn receiver_drops_overflow_without_replay() {
         let receiver = UserCommandReceiver::bind().unwrap();
         receiver.arm().unwrap();
-        for _ in 0..=MAX_PENDING {
-            send(
-                &receiver,
-                serde_json::to_value(ActivationPayload::new(receiver.generation(), 0)).unwrap(),
-            );
+        let payload =
+            serde_json::to_value(ActivationPayload::new(receiver.generation(), 0)).unwrap();
+        // Fill the application queue without overflowing the kernel datagram buffer.
+        for _ in 0..MAX_PENDING {
+            send(&receiver, payload.clone());
+            receiver.sync_worker();
         }
-        settle();
+        assert!(receiver.failure().is_none());
+        send(&receiver, payload);
+        receiver.sync_worker();
         assert!(receiver.take().unwrap_err().contains("积压"));
         assert!(receiver.arm().is_err());
     }
@@ -664,17 +702,17 @@ mod tests {
             &receiver,
             serde_json::to_value(ActivationPayload::new(receiver.generation(), 0)).unwrap(),
         );
-        settle();
-        assert!(receiver
-            .take_at(Instant::now() + MAX_AGE)
-            .unwrap()
-            .is_empty());
+        wait_for_queue(&receiver, 1);
+        let expired_at = receiver.queue.lock().unwrap().events[0].received_at
+            + MAX_AGE
+            + Duration::from_nanos(1);
+        assert!(receiver.take_at(expired_at).unwrap().is_empty());
         assert!(receiver.failure().is_none());
         send(
             &receiver,
             serde_json::to_value(ActivationPayload::new(receiver.generation(), 1)).unwrap(),
         );
-        settle();
+        wait_for_queue(&receiver, 1);
         assert_eq!(receiver.next().unwrap().unwrap().control, 1);
     }
 
@@ -690,11 +728,11 @@ mod tests {
                         .unwrap(),
                 );
             }
-            settle();
+            wait_for_queue(&receiver, 3);
             {
                 let mut queue = receiver.queue.lock().unwrap();
                 for event in queue.events.iter_mut().take(2) {
-                    event.received_at = Instant::now() - MAX_AGE - Duration::from_secs(1);
+                    event.received_at -= MAX_AGE + Duration::from_secs(1);
                 }
             }
             let events = if take_all {
@@ -759,7 +797,7 @@ mod tests {
 
         send(&receiver, press);
         send(&receiver, release);
-        settle();
+        wait_for_queue(&receiver, 2);
 
         let events = receiver.take().unwrap();
         assert_eq!(events.len(), 2);
@@ -797,7 +835,7 @@ mod tests {
         receiver.wake_waiters();
         assert_ne!(receiver.wake_epoch(), captured_epoch);
 
-        let started = Instant::now();
+        let started = mi_test_support::Latency::start();
         let waited = receiver
             .next_wait_since(captured_epoch, Some(Duration::from_secs(120)))
             .unwrap();
@@ -809,7 +847,7 @@ mod tests {
         );
 
         let current_epoch = receiver.wake_epoch();
-        let sleep_started = Instant::now();
+        let sleep_started = mi_test_support::Latency::start();
         let timed_out = receiver
             .next_wait_since(current_epoch, Some(Duration::from_millis(25)))
             .unwrap();

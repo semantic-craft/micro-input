@@ -138,11 +138,7 @@ pub(super) struct ExecutionPolicyState {
     pub(super) admit_after: Option<Instant>,
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct ExecutionAdmission {
-    pub(super) epoch: u64,
-    pub(super) received_at: Instant,
-}
+pub(crate) use crate::runtime::navigation::ExecutionAdmission;
 
 impl ExecutionPolicy {
     pub(super) fn set(&self, enabled: bool, commands: bool, now: Instant) -> bool {

@@ -10,6 +10,12 @@ use super::{
 };
 
 struct CoordinatorInner {
+    #[cfg(test)]
+    clock: Option<tokio::sync::watch::Sender<Instant>>,
+    #[cfg(test)]
+    progress: mi_test_support::Progress,
+    #[cfg(test)]
+    active_batches: usize,
     reconciler: SessionSaRgbReconciler,
     scheduled_wake: Option<(Instant, tokio::task::AbortHandle)>,
     epoch: u64,
@@ -17,6 +23,14 @@ struct CoordinatorInner {
 }
 
 impl CoordinatorInner {
+    fn now(&self) -> Instant {
+        #[cfg(test)]
+        if let Some(clock) = &self.clock {
+            return *clock.borrow();
+        }
+        Instant::now()
+    }
+
     fn cancel_wake(&mut self) {
         if let Some((_, handle)) = self.scheduled_wake.take() {
             handle.abort();
@@ -38,6 +52,12 @@ impl SaRgbRuntimeCoordinator {
     pub fn new() -> Self {
         Self {
             inner: Arc::new(Mutex::new(CoordinatorInner {
+                #[cfg(test)]
+                clock: None,
+                #[cfg(test)]
+                progress: Default::default(),
+                #[cfg(test)]
+                active_batches: 0,
                 reconciler: SessionSaRgbReconciler::new(),
                 scheduled_wake: None,
                 epoch: 0,
@@ -47,13 +67,44 @@ impl SaRgbRuntimeCoordinator {
     }
 
     #[cfg(test)]
+    pub(crate) fn freeze(&self, at: Instant) {
+        self.inner.lock().unwrap().clock = Some(tokio::sync::watch::channel(at).0);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn advance(&self, delta: std::time::Duration) {
+        let guard = self.inner.lock().unwrap();
+        guard
+            .clock
+            .as_ref()
+            .unwrap()
+            .send_modify(|now| *now += delta);
+        drop(guard);
+        self.wait_idle();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_idle(&self) {
+        let progress = self.inner.lock().unwrap().progress.clone();
+        progress.until(std::time::Duration::from_secs(2), || {
+            let guard = self.inner.lock().unwrap();
+            guard.active_batches == 0
+                && !guard.reconciler.has_pending_batch()
+                && guard
+                    .scheduled_wake
+                    .as_ref()
+                    .is_none_or(|(when, _)| guard.clock.is_some() && *when > guard.now())
+        });
+    }
+
+    #[cfg(test)]
     pub fn has_dirty_keys(&self) -> bool {
         self.inner.lock().unwrap().reconciler.has_dirty_keys()
     }
 
     #[cfg(test)]
     pub fn is_in_flight(&self) -> bool {
-        self.inner.lock().unwrap().reconciler.in_flight.is_some()
+        self.inner.lock().unwrap().reconciler.has_pending_batch()
     }
 
     pub fn note_manual_sa_rgb_write(
@@ -103,12 +154,12 @@ impl SaRgbRuntimeCoordinator {
             guard.reconciler.reset_for_new_session();
             guard.bound_session_id = Some(session.id);
         }
-        let now = Instant::now();
+        let now = guard.now();
         let priority = match &target {
             DesiredTarget::UrgentClear(_) => WritePriority::UrgentClear,
             DesiredTarget::Active(_) | DesiredTarget::Inactive => WritePriority::BackgroundSync,
         };
-        let budget_ready_at = session.write_budget().next_ready_at(now, priority);
+        let budget_ready_at = session.next_write_at(now, priority);
         let action = guard.reconciler.reconcile_with_budget(
             now,
             target,
@@ -190,7 +241,7 @@ impl SaRgbRuntimeCoordinator {
     ) {
         match action {
             ReconcileAction::NoOp => {
-                if guard.reconciler.in_flight.is_none() {
+                if !guard.reconciler.has_pending_batch() {
                     guard.cancel_wake();
                 }
             }
@@ -202,8 +253,19 @@ impl SaRgbRuntimeCoordinator {
                 let epoch = guard.epoch;
                 let inner_clone = Arc::clone(inner_arc);
                 let handle_clone = handle.clone();
+                #[cfg(test)]
+                let observer = {
+                    guard.active_batches += 1;
+                    Arc::clone(inner_arc)
+                };
                 handle.spawn(async move {
                     Self::drive_batch_loop(inner_clone, epoch, session, batch, handle_clone).await;
+                    #[cfg(test)]
+                    {
+                        let mut guard = observer.lock().unwrap();
+                        guard.active_batches -= 1;
+                        guard.progress.signal();
+                    }
                 });
             }
         }
@@ -227,8 +289,19 @@ impl SaRgbRuntimeCoordinator {
         let epoch = guard.epoch;
         let inner_clone = Arc::clone(inner_arc);
         let handle_clone = handle.clone();
+        #[cfg(test)]
+        let clock = guard.clock.as_ref().map(|c| c.subscribe());
         let join = handle.spawn(async move {
-            tokio::time::sleep_until(tokio::time::Instant::from_std(wake_at)).await;
+            #[cfg(test)]
+            if let Some(mut clock) = clock {
+                if clock.wait_for(|now| *now >= wake_at).await.is_err() {
+                    return;
+                }
+            } else {
+                tokio::time::sleep_until(wake_at.into()).await;
+            }
+            #[cfg(not(test))]
+            tokio::time::sleep_until(wake_at.into()).await;
             if session.is_disconnected() {
                 return;
             }
@@ -237,13 +310,15 @@ impl SaRgbRuntimeCoordinator {
                 return;
             }
             g.scheduled_wake = None;
-            let now = Instant::now();
+            let now = g.now();
             let priority = g.reconciler.pending_write_priority();
-            let budget_ready_at = session.write_budget().next_ready_at(now, priority);
+            let budget_ready_at = session.next_write_at(now, priority);
             let next_action =
                 g.reconciler
                     .flush_due_with_budget(now, session.request_count(), budget_ready_at);
             Self::apply_action_locked(&inner_clone, &mut g, next_action, session, &handle_clone);
+            #[cfg(test)]
+            g.progress.signal();
         });
         guard.scheduled_wake = Some((wake_at, join.abort_handle()));
     }
@@ -304,9 +379,9 @@ impl SaRgbRuntimeCoordinator {
             if guard.epoch != epoch {
                 return;
             }
-            let now = Instant::now();
+            let now = guard.now();
             let next_priority = guard.reconciler.pending_write_priority();
-            let budget_ready_at = session.write_budget().next_ready_at(now, next_priority);
+            let budget_ready_at = session.next_write_at(now, next_priority);
             let follow_up = guard.reconciler.finish_batch_with_budget(
                 now,
                 batch.batch_id,
@@ -478,6 +553,7 @@ mod tests {
             .collect();
 
         let coord = SaRgbRuntimeCoordinator::new();
+        coord.freeze(mi_test_support::epoch());
         coord.sync(
             DesiredTarget::Active(target.clone()),
             Some(Arc::clone(&session)),
@@ -498,16 +574,17 @@ mod tests {
         assert!(!coord.is_in_flight());
 
         link.reply(&chunk1_req, json!({}));
-        let no_second_chunk = rt.block_on(async {
-            tokio::time::timeout(Duration::from_millis(80), out_rx.recv()).await
-        });
+        coord.wait_idle();
         assert!(
-            no_second_chunk.is_err(),
+            matches!(
+                out_rx.try_recv(),
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+            ),
             "in-flight multi-chunk batch must abort after chunk 1 when epoch advances"
         );
         assert_eq!(*link.sa_rgb_count.lock().unwrap(), 1);
 
-        std::thread::sleep(SESSION_SA_RGB_MIN_INTERVAL + Duration::from_millis(15));
+        coord.advance(SESSION_SA_RGB_MIN_INTERVAL);
         let responder = rt.spawn({
             let link = Arc::clone(&link);
             async move {
@@ -521,14 +598,8 @@ mod tests {
             Some(Arc::clone(&session)),
             &rt,
         );
-        let deadline = Instant::now() + Duration::from_secs(1);
-        while *link.sa_rgb_count.lock().unwrap() < 3 {
-            assert!(
-                Instant::now() < deadline,
-                "resuming on same session after park must not stall on stale in_flight"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        coord.wait_idle();
+        assert_eq!(*link.sa_rgb_count.lock().unwrap(), 3);
         responder.abort();
         rt.block_on(session.shutdown());
     }
@@ -588,7 +659,7 @@ mod tests {
             }
         });
 
-        let t0 = Instant::now();
+        let t0 = mi_test_support::epoch();
         budget.try_acquire(t0, WritePriority::Normal).unwrap();
 
         let style = match map_session_kind_to_sa_lighting(FourAppSessionKind::Working) {
@@ -598,6 +669,7 @@ mod tests {
         let target: BTreeMap<_, _> = [(SaId::new(101).unwrap(), style)].into_iter().collect();
 
         let coord = SaRgbRuntimeCoordinator::new();
+        coord.freeze(mi_test_support::epoch());
         coord.sync(
             DesiredTarget::Active(target),
             Some(Arc::clone(&session)),
@@ -614,33 +686,18 @@ mod tests {
             "no kb.sa.rgb frame may be sent before write_budget.next_ready_at"
         );
 
-        std::thread::sleep(Duration::from_millis(50));
+        coord.advance(Duration::from_millis(50));
         assert_eq!(
             *link.sa_rgb_count.lock().unwrap(),
             0,
             "dispatch must remain deferred before the 160ms spacing window elapses"
         );
 
-        let deadline = Instant::now() + Duration::from_secs(1);
-        while *link.sa_rgb_count.lock().unwrap() < 1 {
-            assert!(
-                Instant::now() < deadline,
-                "coordinator must wake and dispatch once DeviceWriteBudget becomes ready"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert!(
-            t0.elapsed() >= Duration::from_millis(140),
-            "dispatch occurred earlier than DeviceWriteBudget spacing allowed"
-        );
-
-        let wait_confirmed = Instant::now() + Duration::from_secs(1);
-        while coord.is_in_flight() {
-            assert!(Instant::now() < wait_confirmed);
-            std::thread::sleep(Duration::from_millis(5));
-        }
-
-        let teardown_start = Instant::now();
+        coord.advance(Duration::from_millis(109));
+        assert_eq!(*link.sa_rgb_count.lock().unwrap(), 0);
+        coord.advance(Duration::from_millis(1));
+        assert_eq!(*link.sa_rgb_count.lock().unwrap(), 1);
+        let teardown_start = mi_test_support::Latency::start();
         coord.teardown_blocking(&rt, Some(Arc::clone(&session)));
         assert!(
             teardown_start.elapsed() < Duration::from_millis(120),

@@ -1,3 +1,4 @@
+mod schema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -465,57 +466,60 @@ mod tests {
     }
 }
 
+#[path = "bindings/control_settings.rs"]
+pub mod control_settings;
+#[path = "bindings/lighting.rs"]
+pub mod lighting;
+#[path = "bindings/macro_sequence.rs"]
+pub mod macro_sequence;
+#[path = "bindings/multi.rs"]
+pub mod multi;
+
+#[path = "routing/board_layers.rs"]
+pub mod board_layers;
+#[path = "routing/direct_controls.rs"]
+pub mod direct_controls;
+#[path = "routing/navigation_history.rs"]
+pub mod navigation_history;
+#[path = "routing/slot_table.rs"]
+pub mod slot_table;
+
+#[path = "catalog/action_library.rs"]
+pub mod action_library;
+#[path = "catalog/macro_library.rs"]
+pub mod macro_library;
+
+pub mod comparison;
 pub mod draft;
+pub mod host_router;
 pub mod i18n;
 pub use i18n::{ResolvedLocale, UiLanguagePreference};
-
-pub mod storage;
-
-#[cfg(test)]
-mod document_tests;
-
-#[cfg(test)]
-mod device_tests;
 
 mod device;
 pub use device::parse_device_files;
 
-pub mod action_library;
-pub mod agent_snapshot;
 pub mod document;
-
-pub mod comparison;
-#[cfg(test)]
-mod comparison_tests;
-pub mod control_settings;
-pub mod macro_sequence;
-
-pub mod macro_library;
-
-pub mod multi;
 
 pub mod preset;
 
 pub mod apply;
 
-pub mod host_router;
 pub use host_router::{
     compile_profile_slots, resolve_encoder_hold_action, resolve_encoder_hold_action_for_layer,
     resolve_host_action_with_layout, verified_physical_mapping_for_layout, BottomRowLayout,
     CanonicalAgent, CompiledProfileSlots, UnsupportedActionPolicy,
 };
 
-pub mod lighting;
-
-pub mod navigation_history;
-
+#[path = "persistence/agent_snapshot.rs"]
+pub mod agent_snapshot;
+#[path = "persistence/document_file.rs"]
+mod document_file;
+#[path = "persistence/operation_record.rs"]
 pub mod operation_record;
-
-pub mod slot_table;
-
-pub mod board_layers;
-pub mod direct_controls;
+#[path = "persistence/private_fs.rs"]
 pub mod private_fs;
+#[path = "persistence/storage/mod.rs"]
+pub mod storage;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct StrictSemver<'a> {

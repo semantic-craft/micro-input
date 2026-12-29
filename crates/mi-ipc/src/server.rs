@@ -650,37 +650,54 @@ mod tests {
         };
         let release = Arc::new(Barrier::new(2));
         let release_for_handler = Arc::clone(&release);
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let first_call = Arc::new(AtomicBool::new(true));
         let first_for_handler = Arc::clone(&first_call);
         let _server = UnixJsonServer::bind(sock.clone(), cfg, move |_| {
             if first_for_handler.swap(false, Ordering::AcqRel) {
+                entered_tx.send(()).unwrap();
                 release_for_handler.wait();
             }
             serde_json::to_vec(&AgentRpcResponse::ok(serde_json::json!({"ok": true}))).unwrap()
         })
         .unwrap();
 
-        let started = Instant::now();
+        let started = mi_test_support::Latency::start();
         {
             let mut trickle = UnixStream::connect(&sock).unwrap();
+            // Each interval is shorter than the per-connection deadline. A server
+            // that renews its timeout for every byte will keep accepting the trickle.
             trickle
-                .set_read_timeout(Some(Duration::from_secs(1)))
+                .set_read_timeout(Some(Duration::from_millis(45)))
                 .unwrap();
+            let mut closed = false;
             for _ in 0..10 {
-                if trickle.write_all(b"{").is_err() {
+                if let Err(e) = trickle.write_all(b"{") {
+                    assert!(matches!(
+                        e.kind(),
+                        io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+                    ));
+                    closed = true;
                     break;
                 }
-                thread::sleep(Duration::from_millis(45));
-                if started.elapsed() > Duration::from_millis(350) {
-                    break;
+                match trickle.read(&mut [0]) {
+                    Ok(0) => {
+                        closed = true;
+                        break;
+                    }
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) => {}
+                    Err(err) if err.kind() == io::ErrorKind::ConnectionReset => {
+                        closed = true;
+                        break;
+                    }
+                    result => panic!("unexpected reply to incomplete request: {result:?}"),
                 }
             }
-            let mut buf = [0u8; 64];
-            let read_res = trickle.read(&mut buf);
-            assert!(
-                matches!(read_res, Ok(0) | Err(_)),
-                "slowloris connection must be closed after total deadline, got {read_res:?}"
-            );
+            assert!(closed, "server did not enforce total frame deadline");
         }
         assert!(
             started.elapsed() < Duration::from_millis(700),
@@ -693,7 +710,7 @@ mod tests {
             let transport = agent_client_transport(&dir_busy);
             call_agent_rpc(&transport, &AgentRpcRequest::new(AgentRpcOp::Status)).unwrap()
         });
-        thread::sleep(Duration::from_millis(40));
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
 
         let busy_transport = agent_client_transport(dir.path());
         let busy_resp =

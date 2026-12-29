@@ -1,6 +1,6 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use mi_session::{DeviceSession, ReadOnlySchema, SessionConfig};
 use serde_json::{json, Value};
@@ -46,7 +46,7 @@ fn select_editable_antigravity_profile(store: &mut WorkbenchStore) -> (String, S
         .0
         .clone();
     store
-        .select_and_activate_profile_at(&pid, Instant::now(), false)
+        .select_and_activate_profile_at(&pid, mi_test_support::epoch(), false)
         .unwrap();
     let lid = store.selected_layer_id.clone().unwrap();
     (pid, lid)
@@ -84,15 +84,9 @@ fn bind_sa_tokens_on_layer(store: &mut WorkbenchStore, layer_id: &str, bindings:
 }
 
 fn wait_for_sa_rgb_count(link: &MockV070Link, expected_min: usize) {
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while link.sa_rgb_params().len() < expected_min {
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for {expected_min} kb.sa.rgb frames; got {:?}",
-            link.sa_rgb_params()
-        );
-        std::thread::sleep(Duration::from_millis(2));
-    }
+    link.progress.until(Duration::from_secs(2), || {
+        link.sa_rgb_params().len() >= expected_min
+    });
 }
 
 fn assert_is_clean_reset_frame(params: &Value, expected_sa: &[u64]) {
@@ -124,6 +118,7 @@ fn v070_session_sa_rgb_end_to_end_states_dedup_coalescing_and_rc06_isolation() {
     let mut cfg = crate::store::WorkbenchStoreConfig::isolated(dir.path());
     cfg.isolated = false;
     let mut store = WorkbenchStore::open(cfg.clone()).unwrap();
+    store.sa_rgb_coordinator.freeze(mi_test_support::epoch());
     assert!(!store.projection().v070_hardware.session_sa_rgb_sync_enabled);
 
     let (active_pid, active_lid) = select_editable_antigravity_profile(&mut store);
@@ -155,7 +150,7 @@ fn v070_session_sa_rgb_end_to_end_states_dedup_coalescing_and_rc06_isolation() {
         make_live_candidate(4, FourAppSessionKind::Idle, 60),
     ];
     store.ingest_four_app_candidates(initial_candidates.clone());
-    std::thread::sleep(Duration::from_millis(40));
+    store.sa_rgb_coordinator.advance(Duration::from_millis(40));
     assert!(
         link.sa_rgb_params().is_empty(),
         "opt-in disabled by default must emit 0 kb.sa.rgb frames"
@@ -170,6 +165,7 @@ fn v070_session_sa_rgb_end_to_end_states_dedup_coalescing_and_rc06_isolation() {
     assert!(store.projection().v070_hardware.session_sa_rgb_sync_enabled);
     assert!(store.document_store.v070_session_sa_rgb_sync_enabled());
     wait_for_sa_rgb_count(&link, 3);
+    store.sa_rgb_coordinator.wait_idle();
 
     let default_batch = link.sa_rgb_params();
     assert_eq!(default_batch.len(), 3);
@@ -208,7 +204,7 @@ fn v070_session_sa_rgb_end_to_end_states_dedup_coalescing_and_rc06_isolation() {
         "non-slot SA_199 must share aggregate NeedsAttention style with slot 0 SA_101"
     );
 
-    std::thread::sleep(Duration::from_millis(120));
+    store.sa_rgb_coordinator.advance(Duration::from_millis(120));
     link.clear_wire_events();
     store
         .dispatch_session_strip_action(crate::session_strip::SessionStripAction::SetGlowOnWorking(
@@ -216,6 +212,7 @@ fn v070_session_sa_rgb_end_to_end_states_dedup_coalescing_and_rc06_isolation() {
         ))
         .unwrap();
     wait_for_sa_rgb_count(&link, 1);
+    store.sa_rgb_coordinator.wait_idle();
     let working_opt_in = link.sa_rgb_params();
     assert_eq!(working_opt_in.len(), 1);
     assert_eq!(working_opt_in[0]["c"].as_u64(), Some(0x00FF66));
@@ -231,27 +228,25 @@ fn v070_session_sa_rgb_end_to_end_states_dedup_coalescing_and_rc06_isolation() {
 
     link.clear_wire_events();
     store.ingest_four_app_candidates(initial_candidates);
-    std::thread::sleep(Duration::from_millis(140));
+    store.sa_rgb_coordinator.advance(Duration::from_millis(140));
     assert!(
         link.sa_rgb_params().is_empty(),
         "same-color deduplication must emit 0 frames on unchanged session states"
     );
 
-    std::thread::sleep(Duration::from_millis(20));
-    let cooldown_origin = Instant::now();
-    store.update_now = cooldown_origin;
+    store.sa_rgb_coordinator.advance(Duration::from_millis(20));
+    store.update_now += Duration::from_millis(20);
     store.ingest_four_app_candidates(vec![make_live_candidate(0, FourAppSessionKind::Error, 200)]);
     wait_for_sa_rgb_count(&link, 2);
+    store.sa_rgb_coordinator.wait_idle();
     link.clear_wire_events();
 
-    let burst_start = Instant::now();
-    store.update_now = burst_start;
     store.ingest_four_app_candidates(vec![make_live_candidate(
         0,
         FourAppSessionKind::Working,
         210,
     )]);
-    store.update_now = burst_start + Duration::from_millis(15);
+    store.update_now += Duration::from_millis(15);
     store.ingest_four_app_candidates(vec![make_live_candidate(
         0,
         FourAppSessionKind::NeedsAttention,
@@ -259,22 +254,14 @@ fn v070_session_sa_rgb_end_to_end_states_dedup_coalescing_and_rc06_isolation() {
     )]);
     let gen_after_ingest = store.projection_generation();
     assert!(!store.projection().v070_hardware.busy);
-    if cooldown_origin.elapsed() < Duration::from_millis(85) {
-        assert!(
-            link.sa_rgb_params().is_empty(),
-            "sub-100ms burst must not flush before 100ms window elapses"
-        );
-    }
-    if cooldown_origin.elapsed() < Duration::from_millis(45) {
-        std::thread::sleep(Duration::from_millis(30));
-        if cooldown_origin.elapsed() < Duration::from_millis(85) {
-            assert!(
-                link.sa_rgb_params().is_empty(),
-                "sub-100ms burst must not flush before 100ms window elapses"
-            );
-        }
-    }
+    store.sa_rgb_coordinator.advance(Duration::from_millis(99));
+    assert!(
+        link.sa_rgb_params().is_empty(),
+        "burst flushed before 100ms cooldown"
+    );
+    store.sa_rgb_coordinator.advance(Duration::from_millis(1));
     wait_for_sa_rgb_count(&link, 1);
+    store.sa_rgb_coordinator.wait_idle();
     let coalesced = link.sa_rgb_params();
     assert_eq!(
         coalesced.len(),
@@ -292,29 +279,29 @@ fn v070_session_sa_rgb_end_to_end_states_dedup_coalescing_and_rc06_isolation() {
     );
 
     link.clear_wire_events();
-    let roundtrip_start = Instant::now();
-    store.update_now = roundtrip_start;
+    store.update_now += Duration::from_millis(100);
     store.ingest_four_app_candidates(vec![make_live_candidate(
         0,
         FourAppSessionKind::Working,
         230,
     )]);
-    store.update_now = roundtrip_start + Duration::from_millis(10);
+    store.update_now += Duration::from_millis(10);
     store.ingest_four_app_candidates(vec![make_live_candidate(
         0,
         FourAppSessionKind::NeedsAttention,
         240,
     )]);
-    std::thread::sleep(Duration::from_millis(150));
+    store.sa_rgb_coordinator.advance(Duration::from_millis(150));
     assert!(
         link.sa_rgb_params().is_empty(),
         "roundtrip back to confirmed style during cooldown must emit 0 frames"
     );
 
-    std::thread::sleep(Duration::from_millis(20));
-    store.update_now = Instant::now();
+    store.sa_rgb_coordinator.advance(Duration::from_millis(20));
+    store.update_now += Duration::from_millis(170);
     store.ingest_four_app_candidates(vec![make_live_candidate(0, FourAppSessionKind::Idle, 300)]);
     wait_for_sa_rgb_count(&link, 1);
+    store.sa_rgb_coordinator.wait_idle();
     let idle_reset = link.sa_rgb_params();
     assert_eq!(idle_reset.len(), 1);
     assert_is_clean_reset_frame(&idle_reset[0], &[101, 199]);
@@ -384,6 +371,7 @@ fn v070_session_sa_rgb_resets_before_close_on_opt_out_protected_layer_sleep_term
         ))
         .unwrap();
     wait_for_sa_rgb_count(&link, 2);
+    store.sa_rgb_coordinator.wait_idle();
 
     link.clear_wire_events();
     store
@@ -392,6 +380,7 @@ fn v070_session_sa_rgb_resets_before_close_on_opt_out_protected_layer_sleep_term
         ))
         .unwrap();
     wait_for_sa_rgb_count(&link, 1);
+    store.sa_rgb_coordinator.wait_idle();
     let opt_out_frames = link.sa_rgb_params();
     assert_eq!(opt_out_frames.len(), 1);
     assert_is_clean_reset_frame(&opt_out_frames[0], &[201, 202]);
@@ -403,6 +392,7 @@ fn v070_session_sa_rgb_resets_before_close_on_opt_out_protected_layer_sleep_term
         ))
         .unwrap();
     wait_for_sa_rgb_count(&link, 2);
+    store.sa_rgb_coordinator.wait_idle();
 
     link.clear_wire_events();
     store
@@ -411,6 +401,7 @@ fn v070_session_sa_rgb_resets_before_close_on_opt_out_protected_layer_sleep_term
         )))
         .unwrap();
     wait_for_sa_rgb_count(&link, 1);
+    store.sa_rgb_coordinator.wait_idle();
     let protected_reset = link.sa_rgb_params();
     assert_eq!(protected_reset.len(), 1);
     assert_is_clean_reset_frame(&protected_reset[0], &[201, 202]);
@@ -421,7 +412,7 @@ fn v070_session_sa_rgb_resets_before_close_on_opt_out_protected_layer_sleep_term
         FourAppSessionKind::NeedsAttention,
         200,
     )]);
-    std::thread::sleep(Duration::from_millis(140));
+    store.sa_rgb_coordinator.wait_idle();
     assert!(
         link.sa_rgb_params().is_empty(),
         "protected Mg1/KV_OAI layer must emit 0 Override frames"
@@ -433,15 +424,18 @@ fn v070_session_sa_rgb_resets_before_close_on_opt_out_protected_layer_sleep_term
         )))
         .unwrap();
     wait_for_sa_rgb_count(&link, 1);
+    store.sa_rgb_coordinator.wait_idle();
 
     link.clear_wire_events();
     store.handle_v070_profile_layer_changed(session.id, 3, 2);
     wait_for_sa_rgb_count(&link, 1);
+    store.sa_rgb_coordinator.wait_idle();
     assert_is_clean_reset_frame(&link.sa_rgb_params()[0], &[201]);
 
     link.clear_wire_events();
     store.handle_v070_profile_layer_changed(session.id, 3, 1);
     wait_for_sa_rgb_count(&link, 1);
+    store.sa_rgb_coordinator.wait_idle();
     link.clear_wire_events();
 
     store.system_will_sleep();
@@ -552,7 +546,7 @@ fn v070_session_sa_rgb_resets_before_close_on_opt_out_protected_layer_sleep_term
         HardwareLoopEvent::Disconnected {
             session_id: session_unplug.id,
         },
-        Instant::now(),
+        mi_test_support::epoch(),
     );
     assert!(
         link_unplug.sa_rgb_params().is_empty(),
@@ -589,7 +583,7 @@ fn v070_session_sa_rgb_drop_inside_tokio_runtime_resets_before_close_without_pan
             FourAppSessionKind::Working,
             100,
         )]);
-        std::thread::sleep(Duration::from_millis(60));
+        store_old.sa_rgb_coordinator.wait_idle();
         assert!(
             link_old.sa_rgb_params().is_empty(),
             "firmware {old_fw} (< 0.7.0-rc.16) must never emit kb.sa.rgb"
@@ -602,6 +596,7 @@ fn v070_session_sa_rgb_drop_inside_tokio_runtime_resets_before_close_without_pan
     let mut cfg = crate::store::WorkbenchStoreConfig::isolated(dir.path());
     cfg.isolated = false;
     let mut store = WorkbenchStore::open(cfg).unwrap();
+    store.sa_rgb_coordinator.freeze(mi_test_support::epoch());
     let (_, lid) = select_editable_antigravity_profile(&mut store);
     bind_sa_tokens_on_layer(&mut store, &lid, &[(0, "SA_601"), (1, "SA_602")]);
     let (session, link, responder) = spawn_mock_v070_session(
@@ -627,6 +622,7 @@ fn v070_session_sa_rgb_drop_inside_tokio_runtime_resets_before_close_without_pan
         ))
         .unwrap();
     wait_for_sa_rgb_count(&link, 2);
+    store.sa_rgb_coordinator.wait_idle();
     link.clear_wire_events();
 
     let outer_rt = tokio::runtime::Builder::new_current_thread()
@@ -714,6 +710,7 @@ fn reassigned_slot_ignores_stale_original_sa_and_hardware_layer_2_does_not_alias
     let mut cfg = crate::store::WorkbenchStoreConfig::isolated(dir.path());
     cfg.isolated = false;
     let mut store = WorkbenchStore::open(cfg).unwrap();
+    store.sa_rgb_coordinator.freeze(mi_test_support::epoch());
 
     let (active_pid, host_layer_1) = select_editable_antigravity_profile(&mut store);
     assert_eq!(
@@ -748,8 +745,9 @@ fn reassigned_slot_ignores_stale_original_sa_and_hardware_layer_2_does_not_alias
         ))
         .unwrap();
     wait_for_sa_rgb_count(&link, 2);
+    store.sa_rgb_coordinator.wait_idle();
 
-    std::thread::sleep(Duration::from_millis(110));
+    store.sa_rgb_coordinator.advance(Duration::from_millis(110));
     link.clear_wire_events();
     store
         .dispatch_command(WorkbenchCommand::Canvas(CanvasAction::AssignSlotAction {
@@ -766,14 +764,16 @@ fn reassigned_slot_ignores_stale_original_sa_and_hardware_layer_2_does_not_alias
     assert_eq!(slot0_node.original, json!({"Basic": "SA_701"}));
 
     wait_for_sa_rgb_count(&link, 1);
+    store.sa_rgb_coordinator.wait_idle();
     let reassign_frames = link.sa_rgb_params();
     assert_eq!(reassign_frames.len(), 1);
     assert_is_clean_reset_frame(&reassign_frames[0], &[701]);
 
-    std::thread::sleep(Duration::from_millis(110));
+    store.sa_rgb_coordinator.advance(Duration::from_millis(110));
     link.clear_wire_events();
     store.handle_v070_profile_layer_changed(session.id, 3, 2);
     wait_for_sa_rgb_count(&link, 1);
+    store.sa_rgb_coordinator.wait_idle();
     let hw_layer_2_frames = link.sa_rgb_params();
     assert_eq!(hw_layer_2_frames.len(), 1);
     assert_is_clean_reset_frame(&hw_layer_2_frames[0], &[702]);
@@ -784,7 +784,7 @@ fn reassigned_slot_ignores_stale_original_sa_and_hardware_layer_2_does_not_alias
         FourAppSessionKind::NeedsAttention,
         200,
     )]);
-    std::thread::sleep(Duration::from_millis(130));
+    store.sa_rgb_coordinator.advance(Duration::from_millis(130));
     assert!(
         link.sa_rgb_params().is_empty(),
         "hardware layer 2 missing in editable.graph must never alias Host Layer 1"
@@ -798,7 +798,7 @@ fn reassigned_slot_ignores_stale_original_sa_and_hardware_layer_2_does_not_alias
     running.attach_test_vendor_session(&store.tokio_runtime, session.clone());
     store.six_layer_running = Some(running);
     store.handle_v070_profile_layer_changed(session.id, 3, 2);
-    std::thread::sleep(Duration::from_millis(130));
+    store.sa_rgb_coordinator.advance(Duration::from_millis(130));
     assert!(
         link.sa_rgb_params().is_empty(),
         "Six-Layer HostProfile layer without SA_* bindings must ignore UI spinner fallback_sa"
@@ -816,6 +816,7 @@ fn manual_sa_rgb_apply_is_not_immediately_clobbered_and_opt_out_uses_nonblocking
     let mut cfg = crate::store::WorkbenchStoreConfig::isolated(dir.path());
     cfg.isolated = false;
     let mut store = WorkbenchStore::open(cfg).unwrap();
+    store.sa_rgb_coordinator.freeze(mi_test_support::epoch());
 
     let (_, lid) = select_editable_antigravity_profile(&mut store);
     bind_sa_tokens_on_layer(&mut store, &lid, &[(0, "SA_801")]);
@@ -845,9 +846,10 @@ fn manual_sa_rgb_apply_is_not_immediately_clobbered_and_opt_out_uses_nonblocking
         ))
         .unwrap();
     wait_for_sa_rgb_count(&link, 1);
+    store.sa_rgb_coordinator.wait_idle();
     assert_eq!(link.sa_rgb_params()[0]["c"].as_u64(), Some(0x00FF66));
 
-    std::thread::sleep(Duration::from_millis(110));
+    store.sa_rgb_coordinator.advance(Duration::from_millis(110));
     link.clear_wire_events();
     store
         .dispatch_command(WorkbenchCommand::V070Hardware(
@@ -861,7 +863,7 @@ fn manual_sa_rgb_apply_is_not_immediately_clobbered_and_opt_out_uses_nonblocking
         ))
         .unwrap();
     poll_until(&mut store, |s| !s.projection().v070_hardware.busy);
-    std::thread::sleep(Duration::from_millis(140));
+    store.sa_rgb_coordinator.advance(Duration::from_millis(140));
     let manual_frames = link.sa_rgb_params();
     assert_eq!(
         manual_frames.len(),
@@ -928,9 +930,7 @@ fn manual_sa_rgb_apply_is_not_immediately_clobbered_and_opt_out_uses_nonblocking
     store.device_session = Some(slow_session);
     store.sync_v070_session_sa_rgb();
     wait_for_sa_rgb_count(&slow_link, 1);
-    while store.sa_rgb_coordinator.is_in_flight() {
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    store.sa_rgb_coordinator.wait_idle();
     slow_link.clear_wire_events();
 
     hold_sa_rgb_reply.store(true, Ordering::SeqCst);
@@ -950,9 +950,7 @@ fn manual_sa_rgb_apply_is_not_immediately_clobbered_and_opt_out_uses_nonblocking
     assert_is_clean_reset_frame(&clear_frames[0], &[801]);
     hold_sa_rgb_reply.store(false, Ordering::SeqCst);
     release_sa_rgb_reply.notify_waiters();
-    while store.sa_rgb_coordinator.is_in_flight() {
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    store.sa_rgb_coordinator.wait_idle();
     assert!(!store.sa_rgb_coordinator.has_dirty_keys());
     slow_responder.abort();
 }

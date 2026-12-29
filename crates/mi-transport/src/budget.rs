@@ -142,6 +142,13 @@ struct RollingWindow {
 }
 
 impl RollingWindow {
+    // A policy update must retain charges made under the previous limits.
+    fn reconfigure(&mut self, policy: WriteBudgetPolicy) {
+        if self.policy != policy {
+            self.policy = policy;
+        }
+    }
+
     fn new(policy: WriteBudgetPolicy) -> Self {
         Self {
             policy,
@@ -283,7 +290,7 @@ impl DeviceWriteBudget {
     }
 
     pub fn update_policy(&self, policy: WriteBudgetPolicy) {
-        self.inner.lock().unwrap().policy = policy;
+        self.inner.lock().unwrap().reconfigure(policy);
     }
 
     pub fn next_ready_at(&self, now: Instant, priority: WritePriority) -> Option<Instant> {
@@ -470,7 +477,7 @@ mod tests {
     #[test]
     fn usb_rolling_window_enforces_60_writes_per_10s_and_recovers_as_entries_expire() {
         let budget = DeviceWriteBudget::new(WriteBudgetPolicy::usb());
-        let t0 = Instant::now();
+        let t0 = mi_test_support::epoch();
 
         for i in 0..60 {
             let ts = t0 + Duration::from_millis(i * 10);
@@ -523,7 +530,7 @@ mod tests {
     #[test]
     fn ble_enforces_250ms_spacing_and_40_writes_per_10s_while_urgent_clear_bypasses_soft_spacing() {
         let budget = DeviceWriteBudget::new(WriteBudgetPolicy::ble());
-        let t0 = Instant::now();
+        let t0 = mi_test_support::epoch();
 
         budget
             .try_acquire(t0, WritePriority::Normal)
@@ -573,7 +580,7 @@ mod tests {
     #[test]
     fn check_batch_capacity_validates_multi_write_headroom_and_spacing() {
         let budget = DeviceWriteBudget::new(WriteBudgetPolicy::usb());
-        let t0 = Instant::now();
+        let t0 = mi_test_support::epoch();
         for i in 0..57 {
             budget
                 .try_acquire(t0 + Duration::from_millis(i * 5), WritePriority::Normal)
@@ -621,7 +628,7 @@ mod tests {
     fn registry_reuses_same_budget_arc_and_preserves_window_across_policy_transitions() {
         let registry = DeviceBudgetRegistry::new();
         let key = DeviceBudgetKey::from_identity(Some("MICRO-42"), Some(9), "DevSrvsID:9");
-        let t0 = Instant::now();
+        let t0 = mi_test_support::epoch();
 
         let usb_budget = registry.budget_for(key.clone(), WriteBudgetPolicy::usb());
         for i in 0..45 {
@@ -673,7 +680,7 @@ mod tests {
         assert_eq!(budget.policy().max_writes, 65);
         assert_eq!(budget.policy().min_spacing, Duration::from_millis(160));
 
-        let t0 = Instant::now();
+        let t0 = mi_test_support::epoch();
         budget.try_acquire(t0).unwrap();
         assert_eq!(
             budget.try_acquire(t0 + Duration::from_millis(100)),
@@ -717,7 +724,7 @@ mod tests {
     #[test]
     fn unbounded_policy_never_blocks_and_reports_zero_usage() {
         let budget = DeviceWriteBudget::new(WriteBudgetPolicy::unbounded());
-        let t0 = Instant::now();
+        let t0 = mi_test_support::epoch();
         for _ in 0..500 {
             assert!(budget.try_acquire(t0, WritePriority::Normal).is_ok());
         }
